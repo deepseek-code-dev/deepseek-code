@@ -113,6 +113,111 @@ fn validate_display(value: &str) -> CuaResult<()> {
     }
 }
 
+// One observation each. A window often changes its title or size right after an
+// action; reading has no effect, so the callers read once more.
+impl LinuxBackend {
+    async fn read_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
+        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
+        let mut notes = Vec::new();
+        let (elements, tree_truncated) = if req.include_ax {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                ax::walk_atspi_app(
+                    &win,
+                    addr.as_deref(),
+                    req.effective_max_nodes(),
+                    req.max_tree_depth,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(tree)) => tree,
+                result => {
+                    let reason = match result {
+                        Ok(Err(err)) => err.to_string(),
+                        _ => "timed out".into(),
+                    };
+                    notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check AT_SPI_BUS_ADDRESS, the session bus and application accessibility bridge."));
+                    (Vec::new(), false)
+                }
+            }
+        } else {
+            (Vec::new(), false)
+        };
+        let rendered_tree = render_ax_tree(&elements, req.text_limit, tree_truncated);
+        let expected = win.clone();
+        let capture = req.include_screenshot;
+        let shot = self
+            .x11(move |x| {
+                x.recheck(&expected)?;
+                Ok(capture.then(|| x.capture(&expected)))
+            })
+            .await?;
+        let screenshot = match shot {
+            Some(Err(err)) => {
+                notes.push(format!("screenshot unavailable: {err}"));
+                None
+            }
+            Some(Ok(image)) => Some(image),
+            None => None,
+        };
+        let s = win.summary;
+        Ok(AppSnapshot {
+            app: s.app_name,
+            pid: s.pid,
+            window_id: s.window_id,
+            window_title: s.title,
+            window_bounds: s.bounds,
+            include_ax: req.include_ax,
+            include_screenshot: req.include_screenshot,
+            tree_truncated,
+            elements,
+            rendered_tree,
+            screenshot,
+            notes,
+        })
+    }
+
+    async fn read_ax_tree(&self, req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
+        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
+        let expected = win.clone();
+        let before = self.x11(move |x| x.foreground(&expected)).await?;
+        let mut nodes = Vec::new();
+        let (elements, tree_truncated) = tokio::time::timeout(
+            Duration::from_secs(10),
+            ax::structured_tree(&win, addr.as_deref(), req, &mut nodes),
+        )
+        .await
+        .map_err(|_| CuaError::Platform("structured AX timed out".into()))??;
+        let expected = win.clone();
+        let after = self
+            .x11(move |x| {
+                x.recheck(&expected)?;
+                x.foreground(&expected)
+            })
+            .await?;
+        let s = win.summary;
+        Ok(StructuredSnapshot {
+            window_focused: before && after,
+            nodes,
+            snapshot: AppSnapshot {
+                app: s.app_name,
+                pid: s.pid,
+                window_id: s.window_id,
+                window_title: s.title,
+                window_bounds: s.bounds,
+                include_ax: true,
+                include_screenshot: false,
+                tree_truncated,
+                elements,
+                rendered_tree: String::new(),
+                screenshot: None,
+                notes: Vec::new(),
+            },
+        })
+    }
+}
+
 impl Default for LinuxBackend {
     fn default() -> Self {
         Self::new()
@@ -227,104 +332,17 @@ impl PlatformBackend for LinuxBackend {
     }
 
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
-        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
-        let mut notes = Vec::new();
-        let (elements, tree_truncated) = if req.include_ax {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                ax::walk_atspi_app(
-                    &win,
-                    addr.as_deref(),
-                    req.effective_max_nodes(),
-                    req.max_tree_depth,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(tree)) => tree,
-                result => {
-                    let reason = match result {
-                        Ok(Err(err)) => err.to_string(),
-                        _ => "timed out".into(),
-                    };
-                    notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check AT_SPI_BUS_ADDRESS, the session bus and application accessibility bridge."));
-                    (Vec::new(), false)
-                }
-            }
-        } else {
-            (Vec::new(), false)
-        };
-        let rendered_tree = render_ax_tree(&elements, req.text_limit, tree_truncated);
-        let expected = win.clone();
-        let capture = req.include_screenshot;
-        let shot = self
-            .x11(move |x| {
-                x.recheck(&expected)?;
-                Ok(capture.then(|| x.capture(&expected)))
-            })
-            .await?;
-        let screenshot = match shot {
-            Some(Err(err)) => {
-                notes.push(format!("screenshot unavailable: {err}"));
-                None
-            }
-            Some(Ok(image)) => Some(image),
-            None => None,
-        };
-        let s = win.summary;
-        Ok(AppSnapshot {
-            app: s.app_name,
-            pid: s.pid,
-            window_id: s.window_id,
-            window_title: s.title,
-            window_bounds: s.bounds,
-            include_ax: req.include_ax,
-            include_screenshot: req.include_screenshot,
-            tree_truncated,
-            elements,
-            rendered_tree,
-            screenshot,
-            notes,
-        })
+        match self.read_app_state(req).await {
+            Err(CuaError::StaleElement(_)) => self.read_app_state(req).await,
+            state => state,
+        }
     }
 
     async fn get_ax_tree(&self, req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
-        let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
-        let expected = win.clone();
-        let before = self.x11(move |x| x.foreground(&expected)).await?;
-        let mut nodes = Vec::new();
-        let (elements, tree_truncated) = tokio::time::timeout(
-            Duration::from_secs(10),
-            ax::structured_tree(&win, addr.as_deref(), req, &mut nodes),
-        )
-        .await
-        .map_err(|_| CuaError::Platform("structured AX timed out".into()))??;
-        let expected = win.clone();
-        let after = self
-            .x11(move |x| {
-                x.recheck(&expected)?;
-                x.foreground(&expected)
-            })
-            .await?;
-        let s = win.summary;
-        Ok(StructuredSnapshot {
-            window_focused: before && after,
-            nodes,
-            snapshot: AppSnapshot {
-                app: s.app_name,
-                pid: s.pid,
-                window_id: s.window_id,
-                window_title: s.title,
-                window_bounds: s.bounds,
-                include_ax: true,
-                include_screenshot: false,
-                tree_truncated,
-                elements,
-                rendered_tree: String::new(),
-                screenshot: None,
-                notes: Vec::new(),
-            },
-        })
+        match self.read_ax_tree(req).await {
+            Err(CuaError::StaleElement(_)) => self.read_ax_tree(req).await,
+            tree => tree,
+        }
     }
 
     async fn click(

@@ -38,11 +38,34 @@ const ROLE_NAMES: &str = "\
     content deletion, content insertion, mark, suggestion, push button menu";
 
 fn role_name(role: u32) -> &'static str {
-    ROLE_NAMES.split(", ").nth(role as usize).unwrap_or("unknown")
+    ROLE_NAMES
+        .split(", ")
+        .nth(role as usize)
+        .unwrap_or("unknown")
 }
 
 fn axerr(e: impl std::fmt::Display) -> CuaError {
     CuaError::Platform(format!("AT-SPI2: {e}"))
+}
+
+/// A program may destroy a control at any moment, also between two calls about it.
+fn vanished(e: &zbus::Error) -> bool {
+    match e {
+        zbus::Error::MethodError(name, ..) => {
+            name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
+        }
+        zbus::Error::FDO(e) => matches!(**e, zbus::fdo::Error::UnknownObject(_)),
+        _ => false,
+    }
+}
+
+/// `axerr` for a call about one control: StaleElement when the control is gone.
+fn control_err(e: zbus::Error) -> CuaError {
+    if vanished(&e) {
+        CuaError::StaleElement("AT-SPI2 control vanished; observe again".into())
+    } else {
+        axerr(e)
+    }
 }
 
 async fn session_address() -> CuaResult<String> {
@@ -199,7 +222,7 @@ async fn extents(conn: &Connection, obj: &Object) -> CuaResult<Rect> {
     let ((x, y, width, height),): ((i32, i32, i32, i32),) = component
         .call("GetExtents", &(0u32,))
         .await
-        .map_err(axerr)?;
+        .map_err(control_err)?;
     Ok(Rect {
         x,
         y,
@@ -231,11 +254,18 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
                 continue;
             }
             let acc = proxy(conn, &window, ACCESSIBLE).await?;
-            let title: String = acc.get_property("Name").await.map_err(axerr)?;
+            let title: String = match acc.get_property("Name").await {
+                Ok(title) => title,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(axerr(error)),
+            };
             if title != s.title && !title.is_empty() {
                 continue;
             }
-            let frame = extents(conn, &window).await?;
+            let frame = match extents(conn, &window).await {
+                Err(CuaError::StaleElement(_)) => continue,
+                frame => frame?,
+            };
             if frame != s.bounds && frame != win.frame {
                 continue;
             }
@@ -319,22 +349,70 @@ async fn text_content(conn: &Connection, obj: &Object) -> Option<String> {
         .ok()?
 }
 
+struct Walk {
+    nodes: Vec<ElementNode>,
+    truncated: bool,
+    /// Controls were destroyed during the walk and are left out.
+    changed: bool,
+}
+
+/// Walk for an observation. When controls vanished, what replaced them may be
+/// missing too, so look once more unless the first walk was already slow.
+async fn observe(
+    bus: &Registry,
+    win: &X11WindowInfo,
+    max_nodes: usize,
+    max_depth: usize,
+    mut details: Option<&mut Vec<structured::Details>>,
+) -> CuaResult<(Vec<ElementNode>, bool)> {
+    let start = std::time::Instant::now();
+    let mut tree = walk(bus, win, max_nodes, max_depth, true, details.as_deref_mut()).await?;
+    if tree.changed && start.elapsed() < Duration::from_secs(3) {
+        if let Some(details) = details.as_deref_mut() {
+            details.clear();
+        }
+        tree = walk(bus, win, max_nodes, max_depth, true, details).await?;
+    }
+    Ok((tree.nodes, tree.truncated))
+}
+
 async fn walk(
     bus: &Registry,
     win: &X11WindowInfo,
     max_nodes: usize,
     max_depth: usize,
     collect_actions: bool,
-    mut details: Option<&mut Vec<structured::Details>>,
-) -> CuaResult<(Vec<ElementNode>, bool)> {
+    details: Option<&mut Vec<structured::Details>>,
+) -> CuaResult<Walk> {
     let root = window_root(bus, win).await?;
+    walk_from(
+        bus,
+        win.summary.bounds,
+        root,
+        max_nodes,
+        max_depth,
+        collect_actions,
+        details,
+    )
+    .await
+}
+
+async fn walk_from(
+    bus: &Registry,
+    bounds: Rect,
+    root: Object,
+    max_nodes: usize,
+    max_depth: usize,
+    collect_actions: bool,
+    mut details: Option<&mut Vec<structured::Details>>,
+) -> CuaResult<Walk> {
     let conn = &bus.conn;
-    let bounds = win.summary.bounds;
     let mut stack = vec![(root, 0, None)];
     let mut nodes: Vec<ElementNode> = Vec::new();
     let mut probes: JoinSet<(usize, Vec<String>)> = JoinSet::new();
     let mut seen = HashSet::new();
     let mut truncated = false;
+    let mut changed = false;
     let mut numeric_roles = false;
     while let Some((obj, depth, parent)) = stack.pop() {
         if nodes.len() >= max_nodes {
@@ -345,44 +423,45 @@ async fn walk(
             truncated = true;
             continue;
         }
-        // Overlap optional probes with the mandatory tree walk. Never queue
-        // unbounded work behind an unresponsive Action implementation.
-        if collect_actions && details.is_none() {
-            while let Some(result) = probes.try_join_next() {
-                if let Ok((index, names)) = result {
-                    nodes[index].actions = names;
-                }
-            }
-            if probes.len() < 16 {
-                let (conn, obj, index) = (conn.clone(), obj.clone(), nodes.len());
-                probes.spawn(async move { (index, action_names(&conn, &obj).await) });
-            }
-        }
         let acc = proxy(conn, &obj, ACCESSIBLE).await?;
-        let mut role = String::new();
-        if !numeric_roles {
-            match acc.call("GetRoleName", &()).await {
-                Ok(name) => role = name,
-                Err(zbus::Error::MethodError(name, ..))
-                    if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
-                {
-                    numeric_roles = true;
+        let base = async {
+            let mut role = String::new();
+            if !numeric_roles {
+                match acc.call("GetRoleName", &()).await {
+                    Ok(name) => role = name,
+                    Err(zbus::Error::MethodError(name, ..))
+                        if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+                    {
+                        numeric_roles = true;
+                    }
+                    Err(error) => return Err(control_err(error)),
                 }
-                Err(error) => return Err(axerr(error)),
             }
-        }
-        if numeric_roles {
-            role = role_name(acc.call("GetRole", &()).await.map_err(axerr)?).into();
-        }
-        let (name, state, rect, children) = tokio::join!(
-            acc.get_property::<String>("Name"),
-            acc.call::<_, _, Vec<u32>>("GetState", &()),
-            extents(conn, &obj),
-            acc.call::<_, _, Vec<Object>>("GetChildren", &()),
-        );
-        let name = name.map_err(axerr)?;
-        let state = state.map_err(axerr)?;
-        let children = children.map_err(axerr)?;
+            if numeric_roles {
+                role = role_name(acc.call("GetRole", &()).await.map_err(control_err)?).into();
+            }
+            let (name, state, rect, children) = tokio::join!(
+                acc.get_property::<String>("Name"),
+                acc.call::<_, _, Vec<u32>>("GetState", &()),
+                extents(conn, &obj),
+                acc.call::<_, _, Vec<Object>>("GetChildren", &()),
+            );
+            Ok((
+                role,
+                name.map_err(control_err)?,
+                state.map_err(control_err)?,
+                rect,
+                children.map_err(control_err)?,
+            ))
+        };
+        let (role, name, state, rect, children) = match base.await {
+            // Without its window there is nothing left to describe.
+            Err(CuaError::StaleElement(_)) if depth > 0 => {
+                changed = true;
+                continue;
+            }
+            base => base?,
+        };
         let flags = state.first().copied().unwrap_or_default();
         let frame = rect
             .map(|r| Rect {
@@ -400,9 +479,17 @@ async fn walk(
             let value = if is_password {
                 None
             } else {
-                let (value, actions) = info.read(conn, &obj, &acc, &role, editable).await?;
-                names = actions;
-                value
+                match info.read(conn, &obj, &acc, &role, editable).await {
+                    Err(CuaError::StaleElement(_)) if depth > 0 => {
+                        changed = true;
+                        continue;
+                    }
+                    read => {
+                        let (value, actions) = read?;
+                        names = actions;
+                        value
+                    }
+                }
             };
             extra.push(info);
             value
@@ -427,6 +514,20 @@ async fn walk(
             enabled: flags & (1 << 8) != 0 && flags & (1 << 24) != 0,
             focused: flags & (1 << 12) != 0,
         });
+        // Overlap optional probes with the rest of the tree walk, but only for a
+        // node that is in the list. Never queue unbounded work behind an
+        // unresponsive Action implementation.
+        if collect_actions && details.is_none() {
+            while let Some(result) = probes.try_join_next() {
+                if let Ok((index, names)) = result {
+                    nodes[index].actions = names;
+                }
+            }
+            if probes.len() < 16 {
+                let (conn, obj, index) = (conn.clone(), obj.clone(), nodes.len() - 1);
+                probes.spawn(async move { (index, action_names(&conn, &obj).await) });
+            }
+        }
         if depth >= max_depth {
             truncated |= !children.is_empty();
             continue;
@@ -447,7 +548,11 @@ async fn walk(
             nodes[index].actions = names;
         }
     }
-    Ok((nodes, truncated))
+    Ok(Walk {
+        nodes,
+        truncated,
+        changed,
+    })
 }
 
 pub(super) async fn walk_atspi_app(
@@ -457,7 +562,7 @@ pub(super) async fn walk_atspi_app(
     max_depth: usize,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
     let bus = registry(x11, |pid| pid == win.summary.pid).await?;
-    walk(&bus, win, max_nodes, max_depth, true, None).await
+    observe(&bus, win, max_nodes, max_depth, None).await
 }
 
 pub(super) async fn structured_tree(
@@ -468,12 +573,11 @@ pub(super) async fn structured_tree(
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
     let bus = registry(x11, |pid| pid == win.summary.pid).await?;
     let mut details = Vec::new();
-    let (nodes, truncated) = walk(
+    let (nodes, truncated) = observe(
         &bus,
         win,
         req.effective_max_nodes(),
         req.max_tree_depth,
-        true,
         Some(&mut details),
     )
     .await?;
@@ -519,7 +623,7 @@ pub(super) async fn verify(
     let obj = bound_object(&target.runtime_id, bus.conn.server_guid().as_str())?;
     // Re-resolve on the same bus used for delivery. A cached object path alone
     // is not evidence that the control still belongs to this window.
-    let (nodes, _) = walk(
+    let nodes = walk(
         &bus,
         win,
         target.index + 1,
@@ -527,7 +631,8 @@ pub(super) async fn verify(
         false,
         None,
     )
-    .await?;
+    .await?
+    .nodes;
     let node = nodes
         .get(target.index)
         .filter(|n| n.enabled && n.identity() == *target)
@@ -701,6 +806,9 @@ impl Target {
         text.call("GetText", &(0i32, -1i32)).await.map_err(axerr)
     }
 }
+
+#[cfg(test)]
+mod vanish_tests;
 
 #[cfg(test)]
 mod tests {

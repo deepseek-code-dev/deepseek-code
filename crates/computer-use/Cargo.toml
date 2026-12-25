@@ -50,3 +50,7 @@ zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
+
+# The tests talk to a program over a private D-Bus connection.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }

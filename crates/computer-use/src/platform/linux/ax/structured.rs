@@ -1,6 +1,8 @@
 //! Extra probes are opt-in. Never return native bus identifiers or serialize
 //! ElementNode directly: it also contains private action-verification data.
-use super::{actions, axerr, proxy, Connection, CuaResult, Object, Proxy, ACTION, EDITABLE_TEXT};
+use super::{
+    actions, control_err, proxy, Connection, CuaResult, Object, Proxy, ACTION, EDITABLE_TEXT,
+};
 use crate::contract::{sha256_hex, truncate_text, ElementNode, TextLimit};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -104,7 +106,7 @@ impl Details {
         self.url = url;
         self.attrs = attrs.unwrap_or_default();
         self.attrs.retain(|k, _| ATTRS.contains(&k.as_str()));
-        let interfaces = interfaces.map_err(axerr)?;
+        let interfaces = interfaces.map_err(control_err)?;
         for (full, short) in [
             (TEXT, "Text"),
             (EDITABLE_TEXT, "EditableText"),
