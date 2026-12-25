@@ -30,6 +30,27 @@ fn fixture(root: &Path) {
         symlink("d", root.join("dirlink")).unwrap();
         symlink("nowhere", root.join("broken")).unwrap();
         fs::set_permissions(root.join("u"), fs::Permissions::from_mode(0o755)).unwrap();
+        // `ls -l` shows the time of a link itself, and the two sides of a
+        // comparison can fall into different minutes.
+        for name in ["link", "dirlink", "broken"] {
+            let path = root.join(name).into_os_string().into_encoded_bytes();
+            let path = std::ffi::CString::new(path).unwrap();
+            let time = libc::timespec {
+                tv_sec: 1_400_000_000,
+                tv_nsec: 0,
+            };
+            let times = [time, time];
+            // SAFETY: the path ends in NUL, and both outlive the call.
+            let status = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        }
     }
     // Names sort by time only if the times differ, and `ls -l` shows them.
     for (at, name) in [
