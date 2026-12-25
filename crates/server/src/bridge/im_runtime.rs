@@ -9,11 +9,11 @@ use deepseek_code_core::config::ConfigManager;
 use deepseek_code_core::db::conversation_repo::WorkspaceMode;
 use deepseek_code_core::db::session_store::{Projects, Stores};
 use deepseek_code_core::native_engine::engine_core::ChatRequest;
-use deepseek_code_core::native_engine::tool_loop::EngineEvent;
 use deepseek_code_core::native_engine::NativeEngine;
+use deepseek_code_core::services::{chat_commands, chat_turns};
 use deepseek_code_im::agent_port::{
-    AgentPort, AgentTurnEvent, ModelCatalog, ModelInfo, ModelSelection, PermissionDecision,
-    PromptInput, QuestionAnswer, SessionSummary, WorkspaceInfo,
+    AgentPort, AgentTurnEvent, BackgroundWork, ModelCatalog, ModelInfo, ModelSelection, PermissionDecision,
+    PermissionModeView, PromptInput, PromptMode, QuestionAnswer, SessionSummary, WorkspaceInfo,
 };
 use deepseek_code_im::channel::{AuthState, LoginSession};
 use deepseek_code_im::channels::dingtalk::DingTalkChannel;
@@ -94,6 +94,12 @@ impl NativeAgentPort {
             model_id: "deepseek-chat".to_string(),
             reasoning_effort: None,
         })
+    }
+
+    async fn with_engine<T>(&self, read: impl FnOnce(&NativeEngine) -> T) -> ImResult<T> {
+        let engine = self.engine.lock().await;
+        let engine = engine.as_ref().ok_or_else(|| ImError::Protocol("The engine is not ready".into()))?;
+        Ok(read(engine))
     }
 
     async fn sync_providers(&self) -> ImResult<()> {
@@ -319,32 +325,24 @@ impl AgentPort for NativeAgentPort {
         };
         let db_admit = self.db.clone();
         let sid_admit = session_id.to_string();
-        let content_admit = content.clone();
-        let (lease, turn_id, assistant_id, messages, context_boundary) =
-            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let shard = db_admit.open_session(&sid_admit)?;
-                let lease = Arc::new(shard.acquire_execution()?);
-                let _ = shard.admit_prompt(&content_admit, None, "typed")?;
-                let (turn_id, assistant_id) = shard.write(|w| {
-                    let turn_id = w.start_turn()?;
-                    let assistant_id = w.segment(&turn_id)?;
-                    Ok((turn_id, assistant_id))
-                })?;
-                let (messages, boundary) = shard.read(|r| r.model_history(&api_format))?;
-                Ok((lease, turn_id, assistant_id, messages, boundary))
-            })
-            .await
-            .map_err(|e| ImError::Other(e.into()))?
-            .map_err(ImError::Other)?;
+        let typed = (input.mode != PromptMode::Waiting).then(|| content.clone());
+        let turn = tokio::task::spawn_blocking(move || {
+            chat_turns::admit(&db_admit, &sid_admit, typed.as_deref(), &api_format)
+        })
+        .await
+        .map_err(|e| ImError::Other(e.into()))?
+        .map_err(ImError::Other)?;
+        let Some(mut turn) = turn else {
+            return Ok(Box::pin(futures::stream::empty()));
+        };
 
-        let messages = if messages.is_empty() {
-            vec![serde_json::json!({
+        let mut messages = std::mem::take(&mut turn.messages);
+        if messages.is_empty() {
+            messages.push(serde_json::json!({
                 "role": "user",
                 "content": content,
-            })]
-        } else {
-            messages
-        };
+            }));
+        }
 
         let session_origin = Some(match input.origin {
             Some(origin) => deepseek_code_core::prompt::SessionOrigin {
@@ -367,8 +365,8 @@ impl AgentPort for NativeAgentPort {
             provider_id,
             effort,
             conversation_id: session_id.to_string(),
-            context_boundary,
-            assistant_message_id: Some(assistant_id.clone()),
+            context_boundary: turn.context_boundary.clone(),
+            assistant_message_id: Some(turn.assistant_id.clone()),
             messages,
             model,
             system_prompt: None,
@@ -383,293 +381,33 @@ impl AgentPort for NativeAgentPort {
             session_origin,
         };
 
-        let mut engine_rx = {
+        let engine_rx = {
             let guard = self.engine.lock().await;
             let engine = guard
                 .as_ref()
                 .ok_or_else(|| ImError::Protocol("NativeEngine 尚未初始化，请先在设置中配置模型".into()))?;
             engine
-                .send_message_with_lease(chat_req, false, lease.clone())
+                .send_message_with_lease(chat_req, false, turn.lease.clone())
                 .await
                 .map_err(ImError::Other)?
         };
 
-        let pending_tools = self.pending_tools.clone();
-        let db_persist = self.db.clone();
-        let sid_log = session_id.to_string();
-        let started_at = std::time::Instant::now();
-        let stream = async_stream::stream! {
-            let _turn_lease = lease;
-            let mut acc_assistant = String::new();
-            let mut acc_thinking = String::new();
-            let mut separate_thinking = false;
-            let mut live_tools: Vec<deepseek_code_core::db::message_repo::ToolCallRow> = Vec::new();
-            let mut snapshots: Vec<serde_json::Value> = Vec::new();
-            let mut finished_turn = false;
-            while let Some(ev) = engine_rx.recv().await {
-                match ev {
-                    EngineEvent::MessageStart { model } => {
-                        separate_thinking = true;
-                        yield AgentTurnEvent::TurnStarted { model };
-                    }
-                    EngineEvent::Text(delta) => {
-                        acc_assistant.push_str(&delta);
-                        yield AgentTurnEvent::TextDelta(delta);
-                    }
-                    EngineEvent::Thinking(delta) => {
-                        if !delta.is_empty() {
-                            if std::mem::take(&mut separate_thinking)
-                                && !acc_thinking.is_empty()
-                                && !acc_thinking.ends_with('\n')
-                            {
-                                acc_thinking.push_str("\n\n");
-                            }
-                            acc_thinking.push_str(&delta);
-                        }
-                        yield AgentTurnEvent::ThinkingDelta(delta);
-                    }
-                    EngineEvent::RequestSnapshot(snapshot) => {
-                        if let Some(old) = snapshots.iter_mut().find(|s| s["id"] == snapshot["id"]) {
-                            *old = snapshot;
-                        } else {
-                            snapshots.push(snapshot);
-                        }
-                        let db_c = db_persist.clone();
-                        let sid_c = sid_log.clone();
-                        let aid_c = assistant_id.clone();
-                        let content_c = acc_assistant.clone();
-                        let thinking_c = acc_thinking.clone();
-                        let tools_c = live_tools.clone();
-                        let snapshots_c = snapshots.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(shard) = db_c.open_session(&sid_c) {
-                                let history = deepseek_code_core::db::session_store::ExecutorHistory::Session(shard);
-                                let snapshots_val = serde_json::Value::Array(snapshots_c);
-                                let _ = history.save_live_segment(
-                                    &aid_c,
-                                    deepseek_code_core::db::session_store::SegmentUpdate {
-                                        text: Some(&content_c),
-                                        thinking: (!thinking_c.is_empty()).then_some(thinking_c.as_str()),
-                                        tools: &tools_c,
-                                        snapshots: Some(&snapshots_val),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        })
-                        .await;
-                    }
-                    EngineEvent::ToolUseStart { tool_use_id, tool_name, tool_input, display_title, .. } => {
-                        let sort_order = live_tools.len() as i64;
-                        let input_str = serde_json::to_string(&tool_input).ok();
-                        if let Some(existing) = live_tools.iter_mut().find(|t| t.id == tool_use_id) {
-                            existing.input = input_str;
-                        } else {
-                            live_tools.push(deepseek_code_core::db::message_repo::ToolCallRow {
-                                id: tool_use_id.clone(),
-                                message_id: assistant_id.clone(),
-                                name: tool_name.clone(),
-                                input: input_str,
-                                output: None,
-                                is_error: false,
-                                sort_order,
-                            });
-                        }
-                        let db_c = db_persist.clone();
-                        let sid_c = sid_log.clone();
-                        let aid_c = assistant_id.clone();
-                        let content_c = acc_assistant.clone();
-                        let thinking_c = acc_thinking.clone();
-                        let tools_c = live_tools.clone();
-                        let snapshots_c = snapshots.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(shard) = db_c.open_session(&sid_c) {
-                                let history = deepseek_code_core::db::session_store::ExecutorHistory::Session(shard);
-                                let snapshots_val = (!snapshots_c.is_empty()).then(|| serde_json::Value::Array(snapshots_c));
-                                let _ = history.save_live_segment(
-                                    &aid_c,
-                                    deepseek_code_core::db::session_store::SegmentUpdate {
-                                        text: Some(&content_c),
-                                        thinking: (!thinking_c.is_empty()).then_some(thinking_c.as_str()),
-                                        tools: &tools_c,
-                                        snapshots: snapshots_val.as_ref(),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        })
-                        .await;
-                        yield AgentTurnEvent::ToolStarted { tool_use_id, tool_name, display_title };
-                    }
-                    EngineEvent::ToolUseDone { tool_use_id, tool_name, output, is_error, .. } => {
-                        if let Some(existing) = live_tools.iter_mut().find(|t| t.id == tool_use_id) {
-                            existing.output = Some(output);
-                            existing.is_error = is_error;
-                        }
-                        let db_c = db_persist.clone();
-                        let sid_c = sid_log.clone();
-                        let aid_c = assistant_id.clone();
-                        let content_c = acc_assistant.clone();
-                        let thinking_c = acc_thinking.clone();
-                        let tools_c = live_tools.clone();
-                        let snapshots_c = snapshots.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(shard) = db_c.open_session(&sid_c) {
-                                let history = deepseek_code_core::db::session_store::ExecutorHistory::Session(shard);
-                                let snapshots_val = (!snapshots_c.is_empty()).then(|| serde_json::Value::Array(snapshots_c));
-                                let _ = history.save_live_segment(
-                                    &aid_c,
-                                    deepseek_code_core::db::session_store::SegmentUpdate {
-                                        text: Some(&content_c),
-                                        thinking: (!thinking_c.is_empty()).then_some(thinking_c.as_str()),
-                                        tools: &tools_c,
-                                        snapshots: snapshots_val.as_ref(),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        })
-                        .await;
-                        yield AgentTurnEvent::ToolFinished { tool_use_id, tool_name, is_error };
-                    }
-                    EngineEvent::ToolPermission { request_id, tool_use_id, tool_name, input } => {
-                        pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
-                        yield AgentTurnEvent::ApprovalRequested {
-                            request_id,
-                            tool_use_id,
-                            tool_name,
-                            input,
-                        };
-                    }
-                    EngineEvent::AskUser { request_id, tool_use_id, question, options, tool_input } => {
-                        pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
-                        yield AgentTurnEvent::question_requested(request_id, tool_use_id, question, options, &tool_input);
-                    }
-                    EngineEvent::MessageStop { full_text, stop_reason } => {
-                        let to_save = if !full_text.trim().is_empty() {
-                            full_text.clone()
-                        } else {
-                            acc_assistant.clone()
-                        };
-                        let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                        let status = if stop_reason.as_deref() == Some("cancelled") {
-                            deepseek_code_core::db::turn_repo::TurnStatus::Cancelled
-                        } else {
-                            deepseek_code_core::db::turn_repo::TurnStatus::Completed
-                        };
-                        let db_c = db_persist.clone();
-                        let sid_c = sid_log.clone();
-                        let aid_c = assistant_id.clone();
-                        let tid_c = turn_id.clone();
-                        let thinking_c = acc_thinking.clone();
-                        let tools_c = live_tools.clone();
-                        let snapshots_c = snapshots.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(shard) = db_c.open_session(&sid_c) {
-                                let history = deepseek_code_core::db::session_store::ExecutorHistory::Session(shard.clone());
-                                let snapshots_val = (!snapshots_c.is_empty()).then(|| serde_json::Value::Array(snapshots_c));
-                                let _ = history.save_segment(
-                                    &aid_c,
-                                    deepseek_code_core::db::session_store::SegmentUpdate {
-                                        text: Some(&to_save),
-                                        thinking: (!thinking_c.is_empty()).then_some(thinking_c.as_str()),
-                                        tools: &tools_c,
-                                        snapshots: snapshots_val.as_ref(),
-                                        ..Default::default()
-                                    },
-                                );
-                                let _ = shard.write(|w| w.finish_turn(&tid_c, status, elapsed_ms));
-                            }
-                        })
-                        .await;
-                        finished_turn = true;
-                        yield AgentTurnEvent::TurnCompleted { full_text, stop_reason };
-                        break;
-                    }
-                    EngineEvent::Error(error) => {
-                        let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                        let db_c = db_persist.clone();
-                        let sid_c = sid_log.clone();
-                        let aid_c = assistant_id.clone();
-                        let tid_c = turn_id.clone();
-                        let content_c = acc_assistant.clone();
-                        let thinking_c = acc_thinking.clone();
-                        let tools_c = live_tools.clone();
-                        let snapshots_c = snapshots.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Ok(shard) = db_c.open_session(&sid_c) {
-                                if !content_c.is_empty() || !thinking_c.is_empty() || !tools_c.is_empty() || !snapshots_c.is_empty() {
-                                    let history = deepseek_code_core::db::session_store::ExecutorHistory::Session(shard.clone());
-                                    let snapshots_val = (!snapshots_c.is_empty()).then(|| serde_json::Value::Array(snapshots_c));
-                                    let _ = history.save_segment(
-                                        &aid_c,
-                                        deepseek_code_core::db::session_store::SegmentUpdate {
-                                            text: (!content_c.is_empty()).then_some(content_c.as_str()),
-                                            thinking: (!thinking_c.is_empty()).then_some(thinking_c.as_str()),
-                                            tools: &tools_c,
-                                            snapshots: snapshots_val.as_ref(),
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                let _ = shard.write(|w| {
-                                    w.finish_turn(
-                                        &tid_c,
-                                        deepseek_code_core::db::turn_repo::TurnStatus::Failed,
-                                        elapsed_ms,
-                                    )
-                                });
-                            }
-                        })
-                        .await;
-                        finished_turn = true;
-                        yield AgentTurnEvent::TurnFailed { error };
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !finished_turn {
-                let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                let db_c = db_persist.clone();
-                let sid_c = sid_log.clone();
-                let aid_c = assistant_id.clone();
-                let tid_c = turn_id.clone();
-                let content_c = acc_assistant.clone();
-                let thinking_c = acc_thinking.clone();
-                let tools_c = live_tools.clone();
-                let snapshots_c = snapshots.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(shard) = db_c.open_session(&sid_c) {
-                        if !content_c.is_empty() || !thinking_c.is_empty() || !tools_c.is_empty() || !snapshots_c.is_empty() {
-                            let history = deepseek_code_core::db::session_store::ExecutorHistory::Session(shard.clone());
-                            let snapshots_val = (!snapshots_c.is_empty()).then(|| serde_json::Value::Array(snapshots_c));
-                            let _ = history.save_segment(
-                                &aid_c,
-                                deepseek_code_core::db::session_store::SegmentUpdate {
-                                    text: (!content_c.is_empty()).then_some(content_c.as_str()),
-                                    thinking: (!thinking_c.is_empty()).then_some(thinking_c.as_str()),
-                                    tools: &tools_c,
-                                    snapshots: snapshots_val.as_ref(),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        let _ = shard.write(|w| {
-                            w.finish_turn(
-                                &tid_c,
-                                deepseek_code_core::db::turn_repo::TurnStatus::Cancelled,
-                                elapsed_ms,
-                            )
-                        });
-                    }
-                })
-                .await;
-            }
-            drop(_turn_lease);
-        };
+        Ok(chat_turns::stream(
+            self.db.clone(),
+            session_id.to_string(),
+            turn,
+            engine_rx,
+            self.pending_tools.clone(),
+            false,
+        ))
+    }
 
-        Ok(Box::pin(stream))
+    async fn background_work(&self, session_id: &str) -> ImResult<BackgroundWork> {
+        let (db, session) = (self.db.clone(), session_id.to_string());
+        tokio::task::spawn_blocking(move || chat_turns::collect_background(&db, &session))
+            .await
+            .map_err(|e| ImError::Other(e.into()))?
+            .map_err(ImError::Other)
     }
 
     async fn cancel(&self, session_id: &str) -> ImResult<()> {
@@ -722,6 +460,35 @@ impl AgentPort for NativeAgentPort {
             summary.push_str(&format!(" (~{before} -> ~{after} tokens)"));
         }
         Ok(summary)
+    }
+
+    async fn permission_mode(
+        &self,
+        session_id: &str,
+        change: Option<&str>,
+    ) -> ImResult<PermissionModeView> {
+        let host = self.with_engine(|engine| engine.permission_manager().clone()).await?;
+        let (db, id) = (self.db.clone(), session_id.to_string());
+        let change = change.map(str::to_owned);
+        let (mode, bypass_available) = tokio::task::spawn_blocking(move || {
+            chat_commands::permission_mode(db.as_ref(), &host, &id, change.as_deref())
+        })
+        .await
+        .map_err(|e| ImError::Other(e.into()))?
+        .map_err(ImError::Other)?;
+        Ok(PermissionModeView { mode: mode.into(), bypass_available })
+    }
+
+    async fn settings_command(
+        &self,
+        workspace: Option<&Path>,
+        command: &str,
+        arg: &str,
+    ) -> ImResult<String> {
+        let mcp = self.with_engine(NativeEngine::mcp_manager).await?;
+        chat_commands::run(self.db.data_dir(), workspace, mcp.as_deref(), command, arg)
+            .await
+            .map_err(ImError::Other)
     }
 
     async fn respond_permission(

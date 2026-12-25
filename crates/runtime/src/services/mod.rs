@@ -24,6 +24,8 @@ pub mod session_parking;
 pub mod session_messages;
 pub mod input_queue;
 pub mod batch;
+pub mod chat_commands;
+pub mod chat_turns;
 pub mod checkpoints;
 pub mod observed_changes;
 pub mod tool_hooks;

@@ -1712,6 +1712,8 @@
     "feedback": "Modifiche richieste",
     "inactive": "Questa richiesta di approvazione è terminata o non è più valida; vedere l'ultima richiesta.",
     "backToApproval": "Torniamo all'approvazione",
+    "stay": "Resta qui",
+    "stayHelp": "Si ferma qui senza eseguire nulla e resta in modalità pianificazione",
     "requestChanges": "Richiedere modifiche",
     "submitting": "Invio...",
     "submitFeedback": "Invia le modifiche richieste",

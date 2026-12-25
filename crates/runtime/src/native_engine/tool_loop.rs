@@ -394,6 +394,8 @@ pub struct ToolLoopExecutor {
     pub(super) execution_lease:
         Option<std::sync::Arc<crate::services::session_messages::ExecutionLease>>,
     message_deliveries: usize,
+    /// The user chose "Stay here" on a plan: end the turn after this batch.
+    pub(in crate::native_engine) stay_here: bool,
     pending_plan_reset: Option<(String, crate::db::session_store::SessionDb)>,
     /// Added roots admitted for this turn, even if not usable in the current step.
     added_directories: Vec<AddedDirectory>,

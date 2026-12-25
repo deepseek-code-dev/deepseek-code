@@ -1712,6 +1712,8 @@
     "feedback": "Perubahan yang diminta",
     "inactive": "Permohonan persetujuan ini telah selesai atau tidak berlaku lagi; lihat permintaan terbaru.",
     "backToApproval": "Kembali ke persetujuan",
+    "stay": "Tetap di sini",
+    "stayHelp": "Berhenti di sini tanpa menjalankan apa pun dan tetap dalam mode rencana",
     "requestChanges": "Minta perubahan",
     "submitting": "Mengirimkan…",
     "submitFeedback": "Kirim perubahan yang diminta",

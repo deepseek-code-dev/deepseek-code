@@ -1,5 +1,5 @@
 //! The plan review, as in the reference CLI: "Ready to code?", the plan
-//! between dashed rules, three choices, and the plan file in the footer.
+//! between dashed rules, four choices, and the plan file in the footer.
 use super::change_view::{self, Line};
 
 /// What the engine reads after "Esc" on a plan: rejected, wait for the user.
@@ -32,6 +32,7 @@ pub fn review(plan: &str, path: &str, auto: bool, bypass: bool, width: usize) ->
         options: vec![
             if bypass { "Yes, return to bypass mode" } else if auto { "Yes, and use auto mode" } else { "Yes, auto-accept edits" }.into(),
             "Yes, manually approve edits".into(),
+            "Stay here".into(),
             "Tell DeepSeek Code what to change".into(),
         ],
         footer: format!("ctrl+g to edit in {editor} \u{b7} {}", super::home_path(std::path::Path::new(path))),
@@ -53,8 +54,8 @@ pub struct Decision {
     pub rejected: bool,
 }
 
-/// `answer` is what the menu sent: `1`, `2`, `2\nnote`, `3\nchanges`,
-/// `esc` or `edit`.
+/// `answer` is what the menu sent: `1`, `2`, `2\nnote`, `3`, `4\nchanges`,
+/// `esc` or `edit`. A frontend from before Stay here sends its changes as `3\nchanges`.
 pub fn decide(answer: &str, auto: bool, bypass: bool) -> Decision {
     let (choice, text) = answer.split_once('\n').unwrap_or((answer, ""));
     let text = text.trim().to_owned();
@@ -73,7 +74,9 @@ pub fn decide(answer: &str, auto: bool, bypass: bool) -> Decision {
             decision.engine = "manual_keep".into();
             decision.note = Some(text).filter(|text| !text.is_empty());
         }
-        "3" => {
+        // The engine ends the turn; the plan and plan mode stay as they are.
+        "3" if text.is_empty() => decision.engine = "stay".into(),
+        "3" | "4" => {
             decision.engine = format!("feedback: {text}");
             decision.rejected = true;
         }
@@ -120,9 +123,16 @@ mod tests {
             decide("2\nadd a test too", false, false).note.as_deref(),
             Some("add a test too")
         );
-        let revise = decide("3\nuse TypeError", false, false);
-        assert_eq!(revise.engine, "feedback: use TypeError");
-        assert!(revise.rejected && !revise.stop);
+        for answer in ["4\nuse TypeError", "3\nuse TypeError"] {
+            let revise = decide(answer, false, false);
+            assert_eq!(revise.engine, "feedback: use TypeError");
+            assert!(revise.rejected && !revise.stop);
+        }
+        for bypass in [false, true] {
+            let stay = decide("3", true, bypass);
+            assert_eq!(stay.engine, "stay");
+            assert!(!stay.rejected && !stay.stop && stay.mode.is_none() && stay.note.is_none());
+        }
         let esc = decide("esc", false, false);
         assert!(esc.stop && esc.rejected && esc.engine.contains("STOP"));
         assert!(decide("edit", false, false)
@@ -144,6 +154,7 @@ mod tests {
             [
                 "Yes, auto-accept edits",
                 "Yes, manually approve edits",
+                "Stay here",
                 "Tell DeepSeek Code what to change"
             ]
         );

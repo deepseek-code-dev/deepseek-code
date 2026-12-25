@@ -261,6 +261,7 @@ impl ToolLoopExecutor {
             // One snapshot per request: the definitions, the request snapshot
             // and the tool directory all come from the same settings and
             // catalog read, so a hot change cannot make them disagree.
+            self.load_tools_for_state(false);
             let PreparedRequest {
                 tools,
                 system_prompt,
@@ -1034,6 +1035,15 @@ impl ToolLoopExecutor {
                     full_text.clear();
                     self.publish_context_reset(boundary_id, ContextResetReason::PlanApproval)
                         .await?;
+                }
+                if self.take_stay_here()? {
+                    if self.finish_deferred_steers(round.can_continue).await? {
+                        self.publish_input_segment_rollover(&mut full_text).await?;
+                        self.reload_session_history()?;
+                        conversation_messages = self.build_anthropic_messages()?;
+                        return Ok(state.resume(self, conversation_messages, full_text));
+                    }
+                    return Ok(Break((full_text, Some("end_turn".into()))));
                 }
             } else {
                 let can_continue = round.can_continue;

@@ -92,6 +92,10 @@ pub fn qualified_tool_name(server: &str, tool: &str) -> String {
 }
 
 impl McpToolRegistry {
+    pub fn server_manager(&self) -> Arc<McpServerManager> {
+        self.manager.clone()
+    }
+
     pub fn new(manager: Arc<McpServerManager>) -> Self {
         Self {
             manager,

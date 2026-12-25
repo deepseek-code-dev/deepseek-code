@@ -530,6 +530,53 @@ mod tests {
     }
 
     #[test]
+    fn installed_skills_are_read_only_from_an_unrelated_workspace() {
+        use crate::runtime::{with_scope_sync, AccountScope};
+        use crate::tools::execute_tool;
+        use serde_json::json;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_str().unwrap();
+        let skills = data.path().join("skills");
+        let own = skills.join("own/references");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("guide.md"), "skill marker").unwrap();
+        std::fs::write(data.path().join("private.txt"), "private marker").unwrap();
+        std::fs::write(elsewhere.path().join("linked.md"), "skill marker").unwrap();
+        std::fs::write(workspace.path().join("SKILL.md"), "skill marker").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(elsewhere.path(), skills.join("linked")).unwrap();
+            std::os::unix::fs::symlink(data.path().join("private.txt"), own.join("escape")).unwrap();
+        }
+        let scope = AccountScope { data_dir: data.path().to_owned(), confined: false };
+        let manager = crate::runtime::default_permissions();
+        manager.set_mode(crate::permissions::PermissionMode::AcceptEdits);
+        let read = |path: &std::path::Path| execute_tool("Read", json!({"file_path": path}), cwd);
+        let grep = |path: &std::path::Path| {
+            execute_tool("Grep", json!({"path": path, "pattern": "marker", "output_mode": "content"}), cwd)
+        };
+        PERMISSIONS.sync_scope(Some(manager), || {
+            with_scope_sync(scope, || {
+                let guide = own.join("guide.md");
+                assert!(read(&guide).unwrap()["content"].as_str().unwrap().contains("skill marker"));
+                assert!(grep(&skills.join("own")).unwrap().to_string().contains("skill marker"));
+                assert!(execute_tool("Write", json!({"file_path": guide, "content": "x"}), cwd).is_err());
+                assert!(read(&skills.join("../private.txt")).is_err());
+                assert!(read(&skills.join("own/../../private.txt")).is_err());
+                #[cfg(unix)]
+                {
+                    assert!(read(&skills.join("linked/linked.md")).is_ok());
+                    assert!(read(&own.join("escape")).is_err());
+                    assert!(read(&elsewhere.path().join("linked.md")).is_err());
+                }
+            });
+        });
+    }
+
+    #[test]
     fn saved_tool_outputs_are_read_only_from_an_unrelated_workspace() {
         use crate::runtime::{with_scope_sync, AccountScope};
         use crate::tools::execute_tool;

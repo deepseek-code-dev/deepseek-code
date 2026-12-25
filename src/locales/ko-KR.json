@@ -1712,6 +1712,8 @@
     "feedback": "요청된 변경사항",
     "inactive": "이 승인 요청은 완료되었거나 더 이상 유효하지 않습니다. 최신 요청을 참조하세요.",
     "backToApproval": "승인으로 돌아가기",
+    "stay": "여기서 멈추기",
+    "stayHelp": "아무것도 실행하지 않고 여기서 멈추며 계획 모드를 유지합니다",
     "requestChanges": "변경 요청",
     "submitting": "제출 중…",
     "submitFeedback": "요청된 변경사항 보내기",

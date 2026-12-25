@@ -3,11 +3,12 @@ use super::ServiceContext;
 use crate::db::session_store::SessionAccess;
 use anyhow::{bail, Context, Result};
 
-pub const OPTIONS: [&str; 4] = [
+pub const OPTIONS: [&str; 5] = [
     "Yes, clear context and auto-accept edits",
     "Yes, auto-accept edits (keep context)",
     "Yes, manually approve edits (keep context)",
     "No, keep planning (or enter feedback)",
+    "Stay here (stop now, run nothing)",
 ];
 #[derive(Debug, PartialEq)]
 pub enum Choice {
@@ -20,13 +21,15 @@ pub enum Choice {
     ClearAuto,
     KeepAuto,
     Revise(String),
+    /// End the turn in plan mode: nothing is approved, revised or run.
+    Stay,
 }
 pub const BYPASS_CLEAR: &str = "Yes, clear context and return to bypass mode";
 pub const BYPASS_KEEP: &str = "Yes, return to bypass mode (keep context)";
 
-pub fn options(bypass: bool) -> [&'static str; 4] {
+pub fn options(bypass: bool) -> [&'static str; 5] {
     if bypass {
-        [BYPASS_CLEAR, BYPASS_KEEP, OPTIONS[2], OPTIONS[3]]
+        [BYPASS_CLEAR, BYPASS_KEEP, OPTIONS[2], OPTIONS[3], OPTIONS[4]]
     } else {
         OPTIONS
     }
@@ -118,6 +121,10 @@ pub fn parse_response(answer: &str, request: &ApprovalRequest, bypass: bool, byp
         anyhow::ensure!(response.mode.is_none() && response.context.is_none(), "Feedback cannot also approve a permission mode");
         return Ok(Choice::Revise(response.feedback.unwrap_or_default()));
     }
+    if response.action == "stay" {
+        anyhow::ensure!(response.mode.is_none() && response.context.is_none() && response.feedback.is_none(), "Staying takes no mode or feedback");
+        return Ok(Choice::Stay);
+    }
     anyhow::ensure!(response.action == "approve" && response.feedback.is_none(), "Invalid plan approval action");
     let mode = response.mode.context("Approval mode is required")?;
     let context = response.context.context("Approval context policy is required")?;
@@ -168,12 +175,14 @@ pub fn parse_for_mode(answer: &str, bypass: bool) -> Result<Choice> {
             Choice::Manual
         }
         "4" | "no" | "n" => Choice::Revise(String::new()),
+        "5" | "stay" => Choice::Stay,
+        value if value == OPTIONS[4] => Choice::Stay,
         value if value == OPTIONS[0] => Choice::ClearEdits,
         value if value == OPTIONS[1] => Choice::KeepEdits,
         value if value == OPTIONS[2] => Choice::Manual,
         value if value == OPTIONS[3] => Choice::Revise(String::new()),
         value if value.starts_with("feedback:") => Choice::Revise(value[9..].trim().to_owned()),
-        _ => bail!("Unknown plan approval choice; use 1–4 or feedback: <changes>"),
+        _ => bail!("Unknown plan approval choice; use 1–5 or feedback: <changes>"),
     })
 }
 

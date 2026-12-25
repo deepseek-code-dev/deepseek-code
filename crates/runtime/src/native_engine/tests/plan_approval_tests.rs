@@ -497,6 +497,13 @@ async fn allowed_prompts_are_recorded_but_never_grant_bash() {
     ));
     drop(temp);
     manager.set_mode(PermissionMode::PlanMode);
+    // Planning may need an answer from the user.
+    assert!(matches!(
+        executor
+            .check_permission("AskUserQuestion", &json!({"questions":[]}), "ask-in-plan")
+            .await,
+        PermissionResult::Granted
+    ));
     assert!(executor
         .plan_transition(
             "ExitPlanMode",
@@ -506,4 +513,76 @@ async fn allowed_prompts_are_recorded_but_never_grant_bash() {
         .await
         .is_err());
     assert_eq!(manager.get_mode(), PermissionMode::PlanMode);
+}
+
+/// Plan mode offers its tools without a ToolLoad call, and "Stay here" ends
+/// the turn: the model is not asked again and nothing changes.
+#[tokio::test]
+async fn staying_ends_the_turn_without_another_request() {
+    use axum::{http::header, Json, Router};
+    for format in ["openai", "anthropic"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = requests.clone();
+        let app = Router::new().fallback(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(body);
+                let args = json!({"plan":"# A plan"}).to_string();
+                let events = if format == "anthropic" {
+                    vec![
+                        json!({"type":"message_start","message":{"id":"m","model":"fixture","usage":{"input_tokens":20}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"exit","name":"ExitPlanMode","input":{}}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":args}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}),
+                        json!({"type":"message_stop"}),
+                    ]
+                } else {
+                    vec![
+                        json!({"id":"m","model":"fixture","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"exit","type":"function","function":{"name":"ExitPlanMode","arguments":args}}]},"finish_reason":null}]}),
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    ]
+                };
+                let mut stream: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                if format == "openai" {
+                    stream.push_str("data: [DONE]\n\n");
+                }
+                ([(header::CONTENT_TYPE, "text/event-stream")], stream)
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_temp, _context, _sessions, mut executor, mut events, manager) = fixture();
+        executor.provider.provider.base_url = base;
+        executor.provider.provider.api_format = serde_json::from_value(json!(format)).unwrap();
+        let waiters = executor.answer_waiters.clone();
+        let turn = tokio::spawn(async move { executor.execute().await });
+        let request = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await.expect("the turn ended without asking") {
+                    EngineEvent::AskUser { request_id, options, .. } => {
+                        assert_eq!(options.len(), 5, "{options:?}");
+                        break request_id;
+                    }
+                    EngineEvent::Error(error) => panic!("{format}: {error}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        waiters.lock().await.remove(&request).unwrap().send("stay".into()).unwrap();
+        let (_, reason) = tokio::time::timeout(Duration::from_secs(20), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
+        assert_eq!(reason.as_deref(), Some("end_turn"), "{format}");
+        assert_eq!(manager.get_mode(), PermissionMode::PlanMode);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{format}");
+        assert!(requests[0]["tools"].to_string().contains("ExitPlanMode"), "{format}");
+    }
 }

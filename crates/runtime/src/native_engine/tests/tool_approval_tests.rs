@@ -1356,6 +1356,8 @@ async fn coder_exit_plan_requires_the_current_approval_and_inherits_the_router_m
         runtime.clone(),
     )
     .with_permission_manager(manager.clone());
+    // A run loads it for a Coder, whose task starts with a plan.
+    executor.loaded_tools.insert("ExitPlanMode".into());
 
     let (_, output, failed) = executor
         .execute_tool_call("ExitPlanMode", &json!({}), "exit-before")

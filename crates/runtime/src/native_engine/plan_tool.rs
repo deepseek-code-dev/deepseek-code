@@ -408,7 +408,7 @@ impl ToolLoopExecutor {
             Some(manager.clone()),
             Some(root.clone()),
         );
-        let question = format!("Review plan\n{}\n\n{plan}\n\nChoose 1–4, or feedback: <changes>. Clear context preserves this session and its archived transcript.", path.display());
+        let question = format!("Review plan\n{}\n\n{plan}\n\nChoose 1–5, or feedback: <changes>. Clear context preserves this session and its archived transcript.", path.display());
         let sent = self
             .event_tx
             .send(EngineEvent::AskUser {
@@ -441,6 +441,12 @@ impl ToolLoopExecutor {
         if let Choice::Revise(feedback) = choice {
             return Ok(
                 json!({"approved":false,"mode":"plan","feedback":feedback,"message":"Keep planning. Apply the user's feedback before requesting approval again."}),
+            );
+        }
+        if choice == Choice::Stay {
+            self.stay_here = true;
+            return Ok(
+                json!({"approved":false,"mode":"plan","stayed":true,"planFilePath":path,"message":"The user chose to stay here: the plan is neither approved nor rejected, and the turn ends now. Wait for the user's next message."}),
             );
         }
         let returning_bypass = matches!(choice, Choice::ClearBypass | Choice::KeepBypass);
@@ -549,6 +555,7 @@ mod tests {
                         .config_file("settings.json"),
                 )
                 .with_permission_manager(child.clone());
+                executor.loaded_tools.extend(["EnterPlanMode", "ExitPlanMode"].map(String::from));
                 let input = json!({});
                 let waiters = executor.get_answer_waiters();
                 let task = tokio::spawn(async move {
@@ -645,6 +652,7 @@ mod tests {
                     .config_file("settings.json"),
             )
             .with_permission_manager(manager.clone());
+            executor.loaded_tools.extend(["EnterPlanMode", "ExitPlanMode"].map(String::from));
             let (_, output, failed) = executor
                 .execute_tool_call("EnterPlanMode", &json!({}), "enter")
                 .await;
@@ -749,7 +757,7 @@ mod tests {
         let workspace = root.join("project");
         std::fs::create_dir_all(&workspace).unwrap();
         let (tx, rx) = mpsc::channel(16);
-        let executor = ToolLoopExecutor::new(
+        let mut executor = ToolLoopExecutor::new(
             provider,
             vec![],
             None,
@@ -763,6 +771,8 @@ mod tests {
             crate::data_layout::DataLayout::from_root(&root).config_file("settings.json"),
         )
         .with_permission_manager(manager.clone());
+        // As at the start of a run in plan mode.
+        executor.load_tools_for_state(true);
         (executor, rx, manager)
     }
 

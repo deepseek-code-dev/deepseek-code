@@ -24,7 +24,7 @@ export interface PlanApprovalResponse {
   requestId: string;
   toolUseId: string;
   planVersion: string;
-  action: 'approve' | 'revise';
+  action: 'approve' | 'revise' | 'stay';
   mode?: 'ask' | 'auto' | 'bypass';
   context?: 'keep' | 'clear';
   feedback?: string;
@@ -60,8 +60,9 @@ export default function PlanApprovalDialog({ request, active = true, onSubmit, o
     return () => { if (previous?.isConnected) previous.focus(); };
   }, [active]);
 
-  async function submit() {
-    if (submitting.current || inactive || (!revising && !selected?.enabled) || (revising && !feedback.trim())) return;
+  async function submit(stay = false) {
+    if (submitting.current || inactive) return;
+    if (!stay && (revising ? !feedback.trim() : !selected?.enabled)) return;
     submitting.current = true;
     setPending(true);
     setError('');
@@ -70,8 +71,8 @@ export default function PlanApprovalDialog({ request, active = true, onSubmit, o
         type: 'plan_approval_response', version: 1,
         sessionId: request.sessionId, requestId: request.requestId,
         toolUseId: request.toolUseId, planVersion: request.planVersion,
-        action: revising ? 'revise' : 'approve',
-        ...(revising ? { feedback: feedback.trim() } : { mode: selected!.mode, context: selected!.context }),
+        action: stay ? 'stay' : revising ? 'revise' : 'approve',
+        ...(stay ? {} : revising ? { feedback: feedback.trim() } : { mode: selected!.mode, context: selected!.context }),
       });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('planReview.submitFailed'));
@@ -139,6 +140,7 @@ export default function PlanApprovalDialog({ request, active = true, onSubmit, o
         <span role="status" className="plan-review-help">{notice}</span>
         <div className="plan-review-actions">
           <button type="button" disabled={pending || inactive} onClick={() => setRevising(!revising)}>{t(revising ? 'planReview.backToApproval' : 'planReview.requestChanges')}</button>
+          <button type="button" title={t('planReview.stayHelp')} disabled={pending || inactive} onClick={() => void submit(true)}>{t('planReview.stay')}</button>
           <button type="button" className="plan-review-primary" disabled={pending || inactive || (revising ? !feedback.trim() : !selected?.enabled)} onClick={() => void submit()}>
             {t(pending ? 'planReview.submitting' : revising ? 'planReview.submitFeedback' : 'planReview.approve')}
           </button>

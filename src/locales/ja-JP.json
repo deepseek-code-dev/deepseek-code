@@ -1712,6 +1712,8 @@
     "feedback": "リクエストされた変更",
     "inactive": "この承認リクエストは終了したか、無効になりました。最新のリクエストを参照してください。",
     "backToApproval": "承認に戻る",
+    "stay": "ここで止める",
+    "stayHelp": "何も実行せずここで止まり、計画モードのままにします",
     "requestChanges": "変更のリクエスト",
     "submitting": "送信中…",
     "submitFeedback": "要求された変更を送信する",

@@ -13,8 +13,8 @@
 |---|---|
 | `channel.rs` | `ImChannel` trait、`ChannelCapabilities`（`StreamMode` / `ButtonMode` / 媒体与配额能力）、`InboundEvent`、`OutboundMessage`、`LoginSession` |
 | `agent_port.rs` | `AgentPort` trait 与 `AgentTurnEvent`，将 IM 逻辑与具体引擎解耦（`dcd`/`dcd-server` 通过 `NativeAgentPort` 进程内直连 `NativeEngine`） |
-| `interactions.rs` | `InteractionManager`：待审批/待提问状态机（绑定会话、一次性生效、10 分钟超时），无原生按钮渠道自动降级为中英双语文本/编号回复 |
-| `router.rs` | `SessionRouter`：统一斜杠命令（`/new` `/list` `/switch` `/model` `/effort` `/workspace` `/current` `/compact` `/cancel` `/help`）、工作区 `realpath` 校验 |
+| `interactions.rs` | `InteractionManager`：待审批/待提问状态机（绑定会话、一次性生效、10 分钟超时后自动拒绝），无原生按钮渠道自动降级为中英双语文本/编号回复 |
+| `router.rs` | `SessionRouter`：统一斜杠命令（`/new` `/list` `/switch` `/model` `/effort` `/permissions` `/mode` `/skills` `/mcp` `/tools` `/workspace` `/current` `/compact` `/cancel` `/help`）、工作区 `realpath` 校验 |
 | `state.rs` | `ImStateStore`：`<data_dir>/im/state.json`（`0o600` 原子写入），保存账号、长轮询游标、会话绑定、去重 LRU、引用缓存、待补发通知与配额账本 |
 | `hub.rs` | `ImHub` 单例运行时：管理渠道启停、消息分发、同会话串行排队、长回复按段落拆分、能力自动降级与主动推送 |
 | `channels/wechat/` | 首个内置标准实现：**微信（Tencent iLink 协议）** |
@@ -40,7 +40,7 @@
 # 发起微信扫码登录（终端直接渲染二维码）
 dcl im login wechat
 
-# 前台常驻监听并桥接到本地 NativeEngine（默认 Auto 权限模式，每 2 秒自动热加载新增扫码账号）
+# 前台常驻监听并桥接到本地 NativeEngine（新会话默认 Auto 权限模式，可用 /permissions 按会话修改；每 2 秒自动热加载新增扫码账号）
 dcl im run
 dcl im run --workspace /path/to/project --model deepseek-chat
 
@@ -109,4 +109,7 @@ Desktop 设置面板（`IMIntegrationPanel.tsx`）已接入上述接口，在微
   - `/effort [default|off|low|medium|high|xhigh|max]` 查看或设置当前会话模型的推理强度。`dcl` 的新会话默认强度保存在 `config/config.json` 的 `effort` 字段。
   - `/compact` 获取会话执行租约并调用核心压缩服务生成摘要与压缩边界。
   - IM 回合会实时持久化 `thinking` 与 `RequestSnapshot`，使用 `dcl --resume` 观察或回放时可完整查看 Thinking 块。
+- **会话权限与设置指令**：两个宿主共用 `crates/runtime/src/services/chat_commands.rs`。`/permissions` 按会话保存；`/mode` 按工作区保存；`/skills`、`/mcp`、`/tools` 写入与终端面板相同的全局设置。来自 IM 的回合视为有人可以审批，因此 Auto 没有分类器时在聊天里询问，而不是拒绝；同一引擎里的定时任务不受影响。
+- **回合落库与后台任务**：两个宿主共用 `crates/runtime/src/services/chat_turns.rs`，保存正文、思考、工具结果和耗时，并处理轮中换段。`ImHub` 约每 2 秒对本进程跑过回合的空闲会话调用 `AgentPort::background_work`，把完成的后台命令、监控和子 Agent 写入会话输入队列，再用 `PromptMode::Waiting` 运行一个回合。会话锁被占用或在终端中打开时跳过。
+- **MCP**：`dcl im run` 启动时启动默认工作区模式需要的 MCP 服务器，其他模式的服务器在第一次使用时启动，退出或重启前全部停止。
 - **工具审批与提问**：Agent 触发工具审批或 `AskUserQuestion` 时，会在微信发送编号提示；直接回复 `1` / `允许` 或 `2` / `拒绝`（或选项编号）即可继续执行。

@@ -1712,6 +1712,8 @@
     "feedback": "Những thay đổi được yêu cầu",
     "inactive": "Yêu cầu phê duyệt này đã kết thúc hoặc không còn hiệu lực; xem yêu cầu mới nhất.",
     "backToApproval": "Quay lại phê duyệt",
+    "stay": "Dừng ở đây",
+    "stayHelp": "Dừng ở đây, không thực hiện gì và vẫn ở chế độ lập kế hoạch",
     "requestChanges": "Yêu cầu thay đổi",
     "submitting": "Đang gửi…",
     "submitFeedback": "Gửi những thay đổi được yêu cầu",

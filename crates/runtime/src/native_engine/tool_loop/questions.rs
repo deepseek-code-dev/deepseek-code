@@ -22,6 +22,33 @@ impl Drop for PermissionWaiterGuard {
     }
 }
 
+/// The label without its own list number, such as `1. ` or `1、`.
+fn without_number(label: &str, number: usize) -> Option<&str> {
+    let rest = label.trim_start().strip_prefix(&number.to_string())?;
+    let mark = rest.chars().next()?;
+    let text = &rest[mark.len_utf8()..];
+    // `1.5 GB` and `1:1` are text, not numbering.
+    let numbering = matches!(mark, '、' | '．' | '）' | '：')
+        || matches!(mark, '.' | ')' | ':') && !text.starts_with(|ch: char| ch.is_ascii_digit());
+    let text = text.trim_start();
+    (numbering && !text.is_empty()).then_some(text)
+}
+
+/// Every frontend numbers the options itself, so labels that a model already
+/// numbered in order would show two numbers.
+fn strip_option_numbers(options: &mut [Value]) {
+    let labels: Option<Vec<String>> = options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            without_number(option["label"].as_str()?, index + 1).map(str::to_owned)
+        })
+        .collect();
+    for (option, label) in options.iter_mut().zip(labels.into_iter().flatten()) {
+        option["label"] = json!(label);
+    }
+}
+
 /// AskUserQuestion takes 1-4 questions; the older single `question` shape is
 /// still accepted. Each returned item has the single-question shape frontends render.
 fn ask_user_questions(input: &Value) -> Result<Vec<Value>> {
@@ -59,6 +86,9 @@ fn ask_user_questions(input: &Value) -> Result<Vec<Value>> {
                     .is_some_and(|label| !label.trim().is_empty())),
                 "Each option needs a label"
             );
+            if let Some(options) = question["options"].as_array_mut() {
+                strip_option_numbers(options);
+            }
             if question["multiSelect"].is_null() {
                 question["multiSelect"] = json!(false);
             }
@@ -196,6 +226,32 @@ impl ToolLoopExecutor {
 }
 
 #[cfg(test)]
+#[test]
+fn options_the_model_numbered_are_shown_with_one_number() {
+    let labels = |labels: &[&str]| -> Vec<String> {
+        let options: Vec<Value> = labels.iter().map(|label| json!({"label":label})).collect();
+        ask_user_questions(&json!({"question":"Q?","options":options})).unwrap()[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["label"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(labels(&["1. 现在发布（推荐）", "2. 暂不发布"]), ["现在发布（推荐）", "暂不发布"]);
+    assert_eq!(labels(&["1、甲", "2）乙", "3) C"]), ["甲", "乙", "C"]);
+    // Text that only looks like numbering, or numbers that are the answer.
+    for kept in [
+        &["1.5 GB", "2.5 GB"][..],
+        &["1:1", "2:1"],
+        &["1", "2"],
+        &["2. second", "1. first"],
+        &["1. numbered", "plain"],
+        &["1 day", "2 days"],
+    ] {
+        assert_eq!(labels(kept), kept);
+    }
+}
+
 #[test]
 fn ask_user_questions_accept_the_reference_and_legacy_shapes() {
     let option = |label: &str| json!({"label":label,"description":"d"});

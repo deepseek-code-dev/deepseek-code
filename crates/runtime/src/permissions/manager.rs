@@ -1093,6 +1093,11 @@ impl PermissionManager {
                     context.tool_input["operation"].as_str(),
                     Some("get" | "list" | "merge" | "sources")
                 ))
+            // A question to the user changes nothing, and a plan often needs one.
+            || context.tool_name == "AskUserQuestion"
+            // Listing the connected chats sends nothing.
+            || (context.tool_name == crate::tools::im_notify::IM_NOTIFY_NAME
+                && context.tool_input["action"] == "list_targets")
             // PR workflow reads do not authorize writes through the same tool.
             || (context.tool_name == "GitHub"
                 && crate::tools::github::is_read_operation(

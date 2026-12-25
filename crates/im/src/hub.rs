@@ -10,7 +10,7 @@
 
 use crate::i18n::t;
 use crate::agent_port::{
-    AgentPort, AgentTurnEvent, ImRestartRequest, PermissionDecision, PromptInput, PromptMode,
+    AgentPort, AgentTurnEvent, BackgroundWork, ImRestartRequest, PermissionDecision, PromptInput, PromptMode,
     PromptOrigin, RestartSupport,
 };
 use crate::channel::{
@@ -19,13 +19,14 @@ use crate::channel::{
 };
 use crate::interactions::{
     format_approval_prompt, format_question_prompt, InteractionManager, InteractionResolution,
+    INTERACTION_TTL_SECS,
 };
 use crate::router::{RouteOutcome, SessionRouter};
 use crate::state::{ImStateStore, PendingNotification};
 use crate::{ImError, ImResult};
 use chrono::Utc;
 use futures::StreamExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +55,23 @@ fn working_ack() -> &'static str {
     t(en, zh)
 }
 
+/// How often finished background tasks are looked for.
+const BACKGROUND_POLL: Duration = Duration::from_secs(2);
+/// A session without a turn for this long is looked at every 30 seconds.
+const BACKGROUND_RECENT: Duration = Duration::from_secs(10 * 60);
+const BACKGROUND_IDLE_POLLS: u32 = 15;
+/// After this the session's results wait for its next message.
+const BACKGROUND_WATCH: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Where a session's last turn came from.
+#[derive(Clone)]
+struct Watched {
+    target: ChatTarget,
+    workspace_path: Option<PathBuf>,
+    origin: Option<PromptOrigin>,
+    since: Instant,
+}
+
 pub struct ImHub {
     agent: Arc<dyn AgentPort>,
     state: Arc<ImStateStore>,
@@ -61,12 +79,12 @@ pub struct ImHub {
     router: Arc<SessionRouter>,
     channels: RwLock<HashMap<String, Arc<dyn ImChannel>>>,
     running: RwLock<HashMap<String, CancellationToken>>,
-    /// Sessions where the user granted option 3 ("allow all permissions in this session").
-    /// Strictly keyed by `session_id` so multi-user isolation is preserved.
-    session_allow_all: RwLock<HashSet<String>>,
     /// Per-session execution mutex so concurrent IM messages on the same session
     /// queue cleanly instead of colliding on the session's OS execution lease.
     session_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+    /// Sessions this process ran a turn for, whose background tasks are
+    /// reported to the chat when they finish.
+    watched: Mutex<HashMap<String, Watched>>,
     inbound_tx: mpsc::Sender<InboundEvent>,
     #[allow(dead_code)]
     media_dir: PathBuf,
@@ -90,8 +108,8 @@ impl ImHub {
             router,
             channels: RwLock::new(HashMap::new()),
             running: RwLock::new(HashMap::new()),
-            session_allow_all: RwLock::new(HashSet::new()),
             session_locks: RwLock::new(HashMap::new()),
+            watched: Mutex::default(),
             inbound_tx,
             media_dir,
         });
@@ -106,7 +124,91 @@ impl ImHub {
             }
         });
 
+        let watcher = Arc::downgrade(&hub);
+        tokio::spawn(async move {
+            for poll in 0u32.. {
+                tokio::time::sleep(BACKGROUND_POLL).await;
+                let Some(hub) = watcher.upgrade() else { break };
+                hub.report_background_work(poll % BACKGROUND_IDLE_POLLS == 0).await;
+            }
+        });
+
         hub
+    }
+
+    /// Looks at the watched sessions that are not running a turn.
+    async fn report_background_work(self: &Arc<Self>, idle_too: bool) {
+        let sessions: Vec<(String, Watched)> = {
+            let mut watched = self.watched.lock().await;
+            watched.retain(|_, watch| watch.since.elapsed() < BACKGROUND_WATCH);
+            watched
+                .iter()
+                .filter(|(_, watch)| idle_too || watch.since.elapsed() < BACKGROUND_RECENT)
+                .map(|(session, watch)| (session.clone(), watch.clone()))
+                .collect()
+        };
+        for (session, watch) in sessions {
+            // A running turn reads its own results; look again after it.
+            if self.session_lock(&session).await.try_lock().is_err() {
+                continue;
+            }
+            let work = match self.agent.background_work(&session).await {
+                Ok(work) => work,
+                Err(err) => {
+                    tracing::warn!(module = "IM_Hub", "Failed to look for finished background tasks: {err}");
+                    self.watched.lock().await.remove(&session);
+                    continue;
+                }
+            };
+            if work.notices.is_empty() && !work.waiting {
+                continue;
+            }
+            // Taken out until its turn ends, so it is not reported twice.
+            self.watched.lock().await.remove(&session);
+            let hub = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = hub.deliver_background_work(session, watch, work).await {
+                    tracing::warn!(module = "IM_Hub", "Failed to report a finished background task: {err}");
+                }
+            });
+        }
+    }
+
+    async fn deliver_background_work(
+        &self,
+        session_id: String,
+        watch: Watched,
+        work: BackgroundWork,
+    ) -> ImResult<()> {
+        let ch = self.get_channel(&watch.target.channel_id).await?;
+        // Where replies are counted, the model's answer says it alone.
+        let answered = work.waiting && ch.capabilities().reply_window_quota.is_some();
+        if !work.notices.is_empty() && !answered {
+            if let Err(err) = self.notify(&watch.target, work.notices.join("\n"), None).await {
+                tracing::warn!(module = "IM_Hub", "Failed to send a background task notice: {err}");
+            }
+        }
+        if !work.waiting {
+            self.watched.lock().await.insert(session_id, watch);
+            return Ok(());
+        }
+        let max_reply_chars = self.state.read(|s| s.settings.max_reply_chars).await;
+        self.execute_turn(
+            ch,
+            watch.target,
+            session_id,
+            PromptInput {
+                text: String::new(),
+                attachments: Vec::new(),
+                mode: PromptMode::Waiting,
+                workspace_path: watch.workspace_path,
+                quote_text: None,
+                origin: watch.origin,
+            },
+            max_reply_chars,
+            None,
+        )
+        .await
     }
 
     pub fn state(&self) -> &Arc<ImStateStore> {
@@ -284,7 +386,7 @@ impl ImHub {
                 .await
             {
                 if decision == PermissionDecision::AllowSession {
-                    self.session_allow_all.write().await.insert(session_id.clone());
+                    self.router.allow_all(&session_id).await;
                 }
                 self.agent
                     .respond_permission(&session_id, &request_id, decision)
@@ -295,6 +397,36 @@ impl ImHub {
             }
         }
         Ok(())
+    }
+
+    /// Nobody can answer an expired approval any more. Deny it, or the turn
+    /// would wait forever and hold back every later message of the session.
+    fn deny_when_expired(
+        &self,
+        ch: Arc<dyn ImChannel>,
+        target: ChatTarget,
+        conv_key: String,
+        session_id: String,
+        request_id: String,
+    ) {
+        let (agent, interactions) = (self.agent.clone(), self.interactions.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(INTERACTION_TTL_SECS as u64)).await;
+            if !interactions.expire(&conv_key, &request_id).await {
+                return;
+            }
+            let denied = agent
+                .respond_permission(&session_id, &request_id, PermissionDecision::Deny)
+                .await;
+            if let Err(err) = denied {
+                tracing::warn!(module = "IM_Hub", "Failed to deny an expired approval: {err}");
+            }
+            let text = t(
+                "⌛ Nobody answered the approval in time, so the tool call was denied.",
+                "⌛ 审批超时未回复，已拒绝这次工具调用。",
+            );
+            let _ = ch.send(&target, OutboundMessage::text(text)).await;
+        });
     }
 
     async fn handle_message(&self, msg: InboundMessage) -> ImResult<()> {
@@ -347,7 +479,7 @@ impl ImHub {
                         decision,
                     } => {
                         if decision == PermissionDecision::AllowSession {
-                            self.session_allow_all.write().await.insert(session_id.clone());
+                            self.router.allow_all(&session_id).await;
                         }
                         self.agent
                             .respond_permission(&session_id, &request_id, decision)
@@ -480,6 +612,20 @@ impl ImHub {
         let lock = self.session_lock(&session_id).await;
         let _session_guard = lock.lock_owned().await;
 
+        // Nobody just wrote, so the channel may have no message to reply to.
+        let background = input.mode == PromptMode::Waiting;
+        let outbound = |text: String| OutboundMessage {
+            text,
+            proactive: background,
+            ..Default::default()
+        };
+        let watch = Watched {
+            target: target.clone(),
+            workspace_path: input.workspace_path.clone(),
+            origin: input.origin.clone(),
+            since: Instant::now(),
+        };
+
         let caps = ch.capabilities();
         let conv_key = target.conversation_key();
 
@@ -518,8 +664,12 @@ impl ImHub {
             Ok(s) => s,
             Err(err) => {
                 typing_cancel.cancel();
+                if background {
+                    // The result stays queued for the session's next turn.
+                    return Err(err);
+                }
                 let _ = ch
-                    .send(&target, OutboundMessage::text(crate::tf!("❌ Failed: {err}", "❌ 执行失败：{err}")))
+                    .send(&target, outbound(crate::tf!("❌ Failed: {err}", "❌ 执行失败：{err}")))
                     .await;
                 return Err(err);
             }
@@ -545,12 +695,12 @@ impl ImHub {
                         let preview = truncate_chars(&accumulated, caps.max_text_chars.min(max_reply_chars));
                         match &live_receipt {
                             None => {
-                                if let Ok(r) = ch.send(&target, OutboundMessage::text(preview)).await {
+                                if let Ok(r) = ch.send(&target, outbound(preview)).await {
                                     live_receipt = Some(r);
                                 }
                             }
                             Some(r) => {
-                                let _ = ch.edit(&target, r, OutboundMessage::text(preview)).await;
+                                let _ = ch.edit(&target, r, outbound(preview)).await;
                             }
                         }
                         last_edit = Instant::now();
@@ -567,7 +717,7 @@ impl ImHub {
                         let pending_text = accumulated.trim().to_string();
                         if !pending_text.is_empty() {
                             let to_send = truncate_chars(&pending_text, caps.max_text_chars.min(max_reply_chars));
-                            if self.send_and_cache(&ch, &target, OutboundMessage::text(to_send)).await.is_ok() {
+                            if self.send_and_cache(&ch, &target, outbound(to_send)).await.is_ok() {
                                 accumulated.clear();
                                 intermediate_sent += 1;
                                 flushed_any_intermediate = true;
@@ -582,7 +732,7 @@ impl ImHub {
                     input,
                 } => {
                     // If user previously selected option 3 for THIS session, auto-approve immediately.
-                    if self.session_allow_all.read().await.contains(&session_id) {
+                    if self.router.allows_all(&session_id).await {
                         let _ = self
                             .agent
                             .respond_permission(&session_id, &request_id, PermissionDecision::AllowOnce)
@@ -599,7 +749,7 @@ impl ImHub {
                             input.clone(),
                         )
                         .await;
-                    let mut out = OutboundMessage::text(format_approval_prompt(&tool_name, &input));
+                    let mut out = outbound(format_approval_prompt(&tool_name, &input));
                     if caps.buttons == ButtonMode::NativeCallback {
                         out.buttons = vec![
                             ActionButton {
@@ -623,6 +773,7 @@ impl ImHub {
                         ];
                     }
                     let _ = ch.send(&target, out).await;
+                    self.deny_when_expired(ch.clone(), target.clone(), conv_key.clone(), session_id.clone(), request_id);
                 }
                 AgentTurnEvent::QuestionRequested {
                     request_id,
@@ -643,7 +794,7 @@ impl ImHub {
                         )
                         .await;
                     let text = format_question_prompt(&question, &options, multi_select);
-                    let _ = ch.send(&target, OutboundMessage::text(text)).await;
+                    let _ = ch.send(&target, outbound(text)).await;
                 }
                 AgentTurnEvent::TurnCompleted { full_text, .. } => {
                     completed = true;
@@ -672,6 +823,10 @@ impl ImHub {
         // is released before `_session_guard` wakes the next queued turn.
         drop(stream);
         let _ = self.interactions.clear(&conv_key).await;
+        self.watched
+            .lock()
+            .await
+            .insert(session_id.clone(), Watched { since: Instant::now(), ..watch });
 
         let final_text = accumulated.trim().to_string();
         if !final_text.is_empty() {
@@ -679,7 +834,8 @@ impl ImHub {
             let mut handled_custom = false;
             if completed && caps.stream_mode == StreamMode::None {
                 if let Some(messages) = ch.format_final_reply(&final_text, effective_limit) {
-                    for msg in messages {
+                    for mut msg in messages {
+                        msg.proactive = background;
                         self.send_and_cache(&ch, &target, msg).await?;
                     }
                     handled_custom = true;
@@ -691,30 +847,30 @@ impl ImHub {
                     if let Some(receipt) = live_receipt {
                         let mut iter = chunks.into_iter();
                         if let Some(first) = iter.next() {
-                            let _ = ch.edit(&target, &receipt, OutboundMessage::text(first.clone())).await;
+                            let _ = ch.edit(&target, &receipt, outbound(first.clone())).await;
                             let _ = self
                                 .state
                                 .record_sent(&conv_key, receipt.message_id, first)
                                 .await;
                             for chunk in iter {
-                                self.send_and_cache(&ch, &target, OutboundMessage::text(chunk))
+                                self.send_and_cache(&ch, &target, outbound(chunk))
                                     .await?;
                             }
                         }
                     } else {
                         for chunk in chunks {
-                            self.send_and_cache(&ch, &target, OutboundMessage::text(chunk))
+                            self.send_and_cache(&ch, &target, outbound(chunk))
                                 .await?;
                         }
                     }
                 } else if let Some(receipt) = live_receipt {
-                    let _ = ch.edit(&target, &receipt, OutboundMessage::text(final_text.clone())).await;
+                    let _ = ch.edit(&target, &receipt, outbound(final_text.clone())).await;
                     let _ = self
                         .state
                         .record_sent(&conv_key, receipt.message_id, final_text)
                         .await;
                 } else {
-                    self.send_and_cache(&ch, &target, OutboundMessage::text(final_text))
+                    self.send_and_cache(&ch, &target, outbound(final_text))
                         .await?;
                 }
             }
@@ -739,12 +895,12 @@ impl ImHub {
                         t("🔄 Restarting `dcl im run`…", "🔄 正在重启 `dcl im run`…")
                     };
                     let _ = self
-                        .send_and_cache(&ch, &target, OutboundMessage::text(notice))
+                        .send_and_cache(&ch, &target, outbound(notice.into()))
                         .await;
                 }
                 RestartSupport::Unsupported(msg) => {
                     let _ = self
-                        .send_and_cache(&ch, &target, OutboundMessage::text(msg))
+                        .send_and_cache(&ch, &target, outbound(msg))
                         .await;
                 }
             }
@@ -822,7 +978,23 @@ impl ImHub {
         msg: OutboundMessage,
     ) -> ImResult<()> {
         let text_copy = msg.text.clone();
-        let receipt = ch.send(target, msg).await?;
+        let receipt = match ch.send(target, msg).await {
+            Ok(receipt) => receipt,
+            // Kept for when the user writes next, like any notification.
+            Err(ImError::ReplyWindowClosed(_)) if !text_copy.is_empty() => {
+                return self
+                    .state
+                    .enqueue_pending_notification(PendingNotification {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        target: target.clone(),
+                        text: text_copy,
+                        file_path: None,
+                        created_at: Utc::now(),
+                    })
+                    .await;
+            }
+            Err(err) => return Err(err),
+        };
         if !text_copy.is_empty() {
             let _ = self
                 .state
@@ -1156,5 +1328,138 @@ mod tests {
         hub.inject_event(make_msg("id-3", "/help")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(ch.sent.lock().await.len(), 5);
+    }
+
+    /// A background task that ends after its turn is reported, and its result
+    /// gets a turn of its own. Nothing is taken while a turn runs.
+    #[tokio::test]
+    async fn finished_background_work_is_reported_and_continued() {
+        use crate::agent_port::{
+            ModelCatalog, ModelSelection, QuestionAnswer, SessionSummary, WorkspaceInfo,
+        };
+        use crate::channel::{AuthState, ChannelCapabilities, DeliveryReceipt};
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use std::path::Path;
+
+        #[derive(Default)]
+        struct Agent {
+            work: Mutex<Vec<BackgroundWork>>,
+            prompts: Mutex<Vec<(PromptMode, Option<PathBuf>)>>,
+        }
+
+        #[async_trait]
+        impl AgentPort for Agent {
+            async fn list_workspaces(&self) -> ImResult<Vec<WorkspaceInfo>> { Ok(vec![]) }
+            async fn list_sessions(&self, _: Option<&Path>) -> ImResult<Vec<SessionSummary>> { Ok(vec![]) }
+            async fn create_session(&self, _: Option<&str>, _: Option<&Path>) -> ImResult<SessionSummary> {
+                Err(ImError::Protocol("unused".into()))
+            }
+            async fn session_exists(&self, _: &str) -> ImResult<bool> { Ok(true) }
+            async fn list_models(&self, _: Option<&str>) -> ImResult<ModelCatalog> { Ok(ModelCatalog::default()) }
+            async fn select_model(&self, _: &str, sel: ModelSelection) -> ImResult<ModelSelection> { Ok(sel) }
+            async fn background_work(&self, _: &str) -> ImResult<BackgroundWork> {
+                Ok(self.work.lock().await.pop().unwrap_or_default())
+            }
+            async fn prompt(&self, _: &str, input: PromptInput) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
+                self.prompts.lock().await.push((input.mode, input.workspace_path));
+                Ok(Box::pin(futures::stream::iter([AgentTurnEvent::TurnCompleted {
+                    full_text: "the build passed".into(),
+                    stop_reason: None,
+                }])))
+            }
+            async fn cancel(&self, _: &str) -> ImResult<()> { Ok(()) }
+            async fn compact(&self, _: &str) -> ImResult<String> { Ok("ok".into()) }
+            async fn respond_permission(&self, _: &str, _: &str, _: PermissionDecision) -> ImResult<()> { Ok(()) }
+            async fn respond_question(&self, _: &str, _: &str, _: QuestionAnswer) -> ImResult<()> { Ok(()) }
+        }
+
+        #[derive(Default)]
+        struct Channel {
+            sent: Mutex<Vec<OutboundMessage>>,
+            closed: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl ImChannel for Channel {
+            fn id(&self) -> &'static str { "wechat" }
+            fn display_name(&self) -> &'static str { "WeChat" }
+            fn capabilities(&self) -> ChannelCapabilities {
+                ChannelCapabilities { max_text_chars: 100, ..Default::default() }
+            }
+            async fn status(&self) -> ChannelStatus {
+                ChannelStatus {
+                    channel_id: "wechat".into(),
+                    display_name: "WeChat".into(),
+                    connected: true,
+                    state: AuthState::Connected { account_id: "acc".into(), display_name: None },
+                    capabilities: self.capabilities(),
+                    active_account_id: Some("acc".into()),
+                }
+            }
+            async fn start(&self, _: mpsc::Sender<InboundEvent>, _: CancellationToken) -> ImResult<()> { Ok(()) }
+            async fn start_login(&self) -> ImResult<LoginSession> { Err(ImError::Protocol("unused".into())) }
+            async fn disconnect(&self) -> ImResult<()> { Ok(()) }
+            async fn send(&self, _: &ChatTarget, msg: OutboundMessage) -> ImResult<DeliveryReceipt> {
+                if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(ImError::ReplyWindowClosed("closed".into()));
+                }
+                self.sent.lock().await.push(msg);
+                Ok(DeliveryReceipt { message_id: "m".into(), sent_at: Utc::now() })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let agent = Arc::new(Agent::default());
+        let hub = ImHub::new(agent.clone(), state.clone(), dir.path().join("media"));
+        let channel = Arc::new(Channel::default());
+        hub.register_channel(channel.clone()).await;
+        let watch = Watched {
+            target: ChatTarget {
+                channel_id: "wechat".into(),
+                account_id: "acc".into(),
+                chat_id: "user1".into(),
+                thread_id: None,
+            },
+            workspace_path: Some("/work".into()),
+            origin: None,
+            since: Instant::now(),
+        };
+        hub.watched.lock().await.insert("s1".into(), watch.clone());
+        let work = |waiting| BackgroundWork { notices: vec!["● build completed".into()], waiting };
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+        // A running turn holds the session.
+        let lock = hub.session_lock("s1").await;
+        let running = lock.lock().await;
+        agent.work.lock().await.push(work(true));
+        hub.report_background_work(true).await;
+        assert_eq!(agent.work.lock().await.len(), 1);
+        drop(running);
+
+        hub.report_background_work(true).await;
+        settle().await;
+        let texts: Vec<_> = channel.sent.lock().await.iter().map(|m| m.text.clone()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].contains("build completed") && texts[1].contains("the build passed"), "{texts:?}");
+        assert!(channel.sent.lock().await.iter().all(|message| message.proactive));
+        assert_eq!(*agent.prompts.lock().await, [(PromptMode::Waiting, Some(PathBuf::from("/work")))]);
+        assert!(hub.watched.lock().await.contains_key("s1"), "watched again after its turn");
+
+        // Stopped work is only reported; nothing asks the model.
+        agent.work.lock().await.push(work(false));
+        hub.report_background_work(true).await;
+        settle().await;
+        assert_eq!(agent.prompts.lock().await.len(), 1);
+        assert_eq!(channel.sent.lock().await.len(), 3);
+
+        // An answer nobody can receive now waits for the user's next message.
+        channel.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        agent.work.lock().await.push(work(true));
+        hub.report_background_work(true).await;
+        settle().await;
+        let pending = state.read(|s| s.pending_notifications.iter().map(|n| n.text.clone()).collect::<Vec<_>>()).await;
+        assert!(pending.iter().any(|text| text.contains("the build passed")), "{pending:?}");
     }
 }

@@ -1712,6 +1712,8 @@
     "feedback": "Requested changes",
     "inactive": "This approval request is finished or no longer valid; see the latest request.",
     "backToApproval": "Back to approval",
+    "stay": "Stay here",
+    "stayHelp": "Stop here without running anything, still in plan mode",
     "requestChanges": "Request changes",
     "submitting": "Submitting…",
     "submitFeedback": "Send requested changes",

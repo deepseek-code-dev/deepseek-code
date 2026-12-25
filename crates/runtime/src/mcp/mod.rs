@@ -213,6 +213,14 @@ pub struct McpServerManager {
     mode_enabled: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
+/// Whether `server` is a bundled preset that the user never enabled or edited.
+pub fn is_untouched_preset(server: &McpServerStatus) -> bool {
+    !server.enabled
+        && default_servers().iter().any(|preset| {
+            preset.id == server.id && preset.command == server.command && preset.args == server.args
+        })
+}
+
 impl McpServerManager {
     pub fn new(config_path: PathBuf) -> Self {
         Self {
@@ -277,6 +285,39 @@ impl McpServerManager {
         if changed {
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        errors
+    }
+
+    /// Starts the servers `mode` enables and that do not run, and leaves every
+    /// other server alone: a host whose conversations are in different
+    /// workspaces may need it for another mode. Returns `(server_id, error)`.
+    pub async fn start_missing_for_mode(
+        &self,
+        mode: &crate::modes::ModeConfig,
+    ) -> Vec<(String, String)> {
+        let mut errors = Vec::new();
+        let mut changed = false;
+        for server in self.list_servers().await {
+            if !crate::modes::effective_mcp_enabled(mode, &server.id, server.enabled) {
+                continue;
+            }
+            if !server.enabled {
+                self.mode_enabled
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(server.id.clone());
+            }
+            if server.running {
+                continue;
+            }
+            match self.start_for_mode(&server.id).await {
+                Ok(started) => changed |= started,
+                Err(error) => errors.push((server.id, format!("{error:#}"))),
+            }
+        }
+        if changed {
+            self.bump_generation();
         }
         errors
     }

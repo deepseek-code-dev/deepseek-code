@@ -61,6 +61,17 @@ describe('PlanApprovalDialog', () => {
     })));
   });
 
+  it('stays here without approving a mode or sending feedback', async () => {
+    const submit = vi.fn().mockResolvedValue(undefined);
+    render(<PlanApprovalDialog request={request} onSubmit={submit} onClose={vi.fn()} onOpen={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Stay here' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+    expect(submit.mock.calls[0][0]).toEqual({
+      type: 'plan_approval_response', version: 1, action: 'stay',
+      sessionId: 'child', requestId: 'request', toolUseId: 'tool', planVersion: 'reviewed-version',
+    });
+  });
+
   it('keeps feedback after a failed submit and never approves on Escape', async () => {
     const submit = vi.fn().mockRejectedValue(new Error('版本已变化'));
     const close = vi.fn();

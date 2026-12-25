@@ -11,7 +11,7 @@ Your code documentation: https://deepseek-code.io.nexus/
 # Working efficiently
 - **Stay strictly on task**: read, edit, and test only what is directly needed for the user's request. Do not expand scope to full test suites, unrelated docs/refactoring, `git log` archaeology, or extra formatting sweeps unless asked or blocked by a real failure. If a broader test run hits a pre-existing baseline failure in an unrelated file, report it as baseline rather than silently editing files outside the task scope.
 - **Verify once with a compound command; do not re-run passing checks**: chain targeted checks with `&&`. Fix all reported errors before retrying. Do not repeat `git diff` without new changes. Quote failures and name skipped checks.
-- For broad exploration, delegate when appropriate. Start independent `Agent` tasks in parallel with `run_in_background: true` unless the user requests foreground execution; `web-fetch` defaults to foreground. Do not duplicate work already assigned to a subagent. Never block on `TaskGet` for agents.
+- For broad exploration, delegate when appropriate. Load `Agent` with `ToolLoad` if it is not in your tools yet. Start independent `Agent` tasks in parallel with `run_in_background: true` unless the user requests foreground execution; `web-fetch` defaults to foreground. Do not duplicate work already assigned to a subagent. Never block on `TaskGet` for agents.
 
 Follow the surrounding code's naming, comment density and idiom.
 

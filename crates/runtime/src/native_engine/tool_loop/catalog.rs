@@ -26,6 +26,15 @@ impl LoadedTools {
         self.names.contains(name)
     }
 
+    /// Puts names that are not loaded yet before the others.
+    pub(super) fn prepend(&mut self, names: &[&str]) {
+        for name in names.iter().rev() {
+            if self.names.insert((*name).to_owned()) {
+                self.order.insert(0, (*name).to_owned());
+            }
+        }
+    }
+
     pub(super) fn iter(&self) -> std::slice::Iter<'_, String> {
         self.order.iter()
     }
@@ -247,7 +256,71 @@ pub(crate) fn loadable_tool_lists(
     (builtin, mcp)
 }
 
+/// Both sides of plan mode. Entering loads the tool that leaves it.
+const PLAN_TOOLS: [&str; 2] = ["EnterPlanMode", "ExitPlanMode"];
+
+/// Tools that are only useful together. Loading the second one later changes
+/// the tool list again, which invalidates the provider's prompt cache, so it
+/// rides along whenever it can be loaded.
+const COMPANIONS: [(&str, &str); 3] = [
+    (crate::tools::cua_repl::CUA_JS_NAME, crate::tools::cua_repl::CUA_JS_RESET_NAME),
+    ("Agent", "SendMessage"),
+    ("EnterPlanMode", "ExitPlanMode"),
+];
+
 impl ToolLoopExecutor {
+    /// Loads what the session's state calls for, without a ToolLoad call: the
+    /// plan tools for a user who chose plan mode (`/plan`, shift+tab) or a
+    /// Super Agent Coder, whose task starts with a plan, and SendMessage for a
+    /// team member. The settings still decide whether each may be offered.
+    pub(super) fn load_tools_for_state(&mut self, turn_start: bool) {
+        let mut names = Vec::new();
+        let plan_mode = self
+            .permission_manager
+            .as_ref()
+            .is_some_and(|manager| manager.get_mode() == crate::permissions::PermissionMode::PlanMode);
+        if plan_mode || (turn_start && self.is_task_coder()) {
+            names.extend(PLAN_TOOLS);
+        }
+        if turn_start && self.in_team() {
+            names.push("SendMessage");
+        }
+        if turn_start {
+            // Ahead of what ToolLoad added, where the first request of a
+            // session that began in this state had them.
+            self.loaded_tools.prepend(&names);
+        } else {
+            self.loaded_tools
+                .extend(names.into_iter().map(str::to_owned));
+        }
+    }
+
+    fn is_task_coder(&self) -> bool {
+        let (Some(runtime), Some(session)) = (self.super_agent.as_ref(), self.conv_id.as_deref())
+        else {
+            return false;
+        };
+        matches!(
+            crate::super_agent::role::membership(&runtime.db, session),
+            Ok(Some((_, crate::super_agent::MemberRole::Coder)))
+        )
+    }
+
+    fn in_team(&self) -> bool {
+        let (Some(root), Some(session)) = (
+            self.search_config_path
+                .as_deref()
+                .and_then(crate::data_layout::data_root_of),
+            self.conv_id.as_deref(),
+        ) else {
+            return false;
+        };
+        matches!(
+            crate::services::teams::team_for_session(root, session),
+            Ok(Some(_))
+        )
+    }
+
     /// A successful ToolLoad keeps a tool loaded for the rest of the session.
     /// Only the result of an actual assistant ToolLoad call counts, when that
     /// result belongs to that same call: one ordered pass binds each call id
@@ -784,21 +857,29 @@ impl ToolLoopExecutor {
             if matches!(name, "computer_use" | "computer-use") {
                 expanded_names.push(crate::tools::cua_repl::CUA_JS_NAME);
                 expanded_names.push(crate::tools::cua_repl::CUA_JS_RESET_NAME);
-            } else {
+            } else if catalog.iter().any(|tool| tool.name == name) {
                 expanded_names.push(name);
+            } else {
+                // `agent` can only mean `Agent`.
+                let mut same = catalog
+                    .iter()
+                    .filter(|tool| tool.name.eq_ignore_ascii_case(name));
+                expanded_names.push(match (same.next(), same.next()) {
+                    (Some(tool), None) => &tool.name,
+                    _ => name,
+                });
             }
         }
-        // `cua_js_reset` is only useful with `cua_js`. Loading it later changes
-        // the tool list a second time, which invalidates the provider's prompt
-        // cache, so it rides along whenever it can be loaded.
-        if expanded_names.contains(&crate::tools::cua_repl::CUA_JS_NAME)
-            && !expanded_names.contains(&crate::tools::cua_repl::CUA_JS_RESET_NAME)
-            && catalog.iter().any(|tool| {
-                tool.name == crate::tools::cua_repl::CUA_JS_RESET_NAME
-                    && self.tool_is_loadable(tool, &customization, &exposed)
-            })
-        {
-            expanded_names.push(crate::tools::cua_repl::CUA_JS_RESET_NAME);
+        for (tool, companion) in COMPANIONS {
+            if expanded_names.contains(&tool)
+                && !expanded_names.contains(&companion)
+                && catalog.iter().any(|definition| {
+                    definition.name == companion
+                        && self.tool_is_loadable(definition, &customization, &exposed)
+                })
+            {
+                expanded_names.push(companion);
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for name in expanded_names.into_iter().filter(|name| seen.insert(*name)) {

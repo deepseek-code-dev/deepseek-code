@@ -7,6 +7,8 @@
 //! - `/switch <n|id>`     Switch the bound session by list number or ID prefix
 //! - `/model [n|keyword]` List, search or switch the model for the bound session
 //! - `/effort [level]`    Show or set the reasoning effort for the bound session
+//! - `/permissions [mode]` Show or set the permission mode of the bound session
+//! - `/mode`, `/skills`, `/mcp`, `/tools` Show or change the agent's settings
 //! - `/workspace [path]`  Show or switch the workspace for this chat (`realpath` validated)
 //! - `/current`           Show current bound session & workspace
 //! - `/cancel` / `/stop`  Cancel the active turn
@@ -20,10 +22,10 @@ use crate::channel::ChatTarget;
 use crate::state::{ImStateStore, SessionBinding};
 use crate::{ImError, ImResult};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone)]
 pub enum RouteOutcome {
@@ -48,6 +50,9 @@ pub struct SessionRouter {
     agent: Arc<dyn AgentPort>,
     state: Arc<ImStateStore>,
     cache: Mutex<NumberedCache>,
+    /// Sessions where the user answered an approval with "allow all this
+    /// session". Keyed by `session_id`, so chats stay separate.
+    allow_all: RwLock<HashSet<String>>,
 }
 
 impl SessionRouter {
@@ -56,7 +61,16 @@ impl SessionRouter {
             agent,
             state,
             cache: Mutex::new(NumberedCache::default()),
+            allow_all: RwLock::default(),
         }
+    }
+
+    pub(crate) async fn allow_all(&self, session_id: &str) {
+        self.allow_all.write().await.insert(session_id.to_string());
+    }
+
+    pub(crate) async fn allows_all(&self, session_id: &str) -> bool {
+        self.allow_all.read().await.contains(session_id)
     }
 
     /// Route an inbound user message (either a slash command or a normal prompt).
@@ -111,6 +125,17 @@ impl SessionRouter {
                         self.cmd_effort(&conv_key, &owner_scope, arg).await?,
                     ));
                 }
+                "/permissions" | "/permission" => {
+                    return Ok(RouteOutcome::Reply(
+                        self.cmd_permissions(&conv_key, &owner_scope, arg).await?,
+                    ));
+                }
+                "/skills" | "/mcp" | "/tools" | "/mode" => {
+                    let (binding, _) = self.ensure_binding(&conv_key, &owner_scope).await?;
+                    let workspace = binding.workspace_path.as_deref();
+                    let reply = self.agent.settings_command(workspace, &cmd[1..], arg).await;
+                    return Ok(RouteOutcome::Reply(reply.unwrap_or_else(|e| format!("❌ {e}"))));
+                }
                 "/workspace" | "/ws" => {
                     return Ok(RouteOutcome::Reply(
                         self.cmd_workspace(&conv_key, &owner_scope, arg).await?,
@@ -132,7 +157,14 @@ impl SessionRouter {
                     ));
                 }
                 _ => {
-                    // Unknown slash command falls through as normal prompt so agent slash commands still work.
+                    // A mistyped command would only confuse the model. Anything else
+                    // falls through as a prompt, so agent slash commands still work.
+                    if let Some(meant) = COMMANDS.iter().find(|known| one_typo(&cmd, known)) {
+                        return Ok(RouteOutcome::Reply(crate::tf!(
+                            "There is no command {cmd}. Did you mean {meant}? Send /help for the list.",
+                            "没有指令 {cmd}，你是想用 {meant} 吗？发送 /help 查看全部指令。"
+                        )));
+                    }
                 }
             }
         }
@@ -733,6 +765,56 @@ impl SessionRouter {
         ))
     }
 
+    async fn cmd_permissions(&self, conv_key: &str, owner_scope: &str, arg: &str) -> ImResult<String> {
+        let (binding, _) = self.ensure_binding(conv_key, owner_scope).await?;
+        let session = &binding.session_id;
+        let change = (!arg.is_empty()).then_some(arg);
+        let view = match self.agent.permission_mode(session, change).await {
+            Ok(view) => view,
+            Err(e) => {
+                return Ok(crate::tf!(
+                    "❌ {e}\nSend /permissions to see the modes.",
+                    "❌ {e}\n发送 /permissions 查看可用模式。"
+                ));
+            }
+        };
+        let mode = view.mode.as_str();
+        if change.is_some() {
+            // The chosen mode decides from now on, not an earlier "allow all".
+            self.allow_all.write().await.remove(session);
+            let mut out = crate::tf!(
+                "✅ Permission mode of this session: {mode}",
+                "✅ 本会话的权限模式：{mode}"
+            );
+            if mode == "bypass" {
+                out.push_str(t(
+                    "\n⚠️ Tools now run without asking. Everyone who can write to the bot in this chat can use them.",
+                    "\n⚠️ 工具将不再询问直接执行，此聊天中能给机器人发消息的人都可以使用。",
+                ));
+            }
+            return Ok(out);
+        }
+        let mut out = crate::tf!(
+            "Permission mode of this session: {mode}\n",
+            "本会话的权限模式：{mode}\n"
+        );
+        if self.allows_all(session).await {
+            out.push_str(t(
+                "You chose \"allow all this session\", so nothing asks; setting a mode ends that.\n",
+                "你已选择“本会话允许所有权限”，因此不再询问；重新设置模式即可取消。\n",
+            ));
+        }
+        for (name, english, chinese) in PERMISSION_MODES {
+            if name == "bypass" && !view.bypass_available {
+                continue;
+            }
+            let mark = if name == mode { " *" } else { "" };
+            out.push_str(&format!("\n{name} — {}{mark}", t(english, chinese)));
+        }
+        out.push_str(t("\n\nSet: `/permissions MODE`", "\n\n设置：`/permissions 模式`"));
+        Ok(out)
+    }
+
     async fn cmd_workspace(
         &self,
         conv_key: &str,
@@ -854,6 +936,43 @@ impl SessionRouter {
                 .to_string()
             }),
             RestartSupport::Unsupported(msg) => Ok(msg),
+        }
+    }
+}
+
+/// Permission modes of `/permissions`: name, English and Chinese description.
+const PERMISSION_MODES: [(&str, &str, &str); 6] = [
+    ("ask", "ask before edits and commands", "编辑和执行命令前询问"),
+    ("accept-edits", "edit files without asking, ask for the rest", "自动允许编辑文件，其他操作询问"),
+    ("plan", "read only, make a plan", "只读，先做计划"),
+    ("auto", "a model checks risky calls, or you are asked", "由模型判断有风险的操作，无法判断时询问你"),
+    ("dont-ask", "deny whatever would ask", "需要询问的操作直接拒绝"),
+    ("bypass", "allow everything, deny rules still apply", "全部允许，仍遵守拒绝规则"),
+];
+
+/// Commands a mistyped one is compared with.
+const COMMANDS: [&str; 20] = [
+    "/help", "/current", "/status", "/new", "/list", "/switch", "/resume", "/model", "/effort",
+    "/permissions", "/mode", "/skills", "/mcp", "/tools", "/workspace", "/compact", "/restart",
+    "/cancel", "/stop", "/start",
+];
+
+/// Whether one letter was added, left out, changed, or swapped with the next.
+fn one_typo(typed: &str, known: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (typed.chars().collect(), known.chars().collect());
+    // Short names are one letter away from too many words.
+    if b.len() < 5 || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Greater => a[1..] == *b,
+        std::cmp::Ordering::Less => *a == b[1..],
+        std::cmp::Ordering::Equal => {
+            !a.is_empty()
+                && (a[1..] == b[1..]
+                    || (a.len() > 1 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..]))
         }
     }
 }
@@ -1011,6 +1130,11 @@ fn help_text_in(chinese: bool) -> String {
             "/switch <number>   Switch session",
             "/model [number|keyword] Show, find or switch model",
             "/effort [level]    Show or set reasoning effort",
+            "/permissions [mode] Show or set this session's permission mode",
+            "/mode [ID]         Show or switch the workspace's mode",
+            "/skills [name] [state] Show or set skills",
+            "/mcp [name] [state] Show or set MCP servers",
+            "/tools [name] [state] Show or set built-in tools",
             "/workspace <path>  Switch workspace",
             "/current           Show current session",
             "/compact           Compact context",
@@ -1027,6 +1151,11 @@ fn help_text_in(chinese: bool) -> String {
         "/switch <编号>   切换会话",
         "/model [编号|关键字] 查看、搜索或切换模型",
         "/effort [强度]   查看或设置推理强度",
+        "/permissions [模式] 查看或设置本会话的权限",
+        "/mode [ID]       查看或切换工作区模式",
+        "/skills [名称] [状态] 查看或设置技能",
+        "/mcp [名称] [状态] 查看或设置 MCP 服务器",
+        "/tools [名称] [状态] 查看或设置内置工具",
         "/workspace <路径> 切换工作区",
         "/current         查看当前会话",
         "/compact         压缩上下文",
@@ -1050,7 +1179,7 @@ mod tests {
         assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "{en}");
     }
     use crate::agent_port::{
-        AgentTurnEvent, PermissionDecision, PromptInput, QuestionAnswer,
+        AgentTurnEvent, PermissionDecision, PermissionModeView, PromptInput, QuestionAnswer,
         WorkspaceInfo,
     };
     use async_trait::async_trait;
@@ -1061,6 +1190,7 @@ mod tests {
         sessions: Mutex<Vec<SessionSummary>>,
         models: Mutex<Vec<ModelInfo>>,
         selected: Mutex<HashMap<String, ModelSelection>>,
+        permissions: Mutex<HashMap<String, String>>,
     }
 
     #[async_trait]
@@ -1111,6 +1241,20 @@ mod tests {
         async fn prompt(&self, _: &str, _: PromptInput) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
             Ok(Box::pin(futures::stream::empty()))
         }
+        async fn permission_mode(&self, sid: &str, change: Option<&str>) -> ImResult<PermissionModeView> {
+            let mut modes = self.permissions.lock().await;
+            if let Some(mode) = change {
+                if mode == "nonsense" {
+                    return Err(ImError::Protocol("unknown mode".into()));
+                }
+                modes.insert(sid.into(), mode.into());
+            }
+            let mode = modes.get(sid).cloned().unwrap_or_else(|| "auto".into());
+            Ok(PermissionModeView { mode, bypass_available: true })
+        }
+        async fn settings_command(&self, ws: Option<&Path>, command: &str, arg: &str) -> ImResult<String> {
+            Ok(format!("{command}|{arg}|{}", ws.is_some()))
+        }
         async fn cancel(&self, _: &str) -> ImResult<()> {
             Ok(())
         }
@@ -1123,6 +1267,55 @@ mod tests {
         async fn respond_question(&self, _: &str, _: &str, _: QuestionAnswer) -> ImResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn only_one_letter_mistakes_are_typos() {
+        for (typed, known) in [("/modell", "/model"), ("/skill", "/skills"), ("/mdoe", "/mode"), ("/hepl", "/help"), ("/tool", "/tools")] {
+            assert!(one_typo(typed, known), "{typed}");
+        }
+        for (typed, known) in [("/review", "/resume"), ("/tmp/x", "/mcp"), ("/new2", "/new"), ("/model", "/model"), ("/commit", "/compact")] {
+            assert!(!one_typo(typed, known), "{typed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_commands_reach_the_host_and_permissions_stay_with_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let router = SessionRouter::new(Arc::new(MockAgent::default()), state.clone());
+        let chat = |id: &str| ChatTarget {
+            channel_id: "lark".into(),
+            account_id: "bot".into(),
+            chat_id: id.into(),
+            thread_id: None,
+        };
+        let (a, b) = (chat("a"), chat("b"));
+        let say = |target: ChatTarget, text: &'static str| {
+            let router = &router;
+            async move {
+                match router.route(&target, text, false).await.unwrap() {
+                    RouteOutcome::Reply(text) => text,
+                    RouteOutcome::Prompt { .. } => "PROMPT".into(),
+                }
+            }
+        };
+        assert_eq!(say(a.clone(), "/skills docx off").await, "skills|docx off|false");
+        assert_eq!(say(a.clone(), "/mcp").await, "mcp||false");
+        assert_eq!(say(a.clone(), "/Tools page 2").await, "tools|page 2|false");
+        assert_eq!(say(a.clone(), "/mode pi").await, "mode|pi|false");
+        assert!(say(a.clone(), "/modell").await.contains("/model "));
+        assert_eq!(say(a.clone(), "/my-skill go").await, "PROMPT");
+
+        let session = state.get_binding(&a.conversation_key()).await.unwrap().session_id;
+        router.allow_all(&session).await;
+        assert!(say(a.clone(), "/permissions nonsense").await.starts_with('❌'));
+        assert!(router.allows_all(&session).await, "a refused change alters nothing");
+        assert!(say(a.clone(), "/permissions ask").await.ends_with("ask"));
+        assert!(!router.allows_all(&session).await);
+        let shown = say(a, "/permissions").await;
+        assert!(shown.lines().any(|line| line.starts_with("ask ") && line.ends_with('*')), "{shown}");
+        assert!(say(b, "/permissions").await.lines().any(|line| line.starts_with("auto ") && line.ends_with('*')));
     }
 
     #[tokio::test]

@@ -1712,6 +1712,8 @@
     "feedback": "Gevraagde wijzigingen",
     "inactive": "Dit goedkeuringsverzoek is voltooid of niet langer geldig; zie de laatste aanvraag.",
     "backToApproval": "Terug naar goedkeuring",
+    "stay": "Hier blijven",
+    "stayHelp": "Stopt hier zonder iets uit te voeren en blijft in de planmodus",
     "requestChanges": "Wijzigingen aanvragen",
     "submitting": "Verzenden…",
     "submitFeedback": "Verstuur gevraagde wijzigingen",

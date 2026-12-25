@@ -64,15 +64,11 @@ pub const CORE_TOOLS: &[&str] = &[
     "Edit",
     "Grep",
     "Glob",
-    "Agent",
-    "SendMessage",
     "Skill",
     "ToolLoad",
     "ToolScript",
     "CompactContext",
     "AskUserQuestion",
-    "EnterPlanMode",
-    "ExitPlanMode",
     "TaskGet",
     "TaskStop",
     "TodoRead",
@@ -791,15 +787,11 @@ mod tests {
                 "Edit",
                 "Grep",
                 "Glob",
-                "Agent",
-                "SendMessage",
                 "Skill",
                 "ToolLoad",
                 "ToolScript",
                 "CompactContext",
                 "AskUserQuestion",
-                "EnterPlanMode",
-                "ExitPlanMode",
                 "TaskGet",
                 "TaskStop",
                 "TodoRead",
@@ -811,7 +803,7 @@ mod tests {
         for name in CORE_TOOLS {
             assert_eq!(default_loading(name), ToolLoading { enabled: true, on_demand: true }, "{name}");
         }
-        for name in ["Monitor", "NotebookEdit", "Workflow", "cua_js", "cua_js_reset", "ProposeGoal", "Node"] {
+        for name in ["Agent", "SendMessage", "EnterPlanMode", "ExitPlanMode", "Monitor", "NotebookEdit", "Workflow", "cua_js", "cua_js_reset", "ProposeGoal", "Node"] {
             assert!(!is_core_tool(name), "{name}");
             assert_eq!(default_loading(name), ToolLoading { enabled: false, on_demand: true }, "{name}");
         }

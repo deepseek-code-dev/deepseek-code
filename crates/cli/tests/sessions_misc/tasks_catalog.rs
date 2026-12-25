@@ -61,11 +61,11 @@ fn assert_retired_absent(body: &Value) {
             "{name} must not be advertised: {names:?}"
         );
     }
-    // Enter/Exit stay advertised; the duplicate entry does not replace them.
+    // The plan tools load on demand, or by themselves in plan mode.
     for name in ["EnterPlanMode", "ExitPlanMode"] {
         assert!(
-            names.iter().any(|tool| tool == name),
-            "{name} must stay advertised: {names:?}"
+            !names.iter().any(|tool| tool == name),
+            "{name} must wait for ToolLoad or plan mode: {names:?}"
         );
     }
 }

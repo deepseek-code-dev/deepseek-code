@@ -1712,6 +1712,8 @@
     "feedback": "修改意見",
     "inactive": "此核准請求已完成或失效，請查看最新請求。",
     "backToApproval": "返回核准",
+    "stay": "停在這裡",
+    "stayHelp": "停在這裡，不執行任何操作，仍處於規劃模式",
     "requestChanges": "提出修改",
     "submitting": "提交中…",
     "submitFeedback": "提交修改意見",

@@ -119,6 +119,27 @@ impl ToolLoopExecutor {
         Ok((full_text, stop_reason))
     }
 
+    /// Keeps the session goal from starting another turn on its own.
+    fn pause_goal(&self, reason: &str) -> Result<()> {
+        if let (Some(db), Some(id)) = (&self.goal_db, &self.conv_id) {
+            crate::services::goal_proposals::discard(db, id)?;
+            if let Some(goal) = crate::services::session_goals::active(db, id)? {
+                crate::services::session_goals::pause(db, id, &goal.id, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the user chose to stay in the plan review, which ends the turn
+    /// after this tool batch without another model request.
+    pub(super) fn take_stay_here(&mut self) -> Result<bool> {
+        let stay = std::mem::take(&mut self.stay_here);
+        if stay {
+            self.pause_goal("The user stopped at the plan review")?;
+        }
+        Ok(stay)
+    }
+
     pub(super) async fn stop_hook(&mut self, text: &str) -> Result<Option<String>> {
         use crate::services::tool_hooks::HookEvent;
         let Some(hooks) = &self.hooks else {
@@ -141,17 +162,7 @@ impl ToolLoopExecutor {
             tracing::warn!("{event:?} hook: {warning}");
         }
         if outcome.prevent_continuation {
-            if let (Some(db), Some(id)) = (&self.goal_db, &self.conv_id) {
-                crate::services::goal_proposals::discard(db, id)?;
-                if let Some(goal) = crate::services::session_goals::active(db, id)? {
-                    crate::services::session_goals::pause(
-                        db,
-                        id,
-                        &goal.id,
-                        "Stop hook prevented continuation",
-                    )?;
-                }
-            }
+            self.pause_goal("Stop hook prevented continuation")?;
             return Ok(None);
         }
         if outcome.blocked {
@@ -809,6 +820,7 @@ impl ToolLoopExecutor {
         // window that may start in the middle of the session.
         self.restore_persisted_loaded_tools()?;
         self.restore_loaded_tools();
+        self.load_tools_for_state(true);
         self.exposed_tools = None;
         self.browser_binding = None;
         self.prepare_model_input()

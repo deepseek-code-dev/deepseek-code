@@ -3328,7 +3328,6 @@ async fn tool_load_reports_unknown_and_unavailable_names_without_loading_a_parti
     assert_eq!(
         result["unknown"],
         json!([
-            "listagents",
             "NoSuchTool",
             "select:ListAgents",
             "web fetch",
@@ -3347,7 +3346,7 @@ async fn tool_load_reports_unknown_and_unavailable_names_without_loading_a_parti
     assert!(result["content"]
         .as_str()
         .unwrap()
-        .contains("Unknown tools: listagents"));
+        .contains("Unknown tools: NoSuchTool"));
     assert!(executor.loaded_tools.is_empty());
 }
 
@@ -3515,4 +3514,40 @@ async fn file_memory_tool_dispatch_preserves_path_rules_hooks_roles_and_plan() {
             &json!({"file_path":memory.directory.join("../../other/memory/test.md")})
         )
         .is_err());
+}
+
+#[tokio::test]
+async fn agent_brings_send_message_and_a_lowercase_name_is_understood() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    let before = names(&executor);
+    for tool in ["Agent", "SendMessage", "EnterPlanMode", "ExitPlanMode"] {
+        assert!(!before.contains(&tool.to_owned()), "{tool} is resident");
+    }
+    executor.exposed_tools = Some(before.into_iter().collect());
+    let (_, output, failed) = executor
+        .execute_tool_call("ToolLoad", &json!({"names":["agent"]}), "load")
+        .await;
+    assert!(!failed, "{output}");
+    let value: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["loaded_tools"], json!(["Agent", "SendMessage"]));
+    let after = names(&executor);
+    assert!(after.contains(&"Agent".to_owned()) && after.contains(&"SendMessage".to_owned()));
+    assert!(!after.contains(&"ExitPlanMode".to_owned()));
+}
+
+#[test]
+fn plan_mode_loads_its_tools_unless_the_user_turned_them_off() {
+    use crate::permissions::PermissionMode;
+    let temp = tempfile::tempdir().unwrap();
+    let mut executor = executor(temp.path());
+    executor.load_tools_for_state(true);
+    assert!(!names(&executor).contains(&"ExitPlanMode".to_owned()));
+    executor.permission_manager.as_ref().unwrap().set_mode(PermissionMode::PlanMode);
+    executor.load_tools_for_state(false);
+    for tool in ["EnterPlanMode", "ExitPlanMode"] {
+        assert!(names(&executor).contains(&tool.to_owned()), "{tool}");
+    }
+    write_switches(temp.path(), &[("ExitPlanMode", false, false)]);
+    assert!(!names(&executor).contains(&"ExitPlanMode".to_owned()));
 }

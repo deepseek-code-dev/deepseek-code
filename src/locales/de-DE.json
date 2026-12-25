@@ -1712,6 +1712,8 @@
     "feedback": "Gewünschte Änderungen",
     "inactive": "Diese Genehmigungsanfrage ist abgeschlossen oder nicht mehr gültig; siehe aktuelle Anfrage.",
     "backToApproval": "Zurück zur Genehmigung",
+    "stay": "Hier bleiben",
+    "stayHelp": "Hält hier an, führt nichts aus und bleibt im Planungsmodus",
     "requestChanges": "Fordern Sie Änderungen an",
     "submitting": "Einreichen…",
     "submitFeedback": "Senden Sie die gewünschten Änderungen",

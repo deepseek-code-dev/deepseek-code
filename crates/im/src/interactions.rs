@@ -277,6 +277,16 @@ impl InteractionManager {
         .await;
     }
 
+    /// Removes `request_id` if it still waits for its answer.
+    pub async fn expire(&self, conversation_key: &str, request_id: &str) -> bool {
+        let mut map = self.pending.lock().await;
+        let waits = map.get(conversation_key).is_some_and(|entry| entry.request_id == request_id);
+        if waits {
+            map.remove(conversation_key);
+        }
+        waits
+    }
+
     /// Clear any pending interaction for a conversation (e.g., on `/cancel` or turn end).
     pub async fn clear(&self, conversation_key: &str) -> Option<PendingInteraction> {
         self.pending.lock().await.remove(conversation_key)
@@ -306,6 +316,9 @@ impl InteractionManager {
                         request_id: removed.request_id,
                         decision,
                     })
+                } else if text.trim_start().starts_with('/') {
+                    // `/cancel` or `/permissions` must work while a call waits.
+                    None
                 } else {
                     Some(InteractionResolution::Reprompt(crate::tf!(
                         "A tool call is waiting for approval ({tool_name}); reply 1 (allow once), 2 (deny) or 3 (allow everything this session).",
@@ -376,6 +389,19 @@ mod tests {
         assert_eq!(parse_approval_reply("all"), Some(PermissionDecision::AllowSession));
         assert_eq!(parse_approval_reply("cancel"), Some(PermissionDecision::Cancel));
         assert_eq!(parse_approval_reply("hello"), None);
+    }
+
+    #[tokio::test]
+    async fn commands_pass_a_waiting_approval_and_it_expires_once() {
+        let pending = InteractionManager::new();
+        let approval = pending.register_approval("chat".into(), "s".into(), "r".into(), "t".into(), "Bash".into(), Value::Null);
+        approval.await;
+        assert!(pending.try_resolve_text("chat", "/cancel").await.is_none());
+        let other = pending.try_resolve_text("chat", "what?").await;
+        assert!(matches!(other, Some(InteractionResolution::Reprompt(_))));
+        assert!(!pending.expire("chat", "another").await);
+        assert!(pending.expire("chat", "r").await);
+        assert!(!pending.expire("chat", "r").await);
     }
 
     #[test]

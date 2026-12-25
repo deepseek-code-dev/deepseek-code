@@ -67,6 +67,9 @@ pub enum PromptMode {
     #[default]
     Queue,
     Steer,
+    /// Run what already waits in the session's queue, such as the result of a
+    /// background task. The input's text is not used.
+    Waiting,
 }
 
 /// Provenance of an inbound IM message passed to [`AgentPort::prompt`].
@@ -131,6 +134,30 @@ pub struct ImRestartRequest {
     pub auto_continue: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// The permission mode of a session, as `/permissions` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionModeView {
+    /// `ask`, `accept-edits`, `plan`, `auto`, `dont-ask` or `bypass`.
+    pub mode: String,
+    pub bypass_available: bool,
+}
+
+/// Background work of a session that finished since the last look.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundWork {
+    /// One line per finished task, for the chat.
+    pub notices: Vec<String>,
+    /// The results wait for the model: run a [`PromptMode::Waiting`] turn.
+    pub waiting: bool,
+}
+
+fn unsupported() -> crate::ImError {
+    crate::ImError::Other(anyhow::anyhow!(crate::i18n::t(
+        "This host does not support the command",
+        "当前程序不支持该指令",
+    )))
 }
 
 /// Whether the current host supports restarting itself from an IM command/tool.
@@ -260,6 +287,32 @@ pub trait AgentPort: Send + Sync {
         request_id: &str,
         answer: QuestionAnswer,
     ) -> ImResult<()>;
+
+    /// Claims the background work of a session that finished while no turn ran.
+    async fn background_work(&self, _session_id: &str) -> ImResult<BackgroundWork> {
+        Ok(BackgroundWork::default())
+    }
+
+    /// The permission mode of one session; `change` sets it first. An unknown
+    /// or refused mode is an error to show to the user.
+    async fn permission_mode(
+        &self,
+        _session_id: &str,
+        _change: Option<&str>,
+    ) -> ImResult<PermissionModeView> {
+        Err(unsupported())
+    }
+
+    /// Runs `/skills`, `/mcp`, `/tools` or `/mode` (`command` has no slash)
+    /// and returns the reply.
+    async fn settings_command(
+        &self,
+        _workspace: Option<&Path>,
+        _command: &str,
+        _arg: &str,
+    ) -> ImResult<String> {
+        Err(unsupported())
+    }
 
     /// Request a host restart (only supported when running under `dcl im run`).
     async fn request_restart(&self, _req: ImRestartRequest) -> ImResult<RestartSupport> {

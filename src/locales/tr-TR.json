@@ -1712,6 +1712,8 @@
     "feedback": "İstenen değişiklikler",
     "inactive": "Bu onay talebi tamamlandı veya artık geçerli değil; son isteği görün.",
     "backToApproval": "Onaya geri dön",
+    "stay": "Burada kal",
+    "stayHelp": "Hiçbir şey çalıştırmadan burada durur ve planlama modunda kalır",
     "requestChanges": "Değişiklik iste",
     "submitting": "Gönderiliyor…",
     "submitFeedback": "İstenilen değişiklikleri gönder",

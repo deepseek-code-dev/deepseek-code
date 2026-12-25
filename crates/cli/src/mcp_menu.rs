@@ -33,12 +33,7 @@ fn state(server: &McpServerStatus) -> String {
 
 /// A bundled preset nobody has turned on or changed; the reference CLI has
 /// no presets, so these stay out of the list.
-pub(crate) fn untouched_preset(server: &McpServerStatus) -> bool {
-    !server.enabled
-        && deepseek_code_core::mcp::default_servers()
-            .iter()
-            .any(|preset| preset.id == server.id && preset.command == server.command && preset.args == server.args)
-}
+pub(crate) use deepseek_code_core::mcp::is_untouched_preset as untouched_preset;
 
 /// Enabling restores the state the user stored before turning the server off;
 /// a stored `off` still means `user` once enabled.

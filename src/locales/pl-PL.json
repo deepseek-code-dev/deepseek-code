@@ -1712,6 +1712,8 @@
     "feedback": "Żądane zmiany",
     "inactive": "To żądanie zatwierdzenia zostało zakończone lub nie jest już ważne; zobacz najnowszą prośbę.",
     "backToApproval": "Powrót do zatwierdzenia",
+    "stay": "Zostań tutaj",
+    "stayHelp": "Zatrzymuje się tutaj, niczego nie wykonuje i pozostaje w trybie planowania",
     "requestChanges": "Poproś o zmiany",
     "submitting": "Przedkładający…",
     "submitFeedback": "Wyślij żądane zmiany",

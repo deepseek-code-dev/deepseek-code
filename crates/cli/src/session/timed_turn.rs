@@ -930,7 +930,7 @@ impl Session {
                         }
                         if tool_input["planApproval"] == true {
                             // As in the reference CLI: a review menu, from this terminal or
-                            // an attached frontend; typed answers keep the 1–4 choices.
+                            // an attached frontend; typed answers keep the 1–5 choices.
                             let plan = tool_input["plan"].as_str().unwrap_or_default().to_owned();
                             let path = tool_input["planFilePath"].as_str().unwrap_or_default().to_owned();
                             let auto = self.auto_mode_available().await;
