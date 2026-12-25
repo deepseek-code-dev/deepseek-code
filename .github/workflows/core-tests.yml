@@ -1,0 +1,76 @@
+# The tests to pass before a branch is merged. The full regression in
+# docs/cli-regression-tests.md stays separate; platform-tests.yml covers
+# Windows and macOS.
+name: Core tests
+
+on:
+  push:
+    branches-ignore: ['docs/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-tests-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  # Debug information doubles the build time and is only for debuggers.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  RUST_MIN_STACK: 16777216
+
+jobs:
+  frontend:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run test:run
+
+  rust:
+    name: rust (${{ matrix.name }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cli
+            # Unit tests of dcl, dclite and the crates they share, then real
+            # processes against a local model.
+            tests: >-
+              -p deepseek-code-core -p deepseek-code-tui -p deepseek-code-cli-lite
+              -p deepseek-code-provider-config -p deepseek-code-app-server-protocol
+              -p deepseek-code-cli --lib --bins
+              --test chat --test tui --test tools_cli --test worker_sessions
+            filters: ''
+          - name: runtime
+            tests: -p deepseek-code-runtime --lib --test session_db
+            filters: 'db:: permissions:: config:: session_db'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libxdo-dev \
+            libasound2-dev libwebkit2gtk-4.1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-tests-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/core-tests' }}
+      - name: Build
+        run: cargo test --locked ${{ matrix.tests }} --no-run
+      - name: Test
+        run: cargo test --locked --no-fail-fast ${{ matrix.tests }} -- --test-threads 4 ${{ matrix.filters }}
