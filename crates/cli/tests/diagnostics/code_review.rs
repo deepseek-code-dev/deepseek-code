@@ -116,6 +116,8 @@ async fn explicit_review_injects_snapshot_preserves_worktree_and_honors_custom_o
                 "--",
                 prompt,
             ])
+            // Input of the test run would be added to the prompt.
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x08000000);
