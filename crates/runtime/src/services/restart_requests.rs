@@ -54,7 +54,11 @@ pub fn request(
     let stored = if auto_continue {
         Request::Continue {
             reason: note.to_owned(),
-            goal_id: super::session_goals::active(db, session)?.map(|goal| goal.id),
+            // A paused goal does not drive this turn, and must not stop the
+            // unfinished work from continuing.
+            goal_id: super::session_goals::active(db, session)?
+                .filter(|goal| goal.state == "active")
+                .map(|goal| goal.id),
         }
     } else {
         Request::Wait(note.to_owned())
@@ -129,6 +133,15 @@ mod tests {
             })
         );
         assert_eq!(take(&*stores, &id).unwrap(), None);
+
+        // The replacement refuses to continue a goal that is not running.
+        let goal = crate::services::session_goals::active(&*stores, &id).unwrap().unwrap();
+        crate::services::session_goals::pause(&*stores, &id, &goal.id, "Interrupted").unwrap();
+        request(&*stores, &id, None, true).unwrap();
+        assert!(matches!(
+            take(&*stores, &id).unwrap(),
+            Some(Request::Continue { goal_id: None, .. })
+        ));
 
         request(&*stores, &id, None, true).unwrap();
         let barrier = std::sync::Barrier::new(2);
