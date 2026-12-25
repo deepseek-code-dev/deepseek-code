@@ -642,7 +642,6 @@ struct State {
     history: Vec<String>,
     history_index: usize,
     history_draft: String,
-    search_query: Option<String>,
     tip: Option<String>,
     markdown: super::markdown::MarkdownStream,
     /// The next text line starts an answer block and gets the `●` marker.
@@ -831,7 +830,6 @@ impl State {
             history: Vec::new(),
             history_index: 0,
             history_draft: String::new(),
-            search_query: None,
             tip: None,
             markdown: super::markdown::MarkdownStream::new(std::env::var_os("NO_COLOR").is_none()),
             block_start: true,
@@ -2197,6 +2195,22 @@ impl Frame {
         state.running.first()
             .and_then(|call| self.tool_blocks.get(&call.id))
             .is_some_and(|&block| Some(block) == self.scrollback.last_block())
+    }
+
+    /// The rows on screen, for a popup to put back when it closes.
+    fn covered_rows(&self) -> Vec<String> {
+        if self.history_view.active() {
+            let start = self.lines.len().saturating_sub(self.composer_height);
+            return self.history_view.screen_rows(self.size.1 as usize, &self.lines[start..]);
+        }
+        let origin = self.top.unwrap_or(0);
+        let mut background = self.scrollback.screen(origin, self.size.1);
+        for (index, text) in self.lines.iter().enumerate() {
+            if let Some(row) = background.get_mut(origin as usize + index) {
+                *row = text.clone();
+            }
+        }
+        background
     }
 
     fn refresh_history(&mut self, state: &State, width: usize, height: u16) {
@@ -3659,17 +3673,7 @@ fn run(
             }
             if super::shortcuts::requested_in_input(&event, state.draft.characters.is_empty()) {
                 selection.clear()?;
-                let background = if screen.history_view.active() {
-                    let composer = screen.lines.iter().rev().take(screen.composer_height).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>();
-                    screen.history_view.screen_rows(screen.size.1 as usize, &composer)
-                } else {
-                    let origin = screen.top.unwrap_or(0);
-                    let mut background = screen.scrollback.screen(origin, screen.size.1);
-                    for (index, text) in screen.lines.iter().enumerate() {
-                        if let Some(row) = background.get_mut(origin as usize + index) { *row = text.clone(); }
-                    }
-                    background
-                };
+                let background = screen.covered_rows();
                 super::shortcuts::show(super::shortcuts::Context::Running, &background, &mut || input_reader.next(Duration::from_millis(25)))?;
                 screen.draw(state)?;
                 continue;
@@ -3767,9 +3771,6 @@ fn run(
                         continue;
                     }
                     let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                    if !(control && key.code == KeyCode::Char('r')) {
-                        state.search_query = None;
-                    }
                     let before: String = state.draft.characters.iter().collect();
                     if state.choice_key(key) || state.mcp_menu_key(key, actions) || state.queue_alias_key(key, &before, actions) || state.menu_key(key) {
                     } else if control && matches!(key.code, KeyCode::Char('y' | 'n')) && state.goal_proposal.is_some() && state.answer.is_none() {
@@ -3830,20 +3831,18 @@ fn run(
                         }
                         screen.size = (0, 0);
                     } else if control && key.code == KeyCode::Char('r') && state.answer.is_none() {
-                        let query = state
-                            .search_query
-                            .get_or_insert_with(|| state.draft.characters.iter().collect())
-                            .clone();
-                        if let Some(index) = (0..state.history_index)
-                            .rev()
-                            .find(|&index| state.history[index].contains(&query))
-                        {
-                            if state.history_index == state.history.len() {
-                                state.history_draft = state.draft.characters.iter().collect();
-                            }
-                            state.history_index = index;
-                            state.draft.set(&state.history[index]);
+                        selection.clear()?;
+                        let background = screen.covered_rows();
+                        let choice = super::prompt_search::show(&background, &mut || {
+                            input_reader.next(Duration::from_millis(25))
+                        })?;
+                        if let Some(text) = choice {
+                            state.undo.push(state.draft.clone());
+                            state.draft.set(&text);
+                            state.history_index = state.history.len();
                         }
+                        // Rows drawn under the panel are not on screen.
+                        screen.size = (0, 0);
                     } else if control && key.code == KeyCode::Char('l') {
                         screen.clear()?;
                     } else if control

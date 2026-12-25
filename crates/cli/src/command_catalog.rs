@@ -5,7 +5,7 @@ pub fn help() -> String {
     for (name, description) in COMMANDS {
         text.push_str(&format!("  {name:<14} {description}\n"));
     }
-    text.push_str("End a line with a single backslash to continue onto the next line.\nArrow keys edit/navigate session-only history; Ctrl+R searches history.\nCtrl+C discards unfinished composition; at the main prompt it exits.\nDuring a task, Ctrl+C cancels the task. Multiline content is sent literally.");
+    text.push_str("End a line with a single backslash to continue onto the next line.\nArrow keys edit/navigate session-only history; Ctrl+R searches prompts of every session.\nCtrl+C discards unfinished composition; at the main prompt it exits.\nDuring a task, Ctrl+C cancels the task. Multiline content is sent literally.");
     text
 }
 

@@ -914,6 +914,17 @@ pub fn recalled_lines(session: &Session) -> Result<Vec<String>> {
     if lines.is_empty() { prompt_history(session) } else { Ok(lines) }
 }
 
+/// Gives the prompt this session's lines for Up, and tells the Ctrl+R panel
+/// where to read the others.
+pub fn share_history(session: &Session, input: &crate::terminal::input::TerminalInput) -> Result<()> {
+    crate::terminal::prompt_search::set_source(
+        session.paths.data_dir.clone(),
+        session.id.clone(),
+    );
+    input.set_history(prompt_history(session)?);
+    Ok(())
+}
+
 /// User-typed prompts for this session only, in chronological order, for
 /// up-arrow history recall and search. Excludes compaction summaries, task
 /// notifications, peer messages, and generated prompts.
@@ -1946,6 +1957,44 @@ mod tests {
             prompt_history(&session2).unwrap(),
             vec!["session-2-only"]
         );
+
+        // The Ctrl+R panel reads the same prompts, from as many sessions as its
+        // scope covers.
+        use deepseek_code_core::db::session_store::SearchScope;
+        let elsewhere = tempfile::tempdir().unwrap();
+        let s3 = store.create(elsewhere.path(), "fixture", "fixture").unwrap();
+        let session3 = Session::open(&cli, &paths, make_selection(), Some(&s3)).await.unwrap();
+        session3.selected_session().unwrap().admit_prompt("session-3-only", None, "typed").unwrap();
+        let sent = |scope| {
+            let mut found = Vec::new();
+            shard1
+                .sent_prompts(scope, &mut |prompts| {
+                    found.extend(prompts.into_iter().map(|prompt| {
+                        chrono::DateTime::parse_from_rfc3339(&prompt.created_at).unwrap();
+                        prompt.text
+                    }));
+                    true
+                })
+                .unwrap();
+            found.sort();
+            found
+        };
+        let own = ["session-1-first", "session-1-second"];
+        assert_eq!(sent(SearchScope::Session), own);
+        assert_eq!(sent(SearchScope::Project), [&own[..], &["session-2-only"]].concat());
+        assert_eq!(
+            sent(SearchScope::Global),
+            [&own[..], &["session-2-only", "session-3-only"]].concat()
+        );
+        // The reader can stop after any session.
+        let mut calls = 0;
+        shard1
+            .sent_prompts(SearchScope::Global, &mut |_| {
+                calls += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]

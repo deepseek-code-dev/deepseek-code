@@ -52,7 +52,7 @@ pub(crate) fn definition() -> ToolDefinition {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SearchScope {
+pub enum SearchScope {
     #[default]
     Session,
     Project,

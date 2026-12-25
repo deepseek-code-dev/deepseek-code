@@ -1,9 +1,11 @@
 //! Session-bound repository adapters. A callback cannot carry its connection
 //! into another store or outlive the lifecycle lock.
+use super::directory::{self, DirectoryEntry, DirectoryFilter};
 use super::{GlobalDb, SessionDb, SessionRead, SessionWrite};
 use crate::db::{diff_repo, message_repo as messages, permission_repo, turn_repo};
 use crate::native_engine::mcp_output::McpOutput;
 use crate::services::{input_queue, permission_authority};
+pub use crate::tools::context_search::SearchScope;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -143,6 +145,13 @@ pub(super) fn advance(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Something the user sent, with its RFC 3339 time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentPrompt {
+    pub text: String,
+    pub created_at: String,
+}
+
 impl GlobalDb {
     // Projection is secondary. Never wait for the G writer after a local commit.
     pub(super) fn project(&self, id: &str, incarnation: &str, p: &Projection) -> Result<()> {
@@ -206,6 +215,65 @@ fn stream_occurrence_id(message: &str, provider_id: &str) -> String {
 }
 
 impl SessionDb {
+    /// This session, or the sessions with messages of its project or of all
+    /// projects, the latest first.
+    fn sessions_in(&self, scope: SearchScope) -> Result<Vec<DirectoryEntry>> {
+        let global = self.stores.global();
+        let Some(current) = global.read(|c| directory::one(c, &self.id))? else {
+            return match scope {
+                SearchScope::Global => global.list_sessions(DirectoryFilter {
+                    nonempty: true,
+                    ..Default::default()
+                }),
+                _ => Ok(Vec::new()),
+            };
+        };
+        let workspace = current
+            .conversation
+            .workspace_path
+            .as_deref()
+            .map(|path| path.trim_end_matches(['/', '\\']))
+            .filter(|path| !path.is_empty());
+        let project = current.conversation.project_id.as_deref();
+        let filter = match (scope, project, workspace) {
+            (SearchScope::Global, ..) => DirectoryFilter::default(),
+            (SearchScope::Project, Some(_), _) => DirectoryFilter { project, ..Default::default() },
+            (SearchScope::Project, None, Some(_)) => {
+                DirectoryFilter { workspace, ..Default::default() }
+            }
+            _ => return Ok(vec![current]),
+        };
+        global.list_sessions(DirectoryFilter { nonempty: true, ..filter })
+    }
+
+    /// Passes on what the user sent in the scope's sessions, the latest
+    /// session first, until `each` returns false. Sessions that cannot be
+    /// read are left out.
+    pub fn sent_prompts(
+        &self,
+        scope: SearchScope,
+        each: &mut dyn FnMut(Vec<SentPrompt>) -> bool,
+    ) -> Result<()> {
+        for entry in self.sessions_in(scope)? {
+            let prompts = if entry.conversation.id == self.id {
+                self.read(|history| history.sent_prompts())
+            } else {
+                self.stores.glance(&entry, |history| history.sent_prompts())
+            };
+            match prompts {
+                Ok(prompts) => {
+                    if !each(prompts) {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(session = %entry.conversation.id, "Prompts not read: {error:#}")
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn context_search(&self, input: Value) -> Result<String> {
         let stores = self.scoped_stores();
         crate::tools::context_search::search_multi(
@@ -213,59 +281,10 @@ impl SessionDb {
             &self.id,
             input,
             |scope| {
-                use crate::db::session_store::directory::{self, DirectoryFilter};
-                use crate::tools::context_search::{SearchScope, SearchSessionMeta};
-                let current = stores.global().read(|c| directory::one(c, &self.id))?;
-                let entries = match scope {
-                    SearchScope::Session => current.into_iter().collect(),
-                    SearchScope::Project => {
-                        let project_id = current
-                            .as_ref()
-                            .and_then(|e| e.conversation.project_id.clone());
-                        let workspace = current
-                            .as_ref()
-                            .and_then(|e| e.conversation.workspace_path.clone())
-                            .map(|ws| ws.trim_end_matches(['/', '\\']).to_owned())
-                            .filter(|ws| !ws.is_empty());
-                        if let Some(pid) = project_id.as_deref() {
-                            stores.global().read(|c| {
-                                directory::list(
-                                    c,
-                                    DirectoryFilter {
-                                        project: Some(pid),
-                                        nonempty: true,
-                                        ..Default::default()
-                                    },
-                                )
-                            })?
-                        } else if let Some(ws) = workspace.as_deref() {
-                            stores.global().read(|c| {
-                                directory::list(
-                                    c,
-                                    DirectoryFilter {
-                                        workspace: Some(ws),
-                                        nonempty: true,
-                                        ..Default::default()
-                                    },
-                                )
-                            })?
-                        } else {
-                            current.into_iter().collect()
-                        }
-                    }
-                    SearchScope::Global => stores.global().read(|c| {
-                        directory::list(
-                            c,
-                            DirectoryFilter {
-                                nonempty: true,
-                                ..Default::default()
-                            },
-                        )
-                    })?,
-                };
-                let mut sessions: Vec<SearchSessionMeta> = entries
+                let mut sessions: Vec<_> = self
+                    .sessions_in(scope)?
                     .into_iter()
-                    .map(|e| SearchSessionMeta {
+                    .map(|e| crate::tools::context_search::SearchSessionMeta {
                         id: e.conversation.id,
                         title: e.conversation.title,
                     })
@@ -273,7 +292,7 @@ impl SessionDb {
                 if !sessions.iter().any(|s| s.id == self.id) {
                     sessions.insert(
                         0,
-                        SearchSessionMeta {
+                        crate::tools::context_search::SearchSessionMeta {
                             id: self.id.clone(),
                             title: None,
                         },
@@ -474,6 +493,38 @@ impl SessionRead<'_> {
     pub fn user_content(&self, message: &str) -> Result<Value> {
         let m = messages::get_message(self.0, message)?.context("Message unavailable")?;
         messages::user_content_for_display(self.0, &m)
+    }
+    /// Prompts typed by the user, those sent during a turn included.
+    pub fn sent_prompts(&self) -> Result<Vec<SentPrompt>> {
+        let mut prompts = self
+            .0
+            .prepare_cached(
+                "SELECT m.content,m.created_at FROM deepseek_code_messages m
+                 LEFT JOIN deepseek_code_message_metadata d ON d.message_id=m.id
+                 WHERE m.role='user' AND m.is_compact_boundary=0 AND m.content<>''
+                 AND coalesce(json_extract(d.value,'$.promptOrigin'),'typed') IN ('typed','user')
+                 ORDER BY m.sort_order",
+            )?
+            .query_map([], |row| Ok(SentPrompt { text: row.get(0)?, created_at: row.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let queued = self
+            .0
+            .prepare_cached(
+                "SELECT q.tool_call_id,m.created_at FROM deepseek_code_tool_queued_inputs q
+                 JOIN deepseek_code_tool_calls t ON t.id=q.tool_call_id
+                 JOIN deepseek_code_messages m ON m.id=t.message_id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        for (tool, created_at) in queued {
+            prompts.extend(
+                self.delivered_inputs(&tool)?
+                    .into_iter()
+                    .filter(|input| input.origin == "user")
+                    .map(|input| SentPrompt { text: input.text, created_at: created_at.clone() }),
+            );
+        }
+        Ok(prompts)
     }
     pub fn message_origin(&self, message: &str) -> Result<Option<String>> {
         super::message_origin(self.0, message)

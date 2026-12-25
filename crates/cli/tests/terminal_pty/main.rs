@@ -13,6 +13,8 @@ mod interrupt_signals;
 mod local_coordination_registry;
 #[cfg(target_os = "linux")]
 mod menu_screen;
+#[cfg(target_os = "linux")]
+mod prompt_search;
 mod pty_worker;
 mod recovery_result_contract;
 #[cfg(target_os = "linux")]

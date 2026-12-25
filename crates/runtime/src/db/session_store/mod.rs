@@ -426,6 +426,25 @@ impl Stores {
         Ok(())
     }
 
+    /// Reads a listed session without the integrity check of its whole file,
+    /// which takes seconds over many sessions, and without upgrading it. For
+    /// searches that leave out what they cannot read.
+    fn glance<T>(
+        &self,
+        entry: &DirectoryEntry,
+        body: impl FnOnce(&SessionRead<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let id = &entry.conversation.id;
+        let key = storage_key(id)?;
+        let _locks = self.try_key_lock(&key, false, false)?.context("Session unavailable")?;
+        let _permit = Permits::take(1)?;
+        let path = self.sessions().join(&key).join("session.db");
+        let mut conn = layout::open_timed(&path, OpenFlags::SQLITE_OPEN_READ_ONLY, 250)?;
+        let tx = conn.transaction()?;
+        verify_manifest(&tx, self.global().store_uuid(), id, &entry.incarnation)?;
+        layout::callback(|| body(&SessionRead(&tx)))
+    }
+
     fn open_current_session(&self, id: &str, expected: Option<&str>) -> Result<Option<SessionDb>> {
         let key = storage_key(id)?;
         let Some(mut locks) = self.resolved_key(&key)? else {

@@ -3411,3 +3411,11 @@ cargo test --locked -p deepseek-code-runtime --lib detached_start
 | 同一会话只能有一个占用者，只有占用者能释放 | `core --lib foreground_claim_is_exclusive` |
 
 任务状态先在内存里生成再一次写入临时文件，然后改名替换，不强制落盘。突然断电可能丢失最后几秒的任务状态，该轮会显示为中断；用户消息仍在请求发出前写入 `session.db`。
+
+## Ctrl+R 提示词搜索
+
+修改 `crates/cli/src/terminal/prompt_search.rs`、`terminal/editor.rs` 或 `terminal/live.rs` 的 `Ctrl+R`，或会话库的 `sent_prompts`、`sessions_in`、`glance` 后：
+
+- `cargo test --locked -p deepseek-code-cli --bin dcl -- prompt_search:: prompt_history_is_isolated`：排版、筛选、滚动、后到的提示词不移动选中项、关闭后恢复被盖住的行，以及三种范围各读到哪些会话。
+- `cargo test --locked -p deepseek-code-cli --test terminal_pty -- prompt_search::`：在伪终端里从空闲输入框和运行中的回合打开面板，`Esc` 保留草稿，`Enter` 只填入输入框、不发送。
+- 手动：在有数百个会话的数据目录按 `Ctrl+R`，面板应立即出现，标题在读完前显示 `loading…`；改变终端宽度，不足 100 列时不显示右侧预览。

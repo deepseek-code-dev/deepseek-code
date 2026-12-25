@@ -1521,6 +1521,29 @@ pub(crate) fn background_label(shells: usize, monitors: usize, crons: usize) -> 
     }
 }
 
+/// The rows on screen, for a popup to put back when it closes.
+fn covered_rows(
+    screen: &Screen,
+    history_view: &crate::terminal::transcript_pager::HistoryView,
+    above: &crate::terminal::scrollback::Scrollback,
+    lines: &[DisplayLine],
+    rows: u16,
+) -> Vec<String> {
+    let composer: Vec<String> = lines.iter().map(|(text, _)| text.clone()).collect();
+    if history_view.active() {
+        return history_view.screen_rows(rows as usize, &composer);
+    }
+    let origin = screen.top.unwrap_or(0);
+    let mut background =
+        above.screen(screen.transcript_end.unwrap_or(origin as usize) as u16, rows);
+    for (index, text) in composer.into_iter().enumerate() {
+        if let Some(row) = background.get_mut(origin as usize + index) {
+            *row = text;
+        }
+    }
+    background
+}
+
 pub(crate) fn history_position_label(index: usize, total: usize) -> Option<String> {
     (total > 0 && index < total).then(|| format!("History {}/{total}", index + 1))
 }
@@ -2044,8 +2067,6 @@ impl PromptEditor {
         let mut last_agents = std::time::Instant::now() - std::time::Duration::from_secs(5);
         // ← twice on an empty prompt opens the agents and tasks view.
         let mut left_press: Option<std::time::Instant> = None;
-        let mut search: Option<String> = None;
-        let mut search_pos = self.history.len();
         // A second Esc on an empty prompt within a second opens /rewind.
         let mut last_esc: Option<std::time::Instant> = None;
         // With /vim on, Some while in normal mode; each prompt starts inserting.
@@ -2229,7 +2250,7 @@ impl PromptEditor {
             let (cursor_row, cursor_col) = positions[cursor.min(chars.len())];
             let max_input = (rows as usize / 3).max(1);
             // The first tip sits above the box, keeping the idle and live composer aligned.
-            let show_tip = search.is_none() && rows >= 12 && self.history.is_empty();
+            let show_tip = rows >= 12 && self.history.is_empty();
             let hint_rows = usize::from(show_tip)
                 + usize::from(!self.details.entries.is_empty())
                 + self
@@ -2240,9 +2261,7 @@ impl PromptEditor {
             let input_height = input_lines.len().saturating_sub(first).min(max_input);
             let background = background_label(self.shells, self.monitors, self.crons);
             let history_hint = history_position_label(history_pos, self.history.len());
-            let footer = if let Some(query) = search.as_ref() {
-                format!("Search history: {query}  (Ctrl+R next · Enter accept · Esc close)")
-            } else {
+            let footer = {
                 // As in the reference CLI: the mode label, or "? for shortcuts" in ask mode.
                 let mut parts = vec![if text.starts_with('!') {
                     "! shell mode: runs in your shell, output joins the conversation".to_owned()
@@ -2314,8 +2333,7 @@ impl PromptEditor {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone()
             });
-            let use_status_bar = search.is_none()
-                && !text.starts_with('!')
+            let use_status_bar = !text.starts_with('!')
                 && !crate::session::is_memory_note(&text)
                 && copy_feedback.is_none();
             let footer_lines: Vec<DisplayLine> = if use_status_bar {
@@ -2353,7 +2371,7 @@ impl PromptEditor {
             } else {
                 let row = copy_feedback.as_deref().unwrap_or(&footer);
                 let style = match crate::terminal::style::mode_indicator(&self.permission_mode) {
-                    Some((_, color)) if search.is_none() => TextStyle::Colored(color),
+                    Some((_, color)) => TextStyle::Colored(color),
                     _ => TextStyle::Muted,
                 };
                 vec![(clipped(row, width), style)]
@@ -2511,7 +2529,7 @@ impl PromptEditor {
                 ),
             }
             lines.push(("\u{2500}".repeat(width), TextStyle::Border));
-            if shortcuts && items.is_empty() && search.is_none() {
+            if shortcuts && items.is_empty() {
                 lines.extend(
                     crate::terminal::style::shortcut_rows(width)
                         .into_iter()
@@ -2711,22 +2729,7 @@ impl PromptEditor {
             }
             if crate::terminal::shortcuts::requested_in_input(&event, buffer.chars.is_empty()) {
                 selection.clear()?;
-                let composer: Vec<String> = lines.iter().map(|(text, _)| text.clone()).collect();
-                let background = if history_view.active() {
-                    history_view.screen_rows(rows as usize, &composer)
-                } else {
-                    let origin = screen.top.unwrap_or(0);
-                    let mut background = above.screen(
-                        screen.transcript_end.unwrap_or(origin as usize) as u16,
-                        rows,
-                    );
-                    for (index, text) in composer.iter().enumerate() {
-                        if let Some(row) = background.get_mut(origin as usize + index) {
-                            *row = text.clone();
-                        }
-                    }
-                    background
-                };
+                let background = covered_rows(&screen, &history_view, &above, &lines, rows);
                 crate::terminal::shortcuts::show(
                     crate::terminal::shortcuts::Context::Input,
                     &background,
@@ -3455,35 +3458,18 @@ impl PromptEditor {
                         continue;
                     }
                     if control && key.code == KeyCode::Char('r') {
-                        let query = search.get_or_insert_with(String::new);
-                        if let Some(i) = (0..search_pos)
-                            .rev()
-                            .find(|i| self.history[*i].contains(query.as_str()))
-                        {
-                            search_pos = i;
-                            buffer.set(&self.history[i]);
-                        }
-                        continue;
-                    }
-                    if let Some(query) = search.as_mut() {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Enter => {
-                                search = None;
-                                continue;
-                            }
-                            KeyCode::Backspace => {
-                                query.pop();
-                            }
-                            KeyCode::Char(ch) if !control => query.push(ch),
-                            _ => continue,
-                        }
-                        search_pos = self.history.len();
-                        if let Some(i) = (0..search_pos)
-                            .rev()
-                            .find(|i| self.history[*i].contains(query.as_str()))
-                        {
-                            search_pos = i;
-                            buffer.set(&self.history[i]);
+                        selection.clear()?;
+                        let background = covered_rows(&screen, &history_view, &above, &lines, rows);
+                        let choice = crate::terminal::prompt_search::show(&background, &mut || {
+                            read_editor_event_with_timeout(
+                                &mut input_reader,
+                                std::time::Duration::from_millis(25),
+                            )
+                        })?;
+                        screen.invalidated = true;
+                        if let Some(text) = choice {
+                            buffer.set(&text);
+                            history_pos = self.history.len();
                         }
                         continue;
                     }

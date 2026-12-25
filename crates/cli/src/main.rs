@@ -1891,7 +1891,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             eprintln!("[startup] skills_loaded={}ms", startup_t0.elapsed().as_millis());
         }
         input.as_mut().unwrap().set_commands(skill_commands::catalog(&skills));
-        input.as_ref().unwrap().set_history(repl::prompt_history(&session)?);
+        repl::share_history(&session, input.as_ref().unwrap())?;
         let mut composer = terminal::prompt::Composer::default();
         let mut local_vault_draft = false;
         let mut background_refresh = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1978,7 +1978,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 }
                 if let Some(reader) = input.as_ref() {
                     reader.reset_observation();
-                    reader.set_history(repl::prompt_history(&session)?);
+                    repl::share_history(&session, reader)?;
                 }
                 last_observation_status = None;
                 observing_title = None;

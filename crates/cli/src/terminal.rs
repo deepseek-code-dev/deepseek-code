@@ -22,6 +22,13 @@ pub static NEXT_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 /// Lines sent in the current session, recalled with Up. The prompt and the
 /// input during a turn share them, so a line sent in one is found in the other.
 static SENT_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// When this process sent each line, for the Ctrl+R panel.
+static SENT_TIMES: std::sync::Mutex<Vec<(String, chrono::DateTime<chrono::Utc>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn sent_times() -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
+    SENT_TIMES.lock().unwrap_or_else(|error| error.into_inner()).clone()
+}
 
 pub fn sent_lines() -> Vec<String> {
     SENT_LINES.lock().unwrap_or_else(|error| error.into_inner()).clone()
@@ -30,6 +37,12 @@ pub fn set_sent_lines(lines: Vec<String>) {
     *SENT_LINES.lock().unwrap_or_else(|error| error.into_inner()) = lines;
 }
 pub fn remember_line(text: &str) {
+    if !text.trim().is_empty() {
+        SENT_TIMES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((text.to_owned(), chrono::Utc::now()));
+    }
     let mut lines = SENT_LINES.lock().unwrap_or_else(|error| error.into_inner());
     if !text.trim().is_empty() && lines.last().is_none_or(|last| last != text) {
         lines.push(text.to_owned());
@@ -448,6 +461,7 @@ pub(crate) mod scrollback;
 mod corner_badge;
 pub(crate) mod mouse_selection;
 mod pinned_prompt;
+pub(crate) mod prompt_search;
 pub(crate) mod presentation;
 pub mod style;
 pub mod status_bar;
