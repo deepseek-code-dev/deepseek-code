@@ -97,6 +97,8 @@ pub struct Finished {
     pub exit_code: Option<i64>,
     pub no_failure: Option<&'static str>,
     pub output_file: std::path::PathBuf,
+    /// Set when both streams have something to read.
+    pub stderr_file: Option<std::path::PathBuf>,
     pub missing_path: bool,
     pub masked_failure: bool,
 }
@@ -129,8 +131,13 @@ impl Finished {
         } else {
             String::new()
         };
+        let stderr = self
+            .stderr_file
+            .as_ref()
+            .map(|path| format!("<stderr-file>{}</stderr-file>\n", path.display()))
+            .unwrap_or_default();
         format!(
-            "{NOTIFICATION_START}\n<task-id>{}</task-id>\n<output-file>{}</output-file>\n<status>{}</status>\n<summary>{}</summary>\n{reminder}</task-notification>",
+            "{NOTIFICATION_START}\n<task-id>{}</task-id>\n<output-file>{}</output-file>\n{stderr}<status>{}</status>\n<summary>{}</summary>\n{reminder}</task-notification>",
             self.id,
             self.output_file.display(),
             self.status,
@@ -175,21 +182,20 @@ pub fn claim(root: &Path, session: &str, task_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keep stdout as the primary log unless only stderr has something to read.
-/// Use the actual log files, not the bounded previews in the task record.
-fn output_file(directory: &Path) -> std::path::PathBuf {
+/// Keep stdout as the primary log unless only stderr has something to read;
+/// name stderr as well when both do. Use the actual log files, not the bounded
+/// previews in the task record.
+fn log_files(directory: &Path) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
     let nonempty = |path: &Path| {
         path.symlink_metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     };
     let stdout = directory.join("stdout.log");
-    if !nonempty(&stdout) {
-        let stderr = directory.join("stderr.log");
-        if nonempty(&stderr) {
-            return stderr;
-        }
+    let stderr = Some(directory.join("stderr.log")).filter(|path| nonempty(path));
+    match stderr {
+        Some(stderr) if !nonempty(&stdout) => (stderr, None),
+        stderr => (stdout, stderr),
     }
-    stdout
 }
 
 /// Claims every managed shell of the session that finished since the last
@@ -282,13 +288,15 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             Some(name) => base.join(name),
             None => base.join(&id),
         };
+        let (output_file, stderr_file) = log_files(&directory);
         finished.push(Finished {
             id,
             subject,
             status,
             exit_code,
             no_failure,
-            output_file: output_file(&directory),
+            output_file,
+            stderr_file,
             missing_path,
             masked_failure,
         });
@@ -321,6 +329,7 @@ mod tests {
             exit_code: Some(0),
             no_failure: None,
             output_file: "/d/stdout.log".into(),
+            stderr_file: None,
             missing_path: false,
             masked_failure: false,
         };
@@ -549,17 +558,22 @@ mod tests {
     }
 
     #[test]
-    fn notification_log_prefers_stdout_but_skips_an_empty_file() {
+    fn notification_names_every_log_that_has_content() {
         let root = tempfile::tempdir().unwrap();
         let stdout = root.path().join("stdout.log");
         let stderr = root.path().join("stderr.log");
-        assert_eq!(output_file(root.path()), stdout);
+        assert_eq!(log_files(root.path()), (stdout.clone(), None));
         std::fs::write(&stderr, "diagnostic").unwrap();
-        assert_eq!(output_file(root.path()), stderr);
+        assert_eq!(log_files(root.path()), (stderr.clone(), None));
         std::fs::write(&stdout, "").unwrap();
-        assert_eq!(output_file(root.path()), stderr);
+        assert_eq!(log_files(root.path()), (stderr.clone(), None));
         std::fs::write(&stdout, "result").unwrap();
-        assert_eq!(output_file(root.path()), stdout);
+        assert_eq!(
+            log_files(root.path()),
+            (stdout.clone(), Some(stderr.clone()))
+        );
+        std::fs::write(&stderr, "").unwrap();
+        assert_eq!(log_files(root.path()), (stdout, None));
     }
 
     #[test]
@@ -599,6 +613,14 @@ mod tests {
         assert!(!text.contains("ERR_BODY_SENTINEL"), "{text}");
         assert!(text.len() < 1024, "notification length {}", text.len());
         assert!(finished[0].output_file.ends_with("stdout.log"));
+        let stderr = directory.join("stderr.log");
+        assert!(
+            text.contains(&format!(
+                "</output-file>\n<stderr-file>{}</stderr-file>\n<status>",
+                stderr.display()
+            )),
+            "{text}"
+        );
     }
 
     #[test]

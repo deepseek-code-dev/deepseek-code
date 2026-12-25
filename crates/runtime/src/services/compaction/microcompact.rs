@@ -559,16 +559,24 @@ enum TaskState {
     Failed,
 }
 
+/// The log paths a finished shell names before its status, in this order.
+const LOG_FIELDS: [(&str, &str); 2] = [
+    ("<output-file>", "</output-file>"),
+    ("<stderr-file>", "</stderr-file>"),
+];
+
 // Only the host's simple state envelopes are replaceable. Monitor events,
 // agent reports, multiple statuses and extra diagnostics are independent data.
 fn task_status(body: &str) -> Option<TaskState> {
     let mut rest = body.split_once("</task-id>")?.1.trim();
-    if let Some(path) = rest.strip_prefix("<output-file>") {
-        let (path, tail) = path.split_once("</output-file>")?;
-        if path.contains(['<', '>', '\n']) {
-            return None;
+    for (open, close) in LOG_FIELDS {
+        if let Some(path) = rest.strip_prefix(open) {
+            let (path, tail) = path.split_once(close)?;
+            if path.contains(['<', '>', '\n']) {
+                return None;
+            }
+            rest = tail.trim_start();
         }
-        rest = tail.trim_start();
     }
     let (status, tail) = rest.strip_prefix("<status>")?.split_once("</status>")?;
     if !tail.trim().is_empty() {
@@ -833,8 +841,8 @@ pub(super) fn pending_notice(status: &str) -> bool {
 pub(super) fn notice_status(body: &str) -> Option<&str> {
     let (_, payload) = body.split_once("</task-id>")?;
     let mut fields = payload.trim_start();
-    // Monitor and shell producers put a typed kind or output-file before status.
-    for (open, close) in [("<kind>", "</kind>"), ("<output-file>", "</output-file>")] {
+    // Monitor and shell producers put a typed kind or log paths before status.
+    for (open, close) in [("<kind>", "</kind>")].into_iter().chain(LOG_FIELDS) {
         if let Some(rest) = fields.strip_prefix(open) {
             fields = rest.split_once(close)?.1.trim_start();
         }
@@ -1081,6 +1089,19 @@ mod tests {
                 "responseBlocks":[{"type":"text","text":answer}]});
             record_notification_replies(&mut snapshot, rows, rows, |_, _, _| false);
             assert!(snapshot["taskNotificationReplies"].is_null(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_notice_with_both_log_paths_keeps_its_status() {
+        for (status, state) in [
+            ("completed", TaskState::Completed),
+            ("failed", TaskState::Failed),
+        ] {
+            let body = format!("<task-notification>\n<task-id>job-1</task-id>\n<output-file>/w/stdout.log</output-file>\n<stderr-file>/w/stderr.log</stderr-file>\n<status>{status}</status>\n</task-notification>");
+            assert_eq!(notice_status(&body), Some(status));
+            let body = body.replace("\n</task-notification>", "");
+            assert!(task_status(&body) == Some(state), "{body}");
         }
     }
 

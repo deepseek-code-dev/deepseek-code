@@ -15,7 +15,7 @@ Use `command` with `&&` (stop on failure) or `;` (continue) for sequential steps
 
 For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`; fix all errors before re-running.
 
-Background tasks and timed-out managed foreground commands wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls; continue other work or end your turn. Read the `<output-file>` in `<task-notification>`. During managed background work a foreground `sleep` wait is refused. Unmanaged foreground timeouts stop the process tree.
+Background tasks and timed-out managed foreground commands wake you on completion. Never poll with foreground `sleep` loops or repeated TaskGet calls; continue other work or end your turn. Read the `<output-file>` in `<task-notification>`; a `<stderr-file>` there means stderr has content too. During managed background work a foreground `sleep` wait is refused. Unmanaged foreground timeouts stop the process tree.
 
 After verifying a fix or retry, use `TaskUpdate` (`handledFailures` only) for resolved failure IDs from `<task-notification>`. Foreground errors need no acknowledgement.
 
