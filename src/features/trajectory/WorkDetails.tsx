@@ -102,7 +102,7 @@ function ToolBlock({ conversationId, messageId, tool, level, live, id, onInspect
         <TypedToolAttachments result={tool.mcp_result} />
         <ToolOutput name={tool.name} result={result} showLabels={hasStdout && hasStderr} empty={t(running ? 'toolPanel.waitingOutput' : 'toolPanel.noOutput')} />
       </div>
-      {!isFileEdit && toolCategory(tool.name) !== 'Ran commands' && shouldUseDiffView(tool.name, input) && <ToolDiffView toolName={tool.name} input={input} result={tool.result} />}
+      {!isFileEdit && tool.name !== 'Read' && toolCategory(tool.name) !== 'Ran commands' && shouldUseDiffView(tool.name, input) && <ToolDiffView toolName={tool.name} input={input} result={tool.result} />}
       </>}
       {level === 'verbose' && <div className={`border-t border-deepseek-border p-3 ${failed ? 'text-red-500' : 'text-deepseek-textSecondary'}`}>{status} · {duration != null ? `${duration} ms` : t('toolPanel.noTiming')}</div>}
     </div>

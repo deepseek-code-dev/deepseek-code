@@ -80,6 +80,8 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 
 浅色、深色各看一遍，再用中文看一遍：主内容是浮在灰色外壳上的一张面板；首页标题左对齐，主机、项目、分支与输入框连成一体，建议是对齐的列表；对话页同样有这一条。输入框有清楚的边框但没有发光；列表项提示文字有底色。深色下 worktree 复选框不是白块。联网搜索提醒只在首页出现，关闭后不再出现。窗口宽 800px 时没有内容被截断或重叠。Windows 和 macOS 的窗口按钮不被面板遮挡。
 
+工具结果：内置的 Read、Glob、Grep、WebSearch、WebFetch、TodoWrite 显示和复制纯文本，不显示 JSON（`npx vitest run src/features/trajectory/toolText.test.tsx`）。让本地模型各调用一次并读一个不存在的文件：工作明细和轨迹都显示正文或失败原因，刷新页面后不变；MCP 工具的结果保持原样。
+
 工具参数：对话里每个工具调用在名称后显示主要参数（`npx vitest run src/features/trajectory/toolArguments.test.tsx`）。让本地模型依次调用 `WebFetch`、批量 `Read`、`Grep`、`ApplyPatch` 和一个 MCP 工具：运行中和完成后该行都显示网址与提示词、文件与行号、搜索内容、被修改的文件；没有参数的工具只显示名称，不出现 `{}`。展开后按名称列出主要参数，复制按钮给出完整参数，“详细”级别另外显示完整 JSON。名称像密码或令牌的 MCP 参数不出现在主要参数里。工具运行中刷新页面，完成后参数仍在。
 
 标题栏：Linux 和 Windows 没有系统标题栏，最小化、最大化、关闭与工具栏在同一行（`npx vitest run src/components/AppTitleBar.test.tsx`）。在真实窗口里拖动空白处可移动，双击空白处最大化再还原，拖边缘可改大小，三个按钮有效，提示文字跟随界面语言；登录页同样有这三个按钮。

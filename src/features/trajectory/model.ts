@@ -1,3 +1,4 @@
+import { builtinToolText } from './toolText';
 import { extractTextContent } from '../../utils/messageHelpers';
 import { interpreterCallPreview } from '../../components/interpreterDisplay';
 
@@ -156,8 +157,8 @@ export function toolOutput(tool: any): string {
   const result = tool.result ?? tool.output ?? tool.error;
   const git = gitAddContent(tool.name || '', result);
   if (git !== null) return git;
-  const webContent = webFetchContent(tool.name || '', result);
-  if (webContent !== null) return webContent;
+  const text = builtinToolText(tool.name || '', result);
+  if (text !== null) return text;
   const streams = toolCategory(tool.name || '') === 'Ran commands' ? commandStreams(result) : null;
   return streams ? [streams.stdout, streams.stderr].filter(Boolean).join('\n') : rawText(result);
 }
@@ -176,17 +177,6 @@ export function gitAddContent(name: string, value: unknown): string | null {
   if (!Array.isArray(result.files) || !result.files.every((file: unknown) => typeof file === 'string')) return null;
   return [`Git add completed — ${result.files.length} requested ${result.files.length === 1 ? 'path' : 'paths'}`, ...result.files,
     typeof result.output === 'string' ? result.output.trimEnd() : ''].filter((line, index, all) => index !== all.length - 1 || line !== '').join('\n');
-}
-/** Successful fetches display/copy the readable page, not transport metadata. */
-export function webFetchContent(name: string, value: unknown): string | null {
-  if (!/^web_?fetch$/i.test(name)) return null;
-  let result: any = value;
-  if (typeof result === 'string') {
-    try { result = JSON.parse(result); } catch { return null; }
-  }
-  if (!result || typeof result !== 'object' || result.success === false || result.is_error === true || result.isError === true
-    || result.error || Number(result.status_code ?? result.status) >= 400) return null;
-  return typeof result.content === 'string' || Array.isArray(result.content) ? extractTextContent(result.content) : null;
 }
 export function requestSystemPrompt(request: RequestSnapshot): string {
   const contentText = (value: unknown): string => Array.isArray(value)
