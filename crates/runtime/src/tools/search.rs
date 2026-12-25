@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 mod batch;
-pub(crate) use batch::execute;
+pub(crate) use batch::{execute, join, MAX_SEARCHES};
 #[cfg(test)]
 mod batch_tests;
 

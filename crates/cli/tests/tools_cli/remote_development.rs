@@ -223,3 +223,121 @@ async fn full_access_and_unsandboxed_calls_reach_the_host() {
         assert_eq!(!result.contains(&own), sandboxed && usable, "{shown}");
     }
 }
+
+/// `host` chooses the computer of a file, a search or a browser. Without it,
+/// files of the data directory are found here and everything else there.
+#[tokio::test]
+async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let [data, here, bin, host] = ["data", "here", "bin", "host"].map(|name| root.join(name));
+    let project = host.join("app");
+    for directory in [&data, &here, &bin, &project] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let known = root.join("known_hosts");
+    fs::write(&known, "box ssh-ed25519 AAAA\n").unwrap();
+    program(&bin.join("ssh"), SSH);
+    program(&bin.join("ssh-keygen"), "#!/bin/sh\necho known\n");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dcl"), bin.join("dcl")).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let (browser, scripts) = dsb().await;
+    fs::write(host.join(".profile"), format!("export PATH='{path}' DSB_BASE_URL='{browser}'\n")).unwrap();
+    fs::write(project.join("there.txt"), "needle there\n").unwrap();
+    fs::write(here.join("here.txt"), "needle here\n").unwrap();
+    let own = data.join("skills/own.txt");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::write(&own, "needle own\n").unwrap();
+    tool_loading::enable(&data, &["Browser"]);
+    let _agents = Agents(host.clone());
+
+    let calls = vec![
+        ("ToolLoad", json!({"names":["Browser"]})),
+        // The data directory needs no `host`, also as one of several searches.
+        ("Glob", json!({"searches":[{"pattern":"*.txt"}, {"pattern":"*.txt","path":own.parent().unwrap()}]})),
+        ("Grep", json!({"searches":[{"pattern":"needle","output_mode":"content"},
+            {"pattern":"needle","output_mode":"content","path":here,"host":"local"}]})),
+        ("Read", json!({"file_path":here.join("here.txt"),"host":"local"})),
+        ("Read", json!({"file_path":"here.txt","host":"local"})),
+        ("Glob", json!({"pattern":"*","path":"/no/such/folder"})),
+        ("Browser", json!({"code":"return 1","host":"remote","ensure_page":false})),
+        ("Browser", json!({"code":"return 2","host":"remote","ensure_page":false,"args":{"p":"vault://a/b"}})),
+        ("Browser", json!({"code":"lose the answer","host":"remote","ensure_page":false})),
+        ("Browser", json!({"code":"return 3","host":"remote","ensure_page":false})),
+    ];
+    let (mock, base, _server) = serve("openai", calls).await;
+    let mut command = cli_command(&data, &here, &base, "openai", "bypass", "fixture");
+    command
+        .env("PATH", &path)
+        .env("FAKE_HOME", &host)
+        .env("FAKE_KNOWN", &known)
+        // Nothing answers here, so a script that ran did so on the host.
+        .env("DSB_BASE_URL", "http://127.0.0.1:9")
+        .env("DSB_AUTO_START", "0")
+        .arg("--ssh")
+        .arg(format!("box:{}", project.display()))
+        .args(["--", "go"]);
+    let output = finish(command).await;
+    let requests = mock.requests.lock().unwrap();
+    let last = requests.last().unwrap();
+    let schema = |name: &str| {
+        let tools = last["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|tool| tool["function"]["name"] == name).unwrap();
+        tool["function"]["parameters"]["properties"].clone()
+    };
+    for name in ["Read", "Glob", "Grep", "Browser"] {
+        assert!(schema(name)["host"].to_string().contains("box"), "{name}");
+    }
+    assert!(schema("Bash").get("host").is_none());
+    let results: Vec<&str> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results.len(), 10, "{}", String::from_utf8_lossy(&output.stderr));
+    let places = |result: &str, texts: [&str; 4]| {
+        let found = texts.map(|text| result.find(text).unwrap_or_else(|| panic!("{text}: {result}")));
+        assert!(found.is_sorted(), "{result}");
+    };
+    places(results[1], ["[1]", "there.txt", "[2]", "own.txt"]);
+    places(results[2], ["host=remote", "needle there", "host=local", "needle here"]);
+    assert!(results[3].contains("needle here"), "{}", results[3]);
+    assert!(results[4].contains("absolute path"), "{}", results[4]);
+    assert!(results[5].contains("does not exist") && results[5].contains("remote host `box`"), "{}", results[5]);
+    assert!(results[6].contains("from the host"), "{}", results[6]);
+    assert!(results[7].contains("only in the Browser on the user's computer"), "{}", results[7]);
+    assert!(results[8].contains("OUTCOME_UNKNOWN"), "{}", results[8]);
+    // An uncertain action is not followed by another script.
+    assert!(!results[9].contains("from the host"), "{}", results[9]);
+    let scripts = scripts.lock().unwrap();
+    assert_eq!(scripts[..2], ["return 1", "lose the answer"], "{scripts:?}");
+    assert!(scripts[2..].iter().all(|code| code.contains("location.origin")), "{scripts:?}");
+}
+
+/// The browser service of the host.
+async fn dsb() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::{routing::{get, post}, Json, Router};
+    let scripts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = scripts.clone();
+    let command = move |Json(body): Json<serde_json::Value>| async move {
+        let code = body["params"]["code"].as_str().unwrap_or_default().to_owned();
+        seen.lock().unwrap().push(code.clone());
+        Json(if code == "return 1" {
+            json!({"ok":true,"data":{"result":"from the host"}})
+        } else {
+            json!({"ok":false,"msg":"lost","data":{"actionStatus":"unknown"}})
+        })
+    };
+    let health = || async { Json(json!({"ok":true,"data":{"name":"playwright-server"}})) };
+    let tasks = || async { Json(json!({"ok":true,"data":{"tasks":[]}})) };
+    let app = Router::new()
+        .route("/playwright/health", get(health))
+        .route("/playwright/tasks", get(tasks))
+        .route("/playwright/command", post(command));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, scripts)
+}

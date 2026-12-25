@@ -1,7 +1,7 @@
 use super::*;
 use crate::performance::{preview_with_ranges, save_tool_output_note, MODEL_TOOL_OUTPUT_BYTES};
 
-const MAX_SEARCHES: usize = 20;
+pub(crate) const MAX_SEARCHES: usize = 20;
 
 pub(super) fn schema(single: Value) -> Value {
     let mut properties = single["properties"].clone();
@@ -97,6 +97,15 @@ pub(crate) fn execute(
             );
         }
     }
+    join(entries, groups, data_root)
+}
+
+/// One result for several searches, in request order.
+pub(crate) fn join(
+    entries: &[Value],
+    groups: Vec<Result<Value>>,
+    data_root: Option<&Path>,
+) -> Result<Value> {
     let mut sections = Vec::new();
     let mut paths = Vec::new();
     let mut truncated = false;
@@ -108,7 +117,10 @@ pub(crate) fn execute(
             "pattern"
         };
         let path = input["path"].as_str().unwrap_or(".");
-        let header = format!("[{}] {key}={} path={}", i + 1, input[key], json!(path));
+        let mut header = format!("[{}] {key}={} path={}", i + 1, input[key], json!(path));
+        if let Some(host) = input["host"].as_str() {
+            header.push_str(&format!(" host={host}"));
+        }
         let mut files = Value::Null;
         let body = match result {
             Ok(mut value) => {

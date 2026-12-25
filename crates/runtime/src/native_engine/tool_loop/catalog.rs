@@ -979,7 +979,11 @@ impl ToolLoopExecutor {
             tools.push(script_workflow::definition());
         }
         tools.retain(|tool| crate::subprocess::offers(&tool.name));
-        adapt_tools(tools, self.prompt_profile)
+        let mut tools = adapt_tools(tools, self.prompt_profile);
+        if let Some(project) = &self.remote {
+            crate::remote_project::add_host(&mut tools, &project.target);
+        }
+        tools
     }
 
     /// The agent-type block under `heading`, or None when the saved definitions

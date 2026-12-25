@@ -158,6 +158,24 @@ impl Recovery {
         }
     }
 
+    /// The host looks at its own page, so only the check itself may pass while
+    /// an outcome is unknown, and only for the browser that it concerns.
+    pub(super) fn remote_browser_allowed(&self, input: &Value) -> Result<()> {
+        let BrowserGuard::Locked(target) = &self.browser else {
+            return Ok(());
+        };
+        let mut input = input.clone();
+        if let Some(input) = input.as_object_mut() {
+            input.remove(crate::tools::browser::TYPED_MESSAGE);
+        }
+        anyhow::ensure!(
+            target.is_none() && browser_inspection(&input),
+            "[OUTCOME_UNKNOWN] {}",
+            Fault::OutcomeUnknown
+        );
+        Ok(())
+    }
+
     pub(super) fn has_feedback(&self) -> bool {
         !self.pending.is_empty()
     }

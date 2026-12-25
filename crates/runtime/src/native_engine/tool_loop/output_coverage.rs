@@ -149,7 +149,9 @@ impl ToolLoopExecutor {
             if failed {
                 return None;
             }
-            let version = (tools["deduplicate_read_output"] != false)
+            // Versions are known for the files of this computer only.
+            let version = (tools["deduplicate_read_output"] != false
+                && self.remote_for("Read", input).is_none())
                 .then(|| self.read_version(input))
                 .flatten();
             let previous = self

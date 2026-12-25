@@ -57,6 +57,44 @@ fn failure(kind: Option<BrowserFailure>, message: impl Into<String>) -> anyhow::
     .into()
 }
 
+/// Carries the ID of the user's last message to the browser of a remote host.
+pub(crate) const TYPED_MESSAGE: &str = "__typed_message";
+tokio::task_local! {
+    pub(crate) static HOST_TYPED_MESSAGE: Option<String>;
+}
+
+/// A failure as text for the other computer. `checked` says that the page was
+/// looked at after an uncertain action.
+pub(crate) fn pack_failure(error: &anyhow::Error, checked: bool) -> String {
+    let kind = match classify_failure(error) {
+        Some(BrowserFailure::OutcomeUnknown) => "outcome_unknown",
+        Some(BrowserFailure::Busy) => "busy",
+        None => "failed",
+    };
+    json!({"browser_failure":kind,"checked":checked,"message":format!("{error:#}")}).to_string()
+}
+
+/// Anything else than a packed failure means that the answer was lost.
+pub(crate) fn unpack_failure(text: &str) -> (anyhow::Error, bool) {
+    let value: Value = serde_json::from_str(text).unwrap_or_default();
+    let kind = match value["browser_failure"].as_str() {
+        Some("busy") => Some(BrowserFailure::Busy),
+        Some("failed") => None,
+        _ => Some(BrowserFailure::OutcomeUnknown),
+    };
+    let message = value["message"].as_str().unwrap_or(text);
+    (failure(kind, message), value["checked"] == true)
+}
+
+/// Credentials and sign-in links never leave the user's computer.
+pub(crate) fn needs_this_computer(input: &Value) -> bool {
+    let code = input["code"].as_str().unwrap_or_default();
+    code.contains("vault://")
+        || code.contains("saveToVault")
+        || code.contains("openLoginLink")
+        || !has_reference(&input["args"]).is_ok_and(|found| !found)
+}
+
 // Only inspect dsb's command metadata, never script output, diagnostics or page state.
 fn script_failure(reply: &Value) -> Option<BrowserFailure> {
     match reply["ok"].as_bool() {

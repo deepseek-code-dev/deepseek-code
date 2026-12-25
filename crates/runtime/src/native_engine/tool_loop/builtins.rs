@@ -424,6 +424,17 @@ impl ToolLoopExecutor {
         }
     }
 
+    /// The ID of the last message the user typed.
+    pub(super) fn last_typed_message(&self) -> Option<String> {
+        self.messages
+            .iter()
+            .chain(&self.live_inputs)
+            .rfind(|row| row["role"] == "user" && row["origin"] == "typed")
+            .and_then(|row| row["id"].as_str().or_else(|| row["_delivery_id"].as_str()))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }
+
     pub(super) fn memory_permission_input(&self, input: &Value, target: &str) -> Value {
         let mut input = input.clone();
         if let Some(memory) = &self.file_memory {
@@ -606,12 +617,22 @@ impl ToolLoopExecutor {
         cwd: &str,
         approved: bool,
     ) -> Result<Value> {
-        if let Some(parts) = self.mixed_read(tool_name, tool_input) {
-            return Box::pin(self.read_both(tool_input, parts, tool_use_id, cwd, approved)).await;
+        if let Some(error) = self.host_error(tool_name, tool_input) {
+            anyhow::bail!(error);
+        }
+        if let Some(parts) = self.both_hosts(tool_name, tool_input) {
+            return Box::pin(self.run_on_both(tool_name, tool_input, parts, tool_use_id, cwd, approved)).await;
         }
         if let Some(project) = self.remote_for(tool_name, tool_input) {
             return Box::pin(self.run_remote(project, tool_name, tool_input, approved)).await;
         }
+        let plain;
+        let (tool_input, cwd) = if self.remote.is_some() && crate::remote_project::takes_host(tool_name) {
+            plain = remote::without_host(tool_input);
+            (&plain, self.local_cwd(tool_input, cwd))
+        } else {
+            (tool_input, cwd)
+        };
         if tool_name == "Browser" {
             let root = self.search_config_path.as_deref()
                 .and_then(crate::data_layout::data_root_of)
@@ -623,18 +644,14 @@ impl ToolLoopExecutor {
                 None => crate::tools::browser::Backend::discover()?,
             };
             // Notifications and automatic continuation must not resume a human handoff.
-            backend.typed_message = self
-                .messages
-                .iter()
-                .chain(&self.live_inputs)
-                .rfind(|row| row["role"] == "user" && row["origin"] == "typed")
-                .and_then(|row| row["id"].as_str().or_else(|| row["_delivery_id"].as_str()))
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
+            backend.typed_message = self.last_typed_message().or_else(|| {
+                crate::tools::browser::HOST_TYPED_MESSAGE.try_with(Clone::clone).ok().flatten()
+            });
             if tool_input["code"] == crate::tools::login_links::OPEN {
-                self.direct_foreground_root(tool_use_id).ok_or_else(|| {
-                    anyhow!("Protected login links require a direct local foreground turn")
-                })?;
+                anyhow::ensure!(
+                    self.may_open_login_link(tool_use_id),
+                    "Protected login links require a direct Browser call outside plan mode, subagents and scripts"
+                );
                 let run =
                     Box::pin(backend.open_login_link(root, session, tool_input, &self.login_links));
                 return Box::pin(

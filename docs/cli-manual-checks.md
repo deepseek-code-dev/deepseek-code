@@ -1337,6 +1337,23 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 2. 不要求推送时，不得自行推送；没有明确要求时不得强制推送。
 3. 普通权限模式的行为不变。
 
+### I65b. 后台 Worker 中也能完成登录
+
+改动范围：`tool_loop/vault.rs`、`tool_loop/turn.rs`、`tools/login_links.rs` 的调用方。
+
+1. 数据目录已有 Vault，会话在 Worker 中运行。要求“登录某 CLI，邮箱在 dsb 的 X profile 里”。模型应运行 CLI 的登录命令、在 `Browser` 中打开授权页、从邮箱取验证码并填入，不得以“Worker 不能处理凭证”为由拒绝。
+2. 验证码、链接和令牌不出现在回复中。只有 CAPTCHA、手机确认和未知密码才请用户处理。
+3. `vault://` 引用和 `dc-vault` 在 Worker 中仍不可用，并给出原因。
+
+### I65c. 远程项目中选择机器
+
+改动范围：`tool_loop/remote.rs`、`remote_project/mod.rs`、`tools/browser/`。
+
+1. 用 `dcl --ssh 主机:目录` 打开项目。`Read`、`Glob`、`Grep` 带 `host:"local"` 和绝对路径时读本机文件，不带时读远程文件；一次 `searches` 或 `files` 可同时查两台机器。
+2. 远程找不到路径时，报错写明远程主机名。本机项目的工具定义中没有 `host`。
+3. 远程装有 dsb 时，`Browser` 带 `host:"remote"` 能打开该主机的 `http://127.0.0.1:端口` 页面并返回截图，与该主机 Bash 中的 `dsb` 使用同一任务。
+4. 带 `vault://`、`saveToVault` 或登录链接的远程调用被拒绝，脚本不发送。
+
 ### I66. `!` 命令边运行边显示输出
 
 改动范围：`crates/cli/src/shell_mode.rs`、`crates/runtime/src/tools/brush_shell.rs`。

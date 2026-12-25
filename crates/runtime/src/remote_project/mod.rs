@@ -68,6 +68,36 @@ const UNAVAILABLE: &[&str] = &[
     "DeepSeekCode",
 ];
 
+/// Values of the `host` parameter of the tools below.
+pub(crate) const LOCAL: &str = "local";
+pub(crate) const REMOTE: &str = "remote";
+
+/// Tools that can work on either computer. Everything that changes files or
+/// runs commands stays on the host.
+pub(crate) fn takes_host(tool: &str) -> bool {
+    matches!(tool, "Read" | "Grep" | "Glob" | "Browser")
+}
+
+/// Offers the choice of the computer, in a remote project only.
+pub(crate) fn add_host(tools: &mut [crate::tools::ToolDefinition], target: &str) {
+    let property = |description: &str| {
+        json!({"type":"string","enum":[LOCAL, REMOTE],"description":description})
+    };
+    for tool in tools.iter_mut().filter(|tool| takes_host(&tool.name)) {
+        let properties = &mut tool.input_schema["properties"];
+        if tool.name == "Browser" {
+            properties["host"] = property(&format!("Which browser to use. \"local\" (default) is on the user's computer. \"remote\" is on the project's host `{target}`: use it for that host's localhost pages, debugging ports and attached devices. Each has its own task and pages. Vault and sign-in links work only with \"local\"."));
+            continue;
+        }
+        properties["host"] = property(&format!("Which computer the path is on: \"remote\" is the project's host `{target}`, \"local\" the user's computer (absolute path only). Omit it for project files, and for dcl's own data directory, which is found on the user's computer."));
+        for key in ["files", "searches"] {
+            if let Some(entry) = properties.get_mut(key).and_then(|list| list.pointer_mut("/items/properties")) {
+                entry["host"] = property("As the top-level host, for this entry; one call can use both computers.");
+            }
+        }
+    }
+}
+
 /// Where a call in a remote project runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {

@@ -234,12 +234,22 @@ fn search_argument(input: &Value, workspace: Option<&std::path::Path>, expanded:
     } else {
         printable(input["pattern"].as_str().unwrap_or_default())
     };
+    let host = host_prefix(input);
     match input["path"].as_str() {
         Some(path) => {
             let path = super::display_path::label(path, workspace);
-            format!("pattern: {pattern}, path: {}", printable(&path))
+            format!("{host}pattern: {pattern}, path: {}", printable(&path))
         }
-        None => pattern,
+        None => format!("{host}{pattern}"),
+    }
+}
+
+/// The computer a call of a remote project names.
+fn host_prefix(input: &Value) -> &'static str {
+    match input["host"].as_str() {
+        Some("local") => "local: ",
+        Some("remote") => "remote: ",
+        _ => "",
     }
 }
 
@@ -390,7 +400,7 @@ pub fn label(name: &str, input: &Value, workspace: Option<&std::path::Path>) -> 
             }
         }
         if let Some(path) = input["file_path"].as_str().or_else(|| input["path"].as_str()) {
-            let display = printable(&super::display_path::label(path, workspace));
+            let display = format!("{}{}", host_prefix(input), printable(&super::display_path::label(path, workspace)));
             return match read_input_range(input) {
                 Some((start, Some(end))) => format!("Read({display}:{start}-{end})"),
                 Some((start, None)) => format!("Read({display}:{start}-)"),
@@ -1237,6 +1247,9 @@ pub(super) fn command_prefix(name: &str, input: &Value) -> String {
                 prefix.push(',');
             }
             if name == "Browser" {
+                if input["host"] == "remote" {
+                    prefix.insert_str(0, "remote,");
+                }
                 let args = &input["args"];
                 if input["code"].as_str().map(str::trim) == Some("browserUse.saveToVault()") {
                     if let (Some(name), Some(field)) = (args["name"].as_str(), args["field"].as_str()) {
@@ -1296,7 +1309,7 @@ fn read_output_range(output: &str) -> Option<(u64, u64)> {
 fn result_label(name: &str, input: &Value, output: &str, workspace: Option<&std::path::Path>) -> String {
     if name == "Read" {
         if let Some(path) = input["file_path"].as_str().or_else(|| input["path"].as_str()) {
-            let display = printable(&super::display_path::label(path, workspace));
+            let display = format!("{}{}", host_prefix(input), printable(&super::display_path::label(path, workspace)));
             if let Some((start, end)) = read_output_range(output) {
                 return format!("Read({display}:{start}-{end})");
             }
