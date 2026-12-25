@@ -89,6 +89,18 @@ impl EventSource for UnixInternalEventSource {
                 return Ok(None);
             }
 
+            // The first event returns, and Mio reports an edge only once: without
+            // this, keys that arrive together with a resize wait for the next key.
+            if self.events.iter().count() > 1 {
+                let registry = self.poll.registry();
+                registry.reregister(
+                    &mut SourceFd(&self.tty_fd.raw_fd()),
+                    TTY_TOKEN,
+                    Interest::READABLE,
+                )?;
+                registry.reregister(&mut self.signals, SIGNAL_TOKEN, Interest::READABLE)?;
+            }
+
             for event in self.events.iter() {
                 match event.token() {
                     TTY_TOKEN => {

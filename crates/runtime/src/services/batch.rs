@@ -562,7 +562,13 @@ fn cancel_worker(root: &Path, batch: &Batch, worker: &Worker, id: &str) -> Resul
     let child = background_sessions::owned_execution(root, &parent, &job)?;
     let _child = child.hold_incarnation()?;
     if matches!(job.status.as_str(), "running" | "starting") {
-        background_sessions::cancel(root, id)?;
+        if let Err(error) = background_sessions::cancel(root, id) {
+            // It may have ended by itself since it was read above.
+            let now = background_sessions::get(root, id)?;
+            if matches!(now.status.as_str(), "running" | "starting" | "unresponsive") {
+                return Err(error);
+            }
+        }
     }
     Ok(())
 }

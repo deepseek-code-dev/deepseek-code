@@ -6,6 +6,10 @@ event source. Cursor queries also propagate the error so a pending report
 cannot keep a disconnected terminal alive. The CLI tests exercise both an
 active cursor query and a normal event poll on a PTY.
 
+It also reads keys that arrive together with a resize. Mio reports each edge
+once, and the first event returned before the other was read. A dclite test
+covers this order.
+
 The patch changes these three files.
 
 - `src/event/source/unix/mio.rs`

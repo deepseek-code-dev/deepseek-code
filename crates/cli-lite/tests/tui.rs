@@ -399,6 +399,54 @@ fn long_input_survives_a_narrower_terminal() {
     assert_eq!(sent[0]["content"], format!("{}xy", &text[..88]));
 }
 
+/// Both wait when the program looks: the resize first, then the key. It runs
+/// itself again in a terminal to control that order.
+#[test]
+fn a_key_that_arrives_with_a_resize_is_read_at_once() {
+    use crossterm::{event, terminal};
+    const NAME: &str = "a_key_that_arrives_with_a_resize_is_read_at_once";
+    if std::env::var_os("RESIZE_CHILD").is_some() {
+        terminal::enable_raw_mode().unwrap();
+        event::poll(Duration::ZERO).unwrap();
+        assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
+        println!("press");
+        let mut input = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut input, 1, 10_000) }, 1);
+        let mut seen = Vec::new();
+        while event::poll(Duration::from_secs(1)).unwrap() {
+            seen.push(match event::read().unwrap() {
+                event::Event::Resize(..) => "resize",
+                event::Event::Key(_) => "key",
+                _ => "other",
+            });
+        }
+        println!("seen: {}.", seen.join(" "));
+        return;
+    }
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+    command.args(["--exact", NAME, "--nocapture"]);
+    command.env("RESIZE_CHILD", "1");
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (mut shown, mut bytes, mut pressed) = (String::new(), [0; 4096], false);
+    while let Ok(size @ 1..) = reader.read(&mut bytes) {
+        shown.push_str(&String::from_utf8_lossy(&bytes[..size]));
+        if !pressed && shown.contains("press") {
+            writer.write_all(b"x").unwrap();
+            pressed = true;
+        }
+    }
+    child.wait().unwrap();
+    assert!(shown.contains("seen: resize key."), "{shown}");
+}
+
 #[test]
 fn without_a_terminal_a_prompt_is_required() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dclite"))
