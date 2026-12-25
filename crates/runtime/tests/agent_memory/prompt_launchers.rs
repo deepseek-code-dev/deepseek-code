@@ -203,6 +203,8 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("conpty.rs", "start")
             | ("sandbox.rs", "bridge_executable")
             | ("ssh.rs", "client")
+            // Finds the Python library inside the iOS app; starts nothing.
+            | ("lib.rs", "offer_python")
             | ("executable.rs", "installed")
             | ("main.rs", "main")
             | ("batch.rs", "supervisor_command")
