@@ -1075,7 +1075,14 @@ fn environment_section(workspace: Option<&Path>) -> String {
     lines.push(format!(" - Architecture: {}", architecture_label(std::env::consts::ARCH)));
     if crate::subprocess::off() {
         // The facts below describe programs, and some are read by running one.
-        lines.push(" - Programs: none can be started. Bash runs only its built-in commands; there is no Git, interpreter, compiler or local MCP server.".to_string());
+        #[cfg(unix)]
+        let host = crate::tools::host_commands::names();
+        #[cfg(not(unix))]
+        let host: Option<String> = None;
+        lines.push(match host {
+            Some(names) => format!(" - Programs: none can be started. Bash runs its built-in commands and {names}, which its description explains; there is no local MCP server."),
+            None => " - Programs: none can be started. Bash runs only its built-in commands; there is no Git, interpreter, compiler or local MCP server.".to_string(),
+        });
         return lines.join("\n");
     }
     if let Some(shell) = crate::services::shell_settings::resolved_tool_program() {

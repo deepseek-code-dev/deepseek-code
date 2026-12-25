@@ -103,8 +103,22 @@ pub(super) fn bash_tool() -> BashTool {
 fn alone() -> BashTool {
     let mut names: Vec<_> = super::shell_commands::alone().collect();
     names.sort_unstable();
+    #[allow(unused_mut)]
+    let mut description = format!("{ALONE_DESCRIPTION}`{}`.", names.join("`, `"));
+    #[cfg(unix)]
+    if super::host_commands::names().is_some() {
+        description = description.replacen(
+            "there is no Git, Python, Node, compiler or package manager, and",
+            "only the commands named below run, all inside this app;",
+            1,
+        );
+    }
+    #[cfg(unix)]
+    for command in super::host_commands::all() {
+        description.push_str(&format!("\n\n`{}`: {}", command.name, command.about));
+    }
     BashTool {
-        description: format!("{ALONE_DESCRIPTION}`{}`.", names.join("`, `")),
+        description,
         monitor_suffix: String::new(),
         shell_parameter: "Only brush, the built-in shell.".into(),
     }

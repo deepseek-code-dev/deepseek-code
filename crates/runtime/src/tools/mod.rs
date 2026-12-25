@@ -21,6 +21,8 @@ pub(crate) mod shell_files;
 pub(crate) mod brush_rg;
 pub mod brush_shell;
 mod shell_commands;
+#[cfg(unix)]
+pub mod host_commands;
 pub(crate) mod brush_todo;
 pub(crate) mod database;
 pub(crate) mod live_sqlite;
