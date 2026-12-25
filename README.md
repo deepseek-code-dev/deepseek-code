@@ -19,6 +19,19 @@ The app uses Tauri 2.0's Rust backend to handle file system access, process mana
 
 ---
 
+## Clients
+
+| Client | Command | Use it for |
+|---|---|---|
+| Desktop | `dcd` | Chat, projects and knowledge in a graphical window |
+| CLI | `dcl` | Coding, automation and remote development in a terminal |
+| DCLite | `dclite` | A binary of about 1 MB with Bash as its only tool, for routers, boards and small Linux servers |
+
+Each one is built and installed on its own. They can share the provider settings in `~/.deepseek-code/config/config.json`.
+Build DCLite with `cargo build --locked --profile lite -p deepseek-code-cli-lite`; its [manual](https://deepseek-code.io.nexus/dclite/) (Chinese) lists the protocols and the settings of common providers.
+
+---
+
 ## Features
 
 ### Chat and Models

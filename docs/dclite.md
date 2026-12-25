@@ -1,4 +1,6 @@
-# dclite：仅 Bash 的问答
+# dclite：只有 Bash 的轻量客户端
+
+`dclite` 与 Desktop（`dcd`）、CLI（`dcl`）是并列的客户端，单独构建和安装，不依赖另外两个。安装、使用和各供应商的配置方法见用户手册的 [DCLite 板块](https://deepseek-code.io.nexus/dclite/)；本页是开发说明。
 
 `crates/core`（`deepseek-code-core`）只负责轮次、完成/继续、工具批次及注册查找，不依赖网络、异步运行时或数据库。完整版的协议、工具、会话和持久化代码在 `crates/runtime`（`deepseek-code-runtime`，保留 Rust 库名 `deepseek_code_core`）。`/project` 属于 `crates/cli`，不编入精简版。
 

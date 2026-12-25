@@ -5,7 +5,7 @@ Cargo workspace
 ├── crates/core       deepseek-code-core：零依赖的 agent 循环与工具注册接口
 ├── crates/runtime    deepseek-code-runtime：模型、工具、权限、会话、配置、SQLite
 ├── crates/cli        deepseek-code-cli：命令解析、REPL、流式输出
-├── crates/cli-lite   deepseek-code-cli-lite：只提供 Bash 的独立 Linux 客户端
+├── crates/cli-lite   deepseek-code-cli-lite：与 CLI、Desktop 并列的轻量客户端，只提供 Bash
 ├── src-tauri         deepseek-code-desktop：Tauri、React Bridge、系统凭据适配
 └── src-tauri/worker  agent-worker：计算机操作辅助进程
 ```
