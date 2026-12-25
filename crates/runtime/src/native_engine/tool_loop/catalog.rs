@@ -873,7 +873,7 @@ impl ToolLoopExecutor {
                 "<system-reminder>Before using `LSP` or installing a language server, call `Skill({\"skill\": \"dc-lsp-docs\"})` to load the `dc-lsp-docs` skill for install commands, Python environments and troubleshooting.</system-reminder>".to_owned(),
             );
         }
-        if names.contains(&"OcrImage") {
+        if names.contains(&"OcrImage") && !crate::ocr::in_process() {
             self.pending_tool_load_reminders
                 .push(crate::tools::ocr::build_ocr_tool_load_reminder());
         }

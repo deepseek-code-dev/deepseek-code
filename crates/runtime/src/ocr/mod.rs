@@ -1,10 +1,13 @@
 //! Local OCR service and the per-model image policy.
 //!
-//! Inference runs in a separate `dc-ocr-worker` process reached over stdin and
+//! On iOS the system's own recognizer reads images in this process (`apple`).
+//! Elsewhere inference runs in a separate `dc-ocr-worker` process reached over stdin and
 //! stdout. No listening port is opened and the CLI never depends on Desktop.
 //! OCR text is only substituted into the request copy; saved messages and tool
 //! outputs keep their original image bytes.
 
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod apple;
 pub mod hardware;
 pub mod pdf;
 pub mod policy;
@@ -26,7 +29,7 @@ use tokio::sync::Mutex;
 const MAX_CACHE_ENTRIES: usize = 32;
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OcrText {
     pub text: String,
     pub truncated: bool,
@@ -669,6 +672,8 @@ fn trim_stderr_tail(tail: &mut String, max_bytes: usize) {
 
 pub struct OcrService {
     config: OcrConfig,
+    /// No worker: the operating system recognizes the text.
+    system: bool,
     worker: Arc<Mutex<Option<Worker>>>,
     /// Bumped on every request and on every idle timer; a timer only reclaims
     /// the worker when its generation is still current.
@@ -679,8 +684,23 @@ pub struct OcrService {
 
 impl OcrService {
     pub fn new(config: OcrConfig) -> Arc<Self> {
+        Self::create(config, false)
+    }
+
+    /// Uses the recognizer of the operating system instead of a worker.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    fn in_process(source_cache: Option<PathBuf>) -> Arc<Self> {
+        let config = OcrConfig {
+            source_cache,
+            ..OcrConfig::default()
+        };
+        Self::create(config, true)
+    }
+
+    fn create(config: OcrConfig, system: bool) -> Arc<Self> {
         Arc::new(Self {
             config,
+            system,
             worker: Arc::new(Mutex::new(None)),
             worker_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cache: Mutex::new(HashMap::new()),
@@ -817,6 +837,13 @@ impl OcrService {
         options: OcrOptions,
         on_progress: Option<&mut (dyn FnMut(WorkerProgress) + Send)>,
     ) -> Result<OcrText, OcrError> {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        if self.system {
+            let image = image.to_vec();
+            return tokio::task::spawn_blocking(move || apple::recognize(&image, &options))
+                .await
+                .map_err(|error| OcrError::new(ErrorCode::Internal, error.to_string()))?;
+        }
         self.run_request(
             RequestBody::Image { image, digest },
             self.config.timeout,
@@ -888,6 +915,12 @@ impl OcrService {
         options: OcrOptions,
         on_progress: Option<&mut (dyn FnMut(WorkerProgress) + Send)>,
     ) -> Result<OcrText, OcrError> {
+        if self.system {
+            return Err(OcrError::new(
+                ErrorCode::Unavailable,
+                "scanned PDF pages need the optional OCR package",
+            ));
+        }
         let request_id = self
             .next_request
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1178,6 +1211,12 @@ fn package_defaults(exe_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>, Option
     (worker.is_file().then_some(worker), model_dir, runtime)
 }
 
+/// Whether the operating system recognizes text for this process: where no
+/// program may be started and the system can do it.
+pub fn in_process() -> bool {
+    cfg!(any(target_os = "ios", target_os = "macos")) && crate::subprocess::off()
+}
+
 static SERVICE: OnceLock<Option<Arc<OcrService>>> = OnceLock::new();
 #[cfg(test)]
 static TEST_SERVICE: OnceLock<Arc<OcrService>> = OnceLock::new();
@@ -1190,11 +1229,18 @@ pub fn service() -> Option<&'static Arc<OcrService>> {
         return Some(service);
     }
     SERVICE
-        .get_or_init(|| match OcrConfig::discover() {
-            Ok(config) => Some(OcrService::new(config)),
-            Err(error) => {
-                tracing::info!(module = "Ocr", "local OCR unavailable: {}", error.message);
-                None
+        .get_or_init(|| {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if in_process() {
+                let data = crate::runtime::resolve_default_data_dir().ok();
+                return Some(OcrService::in_process(data.as_deref().map(source_cache_in)));
+            }
+            match OcrConfig::discover() {
+                Ok(config) => Some(OcrService::new(config)),
+                Err(error) => {
+                    tracing::info!(module = "Ocr", "local OCR unavailable: {}", error.message);
+                    None
+                }
             }
         })
         .as_ref()
@@ -1605,6 +1651,8 @@ mod tests {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         let dll = runtime_dir.join(if cfg!(windows) {
             "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
         } else {
             "libonnxruntime.so"
         });
