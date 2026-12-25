@@ -96,7 +96,7 @@ sign-in or the previous operation succeeded.
 
 DCL recognizes specific magic-link, magic-login, login-link and sign-in-link
 URL paths in Bash output, including fragment credentials. A successful,
-untruncated, direct local foreground stdout can yield a temporary `ref` for
+untruncated foreground stdout of a direct call, in a worker too, can yield a temporary `ref` for
 an HTTPS URL instead of the URL itself. For an authorized sign-in, verify the
 site and sender first. On the already bound matching origin use only:
 

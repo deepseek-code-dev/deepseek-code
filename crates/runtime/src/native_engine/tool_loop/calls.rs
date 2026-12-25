@@ -998,7 +998,7 @@ impl ToolLoopExecutor {
             }
         };
         if tool_name == "Bash" {
-            // Only successful local foreground output can mint a short-lived
+            // Only successful foreground output of a direct call can mint a short-lived
             // ticket. Redact errors, stderr and other copies without one.
             if succeeded
                 && is_foreground_bash_call(tool_name, tool_input)
@@ -1006,7 +1006,7 @@ impl ToolLoopExecutor {
                 && value["backgrounded"] != true
                 && value["stdout_truncated"] != true
                 && value["exit_code"] == 0
-                && self.direct_foreground_root(Some(tool_use_id)).is_some()
+                && self.may_open_login_link(Some(tool_use_id))
             {
                 if let Some(Value::String(stdout)) = value.get_mut("stdout") {
                     self.login_links.protect(stdout);

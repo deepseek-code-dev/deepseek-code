@@ -3,8 +3,8 @@ use super::*;
 use crate::permissions::PermissionMode;
 use deepseek_code_vault::{valid_name, Vault};
 
-const WORKER_NOTICE: &str = "<system-reminder>For this turn only: Vault is unavailable on this worker; lock state unknown. Skip dc-vault, credential references and unlock requests. Continue independent work.</system-reminder>";
-const WAIT_NOTICE: &str = "<system-reminder>This turn lacks Vault authorization. Skip dc-vault, credential references and unlock requests. Vault-dependent work requires a new direct local foreground request. Continue independent work.</system-reminder>";
+const WORKER_NOTICE: &str = "<system-reminder>For this turn only: Vault is unavailable on this worker; lock state unknown. Skip dc-vault, vault:// references and unlock requests. Only the Vault is affected: signing in and other login steps the user asked for stay allowed.</system-reminder>";
+const WAIT_NOTICE: &str = "<system-reminder>This turn lacks Vault authorization. Skip dc-vault, vault:// references and unlock requests; they need a new direct local foreground request. Only the Vault is affected: signing in and other login steps the user asked for stay allowed.</system-reminder>";
 const FRONTEND_NOTICE: &str = "<system-reminder>This is a local foreground turn. Earlier Vault route restrictions were turn-specific. This does not grant permission or confirm an unlock. Follow the usual Vault checks.</system-reminder>";
 
 // A shell script mentioning the builtin need not run it. Leave substitutions,
@@ -209,14 +209,20 @@ impl ToolLoopExecutor {
         Vault::frontend(self.vault_root_for_call(name, input, tool_use_id)?).ok()
     }
 
-    // Login tickets share the local-turn boundary, not the Vault or its lock.
+    // The Vault answers only a turn that the user started in this terminal.
     pub(super) fn direct_foreground_root(
         &self,
         tool_use_id: Option<&str>,
     ) -> Option<&std::path::Path> {
-        tool_use_id?;
-        if !self.vault_frontend
-            || !self.permission_host_available
+        (self.vault_frontend && self.permission_host_available && self.may_open_login_link(tool_use_id))
+            .then(|| Some(self.goal_db.as_ref()?.data_dir()))
+            .flatten()
+    }
+
+    /// Any direct call of the session's own model, in a worker too. The model
+    /// gets a ticket for one use on the link's own site, never the link.
+    pub(super) fn may_open_login_link(&self, tool_use_id: Option<&str>) -> bool {
+        !(tool_use_id.is_none()
             || self.event_tx.is_closed()
             || self.delegation_depth != 0
             || self.subagent_hook_context.is_some()
@@ -227,11 +233,10 @@ impl ToolLoopExecutor {
             || self.approval_origin.is_some()
             || self.skill_shell_active
             || self.conv_id.is_none()
-            || self.permission_manager.as_ref()?.get_mode() == PermissionMode::PlanMode
-        {
-            return None;
-        }
-        Some(self.goal_db.as_ref()?.data_dir())
+            || self
+                .permission_manager
+                .as_ref()
+                .is_none_or(|manager| manager.get_mode() == PermissionMode::PlanMode))
     }
 
     fn vault_root_for_call(
@@ -406,7 +411,8 @@ mod tests {
         ex.apply_reasoning_prompt();
         let prompt = ex.prepare_request()?.system_prompt.unwrap();
         assert!(!prompt.contains("Vault is unavailable on this worker"));
-        assert!(prompt.contains("skip dc-vault, credential references and unlock requests"));
+        assert!(prompt.contains("skip dc-vault, vault:// references and unlock requests"));
+        assert!(prompt.contains("sign in yourself") && !prompt.contains("Leave credential-dependent"));
         assert!(prompt.contains("Restore reversible prerequisites"));
         assert!(prompt.contains("never blindly replay"));
         ex.messages = vec![json!({"role":"user", "id":"first", "content":"check"})];
@@ -416,7 +422,7 @@ mod tests {
         Vault::open(&root.join("data"))?.initialize(Some("mock passphrase"))?;
         let notice = ex.vault_route_reminder().unwrap();
         assert!(notice.contains("Vault is unavailable on this worker; lock state unknown"));
-        assert!(notice.contains("Skip dc-vault"));
+        assert!(notice.contains("Skip dc-vault") && notice.contains("signing in"));
         ex.push_openai_reminder(&mut live, notice);
         assert!(ex.vault_route_reminder().is_none());
         ex.context_boundary_id = Some("cut".into());
@@ -497,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn login_link_tickets_require_successful_untruncated_direct_foreground_stdout() -> Result<()> {
+    fn login_link_tickets_require_successful_untruncated_direct_stdout() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (executor, _rx, _) = auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
         let db = Arc::new(crate::db::session_store::Stores::open(root.path())?);
@@ -506,7 +512,8 @@ mod tests {
         let input = json!({"command":"mail-test"});
         let value = json!({"exit_code":0,"stdout":url,"stderr":url});
         for (frontend, depth, key, flag, expect) in [
-            (false, 0, "success", true, false),
+            // A worker signs in as well.
+            (false, 0, "success", true, true),
             (true, 1, "success", true, false),
             (true, 0, "success", false, false),
             (true, 0, "backgrounded", true, false),

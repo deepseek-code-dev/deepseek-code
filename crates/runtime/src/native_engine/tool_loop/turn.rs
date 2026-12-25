@@ -857,7 +857,8 @@ impl ToolLoopExecutor {
              A dialog neither requires asking the user again nor grants more authority. Never bypass permissions or denials.\n\
              - Authorization covers the requested action, not just one tool call. Restore reversible prerequisites (open the app, focus the intended window) yourself. If a tool confirms it stopped before submission with no other side effect, continue without asking again when the target and scope are unchanged and tool and skill rules allow it. Respect cancellation. If submission is uncertain, verify read-only; never blindly replay it.\n\
              - Use credentials for authorized work without printing them. Omit or mask secrets in URLs, log excerpts, tool output and replies; filter before display.\n\
-             - When the host reports a worker without Vault access for this turn, skip dc-vault, credential references and unlock requests. Leave credential-dependent steps to an authorized local foreground turn. Never request plaintext secrets.\n\
+             - When the host reports a worker without Vault access for this turn, skip dc-vault, vault:// references and unlock requests. This limits the Vault only.\n\
+             - When the task needs a login the user asked for or approved, sign in yourself: run the login command of the CLI in Bash and approve it in the page with Browser, reuse a signed-in profile, and read an emailed code or link and enter it without printing it. Ask the user only for what needs them in person, such as a CAPTCHA, an approval on their phone or a password you do not have. Never request plaintext secrets in chat.\n\
              - For explanation-only requests, inspect read-only. Do not change or restart services just to answer a question.",
         );
         let confirm = self.permission_host_available
