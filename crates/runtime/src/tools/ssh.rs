@@ -95,6 +95,7 @@ pub(crate) fn definition() -> ToolDefinition {
 Use `action: \"save\"` once to store `{name, host, port?, username?, password? | identity_file?}`, \
 then run commands with `{\"name\":\"<profile>\",\"command\":\"...\"}` (defaults to `action: \"run\"`). \
 Leave out `password` for key login: the SSH agent, the default keys and `~/.ssh/config` are used, and `host` may be an alias from that file. \
+To copy a file, pass its local path as `stdin_file` and read standard input remotely, e.g. `{\"name\":\"web\",\"command\":\"cat > /srv/index.html.new && mv /srv/index.html.new /srv/index.html\",\"stdin_file\":\"dist/index.html\"}`; do not run `ssh` or `scp` in Bash for that. \
 Commands run as written in the remote login shell; use `grep` unless you know `rg` is available there. \
 Each call is a new non-interactive session: the remote directory and variables are not kept. \
 In a managed session the same command moves to the background after 60 seconds, or immediately with run_in_background. Continue independent work or end the turn; completion notifies you. Do not poll, wait or rerun it. Timeout and TaskStop close the local client; the remote command may still run. \
@@ -118,6 +119,10 @@ Also supports `action: \"list\"` (pass `host` to look up one host without listin
                 "command": {
                     "type": "string",
                     "description": "Command for the remote shell (required for action=\"run\")."
+                },
+                "stdin_file": {
+                    "type": "string",
+                    "description": "Local file sent unchanged to the command's standard input (for action=\"run\"). Without it the input is empty."
                 },
                 "host": {
                     "type": "string",
@@ -496,6 +501,37 @@ struct RemoteCommand {
     fresh: bool,
     timeout_ms: u64,
     vault: Option<References>,
+    stdin: Option<std::fs::File>,
+}
+
+/// Opens a local file to send to the host. Only a file that the Read tool may
+/// show without asking can leave this computer this way.
+fn open_stdin(raw: &str, cwd: &str) -> Result<std::fs::File> {
+    use crate::permissions::{PermissionContext, PermissionResult};
+    let path = PathBuf::from(super::resolve_read_path(raw, cwd)?)
+        .canonicalize()
+        .with_context(|| format!("stdin_file {raw}"))?;
+    ensure!(path.is_file(), "stdin_file {raw} is not a regular file");
+    if let Some(manager) = super::path_scope::permission_manager() {
+        let name = path.to_string_lossy().into_owned();
+        let decision = manager.evaluate_permission(&PermissionContext {
+            mcp_read_only: false,
+            tool_name: "Read".into(),
+            tool_input: json!({"file_path": name}),
+            conversation_id: super::background_shell::managed_session_context()
+                .map(|(_, session, _)| session)
+                .unwrap_or_default(),
+            user_id: None,
+            workspace_path: Some(cwd.into()),
+        });
+        ensure!(
+            decision.result == PermissionResult::Granted
+                && (super::path_scope::bypass_permissions()
+                    || !crate::permissions::file_requires_explicit_approval(&name, Path::new(cwd))),
+            "stdin_file {raw} may not be read without approval, so it was not sent"
+        );
+    }
+    std::fs::File::open(&path).with_context(|| format!("stdin_file {raw}"))
 }
 
 impl RemoteCommand {
@@ -537,7 +573,7 @@ impl RemoteCommand {
         }
     }
 
-    async fn run(self, logs: Option<(PathBuf, PathBuf)>) -> Result<Value> {
+    async fn run(mut self, logs: Option<(PathBuf, PathBuf)>) -> Result<Value> {
         let timeout = self.timeout_ms;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
         let mut out = Captured::open(logs.as_ref().map(|p| p.0.as_path()))?;
@@ -559,7 +595,10 @@ impl RemoteCommand {
             Ok(Err(error)) => return Err(error),
             Ok(Ok(shared::Login::Failed(value))) => value,
             Ok(Ok(shared::Login::Ready { control, notice })) => {
-                let cmd = ssh_command(&self.ssh, &self.profile, &control, &self.command)?;
+                let mut cmd = ssh_command(&self.ssh, &self.profile, &control, &self.command)?;
+                if let Some(file) = self.stdin.take() {
+                    cmd.stdin(Stdio::from(file));
+                }
                 command_started = true;
                 if !notice.is_empty() {
                     if let Some(file) = &mut err.log {
@@ -659,6 +698,9 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
         "run" => {
             let mut profile = get(store_path, require_non_empty(&input, "name")?)?;
             let command = require_non_empty(&input, "command")?;
+            let stdin = optional_non_empty(&input, "stdin_file")
+                .map(|path| open_stdin(path, cwd))
+                .transpose()?;
             let ssh = find_on_path("ssh").context("ssh client not found on PATH")?;
             let timeout_ms = input["timeout_ms"]
                 .as_u64()
@@ -673,6 +715,7 @@ async fn execute_with_store(store_path: &Path, input: Value, cwd: &str) -> Resul
                 fresh,
                 timeout_ms,
                 vault,
+                stdin,
             }
             .execute(input["run_in_background"] == true)
             .await
@@ -885,6 +928,7 @@ exec sleep 30
             fresh: true,
             timeout_ms,
             vault: None,
+            stdin: None,
         };
         assert!(command(1000).execute(true).await.is_err());
         assert!(!ssh.with_extension("starts").exists());
@@ -967,6 +1011,67 @@ exec sleep 30
                 .count(),
             2
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_file_reaches_the_command_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, "#!/bin/sh\nexec cat > \"$0.received\"\n").unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.path().join("page.bin"), &bytes).unwrap();
+        for (stdin, expected) in [
+            (Some(open_stdin("page.bin", cwd).unwrap()), &bytes[..]),
+            (None, &[][..]),
+        ] {
+            let result = RemoteCommand {
+                ssh: ssh.clone(),
+                profile: Profile {
+                    name: "fixture".into(),
+                    host: "localhost".into(),
+                    ..Default::default()
+                },
+                command: "cat".into(),
+                fresh: true,
+                timeout_ms: 10_000,
+                vault: None,
+                stdin,
+            }
+            .execute(false)
+            .await
+            .unwrap();
+            assert_eq!(result["success"], true, "{result}");
+            let received = std::fs::read(ssh.with_extension("received")).unwrap();
+            assert!(received == expected, "{} bytes", received.len());
+        }
+        for missing in ["absent", "."] {
+            assert!(open_stdin(missing, cwd).is_err(), "{missing}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_read_refuses_is_not_sent() {
+        use crate::permissions::rules::PermissionAction;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("key"), "secret").unwrap();
+        let cwd = dir.path().to_str().unwrap().to_owned();
+        let manager = crate::runtime::default_permissions();
+        // Outside an engine session the session id is empty.
+        manager.set_session_rules(
+            "",
+            [("Read".into(), PermissionAction::Deny)]
+                .into_iter()
+                .collect(),
+        );
+        super::super::path_scope::with_permissions(Some(manager), async move {
+            let error = open_stdin("key", &cwd).unwrap_err().to_string();
+            assert!(error.contains("was not sent"), "{error}");
+        })
+        .await;
     }
 
     #[cfg(unix)]

@@ -1265,10 +1265,16 @@ pub(super) fn command_prefix(name: &str, input: &Value) -> String {
             }
             prefix
         }
-        "SSH" => input["name"]
-            .as_str()
-            .map(|connection| format!("{},", super::progress::single_line(&plain_terminal_text(connection))))
-            .unwrap_or_default(),
+        "SSH" => {
+            let part = |key: &str, before: &str| {
+                input[key]
+                    .as_str()
+                    .map(|text| format!("{before}{},", super::progress::single_line(&plain_terminal_text(text))))
+                    .unwrap_or_default()
+            };
+            // Whoever approves the call must see which local file leaves.
+            format!("{}{}", part("name", ""), part("stdin_file", "< "))
+        }
         _ => String::new(),
     }
 }
@@ -2537,6 +2543,8 @@ mod tests {
         assert!(shown[0].starts_with("● SSH(test,docker ps | head -3 echo done)"), "{shown:?}");
         let save = json!({"action":"save","name":"test","host":"h","username":"u","password":"s3cret"});
         assert_eq!(label("SSH", &save, None), "SSH(save test)");
+        let upload = json!({"name":"web","command":"cat > a.html","stdin_file":"dist/a.html"});
+        assert_eq!(label("SSH", &upload, None), "SSH(web,< dist/a.html,cat > a.html)");
         assert_eq!(label("SSH", &json!({"action":"list"}), None), "SSH(list)");
 
         let ctx_search = json!({"query":"192.168.31.1","scope":"global","limit":10});
