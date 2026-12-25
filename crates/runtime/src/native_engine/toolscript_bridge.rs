@@ -465,12 +465,15 @@ impl ToolLoopExecutor {
     }
 
     async fn emit_start(&self, occurrence: &str, name: &str, input: &Value) {
+        // Only the script gets the values; the record and the screen need none.
+        let mut tool_input = crate::tools::bash_credentials::display_input(name, input.clone());
+        crate::services::compaction::credentials::unseen(&mut tool_input);
         let _ = self
             .event_tx
             .send(EngineEvent::ToolUseStart {
                 tool_use_id: occurrence.to_owned(),
                 tool_name: name.to_owned(),
-                tool_input: crate::tools::bash_credentials::display_input(name, input.clone()),
+                tool_input,
                 text_before: String::new(),
                 display_title: None,
             })
@@ -501,6 +504,10 @@ impl ToolLoopExecutor {
         if name == "Bash" {
             crate::tools::bash_credentials::completed(&mut tool_input, &mut output);
         }
+        crate::services::compaction::credentials::unseen(&mut tool_input);
+        let mut record = Value::String(output);
+        crate::services::compaction::credentials::unseen(&mut record);
+        let output = record.as_str().unwrap_or_default().to_owned();
         let _ = self
             .event_tx
             .send(EngineEvent::ToolUseDone {

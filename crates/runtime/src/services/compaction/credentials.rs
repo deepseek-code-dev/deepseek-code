@@ -86,6 +86,51 @@ pub(crate) fn redact_rows(rows: &mut [Value]) {
     }
 }
 
+/// Masks a record that the model never sees, so nothing depends on its values.
+/// It also drops long random tokens, which carry no label that names them.
+pub(crate) fn unseen(value: &mut Value) {
+    if let Value::String(text) = value {
+        // A tool result is often JSON in a string; a mask must not break it.
+        if let Ok(mut inner @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
+            let before = inner.clone();
+            unseen(&mut inner);
+            if inner != before {
+                *text = inner.to_string();
+            }
+            return;
+        }
+    }
+    scrub(value, &[]);
+    mask_tokens(value);
+}
+
+fn mask_tokens(value: &mut Value) {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_-]{32,}").unwrap());
+    let random = |token: &str| {
+        let count = |test: fn(&u8) -> bool| token.bytes().filter(|b| test(b)).count();
+        // Hashes have one case, paths have slashes, pictures are longer.
+        token.len() <= 256
+            && !token.contains('/')
+            && count(u8::is_ascii_uppercase) >= 4
+            && count(u8::is_ascii_lowercase) >= 4
+            && count(u8::is_ascii_digit) >= 2
+    };
+    match value {
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(masked) =
+                TOKEN.replace_all(text, |found: &regex::Captures| {
+                    if random(&found[0]) { "[REDACTED]".to_owned() } else { found[0].to_owned() }
+                })
+            {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_tokens),
+        Value::Object(fields) => fields.values_mut().for_each(mask_tokens),
+        _ => (),
+    }
+}
+
 fn scrub(value: &mut Value, secrets: &[String]) {
     match value {
         Value::String(text) => *text = masked(text, secrets),
@@ -124,6 +169,32 @@ fn scrub(value: &mut Value, secrets: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_nobody_reads_keeps_no_random_token() {
+        // Made-up values in the shape of a post-quantum key and a login code.
+        let token = "qX7vPz2LmN8rTb4KcW9sYd3HfJ6gRa5EuVoB1iCtMnQ";
+        let mut record = Value::String(
+            serde_json::json!({"content":format!("\"dec\": \"mlkem768.600s.{token}\""), "lines":1}).to_string(),
+        );
+        unseen(&mut record);
+        let inner: Value = serde_json::from_str(record.as_str().unwrap()).unwrap();
+        assert_eq!(inner["content"], "\"dec\": \"mlkem768.600s.[REDACTED]\"");
+        assert_eq!(inner["lines"], 1);
+        let mut command = serde_json::json!({"command":format!("login --code '{token}'")});
+        unseen(&mut command);
+        assert_eq!(command["command"], "login --code '[REDACTED]'");
+        for kept in [
+            "0d0a46eec89373288097ded91efc75f1d2ab1210803da3a132b7df2f253b4c79",
+            "/home/dev/Projects/Some-Long-Folder-2026/ReadMe12345.txt",
+            "run_script OK\nresult: [\"Sign in\"]",
+            "a_long_snake_case_identifier_with_2_digits_42",
+        ] {
+            let mut value = Value::String(kept.into());
+            unseen(&mut value);
+            assert_eq!(value, kept);
+        }
+    }
     use serde_json::json;
 
     #[test]

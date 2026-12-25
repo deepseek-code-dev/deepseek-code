@@ -511,6 +511,21 @@ async fn named_profile_starts_once_reuses_and_never_closes_another_profile() -> 
     Ok(())
 }
 
+#[test]
+fn a_profile_is_known_by_its_name_or_its_folder() {
+    use super::http::active_profile;
+    for (task, name) in [
+        (json!({"profile":"work"}), Some("work")),
+        (json!({"profileDir":"/home/u/.config/browseruse/profiles/named/work"}), Some("work")),
+        (json!({"profileDir":"C:\\profiles\\named\\work"}), Some("work")),
+        (json!({"profile":"home", "profileDir":"/p/named/work"}), Some("home")),
+        (json!({"profileDir":"/home/u/.config/browseruse/profiles/shared"}), None),
+        (json!({"id":72}), None),
+    ] {
+        assert_eq!(active_profile(&task), name, "{task}");
+    }
+}
+
 #[tokio::test]
 async fn a_script_that_starts_its_task_finds_none_open() -> Result<()> {
     let (b, calls) = mock().await;

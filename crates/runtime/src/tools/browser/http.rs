@@ -13,6 +13,15 @@ pub(crate) struct Backend {
     client: Client,
 }
 
+/// Servers before 2026-12-22 report only the folder, `…/named/<profile>`.
+pub(super) fn active_profile(task: &Value) -> Option<&str> {
+    task["profile"].as_str().or_else(|| {
+        let mut parts = task["profileDir"].as_str()?.rsplit(['/', '\\']);
+        let name = parts.next()?;
+        (parts.next()? == "named").then_some(name)
+    })
+}
+
 impl Backend {
     pub(super) fn new(base: &str, host_task: Option<i64>) -> Result<Self> {
         let url = Url::parse(base.trim()).context("Invalid dsb endpoint")?;
@@ -126,7 +135,7 @@ impl Backend {
         for task in tasks {
             if super::binding::number(&task["id"])? == id {
                 if let Some(profile) = profile {
-                    ensure!(task["profile"] == profile,
+                    ensure!(active_profile(task) == Some(profile),
                         "Active browser profile differs or cannot be verified. No script sent; the page was not closed.");
                 }
                 return Ok(true);

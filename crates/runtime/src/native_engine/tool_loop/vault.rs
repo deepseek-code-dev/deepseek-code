@@ -129,7 +129,7 @@ impl ToolLoopExecutor {
             .then_some(Fault::VaultLocked)
     }
 
-    pub(super) fn on_vaultless_worker(&self) -> bool {
+    pub(in crate::native_engine) fn on_vaultless_worker(&self) -> bool {
         !self.vault_frontend && self.vault_context_fault() == Fault::VaultWorker
     }
 
@@ -390,7 +390,14 @@ mod tests {
         assert!(ex.recovery_denial("Bash", &query, "next").is_some());
         let next = ex.recovery_reminder(1, &[], &[])?.unwrap();
         assert!(next.contains("Do not ask for another unlock") && !next.contains("/vault"));
+        let runtime = tokio::runtime::Runtime::new()?;
+        let load = json!({"skill":"dc-vault"});
+        let guide = runtime.block_on(ex.execute_skill_tool(&load))?;
+        assert_eq!(guide["execution"], "unavailable");
+        assert!(guide.to_string().len() < 600 && guide.to_string().contains("Signing in"));
         ex.vault_frontend = true;
+        let guide = runtime.block_on(ex.execute_skill_tool(&load))?;
+        assert!(guide["instructions"].as_str().unwrap().len() > 5000, "{guide}");
         ex.apply_reasoning_prompt();
         assert_eq!(
             ex.prepare_request()?.system_prompt.as_deref(),

@@ -1364,6 +1364,14 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 4. 已有 Vault 的 Worker 会话中，普通消息不带密码库提醒；模型调用 `dc-vault` 时才得到 `VAULT_WORKER_ROUTE`。
 5. 执行 `/compact` 后再发一条消息，未完成的待办和浏览器绑定各出现一次。
 
+### I65e. Worker 中的密码库说明、同名 profile 与脚本记录
+
+改动范围：`native_engine/skill_tool.rs`、`tools/browser/http.rs`、`native_engine/toolscript_bridge.rs`。
+
+1. Worker 会话中让模型加载 `dc-vault`，结果应只有一句“不可用”和其他登录方式，不含整份说明。
+2. 用 `Browser` 的 `profile:"NAME"` 打开页面后，再次带同一个 `profile` 调用应成功；换成另一个名字应被拒绝，页面保持打开。
+3. 用 ToolScript 读取含随机密钥的文件并写到别处。写入内容完整，会话记录和界面中的内部调用只显示 `[REDACTED]`。
+
 ### I66. `!` 命令边运行边显示输出
 
 改动范围：`crates/cli/src/shell_mode.rs`、`crates/runtime/src/tools/brush_shell.rs`。

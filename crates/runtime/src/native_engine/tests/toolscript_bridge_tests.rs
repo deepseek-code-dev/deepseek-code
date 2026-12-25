@@ -177,6 +177,28 @@ async fn run(
 }
 
 #[tokio::test]
+async fn a_script_gets_the_secret_that_its_records_do_not_keep() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let token = "qX7vPz2LmN8rTb4KcW9sYd3HfJ6gRa5EuVoB1iCtMnQ";
+    std::fs::write(temp.path().join("pair.json"), format!("{{\"dec\":\"{token}\"}}\n")).unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    let source = r#"
+        const text = await tools.call("Read", { file_path: "pair.json" });
+        const key = text.match(/[A-Za-z0-9]{43}/)[0];
+        await tools.call("Bash", { command: `printf %s ${key} > copy.txt` });
+        return key.length;
+    "#;
+    let outcome = run(&mut h, source, json!(null), "parent").await.unwrap();
+    assert_eq!(outcome.value, json!(43));
+    assert_eq!(std::fs::read_to_string(temp.path().join("copy.txt")).unwrap(), token);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let events = format!("{:?}", h.events.lock().unwrap());
+    assert!(events.contains("[REDACTED]") && events.contains("copy.txt"));
+    assert!(!events.contains(token), "{events}");
+}
+
+#[tokio::test]
 async fn sequential_calls_execute_real_tools_and_persist_after_reopen() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();
