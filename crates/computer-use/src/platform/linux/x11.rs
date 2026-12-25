@@ -78,6 +78,12 @@ fn select(windows: Vec<X11WindowInfo>, app: &str, id: Option<&str>) -> CuaResult
     Ok(first)
 }
 
+fn grab_message(what: &str, menu: Option<String>) -> String {
+    let Some(menu) = menu else { return what.into() };
+    let menu: String = menu.chars().filter(|c| !c.is_control()).take(64).collect();
+    format!("{what}. A menu of \"{menu}\" is open and holds the pointer and keyboard. If it is not yours to close, ask the user to close it, then retry")
+}
+
 fn xerr(e: impl std::fmt::Display) -> CuaError {
     CuaError::Platform(format!("X11: {e}"))
 }
@@ -601,7 +607,10 @@ impl X11 {
             .status
             != GrabStatus::SUCCESS
         {
-            return Err(CuaError::SafetyDenied("X11 pointer is grabbed".into()));
+            return Err(CuaError::SafetyDenied(grab_message(
+                "X11 pointer is grabbed; nothing was clicked",
+                self.open_menu(),
+            )));
         }
         conn.ungrab_pointer(0u32)
             .map_err(xerr)?
@@ -631,6 +640,31 @@ impl X11 {
                 .map_err(|e| CuaError::UncertainDelivery(e.to_string()))?;
         }
         conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
+    }
+
+    /// The program whose menu is on top of the screen. X does not say who holds
+    /// a grab, but an open menu holds both the pointer and the keyboard.
+    fn open_menu(&self) -> Option<String> {
+        let kind = self.atom(b"_NET_WM_WINDOW_TYPE").ok()?;
+        let menus = [
+            self.atom(b"_NET_WM_WINDOW_TYPE_POPUP_MENU").ok()?,
+            self.atom(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU").ok()?,
+            self.atom(b"_NET_WM_WINDOW_TYPE_COMBO").ok()?,
+        ];
+        let children = self.conn.query_tree(self.root).ok()?.reply().ok()?.children;
+        children.into_iter().rev().find_map(|window| {
+            let types = self.property(window, kind, AtomEnum::ATOM).ok()?;
+            if !types.value32()?.any(|kind| menus.contains(&kind)) {
+                return None;
+            }
+            let shown = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
+            if shown.map_state != MapState::VIEWABLE {
+                return None;
+            }
+            let raw = self.string(window, AtomEnum::WM_CLASS.into()).ok()?;
+            let (instance, class) = wm_class(&raw);
+            Some(if class.is_empty() { instance } else { class }.to_owned())
+        })
     }
 
     /// The process that owns the window's connection, as the X server sees it.
@@ -747,9 +781,10 @@ impl X11 {
             .status
             != GrabStatus::SUCCESS;
         if grabbed {
-            return Err(CuaError::SafetyDenied(
-                "another program holds the keyboard; nothing was typed".into(),
-            ));
+            return Err(CuaError::SafetyDenied(grab_message(
+                "another program holds the keyboard; nothing was typed",
+                self.open_menu(),
+            )));
         }
         conn.ungrab_keyboard(0u32)
             .map_err(xerr)?
@@ -1301,6 +1336,13 @@ mod tests {
         for spec in ["Ctrl+C", "Shift+Tab", "Alt+F", "Ctrl+Shift+V", "F5"] {
             assert!(check(spec).is_ok(), "{spec}");
         }
+    }
+
+    #[test]
+    fn a_grab_names_the_open_menu_without_control_characters() {
+        assert_eq!(grab_message("held", None), "held");
+        let text = grab_message("held", Some("Xfce4-panel\n".into()));
+        assert!(text.starts_with("held. A menu of \"Xfce4-panel\" is open"), "{text}");
     }
 
     #[test]
