@@ -1527,8 +1527,9 @@ pub async fn handle(
             let previous = session.id.clone();
             session.clear().await?;
             command_eprintln!(
-                "New session: {}. Previous history retained: {previous}",
-                session.id
+                "New session: {}. Previous history retained: {previous}\n{}",
+                session.id,
+                crate::terminal::runs_on(&session.workspace)
             );
         }
         "/context" => {

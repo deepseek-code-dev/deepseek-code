@@ -191,6 +191,16 @@ pub fn home_path(path: &std::path::Path) -> String {
     }
 }
 
+/// Where the tools of a session run, for the notice of a new one.
+pub fn runs_on(workspace: &std::path::Path) -> String {
+    use deepseek_code_core::remote_project::{display, Project};
+    let text = match Project::of(workspace) {
+        Some(_) => format!("Runs on the remote host: {}", display(workspace)),
+        None => format!("Runs on this computer: {}", home_path(workspace)),
+    };
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 /// The startup header, as in the reference CLI: product and version, the
 /// model, and the workspace with the home directory shortened to `~`.
 pub fn banner(model: &str, workspace: &std::path::Path) -> String {

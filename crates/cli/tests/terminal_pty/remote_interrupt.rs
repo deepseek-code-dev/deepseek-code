@@ -172,6 +172,13 @@ async fn ctrl_c_ends_a_command_on_the_host_even_when_the_connection_is_lost() {
     tty.wait_output(b"| box:", true).await;
     let connections = || fs::read_to_string(host.join("connections")).unwrap().lines().count();
 
+    // A new conversation stays in the remote project and says so.
+    tty.clear_output();
+    tty.submit("/new", false).await;
+    tty.wait_output(b"Runs on the remote host: box:", true).await;
+    let shown = tty.transcript.windows(8).rposition(|text| text == b"Runs on ").unwrap();
+    tty.wait_output_since(shown, b"| box:", true).await;
+
     let first = run(&mut tty, &project.join("first")).await;
     let before = connections();
     tty.send(b"\x03");

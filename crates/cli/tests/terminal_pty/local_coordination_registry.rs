@@ -3093,6 +3093,7 @@ async fn registry_clear_sigint_after_commit_returns_success() {
         )),
         "the committed switch is reported: {text}"
     );
+    assert!(text.contains("Runs on this computer: "), "{text}");
     assert!(
         !text.contains("Error: SessionStart hooks interrupted"),
         "the switch is not turned into an error: {text}"
