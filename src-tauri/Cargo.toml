@@ -81,6 +81,9 @@ ed25519-dalek = { version = "2", features = ["std"] }
 serde_yaml = "0.9"
 scraper = "0.24"
 
+[target.'cfg(target_os = "ios")'.dependencies]
+deepseek-code-embedded-python = { path = "../crates/embedded-python" }
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"

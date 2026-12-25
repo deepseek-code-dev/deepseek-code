@@ -66,11 +66,12 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 
 ### iOS
 
-改动 `src-tauri/`、移动端入口、`crates/runtime/src/tools/{brush_shell,shell_commands}` 或 Tauri 版本后，在 Mac 上执行：
+改动 `src-tauri/`、移动端入口、`crates/embedded-python`、`scripts/embed-ios-python.sh`、`crates/runtime/src/tools/{brush_shell,shell_commands}` 或 Tauri 版本后，在 Mac 上执行：
 
-1. 准备：`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`、`rustup component add llvm-tools`（Xcode 27 需要，缺少时链接报 Swift 符号未定义）、`npm ci`、`npx tauri ios init --ci --skip-targets-install`。生成的 `src-tauri/gen/apple` 不提交；`npx tauri icon src-tauri/icons/icon.png` 会顺带改写其他平台的图标，这些改动也不要提交。
+1. 准备：`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`、`rustup component add llvm-tools`（Xcode 27 需要，缺少时链接报 Swift 符号未定义）、`npm ci`、`npx tauri ios init --ci --skip-targets-install`。生成的 `src-tauri/gen/apple` 不提交；`npx tauri icon src-tauri/icons/icon.png` 会顺带改写其他平台的图标，这些改动也不要提交。`src-tauri/ios-project.yml` 是 Tauri 自带的工程模板加上“Embed Python”步骤，升级 Tauri CLI 时要对照新版模板；它只在 `ios init` 时读取，已有的 `gen/apple` 要删掉重新生成。首次构建会下载 Python，下载慢时可用 `PYTHON_IOS_URL` 指定镜像。
 2. 编译：`cargo check --locked -p deepseek-code-desktop --lib --target aarch64-apple-ios`；`npx tauri ios build --debug --target aarch64-sim --ci`。
 3. 在模拟器安装并启动，用本地模拟模型新建项目对话，批准后依次运行：带管道、循环、函数和 `$(...)` 的脚本；`while :; do echo y; done | head -n 2`（应用不能退出）；`curl` 访问 Mac 上的本地服务；`sed -i` 修改文件并 `rm -r` 目录（结果末尾列出改动的文件）；`git status` 和 `/bin/ls`（报错，应用继续运行）。
+   Python：`python3 --version`；运行一个读取文件、带参数并以 3 退出的脚本；`seq 1 5 | python3 -c '…'`；导入 `sqlite3`、`ssl`、`ctypes`、`lzma`、`decimal`（确认扩展模块能加载）；用 `urllib` 访问 HTTPS；`python3 -m pip install requests` 后导入；取消一个死循环后还能再运行；`subprocess` 报错但应用继续运行。电脑上的自动检查见 `crates/embedded-python/tests/run.rs` 开头。
 4. 再安装一次同一个应用：系统会更换应用目录，原项目仍在且可以继续对话。自动检查：`cargo test --locked -p deepseek-code-runtime --lib -- container::`。
 5. 在带刘海的机型上看首页、展开的侧边栏和设置页：标题栏完整显示在状态栏下方，左上角的菜单按钮能点开侧边栏，底部内容不被主屏幕横条遮挡。首页和对话以外的页面在菜单按钮旁有返回按钮。设置先显示列表，点一项进入单独的页面；供应商再分列表和编辑两页。每次返回只退一级：编辑 → 供应商 → 设置列表 → 进入设置前的页面。标题栏与内容区同底色、没有分隔线，左右两个侧边栏按钮大小一致。侧栏默认没有「首页 / 代码」切换，直接是代码模式；在 设置 → 通用 打开「显示首页」后出现，关闭后回到代码模式，原有首页对话保留。全新安装的手机已有一个可直接使用的「My Project」。
 6. 真机另需签名。系统的后台限制、键盘和安全区只能在真机上确认。

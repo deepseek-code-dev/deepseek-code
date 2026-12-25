@@ -9,6 +9,7 @@
 - `crates/computer-use/`: cross-platform Accessibility-first Rust Computer Use engine (Windows/Linux/macOS) and stdio MCP server (`dcl cua mcp`).
 - `crates/computer-control/`: legacy global-coordinate + full-screen screenshot desktop control crate (`computer_control` on-demand tool).
 - `crates/design-converter/`: standalone embedded reference design-converter assets crate.
+- `crates/embedded-python/`: CPython inside the process as the `python3` command of the built-in shell, for iOS.
 - `crates/toolscript/`: embedded QuickJS (`rquickjs`) bounded scripting and persistent REPL (`ReplSession`) engine.
 - `crates/app-server-protocol/`: client-side serde wire types and constants; keep it independent of Tokio, core and the CLI.
 - `crates/app-server/`, `crates/acp/`: embeddable JSONL servers over async streams. Both use the `Engine` trait in `crates/headless/`; the CLI supplies the child-process implementation.

@@ -1,0 +1,14 @@
+[package]
+name = "deepseek-code-embedded-python"
+version.workspace = true
+edition.workspace = true
+description = "CPython inside this process as the `python3` command of the built-in shell, for iOS"
+
+[target.'cfg(unix)'.dependencies]
+anyhow = "1"
+deepseek-code-runtime = { path = "../runtime", default-features = false }
+libc = "0.2"
+serde_json = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"

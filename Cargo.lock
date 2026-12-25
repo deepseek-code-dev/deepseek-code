@@ -2593,6 +2593,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cron",
+ "deepseek-code-embedded-python",
  "deepseek-code-im",
  "deepseek-code-runtime",
  "deepseek-code-server",
@@ -2650,6 +2651,17 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "deepseek-code-embedded-python"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "deepseek-code-runtime",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

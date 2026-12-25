@@ -93,6 +93,8 @@ fn start_mobile_bridge(data_dir: std::path::PathBuf) {
         std::env::set_var("HOME", &data_dir);
     }
     prepare_linux_environment(&data_dir);
+    #[cfg(target_os = "ios")]
+    offer_python(&data_dir);
     tauri::async_runtime::spawn(async move {
         let bridge = match bridge::BridgeServer::open_mobile(data_dir) {
             Ok(bridge) => bridge,
@@ -102,6 +104,29 @@ fn start_mobile_bridge(data_dir: std::path::PathBuf) {
             tracing::error!(module = "Bridge", "Server failed to start: {error}");
         }
     });
+}
+
+/// Gives Bash scripts the Python that `scripts/embed-ios-python.sh` put into the app.
+#[cfg(target_os = "ios")]
+fn offer_python(data_dir: &std::path::Path) {
+    let Some(app) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(ToOwned::to_owned)) else {
+        return;
+    };
+    let library = app.join("Frameworks/Python.framework/Python");
+    if !library.is_file() {
+        return tracing::warn!(module = "Python", "Python is not bundled in this build");
+    }
+    let home = app.join("python");
+    // iOS has no certificate file that OpenSSL could read.
+    std::env::set_var("SSL_CERT_FILE", home.join("cacert.pem"));
+    deepseek_code_core::tools::host_commands::register(deepseek_code_embedded_python::commands(
+        deepseek_code_embedded_python::Files {
+            library,
+            home,
+            packages: data_dir.join("resources/python-packages"),
+            cache: data_dir.join("cache/python"),
+        },
+    ));
 }
 
 /// Directory the APK's native libraries were extracted to: the only app

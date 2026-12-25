@@ -6,7 +6,7 @@
 
 - **浏览器 + 桌面同时运行：可行，难度中等，约 2 到 4 周。** 页面已经能在浏览器运行，Bridge 不依赖 Tauri，主要工作是替换原生调用和增加登录。
 - **Android：可行。** dcl 引擎已在 Android 14 模拟器上实测通过，dcd 的 Rust 代码已能通过 Android 编译检查。完整 App 难度中高，约 4 到 8 周。
-- **iOS：可以在手机上本地运行，但不能启动其他程序。** 应用和引擎已在 iOS 模拟器上运行：对话、读写文件、联网，以及由内置 shell 在进程内执行的 Bash 都可用；Git、解释器、编译器和包管理器不可用。真机尚未验证。
+- **iOS：可以在手机上本地运行，但不能启动其他程序。** 应用和引擎已在 iOS 模拟器上运行：对话、读写文件、联网，以及由内置 shell 在进程内执行的 Bash 都可用；内置的 Python 3 也在进程内运行。Git、其他解释器和编译器不可用。真机尚未验证。
 
 ## 改造进展（2026-11-05）
 
@@ -94,7 +94,8 @@ Android 版 dcl 目前没有这些功能，调用时会明确报错：麦克风�
 
 - App Store 应用不能 `fork`/`exec`，也不能使用 JIT，PRoot 方案走不通。
 - 本地可以对话、读写和搜索文件、联网、使用远程 MCP，并用 Bash 处理文件和调用网络接口。编译、测试和 Git 操作需要连接电脑或服务器。
-- 引擎有“不使用子进程”开关（`crates/runtime/src/subprocess.rs`），iOS 上固定打开：Bash 由内置 shell 在应用进程内执行，常用命令（`crates/runtime/src/tools/shell_commands/`）也在进程内运行，外部程序返回错误；不向模型提供 Python 等依赖程序的工具，不启动 stdio MCP，界面隐藏终端和 Git 栏。电脑上可用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 验证同样的行为。Git 功能调用系统的 `git` 程序，因此在 iOS 上不可用；命令改动检测和检查点在进程内完成，不依赖 Git。
+- 引擎有“不使用子进程”开关（`crates/runtime/src/subprocess.rs`），iOS 上固定打开：Bash 由内置 shell 在应用进程内执行，常用命令（`crates/runtime/src/tools/shell_commands/`）也在进程内运行，外部程序返回错误；不向模型提供依赖外部程序的工具，不启动 stdio MCP，界面隐藏终端和 Git 栏。电脑上可用 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 验证同样的行为。Git 功能调用系统的 `git` 程序，因此在 iOS 上不可用；命令改动检测和检查点在进程内完成，不依赖 Git。
+- 内置 Python：`crates/embedded-python` 在进程内运行 python.org 的官方 iOS 版 CPython，作为 Bash 的 `python3` 和 `python` 命令，每次调用用独立的子解释器。构建步骤 `scripts/embed-ios-python.sh` 把标准库放进应用，并把每个扩展模块转成签名的 framework，因为 iOS 只加载签名过的代码。`pip install` 只能装纯 Python 包，装到数据目录的 `resources/python-packages`；不能使用 `subprocess`、`multiprocessing` 和守护线程。
 - 应用更新后系统可能更换应用私有目录的路径。启动时会把项目、文件夹和对话里保存的旧路径改为新路径（`session_store/container.rs`）。
 - 移动端入口不经过 Rust 的 `main`，要自己忽略 `SIGPIPE`（`subprocess::ignore_broken_pipes`），否则 `while :; do echo; done | head` 会让整个应用退出。
 - 最低 iOS 15。用 Xcode 27 的 SDK 构建时系统要求场景生命周期，需要 Tauri 2.12 以上和 `src-tauri/Info.ios.plist` 里的场景声明，否则启动即崩溃。
