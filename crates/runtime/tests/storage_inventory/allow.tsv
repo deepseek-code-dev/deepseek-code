@@ -66,6 +66,7 @@ crates/runtime/src/permissions/http_grants.rs	Connection::open	1	26da36567f8358e
 crates/runtime/src/runtime.rs	Connection::open	2	ed58dca22bf48b1a19e2e0613ddbdb55bfa807829ba9617432705b19cd49381c	Colocated test fixtures read the global database and shard
 crates/runtime/src/runtime.rs	peripheral_settings	1	3f38b4ab72cdebc247fe426ec407c08055d247efbf47a924b4c3d13450241b0f	SessionStore<DbManager> fixture backend
 crates/runtime/src/runtime.rs	with_conn	9	75fba6d7414dbed05fad6082a6c6097ac78bd3b71d55806dfe88b9abd9e41a57	SessionStore<DbManager> fixture backend
+crates/runtime/src/services/chat_turns_tests.rs	Connection::open	1	c526ad8ba7e0cf48d6b4394e40a7bc1a832612f9743b968afd118e1b47cdc499	Reads the tool time and output that a chat turn saved in its temporary session
 crates/runtime/src/services/compaction.rs	peripheral_settings	12	136f446f02f16cdbdc03199a154b87daa4afc3c87b0625b43797b6d40e29ccc6	Connection-scoped compaction SQL for DbManager and repository tests
 crates/runtime/src/services/compaction.rs	with_conn	2	fa6bf7ddfdcbef622fe1c9ab2792af3e9cfdbea800de28b6d15541eb8fccc73a	Connection-scoped compaction SQL for DbManager and repository tests
 crates/runtime/src/services/compaction/native.rs	peripheral_settings	1	ae253e3d6da863296802d11ee96b7e8a2b556a167d3fce09f1f08b7a29c7f12b	DbManager native-boundary reader

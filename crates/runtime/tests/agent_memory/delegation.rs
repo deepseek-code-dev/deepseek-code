@@ -318,6 +318,16 @@ async fn web_fetch_agent_gets_only_web_fetch_and_answers_in_the_same_turn() {
         axum::serve(listener, app).await.unwrap();
     });
     let paths = RuntimePaths::new(dir.path().into()).unwrap();
+    // Agent loads on demand by default; this turn starts with it.
+    deepseek_code_core::services::customization::save(
+        dir.path(),
+        &serde_json::from_value(json!({
+            "tool_loading":{"Agent":{"enabled":true,"on_demand":false}},
+        }))
+        .unwrap(),
+        &[],
+    )
+    .unwrap();
     let context = ServiceContext::open(paths.clone(), Arc::new(EnvironmentCredentials)).unwrap();
     let provider: Provider = serde_json::from_value(json!({"id":"local","name":"Local","base_url":format!("http://{addr}"),"api_key":"fixture","api_format":"openai","enabled":true,"models":[{"id":"fixture","name":"Fixture","enabled":true,"max_tokens":1000,"supports_vision":false,"supports_web_search":false}]})).unwrap();
     let manager = Arc::new(tokio::sync::Mutex::new(ProviderManager::in_memory(

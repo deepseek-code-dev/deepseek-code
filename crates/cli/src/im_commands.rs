@@ -1739,7 +1739,7 @@ mod tests {
                 (serde_json::json!({"content":"done"}), "stop")
             } else {
                 let id = uuid::Uuid::new_v4().to_string();
-                (serde_json::json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"ListMcpResources","arguments":"{}"}}]}), "tool_calls")
+                (serde_json::json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"Workflow","arguments":"{}"}}]}), "tool_calls")
             };
             let chunk = serde_json::json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
             let end = serde_json::json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
@@ -1761,7 +1761,7 @@ mod tests {
         deepseek_code_core::services::customization::save(
             &paths.data_dir,
             &serde_json::from_value(serde_json::json!({
-                "tool_loading":{"ListMcpResources":{"enabled":true,"on_demand":false}},
+                "tool_loading":{"Workflow":{"enabled":true,"on_demand":false}},
             })).unwrap(),
             &[],
         ).unwrap();
