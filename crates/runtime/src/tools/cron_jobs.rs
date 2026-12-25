@@ -11,6 +11,8 @@ use std::str::FromStr;
 
 const RECURRING_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
 const MAX_JOBS: usize = 50;
+/// A turn often outlasts a due time a little. Later than this, the job says so.
+const LATE_SECS: i64 = 10 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Job {
@@ -28,7 +30,7 @@ pub fn definitions() -> Vec<super::ToolDefinition> {
         super::ToolDefinition {
             summary: Some("Schedule a prompt to run later".into()),
             name: "CronCreate".into(),
-            description: "Schedule a prompt to run later. `cron` has five local-time fields (minute, hour, day-of-month, month, day-of-week); the result shows the first fire time. `recurring: true` (default) fires at every match, `recurring: false` fires once and deletes the job. Jobs run only while the session is idle, so a missed match fires once at the next idle check. Recurring jobs expire 7 days after creation, firing once more at the first due time and then being removed. Session jobs (default) end with the session; `durable: true` saves them in `.claude/scheduled_tasks.json`. Prompts are limited to 64 KiB.".into(),
+            description: "Schedule a prompt to run later. `cron` has five local-time fields (minute, hour, day-of-month, month, day-of-week); the result shows the first fire time. `recurring: true` (default) fires at every match, `recurring: false` fires once and deletes the job. Jobs run only while the session is idle, so a missed match fires once at the next idle check; jobs more than 10 minutes late arrive together in one prompt that names their due times. Recurring jobs expire 7 days after creation, firing once more at the first due time and then being removed. Session jobs (default) end with the session; `durable: true` saves them in `.claude/scheduled_tasks.json`. Prompts are limited to 64 KiB.".into(),
             input_schema: json!({"type":"object","properties":{
                 "cron":{"description":"Five-field cron expression in local time: minute, hour, day-of-month, month, day-of-week.","type":"string"},
                 "prompt":{"description":"Text to send as a user turn whenever the job fires.","type":"string"},
@@ -320,8 +322,26 @@ fn claim(root: &Path, jobs_file: &Path) -> Result<Option<crate::fs::OwnedFileLoc
     Ok(crate::fs::OwnedFileLock::try_acquire(file)?)
 }
 
+/// One turn for the jobs that came due long ago, such as while the session was
+/// closed, instead of one turn each for work whose time may have passed.
+fn late_prompt(late: &[(i64, String)], now: DateTime<Local>) -> String {
+    let (these, were) = match late.len() {
+        1 => ("This scheduled prompt".to_owned(), "was"),
+        count => (format!("These {count} scheduled prompts"), "were"),
+    };
+    let mut text = format!(
+        "{these} {were} due while the session was closed or busy. It is now {}. Do what still makes sense, once and together; skip what is out of date and say so.",
+        local(now.timestamp())
+    );
+    for (due, prompt) in late {
+        text.push_str(&format!("\n\nDue {}:\n{prompt}", local(*due)));
+    }
+    text
+}
+
 /// Prompts whose time has come, oldest first. One-shot and expired recurring
-/// jobs are removed after firing; the others move to their next run.
+/// jobs are removed after firing; the others move to their next run. Late ones
+/// come first as one prompt.
 pub fn take_due(scope: &Scope, now: DateTime<Local>) -> Result<Vec<String>> {
     let mut prompts = Vec::new();
     for path in [scope.session_file(), scope.durable_file()] {
@@ -353,7 +373,14 @@ pub fn take_due(scope: &Scope, now: DateTime<Local>) -> Result<Vec<String>> {
         save(&path, &kept)?;
     }
     prompts.sort();
-    Ok(prompts.into_iter().map(|(_, prompt)| prompt).collect())
+    // A slash command only works as the whole prompt.
+    let (late, mut due): (Vec<_>, Vec<_>) = prompts.into_iter().partition(|(at, prompt)| {
+        now.timestamp() - at > LATE_SECS && !prompt.trim_start().starts_with('/')
+    });
+    if !late.is_empty() {
+        due.insert(0, (0, late_prompt(&late, now)));
+    }
+    Ok(due.into_iter().map(|(_, prompt)| prompt).collect())
 }
 
 #[cfg(test)]
@@ -461,7 +488,7 @@ mod tests {
 
         let later = Local::now() + chrono::Duration::days(400);
         let due = take_due(&scope, later).unwrap();
-        assert_eq!(due.len(), 2);
+        assert_eq!(due.len(), 1, "both are long overdue: {due:?}");
         let listed = execute("CronList", &json!({}), &scope).unwrap();
         assert_eq!(
             listed["count"], 0,
@@ -493,6 +520,50 @@ mod tests {
             project: project.path(),
         };
         assert_eq!(execute("CronList", &json!({}), &other).unwrap()["count"], 0);
+    }
+
+    #[test]
+    fn long_overdue_jobs_share_one_prompt_with_their_due_times() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope {
+            root: root.path(),
+            session: "s1",
+            project: root.path(),
+        };
+        let now = Local::now();
+        let job = |late: i64, prompt: &str| Job {
+            id: prompt.into(),
+            cron: "* * * * *".into(),
+            prompt: prompt.into(),
+            recurring: false,
+            durable: false,
+            created_at: now.timestamp() - late - 60,
+            next_run: now.timestamp() - late,
+        };
+        let days = 24 * 60 * 60;
+        let fire = |jobs: &[Job]| {
+            save(&scope.session_file(), jobs).unwrap();
+            take_due(&scope, now).unwrap()
+        };
+
+        let due = fire(&[
+            job(5, "on time"),
+            job(3 * days, "second"),
+            job(4 * days, "first"),
+            job(2 * days, "/daily report"),
+        ]);
+        assert_eq!(due.len(), 3, "{due:?}");
+        assert!(due[0].starts_with("These 2 scheduled prompts were due"));
+        for (days_ago, prompt) in [(4, "first"), (3, "second")] {
+            let at = local(now.timestamp() - days_ago * days);
+            assert!(due[0].contains(&format!("Due {at}:\n{prompt}")), "{due:?}");
+        }
+        assert!(due[0].find("first") < due[0].find("second"));
+        assert_eq!(due[1..], ["/daily report", "on time"]);
+
+        let due = fire(&[job(days, "alone")]);
+        assert!(due[0].starts_with("This scheduled prompt was due"), "{due:?}");
+        assert!(take_due(&scope, now).unwrap().is_empty());
     }
 
     #[test]
