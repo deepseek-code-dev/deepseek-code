@@ -3084,9 +3084,10 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 2. **宿主绑定优先**：启动 dcl 前已设置的 `DSB_TASK_ID` 不变。从会话 shell 里再启动的 dcl 使用自己的任务，不沿用外层的。
 3. **Vault 技能**：没有加载 `dc-vault` 就执行 `dc-vault` 或在 Browser `args` 里用 `vault://` 时，下一次请求带一条加载提醒，整个会话只提醒一次；用户停用该技能后不提醒。
 4. **合并步骤**：Browser 工具说明要求先一次看全控件，再把可预料的步骤写进一段脚本。
+5. **共用服务**：停止或重启不是本会话启动的 dsb 服务会报 `PROTECTED_BROWSER_SERVICE`；`--yolo` 且处于 bypass 模式时全部放行（含 `--force` 和 `wipe-profile`）。`dsb server restart --help` 在任何模式下都不拦。
 
 ```bash
-cargo test --locked -p deepseek-code-runtime --lib -- browser vault tool_loading brush
+cargo test --locked -p deepseek-code-runtime --lib -- browser vault tool_loading brush tool_loop::recovery
 ```
 
 ### I66. `!` 命令边运行边显示输出

@@ -353,6 +353,14 @@ fn closes_shared_browser(code: &str) -> bool {
     SHUTDOWN.is_match(code)
 }
 
+/// Whether `dsb` only prints its help: it does so for a help option anywhere
+/// before `--`. The words of a command substitution are not its options.
+fn dsb_shows_help<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    args.into_iter()
+        .take_while(|word| *word != "--" && !word.contains(['$', '`', '<']))
+        .any(|word| matches!(word, "--help" | "-h"))
+}
+
 fn manages_shared_browser(command: &str) -> bool {
     if !command.contains("dsb")
         && !command.contains("deepseek-browser-use")
@@ -378,6 +386,7 @@ fn manages_shared_browser(command: &str) -> bool {
                 // `close --close-browser` is safe: dsb refuses it while another task
                 // uses that browser.
                 args.contains(&"server")
+                    && !dsb_shows_help(args.iter().copied())
                     && args
                         .iter()
                         .any(|s| matches!(*s, "stop" | "restart" | "wipe-profile"))
@@ -417,6 +426,9 @@ fn dsb_server_actions(command: &str) -> Vec<(String, Option<String>, Vec<String>
                 matches!(word.rsplit(['/', '\\']).next(), Some("dsb" | "dsb.exe"))
             })?;
             let args = words[dsb + 1..].to_vec();
+            if dsb_shows_help(args.iter().map(String::as_str)) {
+                return None;
+            }
             let server = args.iter().position(|word| word == "server")?;
             let action = args[server + 1..]
                 .iter()
@@ -578,7 +590,11 @@ impl ToolLoopExecutor {
     ) -> Option<String> {
         let fault = self.vault_guard(name, input, id).or_else(|| {
             let cwd = self.recovery_cwd(name, input);
-            if self.manages_foreign_browser(name, input) {
+            let full_access = crate::permissions::full_access()
+                && self.permission_manager.as_ref().is_some_and(|manager| {
+                    manager.get_mode() == crate::permissions::PermissionMode::BypassPermissions
+                });
+            if !full_access && self.manages_foreign_browser(name, input) {
                 return Some(Fault::SharedService);
             }
             self.recovery.guard(name, input, &cwd)

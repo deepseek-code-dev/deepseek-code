@@ -7,6 +7,10 @@ fn only_real_commands_targeting_shared_browser_are_protected() {
         "pwd; dsb server restart --force",
         "sudo -n /bin/dsb --no-record server --when-idle stop",
         "dsb server wipe-profile --yes",
+        "dsb server restart --help; dsb server restart",
+        "dsb server restart -- --help",
+        "dsb server restart $(echo --help)",
+        "dsb server restart `tool --help`",
         "systemctl --user restart dsb.service",
         r#"curl 'http://localhost/playwright/command' -d '{"method":"shutdown"}'"#,
     ] {
@@ -14,6 +18,8 @@ fn only_real_commands_targeting_shared_browser_are_protected() {
     }
     for command in [
         "dsb server status",
+        "dsb server restart --help",
+        "dsb server status; dsb server stop -h 2>&1 | head; dsb close --help",
         "dsb close",
         "dsb close --close-browser",
         "dsb start",
@@ -41,6 +47,7 @@ fn a_session_may_stop_only_the_browser_service_it_started() {
     for command in [
         "dsb server stop --repo-dir /x 2>&1 | tail -5; dsb server start --repo-dir /x",
         "dsb server restart --when-idle",
+        "dsb server restart --help; dsb server stop",
         "/usr/local/bin/dsb server stop --port 10049",
     ] {
         assert!(manages_only_owned(command, &default), "{command}");
@@ -91,6 +98,31 @@ async fn an_owned_browser_service_is_remembered_until_its_process_ends() -> Resu
     ended.wait()?;
     ex.record_launched_browser("Bash", &start, &report(ended.id()));
     assert!(ex.manages_foreign_browser("Bash", &stop));
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_access_in_bypass_mode_may_stop_any_browser_service() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    let calls = [
+        ("Bash", json!({"command":"dsb server restart --force"})),
+        ("Browser", json!({"code":"await browserUse.shutdown()"})),
+    ];
+    for (full_access, mode, allowed) in [
+        (true, PermissionMode::BypassPermissions, true),
+        (false, PermissionMode::BypassPermissions, false),
+        (true, PermissionMode::PlanMode, false),
+    ] {
+        manager.set_mode(mode.clone());
+        for (name, input) in &calls {
+            let denial = crate::permissions::with_full_access(full_access, async {
+                ex.recovery_denial(name, input, "call")
+            })
+            .await;
+            assert_eq!(denial.is_none(), allowed, "{full_access} {mode:?} {name}: {denial:?}");
+        }
+    }
     Ok(())
 }
 
