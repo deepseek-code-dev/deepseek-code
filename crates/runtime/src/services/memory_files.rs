@@ -1124,14 +1124,18 @@ impl FileMemory {
                 "content":format!("Saved memory {filename}.")}),
             );
         }
-        let snapshot = store.context("Missing writable memory store")?.snapshot()?;
-        let index = snapshot.index_context(&directory.join("MEMORY.md").to_string_lossy());
         let mut content = format!("Saved memory {filename}. {INDEX_UPDATED}");
-        if index.truncated {
-            content.push_str(&format!(
-                " The index is over its budget: {} entries are left out of it.",
-                index.omitted
-            ));
+        // The deployment index is never put into the prompt: the model reads
+        // the whole file, so no budget applies to it.
+        if !is_deploy {
+            let snapshot = store.context("Missing writable memory store")?.snapshot()?;
+            let index = snapshot.index_context(&directory.join("MEMORY.md").to_string_lossy());
+            if index.truncated {
+                content.push_str(&format!(
+                    " MEMORY.md lists every entry, but it is over the budget for new sessions: its last {} lines are not shown there until you Read it. Shorten descriptions or merge entries.",
+                    index.omitted
+                ));
+            }
         }
         Ok(
             json!({"success":true,"scope":scope,"saved":filename,"version":version,"content":content,"file_change":change}),
@@ -1955,10 +1959,15 @@ mod tests {
             .unwrap()
             .ends_with(INDEX_UPDATED));
         let edit = json!({"file_path":path,"old_string":"api-v1","new_string":"api-v2"});
-        assert_eq!(
-            memory.tool("Edit", &edit, &entry, false)?["scope"],
-            "deploy"
-        );
+        // The model reads the whole index, so its length is no reason to warn.
+        let long = format!("{}{}", std::fs::read_to_string(&index)?, "kept\n".repeat(300));
+        std::fs::write(&index, long)?;
+        let receipt = memory.tool("Edit", &edit, &entry, false)?;
+        assert_eq!(receipt["scope"], "deploy");
+        assert!(receipt["content"]
+            .as_str()
+            .unwrap()
+            .ends_with(INDEX_UPDATED));
         let saved = std::fs::read_to_string(&index)?;
         assert_eq!(saved.matches("api-local.md").count(), 1);
         let frozen = prompt::Admission::session(session)?

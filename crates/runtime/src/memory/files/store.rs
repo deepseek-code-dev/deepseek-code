@@ -89,7 +89,12 @@ impl Snapshot {
     }
 
     pub fn index_context(&self, path: &str) -> IndexContext {
-        IndexContext::from_index(&self.index, path, IndexLimits::default(), str::len)
+        IndexContext::from_index(
+            &self.index,
+            path,
+            IndexLimits::default(),
+            super::index::estimated_tokens,
+        )
     }
 }
 

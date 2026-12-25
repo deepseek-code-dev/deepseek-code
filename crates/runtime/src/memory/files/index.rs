@@ -28,8 +28,8 @@ pub struct IndexContext {
 }
 
 impl IndexContext {
-    /// Caller may pass the actual model tokenizer. The default byte counter is
-    /// conservative for UTF-8; never assume chars/4 for Chinese text.
+    /// Caller may pass the actual model tokenizer instead of
+    /// [`estimated_tokens`]; never assume chars/4 for Chinese text.
     pub fn from_index(
         index: &str,
         path: &str,
@@ -80,6 +80,14 @@ impl IndexContext {
         }
         best
     }
+}
+
+/// A cautious estimate without the model's tokenizer: one token for each
+/// character outside ASCII and for every three ASCII bytes. Counting bytes
+/// would cut a Chinese index off at about a third of its budget.
+pub(super) fn estimated_tokens(text: &str) -> usize {
+    let ascii = text.bytes().filter(u8::is_ascii).count();
+    ascii.div_ceil(3) + text.chars().filter(|c| !c.is_ascii()).count()
 }
 
 fn escape(text: &str) -> String {

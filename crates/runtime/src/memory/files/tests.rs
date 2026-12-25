@@ -534,6 +534,20 @@ fn index_repair_refuses_changed_preimage_or_proposal() {
 }
 
 #[test]
+fn a_chinese_index_gets_its_whole_token_budget() {
+    // 40 entries, about 7 KB: over 4,096 bytes but well under 4,096 tokens.
+    let index = (0..40)
+        .map(|i| format!("- [entry-{i}](entry-{i}.md) — {}\n", "说明".repeat(24)))
+        .collect::<String>();
+    assert!(index.len() > 4096);
+    let count = super::index::estimated_tokens;
+    let result = IndexContext::from_index(&index, "MEMORY.md", IndexLimits::default(), count);
+    assert!(!result.truncated);
+    assert_eq!(result.text, index);
+    assert_eq!((count("abcdef"), count("说明"), count("")), (2, 2, 0));
+}
+
+#[test]
 fn index_context_obeys_line_byte_token_limits_with_complete_lines_and_counts() {
     let index = (0..300)
         .map(|i| format!("- [中文 {i}](item-{i}.md) — {}\n", "说明".repeat(40)))
