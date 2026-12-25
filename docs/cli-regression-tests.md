@@ -1009,7 +1009,7 @@ OpenCode Go 用四种协议提供模型，模型地址和协议都来自内置�
 
 默认模型：在隔离数据目录中配置启用的本地 mock 提供商，执行 `dcl --data-dir <临时目录> config set model '提供商ID::模型ID'`，核对 `config/config.json` 顶层 `model`，确认原有提供商和 `effort` 不变；再用同一目录执行 `--print`，不传 `--model`，检查该端点收到不带提供商前缀的模型 ID。缺失或停用的提供商、模型必须报错且文件字节不变。另查 `[1m]`、裸名、`cli::` 和四个 CLI 提供商设置。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl config::set_model_tests` 和 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::config_set_model_routes_print_to_the_saved_provider`。
 
-跨端检查：同一隔离目录下，用 `dclite --data-dir <临时目录> -p '你好'` 和 Desktop 的新代码会话核对默认模型。分别设置 `DC_PROVIDER`、`DC_MODEL`、`DC_BASE_URL`、`DC_API_KEY`，确认临时地址不使用保存的密钥、重启清除覆盖后恢复原选择、配置文件不含覆盖值。无效的旧 `config/cli.json` 不影响启动。运行 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::dc_environment_overrides`、`cargo test --locked -p deepseek-code-server --lib owner_dc_overrides` 和 [dclite 回归](dclite.md)。
+跨端检查：同一隔离目录下，用 `dclite --data-dir <临时目录> -p '你好'` 和 Desktop 的新代码会话核对默认模型。分别设置 `DC_PROVIDER`、`DC_MODEL`、`DC_BASE_URL`、`DC_API_KEY`、`DC_PROTOCOL`，确认临时地址不使用保存的密钥、重启清除覆盖后恢复原选择、配置文件不含覆盖值。无效的旧 `config/cli.json` 不影响启动。运行 `cargo test --locked -p deepseek-code-cli --test tools_cli standalone::dc_`、`cargo test --locked -p deepseek-code-server --lib owner_dc_overrides` 和 [dclite 回归](dclite.md)。
 
 `provider_panel.rs` 第三方目录手动检查：在隔离数据目录的 `cache/models-dev/catalog-v1.json` 放入 24 小时内的目录（至少 17 家非预设、未连接的提供商），用 `drive_dcl.py --mock-provider` 打开 `/provider`。在 Google Gemini 下方的 `Known third-party providers` 按回车，检查每页最多 8 行、左右翻页（包括末页和返回）、按名称/ID/主机筛选后的页数及小终端底栏。回车进入条目，核对协议、地址和密钥环境变量提示；输入测试凭据后核对目录模型的上下文、输出上限与识图能力。退出不保存，再用 `Ctrl+S` 检查仅保存所选模型。自动检查：`cargo test --locked -p deepseek-code-cli --bin dcl provider_panel`。
 

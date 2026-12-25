@@ -444,6 +444,23 @@ pub fn select(
             }
         }
     }
+    // --base-url, --api-format and a worker's binding all outrank DC_PROTOCOL.
+    if let Some(protocol) = request
+        .protocol
+        .filter(|_| cli.api_format.is_none() && cli.bound_builtin.is_none())
+    {
+        let (kind, entry) = deepseek_code_provider_config::transport(&protocol, &p.base_url)
+            .context("Unknown DC_PROTOCOL")?;
+        p.api_format = if kind == "anthropic" {
+            ApiFormat::Anthropic
+        } else {
+            ApiFormat::OpenAI
+        };
+        p.builtin_id = entry.map(String::from);
+        for model in &mut p.models {
+            model.api = Some(protocol.clone());
+        }
+    }
     if let Some(format) = cli.api_format {
         p.api_format = match format {
             ApiFormatArg::Anthropic => ApiFormat::Anthropic,

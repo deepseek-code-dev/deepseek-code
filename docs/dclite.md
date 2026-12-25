@@ -47,7 +47,7 @@ sha256sum target/aarch64-unknown-linux-musl/lite/dclite
 
 `dclite` 只读该文件，数据目录优先级是 `--data-dir`、`DEEPSEEK_CODE_DATA_DIR`、`~/.deepseek-code`。旧的 `config/cli.json` 和 `DCL_LITE_*` 不再读取或迁移。原先只在 `cli.json` 中选择过模型的用户需要在新版 `dcl` 中重新选择一次，例如 `dcl config set model '提供商ID::模型ID'`。
 
-优先级为显式 `--provider` / `--model`、`DC_PROVIDER` / `DC_MODEL`、保存的默认模型，再按默认提供商选择启用的模型。模型重名时指定提供商。`DC_BASE_URL`（也可用 `DC_URL`）覆盖请求地址，`DC_API_KEY` 覆盖密钥，均不写回配置。更换地址时不沿用原提供商的密钥。不要把密钥放进命令行或 URL。
+优先级为显式 `--provider` / `--model`、`DC_PROVIDER` / `DC_MODEL`、保存的默认模型，再按默认提供商选择启用的模型。模型重名时指定提供商。`DC_BASE_URL`（也可用 `DC_URL`）覆盖请求地址，`DC_API_KEY` 覆盖密钥，`DC_PROTOCOL` 指定 `DC_BASE_URL` 的协议，均不写回配置。这些变量由 `crates/provider-config` 解析，`dcl` 和 Desktop 行为相同。更换地址时不沿用原提供商的密钥。不要把密钥放进命令行或 URL。
 
 ```sh
 # 已有默认模型时，无需环境变量
@@ -60,7 +60,7 @@ dclite --model 'provider-id::model-id' -p '你好'
 DC_BASE_URL=http://127.0.0.1:8080/v1 DC_MODEL=local dclite -p '你好'
 ```
 
-精简版按模型的 `api` 支持 OpenAI Chat Completions、Responses、Codex Responses（SSE）和 Anthropic Messages。需要有效的 `base_url`，不自动执行 OAuth 登录或刷新令牌。默认要求 HTTPS；HTTP 只允许带明确端口的 IPv4 回环地址。带密钥的本地代理必须先把地址保存为提供商，不能临时通过环境变量指定 HTTP 地址并携带密钥。
+精简版按模型的 `api` 支持 OpenAI Chat Completions、Responses、Codex Responses（SSE）、Anthropic Messages 和 Google Gemini（`generateContent`）。需要有效的 `base_url`，不自动执行 OAuth 登录或刷新令牌。默认要求 HTTPS；HTTP 只允许带明确端口的 IPv4 回环地址。带密钥的本地代理必须先把地址保存为提供商，不能临时通过环境变量指定 HTTP 地址并携带密钥。
 
 命令默认**不经确认直接执行**，`-p` 会把每条命令写到 stderr。用 `--ask` 逐条确认，输入 `y` 才运行，没有终端时一律拒绝；用 `--allow-command 'uname -m'` 只允许**一次**完全相同的命令。以 root 运行（例如在路由器上）时，建议加 `--ask`。命令以当前账户权限执行，**没有沙箱**；输出会发送到指定模型，不要让它接触敏感文件。每条命令启动新 Bash，清空继承环境并设置 PATH，合并 stdout/stderr，最多回传 16 KiB，30 秒超时。`-p` 每次最多 8 个模型请求，对话界面每个提问最多 32 个。
 

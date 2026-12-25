@@ -105,10 +105,15 @@ fn exchange(
             }
             headers.push(line);
         }
-        if path.ends_with("/responses") {
-            assert!(headers.iter().any(|v| v == "authorization: bearer fixture"));
-        } else if path.ends_with("/messages") {
-            assert!(headers.iter().any(|v| v == "x-api-key: fixture"));
+        let key = match path {
+            _ if saved.is_none() => None,
+            _ if path.ends_with("/responses") => Some("authorization: bearer fixture"),
+            _ if path.ends_with("/messages") => Some("x-api-key: fixture"),
+            _ if path.ends_with(":generateContent") => Some("x-goog-api-key: fixture"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            assert!(headers.iter().any(|v| v == key));
         } else {
             assert!(!headers.iter().any(|v| v.starts_with("authorization:")));
         }
@@ -322,6 +327,76 @@ fn messages_flags_override_env_and_replay_tool_result() {
         .as_str()
         .unwrap()
         .contains("checked"));
+}
+
+#[test]
+fn gemini_runs_bash_and_keeps_the_thought_signature() {
+    let reply = |part: Value| {
+        json!({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[part]}}]})
+            .to_string()
+    };
+    let part = json!({"functionCall":{"name":"Bash","args":{"command":"printf checked"}},"thoughtSignature":"sig"});
+    let (result, requests) = exchange(
+        Some("printf checked"),
+        &[reply(part.clone()), reply(json!({"text":"ok"}))],
+        "/proxy/v1/models/second:generateContent",
+        |cli, base, home| {
+            saved(home, base, "google-generative-ai");
+            cli.env("TEST_AUTH", "fixture");
+        },
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"ok\n");
+    let declared = &requests[0]["tools"][0]["functionDeclarations"];
+    assert_eq!(declared.as_array().unwrap().len(), 1);
+    assert_eq!(declared[0]["name"], "Bash");
+    assert_eq!(requests[1]["contents"][1]["parts"][0], part);
+    let output = &requests[1]["contents"][2]["parts"][0]["functionResponse"]["response"]["result"];
+    assert!(output.as_str().unwrap().contains("checked"), "{output}");
+}
+
+#[test]
+fn dc_protocol_selects_the_protocol_of_a_temporary_endpoint() {
+    let message = json!({"type":"message","content":[{"type":"output_text","text":"ok"}]});
+    let response = json!({"status":"completed","output":[message]});
+    for (protocol, path, reply) in [
+        ("openai-responses", "/v1/responses", response.to_string()),
+        (
+            "openai-codex-responses",
+            "/v1/responses",
+            format!("data: {}\n\n", json!({"type":"response.completed","response":response})),
+        ),
+        (
+            "anthropic-messages",
+            "/v1/messages",
+            json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}).to_string(),
+        ),
+        (
+            "google-generative-ai",
+            "/v1/models/local:generateContent",
+            json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}).to_string(),
+        ),
+    ] {
+        let (result, _) = exchange(None, &[reply], path, |cli, base, _| {
+            cli.env("DC_BASE_URL", format!("{base}/v1"))
+                .env("DC_MODEL", "local")
+                .env("DC_PROTOCOL", protocol);
+        });
+        assert!(result.status.success(), "{protocol}: {result:?}");
+        assert_eq!(result.stdout, b"ok\n");
+    }
+    // A saved provider keeps its own protocol.
+    let (result, _) = exchange(
+        None,
+        &[response.to_string()],
+        "/proxy/v1/responses",
+        |cli, base, home| {
+            saved(home, base, "openai-responses");
+            cli.env("TEST_AUTH", "fixture")
+                .env("DC_PROTOCOL", "anthropic-messages");
+        },
+    );
+    assert!(result.status.success(), "{result:?}");
 }
 
 #[test]

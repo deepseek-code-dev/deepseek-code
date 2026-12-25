@@ -34,6 +34,29 @@ pub struct Overrides {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub key: Option<String>,
+    /// How `base_url` is spoken to. A saved endpoint keeps its own protocol.
+    pub protocol: Option<String>,
+}
+
+/// The provider type and the catalog entry whose transport carries a custom
+/// endpoint. No entry means the direct client of that type.
+pub fn transport(protocol: &str, base_url: &str) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match protocol {
+        "openai-completions" => ("openai", None),
+        "openai-responses" | "openai-codex-responses" => (
+            "openai",
+            Some(if base_url.contains("opencode.ai/inference/go/") {
+                "opencode-go"
+            } else if base_url.contains("opencode.ai/inference/") {
+                "opencode"
+            } else {
+                "openai"
+            }),
+        ),
+        "anthropic-messages" => ("anthropic", None),
+        "google-generative-ai" => ("gemini", Some("google")),
+        _ => return None,
+    })
 }
 
 pub fn split_model(model: &str) -> (Option<&str>, &str) {
@@ -63,6 +86,7 @@ impl Overrides {
             model: variable("DC_MODEL"),
             base_url: variable("DC_BASE_URL").or_else(|| variable("DC_URL")),
             key: variable("DC_API_KEY"),
+            protocol: variable("DC_PROTOCOL"),
         }
     }
 
@@ -106,7 +130,15 @@ impl Overrides {
             selected.is_none_or(|p| !p.trim().is_empty()),
             "Invalid provider ID"
         );
+        let protocol = self.protocol.filter(|_| self.base_url.is_some());
+        if let Some(name) = &protocol {
+            ensure!(
+                transport(name, "").is_some(),
+                "Unknown DC_PROTOCOL {name:?}; use openai-completions, openai-responses, openai-codex-responses, anthropic-messages or google-generative-ai"
+            );
+        }
         Ok(Self {
+            protocol,
             provider: selected.map(String::from),
             model: chosen.map(|_| raw.to_owned()),
             base_url: self.base_url,
@@ -181,6 +213,16 @@ impl Overrides {
             p.settings.remove("builtinId");
             p.settings.remove("apiKeyEnv");
             p.api_key = self.key.clone();
+            if let Some(protocol) = &self.protocol {
+                let (kind, entry) = transport(protocol, url).context("Unknown DC_PROTOCOL")?;
+                p.provider_type = kind.into();
+                if let Some(entry) = entry {
+                    p.settings.insert("builtinId".into(), entry.into());
+                }
+                for model in &mut p.models {
+                    model.api = Some(protocol.clone());
+                }
+            }
         } else if let Some(key) = &self.key {
             p.api_key = Some(key.clone());
         } else if let Some(name) = p.settings.get("apiKeyEnv").and_then(|v| v.as_str()) {
@@ -207,6 +249,7 @@ mod tests {
             model: Some("two".into()),
             base_url: Some("https://example.test/v1".into()),
             key: Some("fixture".into()),
+            ..Default::default()
         };
         let saved = Some("a::one");
         let req = env().select(None, None, saved, Some("c")).unwrap();
@@ -261,6 +304,35 @@ mod tests {
         assert_eq!(selection.bind(&mut providers).unwrap(), (0, 1));
         providers[0].models.pop();
         assert_eq!(selection.bind(&mut providers).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn protocol_belongs_to_the_temporary_endpoint() {
+        let env = |protocol: &str, base_url: Option<&str>| Overrides {
+            model: Some("m".into()),
+            base_url: base_url.map(String::from),
+            protocol: Some(protocol.into()),
+            ..Default::default()
+        };
+        let url = Some("https://example.test/v1");
+        for (protocol, kind, entry) in [
+            ("openai-completions", "openai", None),
+            ("openai-responses", "openai", Some("openai")),
+            ("openai-codex-responses", "openai", Some("openai")),
+            ("anthropic-messages", "anthropic", None),
+            ("google-generative-ai", "gemini", Some("google")),
+        ] {
+            let mut providers = vec![];
+            let request = env(protocol, url).select(None, None, None, None).unwrap();
+            request.bind(&mut providers).unwrap();
+            let p = &providers[0];
+            assert_eq!(p.models[0].api.as_deref(), Some(protocol));
+            assert_eq!(p.provider_type, kind);
+            assert_eq!(p.settings.get("builtinId").and_then(|v| v.as_str()), entry);
+        }
+        assert!(env("grpc", url).select(None, None, None, None).is_err());
+        let saved = env("grpc", None).select(None, None, None, None).unwrap();
+        assert!(saved.protocol.is_none());
     }
 
     #[test]

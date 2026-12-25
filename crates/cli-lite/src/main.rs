@@ -21,6 +21,8 @@ const HELP: &str = "dclite [--data-dir DIR] [--provider ID] [--model [PROVIDER::
 Without -p, open a chat in the terminal. With -p, answer once and exit.
 Read config/config.json under DEEPSEEK_CODE_DATA_DIR or ~/.deepseek-code.
 Overrides: DC_PROVIDER, DC_MODEL, DC_BASE_URL (or DC_URL), DC_API_KEY.
+DC_PROTOCOL sets the protocol of DC_BASE_URL: openai-completions (default),
+openai-responses, openai-codex-responses, anthropic-messages, google-generative-ai.
 Bash runs as the current user, without a sandbox. Its output goes to the model.
 Commands run without asking. --ask confirms each one in the terminal;
 --allow-command, with -p, allows only that command, once.";
@@ -56,6 +58,7 @@ fn client(
         _ => match p.provider_type.as_str() {
             "openai" => "openai-completions",
             "anthropic" => "anthropic-messages",
+            "gemini" => "google-generative-ai",
             _ => bail!("Provider requires a protocol not available in dclite"),
         },
     };

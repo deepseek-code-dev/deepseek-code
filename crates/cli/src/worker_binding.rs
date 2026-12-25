@@ -19,6 +19,7 @@ const CLI_ENV: &[&str] = &[
     "DC_BASE_URL",
     "DC_URL",
     "DC_API_KEY",
+    "DC_PROTOCOL",
     "CLAUDE_MODEL",
     "API_BASE_URL",
     "OPENAI_BASE_URL",

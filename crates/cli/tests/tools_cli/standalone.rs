@@ -130,6 +130,7 @@ fn command(data: &Path, project: &Path) -> Command {
         "DC_URL",
         "DC_BASE_URL",
         "DC_API_KEY",
+        "DC_PROTOCOL",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "DEEPSEEK_API_KEY",
@@ -611,6 +612,95 @@ async fn dc_environment_overrides_are_request_only_and_never_reuse_saved_auth() 
         std::fs::read(data.join("config/cli.json")).unwrap(),
         b"not JSON"
     );
+}
+
+#[tokio::test]
+async fn dc_protocol_selects_the_protocol_of_a_temporary_endpoint() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let log = seen.clone();
+    let app = Router::new().fallback(
+        move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_owned();
+                let keyed = headers
+                    .values()
+                    .any(|value| value.to_str().is_ok_and(|v| v.contains("temporary-fixture")));
+                log.lock().unwrap().push((path.clone(), keyed));
+                let events: Vec<Value> = if path.ends_with("/responses") {
+                    let item = json!({"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"pong","annotations":[]}]});
+                    vec![
+                        json!({"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}),
+                        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"m1","delta":"pong"}),
+                        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                        json!({"type":"response.completed","response":{"id":"r1","status":"completed","output":[item],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+                    ]
+                } else if path.ends_with("/messages") {
+                    vec![
+                        json!({"type":"message_start","message":{"id":"a1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                        json!({"type":"message_stop"}),
+                    ]
+                } else {
+                    vec![
+                        json!({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"pong"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}),
+                    ]
+                };
+                let body: String = events
+                    .iter()
+                    .map(|event| match event["type"].as_str() {
+                        Some(name) => format!("event: {name}\ndata: {event}\n\n"),
+                        None => format!("data: {event}\n\n"),
+                    })
+                    .collect();
+                ([("content-type", "text/event-stream")], body)
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (protocol, path) in [
+        ("openai-responses", "/v1/responses"),
+        ("openai-codex-responses", "/v1/responses"),
+        ("anthropic-messages", "/v1/messages"),
+        (
+            "google-generative-ai",
+            "/v1/models/local-model:streamGenerateContent",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cli = command(&temp.path().join("data"), temp.path());
+        cli.env("DC_BASE_URL", &url)
+            .env("DC_MODEL", "local-model")
+            .env("DC_API_KEY", "temporary-fixture")
+            .env("DC_PROTOCOL", protocol)
+            .args(["--print", "ping"]);
+        let result = execute(cli).await;
+        assert!(result.status.success(), "{protocol}: {result:?}");
+        let answer = String::from_utf8_lossy(&result.stdout);
+        assert!(answer.contains("pong"), "{protocol}: {answer}");
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        // A WebSocket attempt may precede the HTTP request.
+        assert!(
+            !requests.is_empty() && requests.iter().all(|r| *r == (path.to_owned(), true)),
+            "{protocol}: {requests:?}"
+        );
+    }
+    task.abort();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cli = command(&temp.path().join("data"), temp.path());
+    cli.env("DC_BASE_URL", &url)
+        .env("DC_MODEL", "local-model")
+        .env("DC_API_KEY", "temporary-fixture")
+        .env("DC_PROTOCOL", "grpc")
+        .args(["--print", "ping"]);
+    let rejected = execute(cli).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Unknown DC_PROTOCOL"));
 }
 
 #[tokio::test]

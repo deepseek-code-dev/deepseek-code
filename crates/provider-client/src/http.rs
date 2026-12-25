@@ -1,6 +1,7 @@
 use super::{codex_account, codex_url, endpoint, messages_url, wire};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -10,6 +11,8 @@ pub struct Client {
     key: String,
     protocol: Protocol,
     official_codex: bool,
+    /// OpenCode routes by session and refuses requests that name none.
+    session: Option<String>,
     pub effort: Option<String>,
     pub max_tokens: Option<u32>,
 }
@@ -20,6 +23,7 @@ pub(super) enum Protocol {
     Responses,
     Codex,
     Anthropic,
+    Gemini,
 }
 
 impl Client {
@@ -54,6 +58,14 @@ impl Client {
             "openai-responses" => (Protocol::Responses, endpoint(base, "/responses")),
             "openai-codex-responses" => (Protocol::Codex, codex_url(base, official_codex)),
             "anthropic-messages" => (Protocol::Anthropic, messages_url(base)),
+            "google-generative-ai" => {
+                let root = base
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| !rest.contains('/'));
+                let version = if root { "/v1beta" } else { "" };
+                let url = format!("{base}{version}/models/{model}:generateContent");
+                (Protocol::Gemini, url)
+            }
             _ => bail!("Unsupported model protocol: {api}"),
         };
         let local = url
@@ -73,7 +85,12 @@ impl Client {
             !url.contains(['?', '#', '@', '\\']) && !url.contains(char::is_whitespace),
             "Invalid provider URL"
         );
+        let session = url.starts_with("https://opencode.ai/").then(|| {
+            let id = std::hash::RandomState::new().build_hasher().finish();
+            format!("dclite-{id:016x}")
+        });
         Ok(Self {
+            session,
             url,
             model,
             key,
@@ -98,11 +115,16 @@ impl Client {
         if self.protocol == Protocol::Anthropic {
             config.push_str("header = \"anthropic-version: 2023-06-01\"\n");
             config.push_str(&format!("header = \"x-api-key: {}\"\n", self.key));
+        } else if self.protocol == Protocol::Gemini && !self.key.is_empty() {
+            config.push_str(&format!("header = \"x-goog-api-key: {}\"\n", self.key));
         } else if !self.key.is_empty() {
             config.push_str(&format!(
                 "header = \"Authorization: Bearer {}\"\n",
                 self.key
             ));
+        }
+        if let Some(session) = &self.session {
+            config.push_str(&format!("header = \"x-opencode-session: {session}\"\n"));
         }
         if self.protocol == Protocol::Codex {
             config.push_str("header = \"OpenAI-Beta: responses=experimental\"\nheader = \"Accept: text/event-stream\"\n");

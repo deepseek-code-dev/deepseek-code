@@ -483,11 +483,19 @@ mod tests {
                 model: Some("m".into()),
                 base_url: Some("https://temporary.invalid".into()),
                 key: Some("request-only".into()),
+                protocol: Some("google-generative-ai".into()),
             })
             .unwrap();
         assert_eq!(live.model.as_deref(), Some("b::m"));
         assert_eq!(live.providers[0].api_key.as_deref(), Some("saved-fixture"));
         assert_eq!(live.providers[1].api_key.as_deref(), Some("request-only"));
+        // Desktop and the server build their engine providers from this catalog.
+        let provider = crate::runtime::provider_from_config(&live.providers[1]);
+        assert_eq!(provider.builtin_id.as_deref(), Some("google"));
+        assert_eq!(
+            provider.models[0].api.as_deref(),
+            Some("google-generative-ai")
+        );
         assert_eq!(manager.get_config().model.as_deref(), Some("a::m"));
         manager
             .update_config(|c| c.language = Some("zh".into()))

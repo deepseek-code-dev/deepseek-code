@@ -76,8 +76,119 @@ pub(super) fn request(
                 json!({"name":f["name"], "description":f["description"], "input_schema":f["parameters"]})
             }).collect();
         }
+        Protocol::Gemini => return gemini_request(model, history, tools, effort, limit),
     }
     Ok(body)
+}
+
+fn gemini_request(
+    model: &str,
+    history: &[Value],
+    tools: &[Value],
+    effort: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Value> {
+    let mut contents: Vec<Value> = Vec::new();
+    let mut calls: &[Value] = &[];
+    let mut parts: &[Value] = &[];
+    for message in history {
+        match message["role"].as_str() {
+            Some("user") => {
+                contents.push(json!({"role":"user", "parts":[{"text":message["content"]}]}))
+            }
+            Some("assistant") => {
+                parts = message["parts"]
+                    .as_array()
+                    .context("Missing Gemini history")?;
+                calls = message["tool_calls"].as_array().map_or(&[], Vec::as_slice);
+                contents.push(json!({"role":"model", "parts":parts}));
+            }
+            Some("tool") => {
+                let id = &message["tool_call_id"];
+                let call = calls
+                    .iter()
+                    .find(|call| call["id"] == *id)
+                    .context("Gemini tool result has no matching call")?;
+                let mut response = json!({"name":call["function"]["name"], "response":{"result":message["content"]}});
+                // Send back only an ID that Gemini issued itself.
+                if parts.iter().any(|part| part["functionCall"]["id"] == *id) {
+                    response["id"] = id.clone();
+                }
+                let part = json!({"functionResponse":response});
+                // The results of one reply belong in one message.
+                match contents.last_mut() {
+                    Some(last) if last["parts"][0].get("functionResponse").is_some() => last
+                        ["parts"]
+                        .as_array_mut()
+                        .context("Invalid Gemini message")?
+                        .push(part),
+                    _ => contents.push(json!({"role":"user", "parts":[part]})),
+                }
+            }
+            _ => bail!("Invalid Gemini message"),
+        }
+    }
+    let declarations: Vec<_> = tools
+        .iter()
+        .map(|t| {
+            let f = &t["function"];
+            json!({"name":f["name"], "description":f["description"], "parametersJsonSchema":f["parameters"]})
+        })
+        .collect();
+    let mut body = json!({"contents":contents, "tools":[{"functionDeclarations":declarations}], "generationConfig":{}});
+    if let Some(limit) = limit {
+        body["generationConfig"]["maxOutputTokens"] = json!(limit);
+    }
+    if let Some(effort) = effort {
+        body["generationConfig"]["thinkingConfig"] = if model.contains("gemini-2") {
+            json!({"thinkingBudget":match effort {"none" => 0, "low" => 1024, "medium" => 8192, _ => 16384}})
+        } else {
+            json!({"thinkingLevel":match effort {"none" => "minimal", "low" | "medium" => effort, _ => "high"}})
+        };
+    }
+    Ok(body)
+}
+
+fn gemini_choice(bytes: &[u8]) -> Result<(Value, Vec<Value>, String)> {
+    let body: Value = serde_json::from_slice(bytes).context("Invalid model JSON")?;
+    ensure!(
+        body["promptFeedback"]["blockReason"].is_null(),
+        "Gemini blocked the prompt"
+    );
+    let candidate = &body["candidates"][0];
+    ensure!(
+        candidate["finishReason"] == "STOP",
+        "Incomplete Gemini reply"
+    );
+    let parts = candidate["content"]["parts"]
+        .as_array()
+        .context("Missing Gemini content")?;
+    let (mut calls, mut text) = (Vec::new(), String::new());
+    for part in parts {
+        if let Some(call) = part.get("functionCall") {
+            let id = match call["id"].as_str() {
+                Some(id) => id.to_owned(),
+                None => format!("call_{}", calls.len()),
+            };
+            let args = match &call["args"] {
+                Value::Null => json!({}),
+                args => args.clone(),
+            };
+            calls.push(json!({"type":"function", "id":id, "function":{"name":call["name"], "arguments":args.to_string()}}));
+        } else if let Some(piece) = part["text"].as_str() {
+            if part["thought"] != true {
+                text.push_str(piece);
+            }
+        } else {
+            ensure!(
+                part.get("thoughtSignature").is_some(),
+                "Unsupported Gemini content"
+            );
+        }
+    }
+    // Thought signatures must return unchanged with the next request.
+    let message = json!({"role":"assistant", "content":text, "parts":parts});
+    Ok((message, calls, text))
 }
 
 fn responses_body(bytes: &[u8]) -> Result<Value> {
@@ -153,6 +264,8 @@ pub(super) fn choice(protocol: Protocol, bytes: &[u8]) -> Result<Value> {
             "Inconsistent Anthropic tool calls"
         );
         message["content"] = body["content"].clone();
+    } else if protocol == Protocol::Gemini {
+        (message, calls, text) = gemini_choice(bytes)?;
     } else {
         let body = responses_body(bytes)?;
         ensure!(
@@ -224,6 +337,50 @@ mod tests {
         ] {
             assert!(choice(Protocol::Codex, format!("{event}\n\n{tail}").as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn gemini_replays_signed_parts_and_pairs_results() {
+        let parts = json!([
+            {"text":"plan","thought":true},
+            {"functionCall":{"name":"Bash","args":{"command":"a"}},"thoughtSignature":"s"},
+            {"functionCall":{"id":"given","name":"Bash","args":{"command":"b"}}}
+        ]);
+        let reply = |reason: &str| {
+            json!({"candidates":[{"finishReason":reason,"content":{"parts":parts}}]}).to_string()
+        };
+        assert!(choice(Protocol::Gemini, reply("MAX_TOKENS").as_bytes()).is_err());
+        let choice = choice(Protocol::Gemini, reply("STOP").as_bytes()).unwrap();
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], "");
+        let result = |id: &str| json!({"role":"tool","tool_call_id":id,"content":id});
+        let history = [
+            json!({"role":"user","content":"hi"}),
+            choice["message"].clone(),
+            result("call_0"),
+            result("given"),
+        ];
+        let send = |model, effort| {
+            request(Protocol::Gemini, model, &history, &[], effort, Some(9)).unwrap()
+        };
+        let body = send("gemini-3-pro", Some("max"));
+        assert_eq!(body["contents"].as_array().unwrap().len(), 3);
+        assert_eq!(body["contents"][1], json!({"role":"model","parts":parts}));
+        assert_eq!(
+            body["contents"][2]["parts"],
+            json!([
+                {"functionResponse":{"name":"Bash","response":{"result":"call_0"}}},
+                {"functionResponse":{"id":"given","name":"Bash","response":{"result":"given"}}}
+            ])
+        );
+        assert_eq!(
+            body["generationConfig"],
+            json!({"maxOutputTokens":9,"thinkingConfig":{"thinkingLevel":"high"}})
+        );
+        assert_eq!(
+            send("gemini-2.5-flash", Some("none"))["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget":0})
+        );
     }
 
     #[test]
