@@ -341,14 +341,8 @@ mod todo_reminder_tests {
         let (executor, _rx, _) = auto_permission_tests::executor(root.path(), "http://127.0.0.1:1");
         let session = uuid::Uuid::new_v4().to_string();
         let mut ex = executor.with_conv_id(session.clone());
-        let tasks = root.path().join("data/data/session-tasks");
-        std::fs::create_dir_all(&tasks).unwrap();
-        let db = rusqlite::Connection::open(tasks.join(format!("{session}.sqlite3"))).unwrap();
-        db.execute_batch(
-            r#"CREATE TABLE deepseek_code_todo (singleton INTEGER PRIMARY KEY, body TEXT);
-            INSERT INTO deepseek_code_todo VALUES (1, '[{"content":"Deploy","status":"pending"}]');"#,
-        )
-        .unwrap();
+        let todos = json!({"todos":[{"content":"Deploy", "status":"pending", "activeForm":"Deploying"}]});
+        crate::tools::tasks::execute_for_session("TodoWrite", todos, &root.path().join("data"), &session).unwrap();
         let mut trail = TodoTrail::default();
         trail.step(true);
         assert!(ex.build_turn_start_todo_reminder(trail).await.is_none());
