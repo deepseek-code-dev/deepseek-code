@@ -124,6 +124,20 @@ pub(crate) enum PatchOperation {
     },
 }
 
+impl PatchOperation {
+    /// Whether every hunk quotes text of the file, so that the patch fails on
+    /// a file the model does not know. Blank lines prove nothing.
+    pub(crate) fn quotes_the_file(&self) -> bool {
+        matches!(self, Self::Update { hunks, .. } if hunks.iter().all(|hunk| {
+            hunk.context.iter().any(|text| !text.trim().is_empty())
+                || hunk.lines.iter().any(|line| match line {
+                    HunkLine::Context(text) | HunkLine::Remove(text) => !text.trim().is_empty(),
+                    HunkLine::Add(_) => false,
+                })
+        }))
+    }
+}
+
 /// One contextual update hunk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UpdateHunk {

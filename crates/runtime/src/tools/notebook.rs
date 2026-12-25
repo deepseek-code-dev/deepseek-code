@@ -247,7 +247,8 @@ fn execute_cell(input: Value, cwd: &str, expected: Option<&[u8]>) -> Result<Valu
     let mut result = json!({"path":path,"notebook":notebook});
     if writable {
         let bytes = serde_json::to_vec_pretty(&notebook)?;
-        result["file_change"] = super::file_change::install(cwd, &path, before, bytes, false)?;
+        result["file_change"] =
+            super::file_change::install(cwd, &path, before, bytes, false, false)?;
     }
     drop(lock);
     Ok(result)

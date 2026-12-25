@@ -91,14 +91,27 @@ impl Baseline {
     }
 }
 
+/// Whether every replacement quotes text that must occur exactly once. Such an
+/// edit fails on a file the model does not know, so it needs no earlier Read.
+pub(crate) fn exact_edit(name: &str, input: &Value) -> bool {
+    let all = |edit: &Value| edit["replace_all"] == true;
+    matches!(name, "Edit" | "MultiEdit")
+        && !all(input)
+        && !input["edits"]
+            .as_array()
+            .is_some_and(|edits| edits.iter().any(all))
+}
+
 /// Use ApplyPatch's staged, checked install and Undo, including exclusive
 /// creation. The caller supplies the exact bytes used to compute the edit.
+/// `exact` is the answer of [`exact_edit`]: no recorded Read is required.
 pub(super) fn install(
     cwd: &str,
     path: &Path,
     before: Option<Vec<u8>>,
     after: Vec<u8>,
     show_diff: bool,
+    exact: bool,
 ) -> anyhow::Result<Value> {
     use super::apply_patch_apply::apply_plan;
     use super::apply_patch_fs::{DiskChange, DiskPlan, TrustedRoots};
@@ -144,7 +157,7 @@ pub(super) fn install(
         },
     };
     super::resolve_path(raw, cwd)?;
-    if !created {
+    if !created && !exact {
         // The initial permission/read check precedes tool dispatch. Recheck
         // the session after capturing the bytes that apply_plan will compare.
         if let Ok(check) = EDIT_SESSION.try_with(|session| session.check_file_write(path)) {
@@ -420,11 +433,19 @@ mod tests {
         let path = temp.path().join("a");
         fs::write(&path, b"peer").unwrap();
         for old in [None, Some(b"mine".to_vec())] {
-            assert!(install(cwd, &path, old, b"replacement".to_vec(), true).is_err());
+            assert!(install(cwd, &path, old, b"replacement".to_vec(), true, false).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"peer");
         }
         let large = vec![b'x'; MAX_BYTES + 1];
-        let result = install(cwd, &path, Some(b"peer".to_vec()), large.clone(), true).unwrap();
+        let result = install(
+            cwd,
+            &path,
+            Some(b"peer".to_vec()),
+            large.clone(),
+            true,
+            false,
+        )
+        .unwrap();
         assert!(result.get("rows").is_none());
         assert_eq!(result["baseline"]["before"], digest(b"peer"));
         assert_eq!(result["baseline"]["after"], digest(&large));

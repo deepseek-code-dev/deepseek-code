@@ -125,7 +125,7 @@ impl ToolLoopExecutor {
     }
 
     /// The shell may read more than the Read rules allow; do not print that.
-    fn may_show(&self, path: &Path) -> bool {
+    pub(super) fn may_show(&self, path: &Path) -> bool {
         self.permission_manager.as_ref().is_none_or(|manager| {
             let input = json!({"file_path":dunce::simplified(path)});
             let decision = self.evaluate_tool_input(manager, "Read", &input);

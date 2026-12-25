@@ -72,7 +72,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Apply one multi-file text patch in the workspace".into()),
         name: "ApplyPatch".into(),
-        description: "Apply one multi-file text patch in the workspace. First call `Read` on every existing file to be updated, deleted, moved, or overwritten in this session. Wait for the read before patching; skip this step only for new files. If a file has changed since the read, read it again and rebuild the patch.\n\n\
+        description: "Apply one multi-file text patch in the workspace. First call `Read` on every existing file to be deleted, moved, or overwritten in this session, wait for the result, and read again if the file has changed since. An update whose hunks all quote existing text (context or removed lines) needs no earlier Read, but read the relevant part of a file you do not know.\n\n\
 The patch is line-oriented and must start with `*** Begin Patch` and end with `*** End Patch`:\n\
 - `*** Add File: path` supplies the whole file, with one `+` line per line (final newline; no lines means empty). To omit the final newline, put `\\ No newline at end of file` on its own line immediately after the last `+` line. Add creates a missing file or replaces an existing file you have read. `*** Delete File: path` immediately followed by `*** Add File: path` requires the file to exist and replaces it in one update.\n\
 - `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely. Include a distinctive neighboring line, not just a repeated `}` or blank line.\n\
@@ -210,6 +210,7 @@ pub(crate) fn execute_bound(
         if let Some(session) = session {
             match change {
                 DiskChange::Add { .. } => {}
+                DiskChange::Update { .. } if op.quotes_the_file() => {}
                 DiskChange::Update { path, .. } | DiskChange::Delete { path, .. } => {
                     session.check_file_write(path)?;
                 }
@@ -288,29 +289,30 @@ pub(crate) fn path_authorization(
     Some(authorize_plan(&plan, cwd, session))
 }
 
-/// Returns canonical paths that an `ApplyPatch` call requires to have been read
-/// and unchanged on disk before applying. Returns `None` if the patch cannot be
+/// Returns the canonical paths of existing files an `ApplyPatch` call changes,
+/// each with whether the patch quotes the file. The others must have been read
+/// and be unchanged on disk before applying. Returns `None` if the patch cannot be
 /// parsed or preflighted so the tool itself reports the concrete parse/path error.
-pub(crate) fn preflight_checked_paths(cwd: &str, input: &Value) -> Option<Vec<PathBuf>> {
+pub(crate) fn preflight_checked_paths(cwd: &str, input: &Value) -> Option<Vec<(PathBuf, bool)>> {
     let patch_text = input["patch"].as_str()?;
     let parsed = apply_patch::parse_patch(patch_text).ok()?;
     let roots = trusted_roots(cwd).ok()?;
     let plan = apply_patch_fs::preflight_patch(&roots, &parsed).ok()?;
     let mut checked = Vec::new();
-    for change in &plan.changes {
+    for (op, change) in parsed.operations.iter().zip(&plan.changes) {
         match change {
             DiskChange::Update { path, .. } | DiskChange::Delete { path, .. } => {
-                checked.push(path.clone());
+                checked.push((path.clone(), op.quotes_the_file()));
             }
             DiskChange::Move { from, to, .. } => {
-                checked.push(from.clone());
+                checked.push((from.clone(), false));
                 if to.is_file() {
-                    checked.push(to.clone());
+                    checked.push((to.clone(), false));
                 }
             }
             DiskChange::Add { path, .. } => {
                 if path.is_file() {
-                    checked.push(path.clone());
+                    checked.push((path.clone(), false));
                 }
             }
         }
@@ -1272,9 +1274,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("existing.txt"), "hello\n").unwrap();
         let cwd = root.path().to_str().unwrap();
-        let patch = "*** Begin Patch\n*** Add File: brand_new.txt\n+fresh\n*** Update File: existing.txt\n@@\n-hello\n+world\n*** End Patch";
+        let patch = "*** Begin Patch\n*** Add File: brand_new.txt\n+fresh\n*** Update File: existing.txt\n@@\n-hello\n+world\n*** Add File: replaced.txt\n+new\n*** Update File: tail.txt\n@@\n+last\n*** End of File\n*** End Patch";
+        for name in ["replaced.txt", "tail.txt"] {
+            std::fs::write(root.path().join(name), "old\n").unwrap();
+        }
         let checked = preflight_checked_paths(cwd, &json!({"patch": patch})).unwrap();
-        assert_eq!(checked.len(), 1);
-        assert!(checked[0].ends_with("existing.txt"));
+        let checked: Vec<_> = checked
+            .iter()
+            .map(|(path, exact)| (path.file_name().unwrap().to_str().unwrap(), *exact))
+            .collect();
+        // Only the hunk that quotes the file stands in for a Read.
+        assert_eq!(
+            checked,
+            [("existing.txt", true), ("replaced.txt", false), ("tail.txt", false)]
+        );
     }
 }

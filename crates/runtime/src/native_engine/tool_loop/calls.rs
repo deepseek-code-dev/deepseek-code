@@ -70,6 +70,13 @@ pub(super) fn compact_tool_output(tool_name: &str, output: &str) -> String {
     }
 }
 
+/// Tells the model that an exact edit changed a file it has not seen as it is.
+fn note_unknown_rest(value: &mut Value) {
+    if let Some(Value::String(content)) = value.get_mut("content") {
+        content.push_str("\nThe file was not read, or it changed since your last Read. Your edit matched its current text; Read it before relying on the rest.");
+    }
+}
+
 impl ToolLoopExecutor {
     pub(crate) async fn execute_tool_call(
         &mut self,
@@ -1062,11 +1069,14 @@ impl ToolLoopExecutor {
                     self.record_seen_file(file_path);
                 }
                 if tool_name != "Read" {
-                    self.record_installed_file(file_path, &value["file_change"]);
+                    if !self.record_installed_file(file_path, &value["file_change"]) {
+                        note_unknown_rest(&mut value);
+                    }
                     self.forget_codegraph_view(file_path);
                 }
             }
         } else if tool_name == "ApplyPatch" && value["success"].as_bool() == Some(true) {
+            let mut known = true;
             if let Some(applied) = value.get("applied").and_then(Value::as_array) {
                 for entry in applied {
                     for path in [entry["path"].as_str(), entry["destination"].as_str()]
@@ -1082,9 +1092,12 @@ impl ToolLoopExecutor {
                         .as_str()
                         .or_else(|| entry["path"].as_str())
                     {
-                        self.record_installed_file(path, entry);
+                        known &= self.record_installed_file(path, entry);
                     }
                 }
+            }
+            if !known {
+                note_unknown_rest(&mut value);
             }
         }
         match take_read_image(tool_name, &mut value) {

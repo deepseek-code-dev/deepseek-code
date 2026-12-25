@@ -261,7 +261,7 @@ fn executor_saves_hook_adjusted_mcp_to_its_admitted_occurrence() -> Result<()> {
 }
 
 #[test]
-fn failed_read_cannot_authorize_an_edit_and_the_successful_read_survives_resume() -> Result<()> {
+fn failed_read_cannot_authorize_a_write_and_the_successful_read_survives_resume() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let paths = RuntimePaths::new(temp.path().join("data"))?;
     let stores = paths.open_stores()?;
@@ -278,14 +278,14 @@ fn failed_read_cannot_authorize_an_edit_and_the_successful_read_survives_resume(
     let mut executor = restore_executor(&paths, vec![])
         .with_conv_id(s.id().into())
         .with_executor_history(stores.executor_history(s.id())?)?;
-    assert!(executor.unread_file_error("Edit", &read).is_some());
+    assert!(executor.unread_file_error("Write", &read).is_some());
     let response =
         crate::tools::read::execute_bound(read.clone(), temp.path().to_str().unwrap(), Some(&s))?;
     assert!(response["content"].as_str().unwrap().contains("original"));
     let mut resumed = restore_executor(&paths, vec![])
         .with_conv_id(s.id().into())
         .with_executor_history(stores.executor_history(s.id())?)?;
-    assert!(resumed.unread_file_error("Edit", &read).is_none());
+    assert!(resumed.unread_file_error("Write", &read).is_none());
     let time = std::fs::metadata(&file)?.modified()?;
     std::fs::write(&file, "modified")?;
     std::fs::File::options()
@@ -293,7 +293,7 @@ fn failed_read_cannot_authorize_an_edit_and_the_successful_read_survives_resume(
         .open(&file)?
         .set_modified(time)?;
     assert!(resumed
-        .unread_file_error("Edit", &read)
+        .unread_file_error("Write", &read)
         .unwrap()
         .contains("modified"));
     assert!(!paths.data_dir.join("cache/file-state").exists());
@@ -352,4 +352,68 @@ fn mislabelled_tool_image_is_repaired_when_history_is_replayed() {
         // The provider boundary accepts the repaired block instead of failing.
         super::multimodal::normalize_messages(&history).unwrap();
     }
+}
+
+#[tokio::test]
+async fn exact_edits_need_no_read_but_never_count_as_one() -> Result<()> {
+    use crate::permissions::rules::PermissionAction;
+    let temp = tempfile::tempdir()?;
+    let paths = RuntimePaths::new(temp.path().join("data"))?;
+    let stores = paths.open_stores()?;
+    let s = stores.create("file-owner", Default::default())?;
+    // The executor works in the data directory.
+    let file = paths.data_dir.join("file.txt");
+    std::fs::write(&file, "one\ntwo\ntwo\n")?;
+    let manager = crate::runtime::default_permissions();
+    manager.set_mode(crate::permissions::PermissionMode::BypassPermissions);
+    let mut engine = restore_executor(&paths, vec![])
+        .with_conv_id(s.id().into())
+        .with_executor_history(stores.executor_history(s.id())?)?
+        .with_permission_manager(manager.clone());
+    engine.loaded_tools.insert("ApplyPatch".into());
+    let edit = |old: &str, new: &str, all: bool| {
+        json!({"file_path":file,"old_string":old,"new_string":new,"replace_all":all})
+    };
+    let write = json!({"file_path":file,"content":"overwritten"});
+
+    let (_, text, failed) = engine.execute_tool_call("Edit", &edit("two", "2", true), "all").await;
+    assert!(failed && text.contains("not been read"), "{text}");
+    let batch = json!({"file_path":file,"edits":[{"old_string":"two","new_string":"2","replace_all":true}]});
+    let (_, text, failed) = engine.execute_tool_call("Edit", &batch, "batch").await;
+    assert!(failed && text.contains("not been read"), "{text}");
+
+    let (_, text, failed) = engine.execute_tool_call("Edit", &edit("one", "1", false), "exact").await;
+    assert!(!failed && text.contains("was not read"), "{text}");
+    assert_eq!(std::fs::read_to_string(&file)?, "1\ntwo\ntwo\n");
+    let patch = json!({"patch":format!("*** Begin Patch\n*** Update File: {}\n@@\n-1\n+one\n*** End Patch", file.display())});
+    let (_, text, failed) = engine.execute_tool_call("ApplyPatch", &patch, "patch").await;
+    assert!(!failed && text.contains("was not read"), "{text}");
+    // Knowing one line is not knowing the file.
+    let (_, text, failed) = engine.execute_tool_call("Write", &write, "unread").await;
+    assert!(failed && text.contains("not been read"), "{text}");
+
+    // After a Read, an edit keeps the file known.
+    let read = json!({"file_path":file});
+    let (_, text, failed) = engine.execute_tool_call("Read", &read, "read").await;
+    assert!(!failed, "{text}");
+    let (_, text, failed) = engine.execute_tool_call("Edit", &edit("one", "1", false), "known").await;
+    assert!(!failed && !text.contains("was not read"), "{text}");
+    engine.unread_file_error("Write", &write).map_or(Ok(()), |error| Err(anyhow!(error)))?;
+
+    // Another writer's change survives an exact edit and still blocks a Write.
+    std::fs::write(&file, "1\nexternal\n")?;
+    let (_, text, failed) = engine.execute_tool_call("Edit", &edit("1", "one", false), "stale").await;
+    assert!(!failed && text.contains("changed since your last Read"), "{text}");
+    assert_eq!(std::fs::read_to_string(&file)?, "one\nexternal\n");
+    let (_, text, failed) = engine.execute_tool_call("Write", &write, "stale-write").await;
+    assert!(failed && text.contains("modified since read"), "{text}");
+
+    // A match must not reveal what Read refuses to show.
+    std::fs::write(paths.data_dir.join("other.txt"), "secret\n")?;
+    manager.set_session_rules(s.id(), [("Read".into(), PermissionAction::Deny)].into_iter().collect());
+    let probe = json!({"file_path":paths.data_dir.join("other.txt"),"old_string":"secret","new_string":"x"});
+    let (_, text, failed) = engine.execute_tool_call("Edit", &probe, "denied").await;
+    assert!(failed && !text.contains("not found in file"), "{text}");
+    assert_eq!(std::fs::read_to_string(paths.data_dir.join("other.txt"))?, "secret\n");
+    Ok(())
 }

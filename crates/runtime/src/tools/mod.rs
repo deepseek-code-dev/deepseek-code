@@ -273,7 +273,7 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Replace one or more exact strings in a workspace file".into()),
             name: "Edit".to_string(),
-            description: "Change a file by replacing one or more exact strings. For a single change, pass old_string and new_string (and optional replace_all). For two or more non-adjacent changes to the same file, pass edits as an ordered array in one call instead of sequential Edit calls — e.g. `{\"file_path\":\"a.vue\",\"edits\":[{\"old_string\":\"...\",\"new_string\":\"...\"},{\"old_string\":\"...\",\"new_string\":\"...\"}]}`; edits run in order and are applied atomically (one failure writes nothing). Batch edits to independent files in parallel in one turn. Read the file first in this conversation and leave it unchanged since, or the call is refused. Each old_string must match exactly once, indentation included, unless replace_all is true. LF and CRLF compare as equal, and replacements keep the file's existing line-ending style. Exclude the line-number prefix that Read adds; match only the file text.".to_string(),
+            description: "Change a file by replacing one or more exact strings. For a single change, pass old_string and new_string (and optional replace_all). For two or more non-adjacent changes to the same file, pass edits as an ordered array in one call instead of sequential Edit calls — e.g. `{\"file_path\":\"a.vue\",\"edits\":[{\"old_string\":\"...\",\"new_string\":\"...\"},{\"old_string\":\"...\",\"new_string\":\"...\"}]}`; edits run in order and are applied atomically (one failure writes nothing). Batch edits to independent files in parallel in one turn. Each old_string must match exactly once, indentation included, unless replace_all is true. A unique match needs no earlier Read, but Read the relevant part of a file you do not know. replace_all needs a Read of the file in this conversation, unchanged since, or the call is refused. LF and CRLF compare as equal, and replacements keep the file's existing line-ending style. Exclude the line-number prefix that Read adds; match only the file text.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1739,7 +1739,7 @@ fn tool_write(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> 
     };
     let encoded = utf8::encode_utf8(Path::new(&path), content);
     let bytes_written = encoded.len();
-    let change = file_change::install(cwd, Path::new(&path), before, encoded.into_bytes(), true)?;
+    let change = file_change::install(cwd, Path::new(&path), before, encoded.into_bytes(), true, false)?;
 
     Ok(serde_json::json!({
         "success": true,
@@ -1811,6 +1811,7 @@ fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
     }
     validate_edit_keys(&input)?;
     let file_path = edit_file_path(&input)?;
+    let exact = file_change::exact_edit("Edit", &input);
     let (old_string, new_string, replace_all) = edit_fields(&input).map_err(|error| {
         anyhow!("Edit: {error}. Provide file_path with either old_string and new_string, or a non-empty edits array of objects with both fields.")
     })?;
@@ -1832,6 +1833,7 @@ fn tool_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Value> {
         Some(content.into_bytes()),
         new_content.into_bytes(),
         true,
+        exact,
     )?;
 
     Ok(serde_json::json!({
@@ -1849,6 +1851,7 @@ fn tool_multi_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Va
         ["old_string", "new_string", "replace_all"].iter().all(|key| input.get(*key).is_none()),
         "Edit: provide either old_string and new_string or edits, not both. With edits, put replace_all inside each item."
     );
+    let exact = file_change::exact_edit("Edit", &input);
     let edits = input["edits"]
         .as_array()
         .filter(|items| !items.is_empty())
@@ -1888,6 +1891,7 @@ fn tool_multi_edit(input: serde_json::Value, cwd: &str) -> Result<serde_json::Va
         Some(content.into_bytes()),
         new_content.into_bytes(),
         true,
+        exact,
     )?;
 
     Ok(serde_json::json!({

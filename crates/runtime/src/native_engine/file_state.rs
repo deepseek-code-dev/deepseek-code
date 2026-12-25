@@ -203,6 +203,29 @@ impl FileState {
         }
     }
 
+    /// A file tool changed this file from `before` to `after`. An exact edit may
+    /// change a file the model has not read, or one that changed since: that is
+    /// no Read of the whole file, so it must not allow a later overwrite.
+    /// Returns whether the model knows the file as it is now.
+    pub fn record_change(
+        &mut self,
+        path: &Path,
+        store: Option<&Path>,
+        before: Option<&str>,
+        after: &str,
+    ) -> bool {
+        if let (Some(session), Some(before)) = (&self.session, before) {
+            return session
+                .advance_file_read(path, before, after)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "Could not advance a file read");
+                    false
+                });
+        }
+        self.record_matching(path, store, Some(after));
+        true
+    }
+
     /// Why an Edit or overwriting Write of `path` must not run, if it must not.
     /// `history` lists files read in transcripts saved before stamps existed.
     pub fn check(

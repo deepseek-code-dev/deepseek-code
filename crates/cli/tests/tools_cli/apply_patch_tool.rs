@@ -411,7 +411,7 @@ async fn namespaced_direct_read_resolves_once_and_unknown_still_fails() {
 
 #[tokio::test]
 async fn unread_patch_tells_the_model_to_read_the_file_before_retrying() {
-    let patch = json!({"patch": "*** Begin Patch\n*** Update File: edit.txt\n@@\n-old\n+new\n*** End Patch"});
+    let patch = json!({"patch": "*** Begin Patch\n*** Update File: edit.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n*** End Patch"});
     let env = start(vec![
         ("ApplyPatch", patch.clone()),
         ("Read", json!({"file_path": "edit.txt"})),
@@ -444,7 +444,11 @@ async fn unread_patch_tells_the_model_to_read_the_file_before_retrying() {
         error.contains("edit.txt") && error.contains("Call Read"),
         "{error}"
     );
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "new\n");
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(env.workspace.join("moved.txt")).unwrap(),
+        "new\n"
+    );
 }
 
 #[tokio::test]
@@ -1068,7 +1072,7 @@ async fn accept_edits_persisted_confirmation_blocks_apply_patch_and_edit_alike()
 
 #[tokio::test]
 async fn full_access_patches_a_sibling_via_parent_components_after_read() {
-    let patch = json!({"patch": "*** Begin Patch\n*** Update File: ../docs/page.md\n@@\n-before\n+after\n*** Add File: ../docs/new/page.md\n+new\n*** End Patch"});
+    let patch = json!({"patch": "*** Begin Patch\n*** Add File: ../docs/page.md\n+after\n*** Add File: ../docs/new/page.md\n+new\n*** End Patch"});
     let env = start(vec![
         ("ApplyPatch", patch.clone()),
         ("Read", json!({"file_path":"../docs/page.md"})),
@@ -1097,7 +1101,7 @@ async fn only_full_access_can_patch_an_external_file_after_reading_it() {
         let target =
             deepseek_code_core::fs::display_paths(path.to_str().unwrap()).replace('\\', "/");
         let patch = json!({"patch": format!(
-            "*** Begin Patch\n*** Update File: {target}\n@@\n-before\n+after\n*** End Patch"
+            "*** Begin Patch\n*** Add File: {target}\n+after\n*** End Patch"
         )});
         let env = start(vec![
             ("ApplyPatch", patch.clone()),
@@ -1320,4 +1324,19 @@ async fn a_hook_rewritten_target_cannot_inherit_approval_or_bypass_a_deny() {
         let result = tool_result(&events, "ApplyPatch");
         assert_eq!(result["is_error"], true, "{action}: {result}");
     }
+}
+
+#[tokio::test]
+async fn a_patch_that_quotes_the_file_applies_without_a_read() {
+    let patch = json!({"patch": "*** Begin Patch\n*** Update File: edit.txt\n@@\n-old\n+new\n*** End Patch"});
+    let env = start(vec![("ApplyPatch", patch)]).await;
+    let path = env.workspace.join("edit.txt");
+    std::fs::write(&path, "old\nrest\n").unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "update edit.txt", &["accept-edits"]).await;
+    assert!(output.status.success());
+    let requests = env.fixture.requests.lock().unwrap();
+    let result = last_tool_output(&requests[1]).unwrap();
+    assert!(result.contains("1 updated") && result.contains("was not read"), "{result}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "new\nrest\n");
 }

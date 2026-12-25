@@ -1027,13 +1027,19 @@ impl ToolLoopExecutor {
         self.file_state.record(&key, store.as_deref());
     }
 
-    pub(super) fn record_installed_file(&mut self, file_path: &str, receipt: &Value) {
+    /// Returns false when the model does not know the rest of the changed file.
+    pub(super) fn record_installed_file(&mut self, file_path: &str, receipt: &Value) -> bool {
         let key = self.file_key(file_path);
         let store = self.file_state_store();
-        if let Some(hash) = receipt["baseline"]["after"].as_str() {
+        let baseline = &receipt["baseline"];
+        // A moved file was read under its old name.
+        let before = baseline["before"]
+            .as_str()
+            .filter(|_| receipt["destination"].is_null());
+        baseline["after"].as_str().is_none_or(|after| {
             self.file_state
-                .record_matching(&key, store.as_deref(), Some(hash));
-        }
+                .record_change(&key, store.as_deref(), before, after)
+        })
     }
 
     pub(super) fn forget_codegraph_view(&self, file_path: &str) {
@@ -1062,9 +1068,16 @@ impl ToolLoopExecutor {
             .record_codegraph(root, output, store.as_deref());
     }
 
-    /// Like the reference CLI, Edit, overwriting Write, and ApplyPatch require
-    /// existing target files to have been read in this conversation and to be
-    /// unchanged since.
+    /// Without a session, reads are guessed from the transcript, which cannot
+    /// tell a Read from an Edit. A match must not reveal a file Read refuses.
+    fn exact_edit_allowed(&self, path: &std::path::Path) -> bool {
+        self.file_state.session.is_some() && self.may_show(path)
+    }
+
+    /// Overwriting, deleting, moving and replacing every match require existing
+    /// target files to have been read in this conversation and to be unchanged
+    /// since. An edit that quotes unique text of a file the model may read
+    /// proves by itself that the model knows what it changes.
     pub(super) fn unread_file_error(&mut self, tool_name: &str, tool_input: &Value) -> Option<String> {
         if !matches!(
             tool_name,
@@ -1087,7 +1100,10 @@ impl ToolLoopExecutor {
                 return None;
             }
             let history = history();
-            for path in paths {
+            for (path, exact) in paths {
+                if exact && self.exact_edit_allowed(&path) {
+                    continue;
+                }
                 if let Some(error) =
                     self.file_state
                         .check("Edit", &path, store.as_deref(), || history.clone())
@@ -1104,6 +1120,11 @@ impl ToolLoopExecutor {
             .as_str()
             .or_else(|| tool_input["notebook_path"].as_str())?;
         let key = self.file_key(file_path);
+        if crate::tools::file_change::exact_edit(tool_name, tool_input)
+            && self.exact_edit_allowed(&key)
+        {
+            return None;
+        }
         let history = history();
         self.file_state
             .check(tool_name, &key, store.as_deref(), || history)

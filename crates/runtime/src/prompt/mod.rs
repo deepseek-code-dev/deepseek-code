@@ -1678,7 +1678,7 @@ mod tests {
             "Verify once with a compound command; do not re-run passing checks",
             "combine non-adjacent edits to the same file",
             "reuse unchanged source already shown in full by CodeGraph",
-            "wait for the result, even after CodeGraph",
+            "quotes unique existing text needs no earlier Read",
         ] {
             assert!(prompt.contains(required), "missing efficiency rule: {required}");
         }
