@@ -470,6 +470,9 @@ fn render_with_spans(
     if name == "OcrImage" {
         return ocr_image_model_content(output).unwrap_or_else(|| output.into());
     }
+    if name == "TodoWrite" {
+        return todo_write_model_content(output).unwrap_or_else(|| output.into());
+    }
     if matches!(name, "Write" | "Edit" | "MultiEdit") {
         return file_edit_model_content(output).unwrap_or_else(|| output.into());
     }
@@ -1146,6 +1149,18 @@ fn ocr_image_model_content(output: &str) -> Option<String> {
 
 /// `Write` / `Edit` / `MultiEdit` model-visible plain text: concise status line
 /// plus optional `lsp_diagnostics`, omitting bulky `file_change` diff payloads.
+/// The model has just sent the list; only the status is news.
+fn todo_write_model_content(output: &str) -> Option<String> {
+    let (prefix, fields, suffix) = split_json_object_output(output)?;
+    let left = fields.get("todos")?.as_array()?.len();
+    let status = if left == 0 {
+        "Todo list cleared: every item is completed."
+    } else {
+        "Todo list updated. Mark each step completed as soon as it is verified, in the same response as the next step's calls."
+    };
+    Some(format!("{prefix}{status}{suffix}"))
+}
+
 fn file_edit_model_content(output: &str) -> Option<String> {
     let (prefix, fields, suffix) = split_json_object_output(output)?;
     let mut lines = Vec::new();
@@ -2244,6 +2259,17 @@ mod tests {
         result["error"] = json!({"kind":"commit", "message":"disk full"});
         let text = render("ApplyPatch", &result.to_string(), None);
         assert!(text.contains("Error (commit): disk full"), "{text}");
+    }
+
+    #[test]
+    fn todo_updates_are_not_echoed_back() {
+        let raw = json!({"todos":[{"content":"Deploy the site","status":"pending"}],"note":"x"});
+        let text = render("TodoWrite", &format!("{raw}\nhook context"), None);
+        assert!(text.starts_with("Todo list updated.") && text.contains("hook context"), "{text}");
+        assert!(!text.contains("Deploy the site"), "{text}");
+        let done = render("TodoWrite", &json!({"todos":[]}).to_string(), None);
+        assert!(done.contains("every item is completed"), "{done}");
+        assert_eq!(render("TodoWrite", "Error: Invalid todo", None), "Error: Invalid todo");
     }
 
     #[test]
