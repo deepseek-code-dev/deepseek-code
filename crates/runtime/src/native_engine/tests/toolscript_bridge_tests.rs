@@ -127,7 +127,12 @@ fn observed(events: &[EngineEvent]) -> Observed {
     result
 }
 
-fn take_events(harness: &Harness) -> Vec<EngineEvent> {
+/// Another task collects the events, so wait until it has received them all.
+async fn take_events(harness: &Harness) -> Vec<EngineEvent> {
+    let sender = &harness.executor.event_tx;
+    while sender.capacity() < sender.max_capacity() {
+        tokio::task::yield_now().await;
+    }
     std::mem::take(&mut *harness.events.lock().unwrap())
 }
 
@@ -192,8 +197,7 @@ async fn a_script_gets_the_secret_that_its_records_do_not_keep() {
     let outcome = run(&mut h, source, json!(null), "parent").await.unwrap();
     assert_eq!(outcome.value, json!(43));
     assert_eq!(std::fs::read_to_string(temp.path().join("copy.txt")).unwrap(), token);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let events = format!("{:?}", h.events.lock().unwrap());
+    let events = format!("{:?}", take_events(&h).await);
     assert!(events.contains("[REDACTED]") && events.contains("copy.txt"));
     assert!(!events.contains(token), "{events}");
 }
@@ -234,7 +238,7 @@ async fn sequential_calls_execute_real_tools_and_persist_after_reopen() {
     );
     assert_eq!(std::fs::read_to_string(root.join("c.txt")).unwrap(), "beta");
 
-    let events = take_events(&h);
+    let events = take_events(&h).await;
     let seen = observed(&events);
     // The nested identity is emitted before any row-bearing event, so a crash
     // cannot leave a row that reopen would treat as a provider call.
@@ -339,7 +343,7 @@ async fn repeated_calls_and_replayed_events_keep_distinct_rows() {
     .await
     .expect("script should succeed");
 
-    let events = take_events(&h);
+    let events = take_events(&h).await;
     let seen = observed(&events);
     assert_eq!(seen.dones.len(), 2);
     assert_ne!(seen.dones[0].id, seen.dones[1].id);
@@ -467,7 +471,7 @@ async fn plan_mode_denies_edit_without_a_file_effect() {
         std::fs::read_to_string(root.join("plan.txt")).unwrap(),
         "original\n"
     );
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     assert_eq!(seen.starts.len(), 1);
     assert_eq!(seen.dones.len(), 1);
     assert!(seen.dones[0].is_error);
@@ -685,7 +689,7 @@ async fn unloaded_and_lifecycle_tools_are_refused_before_side_effects() {
     assert_eq!(codes.len(), 9);
     assert!(codes[1..].iter().all(|code| code == "unsupported_tool"));
     assert!(!root.join("sentinel.txt").exists());
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     assert_eq!(seen.starts.len(), codes.len(), "every attempt is visible");
     assert_eq!(seen.dones.len(), codes.len());
     assert!(seen.dones.iter().all(|done| done.is_error));
@@ -741,7 +745,7 @@ async fn pre_hook_blocks_and_rewrites_nested_input() {
         std::fs::read_to_string(root.join("safe.txt")).unwrap(),
         "HOOKED"
     );
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     let write = seen.dones.iter().find(|done| done.name == "Write").unwrap();
     assert!(!write.is_error);
     // The Done event carries the post-hook effective input.
@@ -822,7 +826,7 @@ async fn script_error_propagates_and_history_keeps_the_terminal_outcome() {
     assert!(!cancellation.is_cancelled());
     assert!(format!("{error}").contains("script blew up"), "{error}");
 
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     assert_eq!(seen.dones.len(), 1);
     assert!(!seen.dones[0].is_error);
 }
@@ -894,7 +898,7 @@ async fn cancellation_during_bash_terminates_the_exact_owned_processes() {
         !root.join("late.txt").exists(),
         "late command effect escaped after cleanup"
     );
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     assert_eq!(seen.dones.len(), 1, "{seen:?}");
     assert!(seen.dones[0].is_error);
 }
@@ -931,7 +935,7 @@ async fn settling_script_abandons_an_unawaited_call_before_dispatch() {
         !root.join("abandoned.txt").exists(),
         "an abandoned call produced an effect"
     );
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     assert!(
         seen.dones.is_empty(),
         "a never-dispatched call has no terminal record: {seen:?}"
@@ -983,7 +987,7 @@ async fn a_permission_wait_aborts_when_the_script_settles_early() {
     assert_eq!(result.value, json!("settled"));
     assert!(!root.join("nope.txt").exists());
 
-    let events = take_events(&h);
+    let events = take_events(&h).await;
     assert!(
         events
             .iter()
@@ -1062,7 +1066,7 @@ async fn completed_sibling_results_survive_cancellation() {
     canceller.await.unwrap();
     assert!(format!("{error}").contains("cancelled"), "{error}");
 
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     let completed = seen
         .dones
         .iter()
@@ -1119,7 +1123,7 @@ async fn a_cancelled_first_batch_records_every_later_admitted_call() {
     assert!(format!("{error}").contains("cancelled"), "{error}");
     assert!(!root.join("late.txt").exists(), "queued Write escaped");
 
-    let events = take_events(&h);
+    let events = take_events(&h).await;
     let seen = observed(&events);
     let starts: std::collections::HashSet<_> =
         seen.starts.iter().map(|(id, _)| id.clone()).collect();
@@ -1197,7 +1201,7 @@ async fn a_hook_rewritten_background_bash_is_refused_before_the_body() {
         !root.join("tasks/shell").exists(),
         "a managed shell task directory was created"
     );
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     let bash = seen.dones.iter().find(|done| done.name == "Bash").unwrap();
     assert!(bash.is_error, "{bash:?}");
     assert!(
@@ -1370,7 +1374,7 @@ esac
         !root.join("a.done").exists(),
         "the rewritten mutation saw its neighbour's marker"
     );
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     let errors: Vec<_> = seen.dones.iter().filter(|done| done.is_error).collect();
     assert_eq!(errors.len(), 1, "{seen:?}");
 }

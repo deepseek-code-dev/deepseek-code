@@ -137,7 +137,7 @@ async fn node_policy_nested_background_refused_before_and_after_hooks() {
             .unwrap()
             .contains("outlive"));
     }
-    let seen = observed(&take_events(&h));
+    let seen = observed(&take_events(&h).await);
     assert_eq!(seen.dones.len(), 2);
     assert!(seen
         .dones

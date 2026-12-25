@@ -119,7 +119,11 @@ fn mask_tokens(value: &mut Value) {
         Value::String(text) => {
             if let std::borrow::Cow::Owned(masked) =
                 TOKEN.replace_all(text, |found: &regex::Captures| {
-                    if random(&found[0]) { "[REDACTED]".to_owned() } else { found[0].to_owned() }
+                    if random(&found[0]) {
+                        "[REDACTED]".to_owned()
+                    } else {
+                        found[0].to_owned()
+                    }
                 })
             {
                 *text = masked;
@@ -175,7 +179,8 @@ mod tests {
         // Made-up values in the shape of a post-quantum key and a login code.
         let token = "qX7vPz2LmN8rTb4KcW9sYd3HfJ6gRa5EuVoB1iCtMnQ";
         let mut record = Value::String(
-            serde_json::json!({"content":format!("\"dec\": \"mlkem768.600s.{token}\""), "lines":1}).to_string(),
+            serde_json::json!({"content":format!("\"dec\": \"mlkem768.600s.{token}\""), "lines":1})
+                .to_string(),
         );
         unseen(&mut record);
         let inner: Value = serde_json::from_str(record.as_str().unwrap()).unwrap();
