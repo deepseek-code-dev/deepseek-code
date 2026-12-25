@@ -491,18 +491,12 @@ async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
     }
     let compacted = &log.sends[5].body;
     assert!(compacted["input"].to_string().contains("fixture-context"));
-    for i in [2, 5] {
+    // The result of the first turn still shows the binding; a compaction cut it.
+    for (i, reminded) in [(2, false), (5, true)] {
         let request = &log.sends[i].body;
         assert!(request["tools"] == initial["tools"]);
-        assert!(
-            request["input"]
-                .as_array()
-                .unwrap()
-                .last()
-                .unwrap()
-                .to_string()
-                .contains(&binding),
-            "missing binding on restart {i}"
-        );
+        assert!(request["input"].to_string().contains(&binding), "missing binding on restart {i}");
+        let last = request["input"].as_array().unwrap().last().unwrap().to_string();
+        assert_eq!(last.contains(&binding), reminded, "restart {i}");
     }
 }

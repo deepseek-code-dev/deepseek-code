@@ -375,6 +375,22 @@ async fn browser_branch_and_denied_call_share_normal_dispatch() {
     let reminder = h.executor.browser_binding_reminder(&tools).unwrap();
     assert!(reminder.contains("Task binding: bound (task_id=72)"));
     assert!(h.executor.browser_binding_reminder(&tools).is_none());
+    // The next turn repeats it only if the history shows another state.
+    let user = |text: &str| json!({"role":"user", "content":text});
+    let old = "<system-reminder>\nBrowser: Task binding: bound (task_id=7); omit\n</system-reminder>";
+    let result = format!("result: Fixture\n{reminder}");
+    for (rows, repeated) in [
+        (vec![user(&reminder), user("Task binding: gone?")], false),
+        (vec![json!({"role":"tool", "tool_call_id":"a", "content":result})], false),
+        (vec![json!({"role":"user", "content":[{"type":"tool_result", "content":[{"type":"text", "text":result}]}]})], false),
+        (vec![user(&reminder), user(old)], true),
+        (vec![user("Task binding: bound (task_id=72)")], true),
+        (vec![], true),
+    ] {
+        h.executor.browser_binding = None;
+        h.executor.recall_browser_binding(&rows);
+        assert_eq!(h.executor.browser_binding_reminder(&tools).is_some(), repeated, "{rows:?}");
+    }
     h.manager.set_session_rules("toolscript-fixture", [("Browser".into(), crate::permissions::rules::PermissionAction::Deny)].into());
     let denied = run(&mut h, "try {await tools.call('Browser',{code:'await browserUse.close({})'});return 'ran'} catch(e){return e.code}", Value::Null, "denied").await.unwrap();
     assert_eq!(denied.value, "permission_denied");

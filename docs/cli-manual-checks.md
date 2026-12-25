@@ -1354,13 +1354,15 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 3. 远程装有 dsb 时，`Browser` 带 `host:"remote"` 能打开该主机的 `http://127.0.0.1:端口` 页面并返回截图，与该主机 Bash 中的 `dsb` 使用同一任务。
 4. 带 `vault://`、`saveToVault` 或登录链接的远程调用被拒绝，脚本不发送。
 
-### I65d. 待办提醒不随每条消息重复
+### I65d. 提醒不随每条消息重复
 
-改动范围：`tool_loop/todo_reminder.rs`。
+改动范围：`tool_loop/todo_reminder.rs`、`tool_loop/vault.rs`、`tool_loop/rendering.rs`。
 
 1. 让模型建立三项待办并只完成一项，再连发两条短消息。请求中不得出现 `Active session todo list`。
-2. 连续 12 次工具请求（可跨多条消息）没有更新待办时，出现一次 `has not been updated for`。
-3. 执行 `/compact` 后再发一条消息，未完成的列表应出现一次。
+2. 每连续 12 次带工具调用的请求（可跨多条消息）没有更新待办，出现一次 `has not been updated for`。一次请求并行调用多个工具只算一次。
+3. 用 `Browser` 打开页面后连发两条消息，请求中不得重复 `Browser: Task binding`；编号变化后应出现一次。
+4. 已有 Vault 的 Worker 会话中，普通消息不带密码库提醒；模型调用 `dc-vault` 时才得到 `VAULT_WORKER_ROUTE`。
+5. 执行 `/compact` 后再发一条消息，未完成的待办和浏览器绑定各出现一次。
 
 ### I66. `!` 命令边运行边显示输出
 

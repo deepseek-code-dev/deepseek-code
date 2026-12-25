@@ -152,6 +152,29 @@ impl ToolLoopExecutor {
         ))
     }
 
+    /// The first request of a turn knows the binding that its history last
+    /// reported, in a Browser result or a reminder.
+    pub(super) fn recall_browser_binding<M: serde::Serialize>(&mut self, messages: &[M]) {
+        if self.browser_binding.is_some() {
+            return;
+        }
+        let Some(root) = self.search_config_path.as_deref().and_then(crate::data_layout::data_root_of) else {
+            return;
+        };
+        let Some(session) = self.conv_id.as_deref() else {
+            return;
+        };
+        let hint = crate::tools::browser::binding_hint(root, session, self.browser.as_ref());
+        let last = messages.iter().rev().find_map(|message| {
+            let row = serde_json::to_value(message).ok()?;
+            crate::tools::browser::last_binding(&row, &hint)
+        });
+        if let Some(same) = last {
+            let seen = if same { hint } else { String::new() };
+            self.browser_binding = Some((self.context_boundary(), seen));
+        }
+    }
+
     fn batch_reports_binding(&self, hint: &str) -> bool {
         self.auto_history
             .iter()

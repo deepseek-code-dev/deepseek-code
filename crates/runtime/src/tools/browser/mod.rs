@@ -283,6 +283,43 @@ pub(crate) fn binding_hint(root: &Path, session: &str, backend: Option<&Backend>
     }
 }
 
+/// Whether the last binding that a model message reports is the one in `hint`.
+/// Text of the user or the model does not count.
+pub(crate) fn last_binding(row: &Value, hint: &str) -> Option<bool> {
+    fn texts<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => found.push(text),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
+            Value::Object(item) => {
+                if let Some(value) = item.get("text").or_else(|| item.get("content")) {
+                    texts(value, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    match row["role"].as_str()? {
+        "tool" => texts(&row["content"], &mut found),
+        "user" => {
+            let blocks = row["content"].as_array().map_or(std::slice::from_ref(&row["content"]), Vec::as_slice);
+            for block in blocks {
+                let mut inner = Vec::new();
+                texts(block, &mut inner);
+                if block["type"] != "tool_result" {
+                    inner.retain(|text| text.starts_with("<system-reminder>\nBrowser: "));
+                }
+                found.extend(inner);
+            }
+        }
+        _ => {}
+    }
+    found.iter().rev().find_map(|text| {
+        let rest = text[text.rfind("Task binding: ")?..].strip_prefix(hint);
+        Some(rest.is_some_and(|rest| !rest.trim_start().starts_with(handoff::PAUSED)))
+    })
+}
+
 fn has_reference(value: &Value) -> Result<bool> {
     let mut found = false;
     match value {

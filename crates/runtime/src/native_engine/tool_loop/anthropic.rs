@@ -237,10 +237,6 @@ impl ToolLoopExecutor {
             {
                 conversation_messages = request_messages.clone();
             }
-            if let Some(reminder) = self.vault_route_reminder() {
-                self.push_anthropic_reminder(&mut request_messages, reminder);
-                conversation_messages = request_messages.clone();
-            }
             if let Some(role) = self.role_after_compaction()? {
                 self.push_anthropic_reminder(&mut request_messages, role);
                 conversation_messages = request_messages.clone();
@@ -270,6 +266,7 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = self.prepare_request()?;
+            self.recall_browser_binding(&request_messages);
             if let Some(reminder) = self.browser_binding_reminder(&tools) {
                 self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
                 append_anthropic_user_reminder(&mut request_messages, reminder);

@@ -3,7 +3,8 @@ use super::*;
 
 const STALE_TODO_TURN_THRESHOLD: usize = 12;
 
-const STALE_TODO_COOLDOWN_TURNS: usize = 12;
+/// The reminder comes again after as many requests as the first time.
+const STALE_TODO_COOLDOWN_TURNS: usize = STALE_TODO_TURN_THRESHOLD - 1;
 
 const MAX_REMINDER_TODO_ITEMS: usize = 8;
 
@@ -314,10 +315,24 @@ mod todo_reminder_tests {
             trail.step(false);
         }
         state.resume(&trail);
-        assert_eq!((0..7).find_map(|_| state.record_turn(false)), None);
-        assert_eq!(state.record_turn(false), Some(25));
+        assert_eq!((0..6).find_map(|_| state.record_turn(false)), None);
+        assert_eq!(state.record_turn(false), Some(24));
         trail.step(true);
         assert_eq!((trail.since_update, trail.since_reminder), (Some(0), None));
+    }
+
+    #[test]
+    fn all_calls_of_one_request_are_one_step() {
+        let call = |id: &str| json!({"id":id, "type":"function", "function":{"name":"Read", "arguments":"{}"}});
+        let request = json!({"role":"assistant", "content":"", "tool_calls":[call("a"), call("b"), call("c")]});
+        let openai: Vec<OpenAIMessage> =
+            serde_json::from_value(json!([request, request, {"role":"assistant", "content":"Done"}])).unwrap();
+        assert_eq!(TodoTrail::of_openai(&openai).steps, 2);
+
+        let block = |id: &str| json!({"type":"tool_use", "id":id, "name":"Read", "input":{}});
+        let request = json!({"role":"assistant", "content":[block("a"), block("b"), block("c")]});
+        let anthropic: Vec<AnthropicMessage> = serde_json::from_value(json!([request, request])).unwrap();
+        assert_eq!(TodoTrail::of_anthropic(&anthropic).steps, 2);
     }
 
     #[tokio::test]
