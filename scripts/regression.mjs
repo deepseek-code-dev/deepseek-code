@@ -9,7 +9,7 @@
 // Everything is built once, then the test programs run next to each other. A
 // test that fails runs once more alone, and the report names it either way.
 import { spawn, spawnSync } from 'node:child_process';
-import { cpus, tmpdir } from 'node:os';
+import { cpus, tmpdir, totalmem } from 'node:os';
 import { createWriteStream, mkdtempSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +78,10 @@ function cargo(commandArgs) {
   return result.stdout;
 }
 
-const programs = tested.length === 0 ? [] : cargo(['test', '--locked', '--no-run', '--quiet',
+// Compiling one of the large crates takes over 4 GB.
+const jobs = Math.min(cpus().length, Math.max(1, Math.floor(totalmem() / 4.5e9)),
+  Number(process.env.CARGO_BUILD_JOBS) || Infinity);
+const programs = tested.length === 0 ? [] : cargo(['test', '--locked', '--no-run', '--quiet', '--jobs', String(jobs),
   '--lib', '--bins', '--tests', '--message-format', 'json-render-diagnostics',
   ...tested.flatMap((name) => ['-p', name])])
   .split('\n').filter(Boolean).map((line) => JSON.parse(line))
@@ -128,7 +131,7 @@ for (const { program, name } of failed) {
   console.log(code === 0 ? `UNSTABLE ${name}: failed, then passed alone` : `FAILED ${name}: twice`);
 }
 if (affected.has(DESKTOP)) {
-  cargo(['check', '--locked', '--quiet', '-p', DESKTOP, '--all-targets']);
+  cargo(['check', '--locked', '--quiet', '--jobs', String(jobs), '-p', DESKTOP, '--all-targets']);
   console.log(`ok     ${DESKTOP}: compiles`);
 }
 console.log(failures ? `${failures} failed` : 'Everything passed');

@@ -8,7 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MARGIN: Duration = Duration::from_millis(600);
+/// For a slow computer: some orders use all of GRACE before the exit begins.
+const MARGIN: Duration = Duration::from_secs(3);
 const GRACE: Duration = Duration::from_secs(5);
 const SECOND_SIGNAL: Duration = Duration::from_millis(1300);
 

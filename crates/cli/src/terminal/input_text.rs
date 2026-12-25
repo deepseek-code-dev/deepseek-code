@@ -154,13 +154,17 @@ impl Undo {
     const MOST: usize = 200;
 
     pub fn new(input: &InputText) -> Self {
-        Self { current: input.clone(), earlier: Vec::new() }
+        Self {
+            current: input.clone(),
+            earlier: Vec::new(),
+        }
     }
 
     /// Notes the state of the input. Call it after everything that may change it.
     pub fn record(&mut self, input: &InputText) {
         if input.chars != self.current.chars {
-            self.earlier.push(std::mem::replace(&mut self.current, input.clone()));
+            self.earlier
+                .push(std::mem::replace(&mut self.current, input.clone()));
             if self.earlier.len() > Self::MOST {
                 self.earlier.remove(0);
             }
@@ -216,7 +220,10 @@ mod tests {
             assert_eq!((at.text().as_str(), at.cursor), (text, cursor), "{code:?}");
         }
         assert!(!press(&mut at, KeyCode::Char('f'), KeyModifiers::ALT));
-        assert!(!press(&mut at, KeyCode::Enter, KeyModifiers::NONE), "Enter sends");
+        assert!(
+            !press(&mut at, KeyCode::Enter, KeyModifiers::NONE),
+            "Enter sends"
+        );
     }
 
     #[test]
