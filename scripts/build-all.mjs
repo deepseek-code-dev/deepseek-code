@@ -60,7 +60,8 @@ if (cli) {
   const cliDir = join(output, 'cli');
   mkdirSync(cliDir, { recursive: true });
   copyFileSync(join(target, `dcl${exe}`), join(cliDir, `dcl${exe}`));
-  copyFileSync('crates/cli/LICENSE', join(cliDir, 'LICENSE'));
+  copyFileSync('LICENSE', join(cliDir, 'LICENSE'));
+  copyFileSync('NOTICE', join(cliDir, 'NOTICE'));
   if (copyOcrPackage(cliDir)) products.push('cli+ocr');
   else products.push('cli');
 }

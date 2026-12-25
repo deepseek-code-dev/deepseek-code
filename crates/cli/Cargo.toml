@@ -3,7 +3,7 @@ name = "deepseek-code-cli"
 version.workspace = true
 edition.workspace = true
 description = "Standalone terminal frontend for the shared DeepSeek Code engine"
-license = "MIT"
+license = "Apache-2.0"
 
 [[bin]]
 name = "dcl"

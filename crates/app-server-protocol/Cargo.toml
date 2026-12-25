@@ -2,7 +2,7 @@
 name = "deepseek-code-app-server-protocol"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "Apache-2.0"
 description = "Serde wire types for the DeepSeek Code app-server"
 
 [dependencies]

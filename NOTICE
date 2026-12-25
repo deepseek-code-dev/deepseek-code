@@ -1,3 +1,13 @@
+DeepSeek Code
+Copyright 2026 The DeepSeek Code contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The crates in vendor/ keep their own licenses.
+
+Versions published before 2026-12-25 were under the MIT License. Code from
+them keeps this notice:
+
 MIT License
 
 Copyright (c) 2026 Claude Code Rust Contributors

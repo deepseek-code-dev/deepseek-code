@@ -2,7 +2,7 @@
 name = "deepseek-code-app-server"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license = "Apache-2.0"
 description = "Embeddable Codex-compatible app-server"
 
 [dependencies]

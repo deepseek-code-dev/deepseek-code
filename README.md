@@ -294,7 +294,7 @@ Before starting on a large change, consider opening an issue to discuss the appr
 
 ## License
 
-MIT -- see the [LICENSE](LICENSE) file for details. (If no LICENSE file exists at the repository root, the project defaults to MIT terms as stated here.)
+[Apache License 2.0](LICENSE). Versions published before 2026-12-25 were under the MIT License; see [NOTICE](NOTICE).
 
 ---
 
