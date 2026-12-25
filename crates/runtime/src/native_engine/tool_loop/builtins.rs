@@ -598,7 +598,7 @@ impl ToolLoopExecutor {
         .await
     }
 
-    async fn run_builtin_inner_with_id(
+    pub(super) async fn run_builtin_inner_with_id(
         &self,
         tool_name: &str,
         tool_input: &Value,
@@ -606,6 +606,9 @@ impl ToolLoopExecutor {
         cwd: &str,
         approved: bool,
     ) -> Result<Value> {
+        if let Some(parts) = self.mixed_read(tool_name, tool_input) {
+            return Box::pin(self.read_both(tool_input, parts, tool_use_id, cwd, approved)).await;
+        }
         if let Some(project) = self.remote_for(tool_name, tool_input) {
             return Box::pin(self.run_remote(project, tool_name, tool_input, approved)).await;
         }

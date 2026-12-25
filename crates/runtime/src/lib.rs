@@ -111,3 +111,5 @@ mod test_env;
 #[cfg(test)]
 #[path = "../tests/support/executable.rs"]
 mod test_executable;
+#[cfg(all(test, unix))]
+mod test_permissions;

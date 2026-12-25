@@ -118,7 +118,12 @@ impl RemoteShell {
         let limit = (self.background && self.explicit).then_some(self.timeout);
         let spawn = move |(stdout, stderr): (PathBuf, PathBuf)| {
             tokio::spawn(async move {
-                let logs = [std::fs::File::create(stdout)?, std::fs::File::create(stderr)?];
+                // Read again for the result, which does not repeat the output.
+                let create = |path| {
+                    let mut options = std::fs::OpenOptions::new();
+                    options.read(true).write(true).create(true).truncate(true).open(path)
+                };
+                let logs = [create(stdout)?, create(stderr)?];
                 let running = start(logs);
                 let result = match limit {
                     // Dropping the call stops the command on the host.

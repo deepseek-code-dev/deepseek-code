@@ -30,23 +30,60 @@ impl ToolLoopExecutor {
             return None;
         }
         if matches!(name, "Read" | "Grep" | "Glob" | "ListDir") {
-            let root = self.search_config_path.as_deref().and_then(crate::data_layout::data_root_of);
             let mut paths = crate::tools::read::requested_paths(input);
             paths.extend(input["path"].as_str());
-            let own = |path: &&str| {
-                let path = std::path::Path::new(path);
-                root.is_some_and(|root| {
-                    path.starts_with(root)
-                        && !path.starts_with(root.join("remote"))
-                        && !path.starts_with(root.join("remote-agent"))
-                        && path.exists()
-                })
-            };
-            if !paths.is_empty() && paths.iter().all(own) {
+            if !paths.is_empty() && paths.iter().all(|path| self.own_file(path)) {
                 return None;
             }
         }
         Some(project)
+    }
+
+    /// A file of the engine on this computer, not of the project.
+    fn own_file(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        let root = self.search_config_path.as_deref().and_then(crate::data_layout::data_root_of);
+        root.is_some_and(|root| {
+            path.starts_with(root)
+                && !path.starts_with(root.join("remote"))
+                && !path.starts_with(root.join("remote-agent"))
+                && path.exists()
+        })
+    }
+
+    /// The parts of a `Read` that names files of both computers, in order.
+    pub(super) fn mixed_read(&self, name: &str, input: &Value) -> Option<Vec<Value>> {
+        self.remote.as_ref()?;
+        let files = input["files"].as_array().filter(|_| name == "Read")?;
+        if files.len() > crate::tools::read::MAX_MULTI_FILES || input.get("select").is_some() {
+            return None;
+        }
+        let own = |file: &Value| file["file_path"].as_str().is_some_and(|path| self.own_file(path));
+        let parts: Vec<Value> = files
+            .chunk_by(|a, b| own(a) == own(b))
+            .map(|files| {
+                let mut part = input.clone();
+                part["files"] = json!(files);
+                part
+            })
+            .collect();
+        (parts.len() > 1).then_some(parts)
+    }
+
+    /// Reads each part where its files are.
+    pub(super) async fn read_both(
+        &self,
+        input: &Value,
+        parts: Vec<Value>,
+        id: Option<&str>,
+        cwd: &str,
+        approved: bool,
+    ) -> Result<Value> {
+        let reads = parts
+            .iter()
+            .map(|part| self.run_builtin_inner_with_id("Read", part, id, cwd, approved));
+        let results = futures::future::join_all(reads).await;
+        join_reads(input, results)
     }
 
     pub(super) async fn run_remote(
@@ -70,7 +107,7 @@ impl ToolLoopExecutor {
         };
         let session = self.conv_id.clone();
         if name != "Bash" || input["detach"] == true {
-            return crate::remote_project::call(project, session.as_deref(), work(input), None).await;
+            return crate::remote_project::call(project, session.as_deref(), work(input)).await;
         }
         anyhow::ensure!(
             input["interaction"].is_null(),
@@ -86,7 +123,7 @@ impl ToolLoopExecutor {
         let (project, work) = (project.clone(), work(input));
         let result = shell
             .run(move |logs| async move {
-                crate::remote_project::call(&project, session.as_deref(), work, Some(logs)).await
+                crate::remote_project::call_shell(&project, session.as_deref(), work, logs).await
             })
             .await?;
         // Failure text is the same JSON a local command produces.
@@ -95,6 +132,41 @@ impl ToolLoopExecutor {
         }
         Ok(result)
     }
+}
+
+fn join_reads(input: &Value, results: Vec<Result<Value>>) -> Result<Value> {
+    let (mut content, mut files) = (Vec::new(), Vec::new());
+    for result in results {
+        let value = match result {
+            Ok(value) => value,
+            // A part without any readable file reports its result as text.
+            Err(error) => serde_json::from_str::<Value>(&error.to_string())
+                .ok()
+                .filter(|value| value["files"].is_array())
+                .ok_or(error)?,
+        };
+        content.push(value["content"].as_str().unwrap_or_default().to_owned());
+        files.extend(value["files"].as_array().into_iter().flatten().cloned());
+    }
+    let content = content.join("\n\n");
+    let limit = crate::tools::read::MAX_TEXT_BYTES;
+    let large = |value: &Value| value["allow_large"] == true;
+    let all_large = input["files"].as_array().is_some_and(|files| files.iter().all(large));
+    anyhow::ensure!(
+        content.len() <= limit || large(input) || all_large,
+        "Combined multi-file Read output ({} KB) exceeds the {} KB read limit. Read fewer files, use offset/limit, or pass allow_large=true.",
+        content.len() / 1024,
+        limit / 1024
+    );
+    let read = files.iter().filter(|file| file["ok"] == true).count();
+    let mut result = json!({"content": content, "files": files, "is_error": read == 0});
+    if read == 0 {
+        return Err(anyhow!(serde_json::to_string_pretty(&result)?));
+    }
+    if read < files.len() {
+        result["partial_success"] = json!(true);
+    }
+    Ok(result)
 }
 
 /// One conversation's tools on the host. It has no model, no hooks and no
@@ -175,5 +247,33 @@ impl RemoteSession {
             files.mcp_outputs.clear();
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(content: &str, ok: bool) -> Value {
+        json!({"content":content,"files":[{"file_path":content,"ok":ok}],"is_error":!ok})
+    }
+
+    #[test]
+    fn parts_of_a_read_are_joined_in_order() {
+        let failed = |text: &str| Err(anyhow!(format!("{:#}", part(text, false))));
+        let joined = join_reads(&json!({}), vec![Ok(part("a", true)), failed("b"), Ok(part("c", true))]).unwrap();
+        assert_eq!(joined["content"], "a\n\nb\n\nc");
+        assert_eq!(joined["files"].as_array().unwrap().len(), 3);
+        assert_eq!((&joined["is_error"], &joined["partial_success"]), (&json!(false), &json!(true)));
+
+        let error = join_reads(&json!({}), vec![failed("a"), failed("b")]).unwrap_err().to_string();
+        assert_eq!(serde_json::from_str::<Value>(&error).unwrap()["is_error"], true);
+        let lost = join_reads(&json!({}), vec![Ok(part("a", true)), Err(anyhow!("no connection"))]);
+        assert_eq!(lost.unwrap_err().to_string(), "no connection");
+
+        let long = "x".repeat(crate::tools::read::MAX_TEXT_BYTES);
+        let both = || vec![Ok(part(&long, true)), Ok(part("b", true))];
+        assert!(join_reads(&json!({}), both()).is_err());
+        assert!(join_reads(&json!({"allow_large":true}), both()).is_ok());
     }
 }

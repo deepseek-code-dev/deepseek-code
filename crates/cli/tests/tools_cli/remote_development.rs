@@ -47,6 +47,10 @@ async fn tools_mentions_and_mcp_servers_of_a_remote_project_work_on_the_host() {
         "command":"node", "args":["server.cjs"], "env":{"TOKEN":"a 'quoted' value"}
     }}});
     fs::write(data.join("mcp-servers.json"), servers.to_string()).unwrap();
+    let own = data.join("skills/own.txt");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::write(&own, "text of this computer\n").unwrap();
+    tool_loading::enable(&data, &["ApplyPatch"]);
     let _agents = Agents(host.clone());
 
     let calls = vec![
@@ -55,6 +59,12 @@ async fn tools_mentions_and_mcp_servers_of_a_remote_project_work_on_the_host() {
         ("Read", json!({"file_path":"notes.txt"})),
         ("Write", json!({"file_path":"made.txt","content":"by dcl"})),
         ("mcp__probe__where", json!({})),
+        // Files of both computers in one call.
+        ("Read", json!({"files":[
+            {"file_path":"notes.txt"}, {"file_path":own}, {"file_path":"made.txt"}
+        ]})),
+        ("Bash", json!({"command":"echo streamed-once; echo to-stderr >&2; exit 3"})),
+        ("ApplyPatch", json!({"patch":"*** Begin Patch\n*** Update File: made.txt\n@@\n-by dcl\n+by patch\n*** End Patch\n"})),
     ];
     let (mock, base, _server) = serve("openai", calls).await;
     let mut command = cli_command(&data, &here, &base, "openai", "bypass", "fixture");
@@ -70,18 +80,25 @@ async fn tools_mentions_and_mcp_servers_of_a_remote_project_work_on_the_host() {
     let first = requests[0]["messages"].to_string();
     assert!(first.contains("remote-instructions-marker"), "{first}");
     assert!(first.contains("mentioned-file") && first.contains("remote notes"), "{first}");
+    assert!(first.contains("Browser runs on the user's computer as well"), "{first}");
     let messages = requests.last().unwrap()["messages"].as_array().unwrap();
     let results: Vec<&str> = messages
         .iter()
         .filter(|message| message["role"] == "tool")
         .map(|message| message["content"].as_str().unwrap())
         .collect();
-    assert_eq!(results.len(), 5, "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(results.len(), 8, "{}", String::from_utf8_lossy(&output.stderr));
     let sub = project.join("sub");
     assert!(results[0].contains("yes"), "{}", results[0]);
     assert!(results[1].contains(sub.to_str().unwrap()), "{}", results[1]);
     assert!(results[2].contains("remote notes"), "{}", results[2]);
-    assert_eq!(fs::read_to_string(project.join("made.txt")).unwrap(), "by dcl");
+    assert_eq!(fs::read_to_string(project.join("made.txt")).unwrap().trim_end(), "by patch");
+    let places = ["remote notes", "text of this computer", "by dcl"]
+        .map(|text| results[5].find(text).unwrap_or_else(|| panic!("{text}: {}", results[5])));
+    assert!(places.is_sorted(), "{}", results[5]);
+    for text in ["streamed-once", "to-stderr", "3"] {
+        assert!(results[6].contains(text), "{}", results[6]);
+    }
     let place = format!("host=yes token=a 'quoted' value in {}", project.display());
     assert!(results[4].contains(&place), "{}", results[4]);
 

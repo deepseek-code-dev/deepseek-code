@@ -2255,6 +2255,7 @@ mod tests {
             &roots,
             "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch",
         );
+        let _permissions = crate::test_permissions::obey_permission_bits();
         set_mode(&work, 0o555);
         let report = apply(&roots, &plan);
         set_mode(&work, 0o755);

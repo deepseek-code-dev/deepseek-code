@@ -424,10 +424,20 @@ fn read_only_mcp_mode_directory_preserves_disabled_server() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     // Root bypasses directory write bits. Run the command as an ordinary UID
-    // in that case so the same chmod fixture exercises a real EACCES.
+    // in that case so the same chmod fixture exercises a real EACCES. That
+    // user may not reach the build directory, so give it a copy.
+    let as_root = unsafe { libc::geteuid() } == 0;
+    let programs = tempfile::tempdir().unwrap();
+    let mut program = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dcl"));
+    if as_root {
+        fs::set_permissions(programs.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let copy = programs.path().join("dcl");
+        crate::test_executable::copy(&program, &copy).unwrap();
+        program = copy;
+    }
     let run = |args: &[&str]| {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
-        if unsafe { libc::geteuid() } == 0 {
+        let mut cmd = std::process::Command::new(&program);
+        if as_root {
             use std::os::unix::process::CommandExt;
             chown(root, Some(65534), Some(65534)).unwrap();
             cmd.gid(65534).uid(65534);

@@ -11,11 +11,11 @@ use tokio::sync::mpsc;
 mod structured;
 
 /// Text over this size needs offset/limit or allow_large.
-const MAX_TEXT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Maximum files in one multi-file Read call.
-const MAX_MULTI_FILES: usize = 20;
+pub(crate) const MAX_MULTI_FILES: usize = 20;
 
 pub(crate) fn requested_paths(input: &Value) -> Vec<&str> {
     if let Some(files) = input.get("files").and_then(Value::as_array) {

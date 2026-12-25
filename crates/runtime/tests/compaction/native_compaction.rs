@@ -1124,6 +1124,10 @@ async fn native_window_survives_reload_fork_and_actual_next_request_without_rewr
     let index = dir.path().join(".codegraph");
     std::fs::create_dir(&index).unwrap();
     std::fs::write(index.join("codegraph.db"), b"fixture").unwrap();
+    // By default the skill is inlined only where codegraph is installed.
+    let config = dir.path().join("data/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("skill-states.json"), r#"{"skills":{"codegraph":"always"}}"#).unwrap();
     compaction::compact(
         &engine,
         &store.db,

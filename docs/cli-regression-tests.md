@@ -808,6 +808,8 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 3. 断线：命令运行中结束本机的 `ssh` 进程，输出应补齐且只执行一次；结束远程的 `remote-agent --serve`，应提示结果未知且不重复执行。`!命令` 运行中按 Ctrl+C，远程的进程应结束，本机的 `ssh` 连接保留；断线期间按 Ctrl+C，重连后远程的进程也应结束（`cargo test --locked -p deepseek-code-cli --test terminal_pty remote_interrupt`）。
 4. `/mcp` 中把服务在本机和远程之间切换，用 `ps` 确认进程所在的主机，退出 dcl 后进程结束。远程的进程参数里不应出现 MCP 环境变量的值。
 5. `/diff`、`@` 补全和 `!命令` 显示远程的内容；权限确认显示远程路径，拒绝后远程没有变化。
+6. 流量：模型在本机请求，SSH 只应传工具参数、结果和变化的项目信息。`cargo test --locked -p deepseek-code-runtime --lib -- remote_project::compact` 检查未变的文件列表与项目信息不重传、Bash 输出和补丁差异只传一次、重连后补齐。真实主机上用 `ss -tnpi` 比较共享 `ssh` 进程的 `bytes_received`，用 `/proc/<pid>/io` 的 `wchar` 看压缩前的量；第二轮起不应再出现与 `files.json` 同样大小的传输。新旧版本混用时应回到完整传输。
+7. 一次 Read 同时读取 dcl 自己的文件（如后台任务日志、记忆）和项目文件，各在所在的主机读取，顺序不变：`cargo test --locked -p deepseek-code-runtime --lib -- tool_loop::remote::` 与第 1 项的集成测试。
 
 源码标识（`crates/cli/build.rs`，debug 构建只显示提交号和 `debug`，不检查未提交的修改，`--ssh` 仍按文件内容比较；以下适用于 release 构建）：
 

@@ -3,6 +3,7 @@
 //! connects again after a failure. A call is identified by its ID, so a
 //! repeated send attaches to the running call and never runs it twice.
 use super::{
+    compact::{self, Known, Reply},
     protocol::{Call, Event, Request, Work, READY},
     Project,
 };
@@ -35,15 +36,31 @@ const UNSENT_LIMIT: Duration = Duration::from_secs(60);
 /// How long a lost connection is opened again only to stop a call.
 const CANCEL_LIMIT: Duration = Duration::from_secs(10 * 60);
 
-type Reply = std::result::Result<Value, String>;
-
 struct Pending {
     call: Call,
     /// Written to a connection at least once: it may be running.
     sent: bool,
     since: Instant,
     reply: oneshot::Sender<Reply>,
-    logs: Option<[std::fs::File; 2]>,
+    logs: Option<Logs>,
+}
+
+/// Where the output of a running command goes.
+struct Logs {
+    files: [std::fs::File; 2],
+    /// Whether the result needs the output too; the files must be readable.
+    restore: bool,
+}
+
+impl Logs {
+    fn text(&mut self, stream: usize) -> Result<String> {
+        use std::io::{Read as _, Seek as _};
+        let file = &mut self.files[stream];
+        let mut text = String::new();
+        file.rewind()?;
+        file.read_to_string(&mut text).context("Reading the log of a remote command")?;
+        Ok(text)
+    }
 }
 
 #[derive(Default)]
@@ -109,16 +126,32 @@ impl Drop for Cancel<'_> {
     }
 }
 
-/// Runs one call on the project's host and waits for its result. `logs`
-/// receives stdout and stderr while a command runs.
-pub(crate) async fn call(
+/// Runs one call on the project's host and waits for its result.
+pub(crate) async fn call(project: &Project, session: Option<&str>, work: Work) -> Result<Value> {
+    let data_dir = crate::runtime::resolve_default_data_dir()?;
+    request(&data_dir, &project.target, &project.root, session, work, None, Known::new()).await
+}
+
+/// Like `call`. The files receive stdout and stderr while the command runs and
+/// must be readable, because the result does not repeat what they hold.
+pub(crate) async fn call_shell(
     project: &Project,
     session: Option<&str>,
     work: Work,
-    logs: Option<[std::fs::File; 2]>,
+    files: [std::fs::File; 2],
 ) -> Result<Value> {
     let data_dir = crate::runtime::resolve_default_data_dir()?;
-    request(&data_dir, &project.target, &project.root, session, work, logs).await
+    let logs = Some(Logs { files, restore: true });
+    request(&data_dir, &project.target, &project.root, session, work, logs, Known::new()).await
+}
+
+/// Asks for something that seldom changes. The host sends only the parts that
+/// differ from `saved`.
+pub(super) async fn call_saved(project: &Project, work: Work, saved: Option<Value>) -> Result<Value> {
+    let data_dir = crate::runtime::resolve_default_data_dir()?;
+    let known = saved.as_ref().map(compact::known).unwrap_or_default();
+    let value = request(&data_dir, &project.target, &project.root, None, work, None, known).await?;
+    compact::restore_known(value, saved)
 }
 
 async fn request(
@@ -127,7 +160,8 @@ async fn request(
     root: &str,
     session: Option<&str>,
     work: Work,
-    logs: Option<[std::fs::File; 2]>,
+    logs: Option<Logs>,
+    known: Known,
 ) -> Result<Value> {
     let client = client(data_dir, target);
     let id = uuid::Uuid::new_v4().to_string();
@@ -138,6 +172,8 @@ async fn request(
         root: root.to_owned(),
         work,
         received: [0; 2],
+        compact: true,
+        known,
     };
     lock(&client.state).pending.insert(
         id.clone(),
@@ -321,8 +357,12 @@ async fn serve(
 fn receive(client: &Client, event: Event) -> Result<()> {
     match event {
         Event::Hello { .. } => {}
-        Event::Output { id, stream, at, data } => {
-            let data = base64::engine::general_purpose::STANDARD.decode(data)?;
+        Event::Output { id, stream, at, data, text } => {
+            let data = if text {
+                data.into_bytes()
+            } else {
+                base64::engine::general_purpose::STANDARD.decode(data)?
+            };
             let mut state = lock(&client.state);
             if let Some(pending) = state.pending.get_mut(&id) {
                 let received = pending.call.received.get_mut(stream).context("Unknown stream")?;
@@ -330,13 +370,13 @@ fn receive(client: &Client, event: Event) -> Result<()> {
                 let known = received.saturating_sub(at) as usize;
                 if at <= *received && known < data.len() {
                     if let Some(logs) = &mut pending.logs {
-                        logs[stream].write_all(&data[known..])?;
+                        logs.files[stream].write_all(&data[known..])?;
                     }
                     *received += (data.len() - known) as u64;
                 }
             }
         }
-        Event::Done { id, result } => {
+        Event::Done { id, mut result, omitted } => {
             let pending = {
                 let mut state = lock(&client.state);
                 state.cancelled.remove(&id);
@@ -344,8 +384,18 @@ fn receive(client: &Client, event: Event) -> Result<()> {
             };
             let _ = client.outbox.send(Request::Ack { id });
             if let Some(mut pending) = pending {
+                let restored = match &mut pending.logs {
+                    // `complete_logs` must not see text that was left out.
+                    Some(logs) if !logs.restore => Ok(()),
+                    logs => compact::unpack(&mut result, &omitted, |stream| {
+                        logs.as_mut().context("No log")?.text(stream)
+                    }),
+                };
+                if let Err(error) = restored {
+                    result = Err(format!("The command ended on the remote host, but its result is incomplete: {error:#}"));
+                }
                 if let Some(logs) = &mut pending.logs {
-                    complete_logs(logs, pending.call.received, &result);
+                    complete_logs(&mut logs.files, pending.call.received, &result);
                 }
                 let _ = pending.reply.send(result);
             }
@@ -823,7 +873,7 @@ pub struct Folder {
 }
 
 pub async fn browse(data_dir: &Path, target: &str, folder: &str) -> Result<Folder> {
-    let value = request(data_dir, target, folder, None, Work::Folders, None).await?;
+    let value = request(data_dir, target, folder, None, Work::Folders, None, Known::new()).await?;
     Ok(serde_json::from_value(value)?)
 }
 
@@ -844,7 +894,7 @@ pub async fn view(
         path: path.into(),
         query: query.into(),
     };
-    call(&project, None, work, None).await
+    call(&project, None, work).await
 }
 
 /// The key fingerprints of a host that was never logged in to; `None` when
@@ -878,7 +928,14 @@ pub async fn user_command(
         .into(),
         approved: true,
     };
-    Some(match call(&project, Some(session), work, Some(logs)).await {
+    let run = async {
+        let data_dir = crate::runtime::resolve_default_data_dir()?;
+        // Only the exit code of the result is used.
+        let logs = Some(Logs { files: logs, restore: false });
+        request(&data_dir, &project.target, &project.root, Some(session), work, logs, Known::new())
+            .await
+    };
+    Some(match run.await {
         Ok(value) => Ok(value["exit_code"].as_i64().map(|code| code as i32)),
         // A command that failed reports its result as text.
         Err(error) => match serde_json::from_str::<Value>(&error.to_string()) {

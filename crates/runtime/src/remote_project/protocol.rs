@@ -1,4 +1,5 @@
 //! One JSON object per line in each direction.
+use super::compact::{Known, Omitted};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -28,6 +29,12 @@ pub(crate) struct Call {
     /// Bytes of stdout and stderr the client already has.
     #[serde(default)]
     pub received: [u64; 2],
+    /// The client understands `Output::text` and `Done::omitted`.
+    #[serde(default)]
+    pub compact: bool,
+    /// What the client has saved of an earlier answer; see `compact`.
+    #[serde(default, skip_serializing_if = "Known::is_empty")]
+    pub known: Known,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +67,19 @@ pub(crate) enum Work {
 pub(crate) enum Event {
     /// A new `instance` means the agent restarted and lost its calls.
     Hello { instance: String, home: String },
-    Output { id: String, stream: usize, at: u64, data: String },
-    Done { id: String, result: Result<Value, String> },
+    Output {
+        id: String,
+        stream: usize,
+        at: u64,
+        data: String,
+        /// `data` is the text itself, which compresses far better than Base64.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        text: bool,
+    },
+    Done {
+        id: String,
+        result: Result<Value, String>,
+        #[serde(default, skip_serializing_if = "Omitted::is_empty")]
+        omitted: Omitted,
+    },
 }
