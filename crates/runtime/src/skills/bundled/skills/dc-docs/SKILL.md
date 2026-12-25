@@ -428,6 +428,10 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 要用 `ImNotify` 通过 Telegram 发送文字或附件、核对私聊和话题，或使用 BotFather 创建机器人、配置 `dcl im` 长轮询和排查收发，先加载 `Skill({"skill":"dc-im-telegram-docs"})`。
 
+### Slack 消息推送与 Socket Mode
+
+要用 `ImNotify` 通过 Slack 发送文字和文件、核对私信和话题，或配置应用清单、Socket Mode 和文件权限，先加载 `Skill({"skill":"dc-im-slack-docs"})`。
+
 ### 配置 MCP 服务
 
 全局配置位于 §7 数据目录根的 `mcp-servers.json`，CLI 与 Desktop 共用。用 `"$DCL" mcp --help` 查 `hosts/list/add/remove/restart` 及相应子命令帮助。优先用 CLI 修改；`mcp add` 只写配置。修改后在下一轮检查加载情况，不支持热加载的构建需重开会话。`/doctor` 仅在 REPL 内可用。

@@ -115,7 +115,8 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
      Bot User OAuth Token (xoxb-...).
   3. Under Basic Information > App-Level Tokens, Generate Token and Scopes,
      add the scope connections:write and copy the token (xapp-...).
-  4. dcl im login slack --token xoxb-... --app-token xapp-...
+  4. Set DCL_IM_SLACK_TOKEN and DCL_IM_SLACK_APP_TOKEN securely, then run dcl im login slack.
+     For file uploads, add files:write to the bot scopes and reinstall existing apps.
   5. dcl im run, then open the app under Apps in Slack and send it a message.
      Slack keeps messages that start with / for its own commands, so send
      commands as @DeepSeek Code /help. In a channel, /invite the app and
@@ -127,7 +128,8 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
      Bot User OAuth Token（xoxb-...）。
   3. 在 Basic Information > App-Level Tokens 点 Generate Token and Scopes，
      添加 connections:write 权限，复制生成的令牌（xapp-...）。
-  4. dcl im login slack --token xoxb-... --app-token xapp-...
+  4. 安全设置 DCL_IM_SLACK_TOKEN 和 DCL_IM_SLACK_APP_TOKEN，然后运行 dcl im login slack。
+     发送附件需要机器人权限 files:write，旧应用补权限后请重新安装到工作区。
   5. dcl im run，然后在 Slack 的 Apps 下打开应用给它发消息。
      Slack 会拦截以 / 开头的消息，指令请这样发：@DeepSeek Code /help。
      在频道中先 /invite 应用再 @ 它，每次提及会开一个话题（thread）。",
@@ -203,6 +205,7 @@ mod tests {
     fn slack_manifest_is_printable() {
         let manifest = guide("slack", "manifest").unwrap();
         assert!(manifest.contains("socket_mode_enabled: true"));
+        assert!(manifest.contains("- files:write"));
         assert!(guide("slack", "").unwrap().contains("/im slack manifest"));
     }
 }

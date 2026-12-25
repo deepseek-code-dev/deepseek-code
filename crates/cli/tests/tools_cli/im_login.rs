@@ -141,14 +141,17 @@ fn im_slash_command_lists_status_and_guides_without_a_model() {
         assert!(stdout.contains(&format!("/im {id}")), "{stdout}");
     }
     for (prompt, needle) in [
-        ("/im slack", "dcl im login slack --token xoxb-... --app-token xapp-..."),
+        ("/im slack", "DCL_IM_SLACK_APP_TOKEN"),
         ("/im qq", "dcl im login qq"),
         ("/im tg", "dcl im login telegram"),
-        ("/im slack manifest", "socket_mode_enabled: true"),
+        ("/im slack manifest", "files:write"),
     ] {
         let output = one_shot(dir.path(), prompt);
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && stdout.contains(needle), "{prompt}: {stdout}");
+        if prompt == "/im slack manifest" {
+            assert!(stdout.contains("socket_mode_enabled: true"));
+        }
     }
     let unknown = one_shot(dir.path(), "/im matrix");
     assert!(!unknown.status.success());

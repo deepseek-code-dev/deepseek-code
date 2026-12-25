@@ -1437,6 +1437,17 @@ mod tests {
         assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"lark"})"#));
         assert!(guide.contains(r#"ImNotify({"action":"send","channel":"lark""#));
         assert!(guide.contains(r#""file_path":"#));
+        let slack = &found["dc-im-slack-docs"];
+        assert!(slack.listed() && slack.model_invocable() && slack.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-slack-docs"})"#));
+        let guide = slack.render("", "session").unwrap();
+        assert!(guide.contains("DCL_IM_SLACK_TOKEN=") && guide.contains("DCL_IM_SLACK_APP_TOKEN="));
+        assert!(guide.contains("/im slack manifest") && guide.contains("files:write"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"slack"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"slack""#));
+        assert!(guide.contains(r#""file_path":"./report.zip""#));
         let telegram = &found["dc-im-telegram-docs"];
         assert!(telegram.listed() && telegram.model_invocable() && telegram.user_invocable);
         assert!(found["dc-docs"]

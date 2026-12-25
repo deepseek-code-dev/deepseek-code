@@ -121,6 +121,7 @@ fn manifest_enables_socket_mode_and_interactivity() {
         "app_mention",
         "message.im",
         "chat:write",
+        "files:write",
     ] {
         assert!(SLACK_APP_MANIFEST.contains(needle), "{needle}");
     }

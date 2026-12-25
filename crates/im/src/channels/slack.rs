@@ -8,6 +8,11 @@
 //!   clicks); every envelope is acknowledged with its `envelope_id`.
 //! - Outbound: `chat.postMessage` / `chat.update` with `markdown_text`, so the
 //!   model's Markdown renders natively; approval buttons use Block Kit.
+//!   Files use Slack's external upload and completion API.
+
+mod upload;
+#[cfg(test)]
+mod upload_tests;
 
 use crate::channel::{
     AuthState, ButtonMode, CardActionEvent, ChannelCapabilities, ChannelStatus, ChatTarget,
@@ -53,6 +58,7 @@ oauth_config:
     bot:
       - app_mentions:read
       - chat:write
+      - files:write
       - im:history
       - im:read
 settings:
@@ -98,6 +104,7 @@ impl SlackChannel {
     /// Point the Web API at another base URL (tests use a local server).
     pub fn with_api_base(state: Arc<ImStateStore>, api_base: impl Into<String>) -> ImResult<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ImError::Transport(format!("reqwest build failed: {e}")))?;
         Ok(Self {
@@ -286,28 +293,38 @@ async fn api_call(
     token: &str,
     body: &Value,
 ) -> ImResult<Value> {
-    let response: Value = client
+    let request = client
         .post(format!("{api_base}/{method}"))
         .bearer_auth(token)
         .timeout(Duration::from_secs(15))
-        .json(body)
+        .json(body);
+    api_response(request, method).await
+}
+
+async fn api_response(request: reqwest::RequestBuilder, method: &str) -> ImResult<Value> {
+    let response = request
         .send()
         .await
-        .map_err(|e| ImError::Transport(format!("slack {method} failed: {e}")))?
+        .map_err(|e| ImError::Transport(format!("slack {method} failed: {}", e.without_url())))?;
+    let status = response.status();
+    let response: Value = response
         .json()
         .await
-        .map_err(|e| ImError::Protocol(format!("slack {method} decode failed: {e}")))?;
-    if response["ok"].as_bool() == Some(true) {
+        .map_err(|_| ImError::Protocol(format!("slack {method} HTTP {status}: invalid JSON")))?;
+    if status.is_success() && response["ok"] == true {
         return Ok(response);
     }
-    let code = response["error"].as_str().unwrap_or("unknown").to_string();
-    Err(match code.as_str() {
+    let code = response["error"]
+        .as_str()
+        .filter(|s| s.len() <= 80 && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+        .unwrap_or("unknown");
+    Err(match code {
         "invalid_auth"
         | "not_authed"
         | "account_inactive"
         | "token_revoked"
         | "not_allowed_token_type" => ImError::AuthRequired(format!("slack {method}: {code}")),
-        _ => ImError::Protocol(format!("slack {method}: {code}")),
+        _ => ImError::Protocol(format!("slack {method} HTTP {status}: {code}")),
     })
 }
 
@@ -531,11 +548,11 @@ impl ImChannel for SlackChannel {
             stream_mode: StreamMode::EditInPlace,
             buttons: ButtonMode::NativeCallback,
             supports_typing: false,
-            supports_media_send: false,
+            supports_media_send: true,
             supports_quote: false,
             supports_qr_login: false,
             max_text_chars: MAX_MARKDOWN_CHARS,
-            max_file_bytes: 0,
+            max_file_bytes: upload::MAX_FILE_BYTES,
             reply_window_quota: None,
         }
     }
@@ -623,6 +640,9 @@ impl ImChannel for SlackChannel {
 
     async fn send(&self, target: &ChatTarget, msg: OutboundMessage) -> ImResult<DeliveryReceipt> {
         let account = self.load_account(&target.account_id).await?;
+        if !msg.attachments.is_empty() {
+            return self.send_file(&account.bot_token, target, &msg).await;
+        }
         let mut body = message_body(target, &msg);
         if let Some(thread) = &target.thread_id {
             body["thread_ts"] = json!(thread);
@@ -638,8 +658,9 @@ impl ImChannel for SlackChannel {
         Ok(DeliveryReceipt {
             message_id: response["ts"]
                 .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ImError::Protocol("slack chat.postMessage: missing ts".into()))?
+                .to_string(),
             sent_at: Utc::now(),
         })
     }
@@ -650,6 +671,9 @@ impl ImChannel for SlackChannel {
         receipt: &DeliveryReceipt,
         msg: OutboundMessage,
     ) -> ImResult<()> {
+        if receipt.message_id.starts_with('F') || !msg.attachments.is_empty() {
+            return Err(ImError::Unsupported);
+        }
         let account = self.load_account(&target.account_id).await?;
         let mut body = message_body(target, &msg);
         body["ts"] = json!(receipt.message_id);
