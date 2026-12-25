@@ -87,6 +87,8 @@ pub(super) struct State {
     pub(super) inspection_title: String,
     pub(super) inspection_scroll: usize,
     pub(super) agent_center_command: Option<&'static str>,
+    /// `/vault` was submitted; the loop opens the panel in this terminal.
+    pub(super) vault_requested: bool,
     pub(super) agent_detail: Option<crate::background_commands::HistoryAddress>,
     pub(super) transcript: Vec<change_view::Line>,
     pub(super) shells: usize,
@@ -166,6 +168,7 @@ pub(super) const LIVE_COMMANDS: &[&str] = &[
     "/subagents",
     "/status",
     "/tasks",
+    "/vault",
 ];
 
 /// Spinner glyphs, played forward and back.
@@ -279,6 +282,7 @@ impl State {
             inspection_title: "Status".into(),
             inspection_scroll: 0,
             agent_center_command: None,
+            vault_requested: false,
             agent_detail: None,
             transcript: Vec::new(),
             shells: 0,
@@ -659,7 +663,11 @@ impl State {
         let text = self.draft.take();
         self.undo.clear();
         if crate::vault_panel::is_command(&text) {
-            return Some(crate::vault_panel::LOCAL_ONLY.into());
+            if text.trim() != "/vault" {
+                return Some(crate::vault_panel::LOCAL_ONLY.into());
+            }
+            self.vault_requested = true;
+            return None;
         }
         if self.answer.is_none() {
             // A stashed draft comes back at the next prompt.
@@ -717,7 +725,7 @@ impl State {
             return None;
         }
         if text.trim().starts_with('/') && !(self.goal_proposal.is_some() && self.activity.starts_with("Task complete")) {
-            return Some("While working, use /btw QUESTION, /mcp, /status, /tasks, /tasks show ID or type a prompt to queue; other commands are available after completion.".into());
+            return Some("While working, use /btw QUESTION, /mcp, /status, /tasks, /tasks show ID, /vault or type a prompt to queue; other commands are available after completion.".into());
         }
         // Plain text waits under the work until the model reads it; the turn's
         // owner says when anything else runs.

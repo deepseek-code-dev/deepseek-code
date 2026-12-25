@@ -1060,8 +1060,22 @@ fn vault_commands_never_steer_queue_or_enter_history() {
     assert!(!state.queue_message(&send));
     state.draft.insert("/vault private-value");
     assert!(!state.submit(&send).unwrap().contains("private-value"));
+    assert!(!state.vault_requested);
     assert!(receive.try_recv().is_err());
     assert!(state.history.is_empty());
+}
+
+#[test]
+fn vault_opens_during_a_turn_and_keeps_a_pending_question() {
+    let mut state = State::new("mode".into());
+    let (send, mut receive) = async_mpsc::unbounded_channel();
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    state.question(reply);
+    state.draft.insert(" /vault ");
+    assert!(state.submit(&send).is_none());
+    assert!(state.vault_requested);
+    assert!(state.answer.is_some() && answer.try_recv().is_err());
+    assert!(receive.try_recv().is_err() && state.history.is_empty());
 }
 
 #[test]
@@ -1801,7 +1815,8 @@ fn slash_menu_lists_only_commands_that_run_during_a_turn() {
             "/mcp",
             "/status",
             "/subagents",
-            "/tasks"
+            "/tasks",
+            "/vault"
         ]
     );
     state.draft.set("/bt");

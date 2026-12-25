@@ -325,3 +325,84 @@ fn detects_ciphertext_changes_and_isolates_directories() -> Result<()> {
     assert!(vault.resolve_field("test-alias", "password").is_err());
     Ok(())
 }
+
+/// What another window of the same user sees.
+fn window(root: &std::path::Path) -> Result<Vault> {
+    Vault::frontend(root)
+}
+
+#[test]
+fn automatic_unlock_shares_one_lock_state_and_ends_when_turned_off() -> Result<()> {
+    set_desktop();
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let password = "isolated automatic fixture";
+    let mut vault = Vault::open(root)?;
+    vault.initialize(Some(password))?;
+    vault.save(&example(), &values())?;
+    vault.lock();
+    assert!(vault.enable_auto_unlock("wrong automatic fixture").is_err());
+    assert!(!root.join("vault/auto-unlock.key").exists());
+    vault.enable_auto_unlock(password)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.join("vault/auto-unlock.key"))?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let other = window(root)?;
+    assert!(other.available_to_frontend() && other.can_manage());
+    assert_eq!(other.list()?.len(), 1);
+    // A command outside a window still has to ask.
+    assert!(Vault::open(root)?.list().is_err());
+
+    // Handles that already exist lose and regain access together.
+    other.lock_frontend()?;
+    assert!(vault.is_locally_locked() && !vault.available_to_frontend());
+    assert!(vault.list().is_err() && window(root)?.list().is_err());
+    assert!(vault.unlock("wrong automatic fixture").is_err());
+    assert!(other.is_locally_locked());
+    vault.unlock(password)?;
+    assert_eq!(other.list()?.len(), 1);
+
+    vault.disable_auto_unlock()?;
+    assert!(!root.join("vault/auto-unlock.key").exists());
+    assert!(other.list().is_err() && !other.available_to_frontend());
+    assert_eq!(window(root)?.state()?, State::Locked);
+    Ok(())
+}
+
+#[test]
+fn closing_the_last_window_resets_a_manual_lock() -> Result<()> {
+    const ROOT: &str = "DCL_TEST_AUTO_ROOT";
+    set_desktop();
+    if let Some(root) = std::env::var_os(ROOT) {
+        // A window that starts, reports what it sees, locks and closes.
+        let vault = window(std::path::Path::new(&root))?;
+        println!("unlocked={}", vault.available_to_frontend());
+        vault.lock_frontend()?;
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut vault = Vault::open(dir.path())?;
+    vault.initialize(Some("isolated automatic fixture"))?;
+    let run = || -> Result<String> {
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::closing_the_last_window_resets_a_manual_lock", "--nocapture"])
+            .env(ROOT, dir.path())
+            .output()?;
+        assert!(out.status.success());
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    vault.enable_auto_unlock("isolated automatic fixture")?;
+    // This process is still open: the child's lock outlives the child.
+    assert!(run()?.contains("unlocked=true"));
+    assert!(run()?.contains("unlocked=false"));
+    assert!(vault.is_locally_locked());
+    crate::auto::leave_for_test(vault.path_for_test());
+    // Nobody was left, so the next window starts unlocked again.
+    assert!(run()?.contains("unlocked=true"));
+    assert!(run()?.contains("unlocked=true"));
+    Ok(())
+}

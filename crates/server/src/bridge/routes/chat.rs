@@ -224,10 +224,14 @@ pub(super) async fn start_authorized_chat(
 
             tracing::info!(module = "Chat", "[6/7] Calling engine.send_message...");
 
+            // The engine lock is held, so only this turn starts with the access.
+            engine.lend_desktop_vault(queued.is_none() && !h5);
             let result = tokio::select! {
                 result = engine.send_message_with_lease(chat_req, false, execution_lease.clone()) => result,
                 _ = run.stop_requested() => Err(anyhow::anyhow!("Turn cancelled before model request")),
             };
+            engine.set_vault_frontend(false);
+            engine.set_vault_waits_for_user(false);
             match result {
                 Ok(rx) => {
                     tracing::info!(module = "Chat", "[6/7] send_message SUCCESS, got event receiver");

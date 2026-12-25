@@ -232,6 +232,8 @@ fn main() {
             app.manage(im_manager);
             tracing::info!(module = "IM", "IM Integration Manager initialized");
 
+            deepseek_code_core::runtime::join_desktop_vault(&data_dir);
+
             // Initialize Knowledge Base
             let bridge = BridgeServer::new(data_dir.clone(), db_manager.clone())
                 .with_launch_permissions(launch_permissions);

@@ -38,6 +38,8 @@ pub enum State {
 #[derive(Clone)]
 pub struct Vault {
     path: PathBuf,
+    /// Uses the key kept on this computer and the lock shared by all windows.
+    auto: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     peer: Option<crate::shared::Peer>,
 }
@@ -246,6 +248,7 @@ impl Vault {
         }
         Ok(Self {
             path,
+            auto: false,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             peer: None,
         })
@@ -253,7 +256,11 @@ impl Vault {
 
     /// Only for an authorized interactive frontend, never the general CLI or worker.
     pub fn frontend(data_dir: &Path) -> Result<Self> {
-        let vault = Self::open(data_dir)?;
+        let mut vault = Self::open(data_dir)?;
+        if vault.path.is_file() && crate::auto::enabled(&vault.path) && crate::auto::has_window() {
+            vault.join_auto()?;
+            return Ok(vault);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if vault.path.is_file()
             && !vault.available_to_frontend()
@@ -265,6 +272,47 @@ impl Vault {
             });
         }
         Ok(vault)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_for_test(&self) -> &Path {
+        &self.path
+    }
+
+    fn join_auto(&mut self) -> Result<()> {
+        crate::auto::join(&self.path)?;
+        self.auto = true;
+        Ok(())
+    }
+
+    /// Whether this Vault unlocks when dcl starts.
+    pub fn unlocks_automatically(&self) -> bool {
+        self.auto
+    }
+
+    /// Keeps the key on this computer, readable by this user only. The master
+    /// password is asked for again: it decides, not whoever sits at the panel.
+    pub fn enable_auto_unlock(&mut self, passphrase: &str) -> Result<()> {
+        let db = self.db()?;
+        let system: bool =
+            db.query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
+        ensure!(!system, "This Vault already uses the system keyring");
+        let key = self.load_key(&db, Some(passphrase))?;
+        crate::auto::enable(&self.path, &key)?;
+        // One lock state for everyone: end the one that the agent shares.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = self.peer.take().or_else(|| crate::shared::Peer::discover(&self.path)) {
+            let _ = peer.lock();
+        }
+        KEYS.lock().unwrap().remove(&self.path);
+        self.join_auto()
+    }
+
+    /// Deletes the kept key. Every window needs the master password again.
+    pub fn disable_auto_unlock(&mut self) -> Result<()> {
+        crate::auto::disable(&self.path)?;
+        self.auto = false;
+        Ok(())
     }
 
     pub fn is_peer(&self) -> bool {
@@ -287,6 +335,7 @@ impl Vault {
     pub fn share_frontend(&mut self) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.is_peer()
+            && !self.auto
             && self.state()? == State::Unlocked
             && crate::shared::top_level_terminal()
         {
@@ -331,6 +380,9 @@ impl Vault {
     }
 
     pub fn lock_frontend(&self) -> Result<()> {
+        if self.auto {
+            return crate::auto::lock(&self.path);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(peer) = &self.peer {
             return peer.lock();
@@ -365,6 +417,9 @@ impl Vault {
         if !self.path.is_file() {
             return false;
         }
+        if self.auto {
+            return self.state().is_ok_and(|s| s == State::Unlocked);
+        }
         if let Some(key) = KEYS.lock().unwrap().get(&self.path) {
             return key.is_some();
         }
@@ -376,6 +431,9 @@ impl Vault {
     }
 
     fn local_lock(&self, db: &Connection) -> Result<bool> {
+        if self.auto {
+            return Ok(crate::auto::locked(&self.path) || !crate::auto::enabled(&self.path));
+        }
         let system: bool =
             db.query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
         Ok(match KEYS.lock().unwrap().get(&self.path) {
@@ -477,6 +535,8 @@ impl Vault {
             system_key(&salt, false)?
         } else if let Some(password) = passphrase {
             derive(password, &salt)?
+        } else if self.auto {
+            crate::auto::key(&self.path)?
         } else {
             bail!("Vault locked. Unlock in the local /vault panel, not in chat.");
         };
@@ -488,6 +548,9 @@ impl Vault {
     }
 
     fn key(&self, db: &Connection) -> Result<Key> {
+        if self.auto {
+            return self.load_key(db, None);
+        }
         let mut keys = KEYS.lock().unwrap();
         if let Some(cached) = keys.get(&self.path) {
             return cached.clone().context("Vault locked; use /vault locally");
@@ -500,11 +563,20 @@ impl Vault {
     pub fn unlock(&self, passphrase: &str) -> Result<()> {
         ensure!(!self.is_peer(), "Reopen /vault to unlock locally");
         let key = self.load_key(&self.db()?, Some(passphrase))?;
+        if self.auto {
+            // Another window may have turned it off since this one opened.
+            ensure!(crate::auto::enabled(&self.path), "Reopen /vault to unlock locally");
+            return crate::auto::unlock(&self.path);
+        }
         KEYS.lock().unwrap().insert(self.path.clone(), Some(key));
         Ok(())
     }
 
     pub fn lock(&self) {
+        if self.auto {
+            let _ = crate::auto::lock(&self.path);
+            return;
+        }
         KEYS.lock().unwrap().insert(self.path.clone(), None);
     }
 

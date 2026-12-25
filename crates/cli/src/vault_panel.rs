@@ -13,10 +13,11 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 pub const LOCAL_ONLY: &str =
-    "Type /vault alone at an idle local terminal. Never send credentials in chat.";
+    "Type /vault alone in the local terminal. Never send credentials in chat.";
 /// Each process unlocks a master password for itself, so this one being locked
 /// says nothing about a running session.
 const OWN_LOCK: &str = "Only this separate process is locked; a dcl session may have the Vault unlocked. Inside a session, run `dc-vault` directly by name in the built-in shell.";
+const UNLOCKED_DURING_TURN: &str = "Vault unlocked. If the running turn still cannot use it, send your request again when it ends.";
 pub const REJECTED: &str = "/vault [arguments rejected]";
 
 pub fn is_command(text: &str) -> bool {
@@ -125,6 +126,20 @@ pub fn run(paths: &RuntimePaths, command: Option<&Command>) -> Result<i32> {
     run_inner(paths, command, false)
 }
 
+/// `/vault` typed while a turn runs. Returns what to tell the user. The turn
+/// keeps the access it started with: unlocking lends it nothing.
+pub fn run_during_turn(paths: &RuntimePaths) -> Option<String> {
+    let available = || {
+        Vault::frontend(&paths.data_dir).is_ok_and(|vault| vault.available_to_frontend())
+    };
+    let before = available();
+    match run_interactive(paths) {
+        Err(error) => Some(format!("Vault: {error}")),
+        Ok(_) if !before && available() => Some(UNLOCKED_DURING_TURN.into()),
+        Ok(_) => None,
+    }
+}
+
 pub fn run_interactive(paths: &RuntimePaths) -> Result<i32> {
     ensure!(
         std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV).is_none(),
@@ -214,7 +229,7 @@ fn run_inner(paths: &RuntimePaths, command: Option<&Command>, repl: bool) -> Res
                 panel.edit(&vault, Form::update(entry))
             }
         }
-        None => panel.list(&vault),
+        None => panel.list(&mut vault),
         _ => unreachable!(),
     }?;
     Ok(0)
@@ -362,11 +377,14 @@ impl Panel {
         }
     }
 
-    fn password(&mut self, creating: bool) -> Result<Option<Zeroizing<String>>> {
+    fn password(
+        &mut self,
+        creating: bool,
+        mut error: Option<&'static str>,
+    ) -> Result<Option<Zeroizing<String>>> {
         let mut password = Zeroizing::new(String::new());
         let mut confirm = Zeroizing::new(String::new());
         let mut index = 0;
-        let mut error = None;
         loop {
             let (title, help, actions) = if creating {
                 let actions = if index == 0 {
@@ -469,27 +487,64 @@ impl Panel {
                 if use_keyring {
                     vault.initialize(None).map_err(|_| anyhow::anyhow!("Cannot create vault. Check OS keyring access or use a master password."))?;
                 } else {
-                    let Some(password) = self.password(true)? else {
+                    let Some(password) = self.password(true, None)? else {
                         return Ok(false);
                     };
                     vault.initialize(Some(&password)).map_err(|_| anyhow::anyhow!("Cannot create vault. Check password requirements and file permissions."))?;
                 }
             }
             State::Locked => {
-                let Some(password) = self.password(false)? else {
-                    return Ok(false);
-                };
-                vault
-                    .unlock(&password)
-                    .map_err(|_| anyhow::anyhow!("Cannot unlock the vault."))?;
+                let mut error = None;
+                loop {
+                    let Some(password) = self.password(false, error)? else {
+                        return Ok(false);
+                    };
+                    if vault.unlock(&password).is_ok() {
+                        break;
+                    }
+                    error = Some("Cannot unlock the vault. Check the password and try again.");
+                }
             }
             State::Unlocked => {}
         }
         Ok(true)
     }
 
-    fn list(&mut self, vault: &Vault) -> Result<()> {
+    /// Turns the automatic unlock on, after the master password, or off.
+    fn auto_unlock(&mut self, vault: &mut Vault) -> Result<Option<&'static str>> {
+        let on = vault.unlocks_automatically();
+        let (row, help) = if on {
+            ("Ask for the master password again", "The key kept on this computer is deleted.")
+        } else {
+            (
+                "Unlock when dcl starts, lock when the last one closes",
+                "The key is kept in a file. Any program you run, and any copy of this data directory, can open the vault.",
+            )
+        };
+        if !self
+            .next("Automatic unlock", &[row.into()], (0, 0), &[help, "Y confirm · any other key cancels"])?
+            .as_ref()
+            .is_some_and(confirmed)
+        {
+            return Ok(None);
+        }
+        if on {
+            vault.disable_auto_unlock()?;
+            return Ok(Some("Automatic unlock is off."));
+        }
+        let mut error = None;
+        while let Some(password) = self.password(false, error)? {
+            if vault.enable_auto_unlock(&password).is_ok() {
+                return Ok(Some("Automatic unlock is on."));
+            }
+            error = Some("Cannot turn it on. Check the password; a system keyring vault does not need it.");
+        }
+        Ok(None)
+    }
+
+    fn list(&mut self, vault: &mut Vault) -> Result<()> {
         let mut index = 0;
+        let mut notice: Option<String> = None;
         loop {
             let entries = vault.list()?;
             let mut rows: Vec<_> = entries.iter().map(summary).collect();
@@ -497,17 +552,18 @@ impl Panel {
                 if rows.is_empty() {
                     rows.push("No credentials".into());
                 }
-                "↑↓ select · C copy · H audit · L lock all · Lock and unlock here to edit · Esc close"
+                "↑↓ select · C copy · H audit · T auto-unlock · L lock all · Lock and unlock here to edit · Esc close"
             } else if rows.is_empty() {
                 rows.push("+ Add credential".into());
-                "Enter add · H audit · L lock · Esc close"
+                "Enter add · H audit · T auto-unlock · L lock · Esc close"
             } else {
-                "↑↓ select · Enter edit · C copy · A add · D delete · H audit · L lock · Esc close"
+                "↑↓ select · Enter edit · C copy · A add · D delete · H audit · T auto-unlock · L lock · Esc close"
             };
             index = index.min(rows.len() - 1);
-            let mut notice = None;
             loop {
-                let title = if vault.is_peer() {
+                let title = if vault.unlocks_automatically() {
+                    "Credentials · Unlocks at startup (L locks every window)"
+                } else if vault.is_peer() {
                     "Credentials · Shared until reboot or lock (L locks all)"
                 } else {
                     "Credentials"
@@ -561,6 +617,15 @@ impl Panel {
                                 }
                             }
                         }
+                    }
+                    KeyCode::Char('t' | 'T') => {
+                        if let Some(done) = self.auto_unlock(vault)? {
+                            if !vault.unlocks_automatically() {
+                                return Ok(());
+                            }
+                            notice = Some(done.into());
+                        }
+                        break;
                     }
                     KeyCode::Char('l' | 'L') => {
                         vault.lock_frontend()?;

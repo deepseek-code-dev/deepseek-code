@@ -125,6 +125,15 @@ pub fn canonical_path(path: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
+/// Called once by the Desktop application, not by a server. It takes part in the
+/// automatic unlock of the Vault, and shares its lock, from now until it exits.
+pub fn join_desktop_vault(data_dir: &std::path::Path) {
+    deepseek_code_vault::set_desktop();
+    if let Err(error) = deepseek_code_vault::Vault::frontend(data_dir) {
+        tracing::warn!("Vault: {error:#}");
+    }
+}
+
 /// Whether the current account may use `path`: always outside a confined
 /// account; inside one, only its workspace and data directory.
 pub fn account_allows(path: &std::path::Path) -> bool {

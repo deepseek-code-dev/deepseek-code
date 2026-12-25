@@ -338,6 +338,7 @@ pub(super) fn run(
                 Ok(Update::Stop { error, restart_continue }) => {
                     drop(subagents.take());
                     state.agent_center_command = None;
+                    state.vault_requested = false;
                     state.mcp_menu = None;
                     state.task_panel = None;
                     state.inspected_shell = None;
@@ -455,6 +456,29 @@ pub(super) fn run(
         if let Some(message) = state.poll_task_panel() {
             screen.log(&message)?;
             dirty = true;
+        }
+        if std::mem::take(&mut state.vault_requested) {
+            if let Some((root, _)) = &state.shell_context {
+                selection.clear()?;
+                screen.history_view.close()?;
+                // Updates wait in their channel; the turn itself goes on.
+                let message = deepseek_code_core::runtime::RuntimePaths::new(root.clone())
+                    .map_or_else(
+                        |error| Some(format!("Vault: {error:#}")),
+                        |paths| crate::vault_panel::run_during_turn(&paths),
+                    );
+                execute!(crate::terminal_output::stderr(), EnableBracketedPaste)?;
+                screen.lines.clear();
+                screen.pending = screen.scrollback.repaint(
+                    screen.top.unwrap_or(0),
+                    screen.size.1,
+                    screen.size.0,
+                );
+                if let Some(message) = message {
+                    screen.log(&message)?;
+                }
+                dirty = true;
+            }
         }
         if let Some(command) = state.agent_center_command.take() {
             if let Some((root, session)) = &state.shell_context {

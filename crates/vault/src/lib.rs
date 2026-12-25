@@ -1,4 +1,5 @@
 //! Local encrypted credential storage. Lists expose field names, never values.
+mod auto;
 mod commands;
 mod references;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -7,6 +8,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
+pub use auto::{is_desktop, set_desktop};
 pub use commands::{command, env_file, run};
 pub use references::References;
 use serde::{Deserialize, Serialize};

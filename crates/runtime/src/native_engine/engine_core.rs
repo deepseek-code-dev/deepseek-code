@@ -888,6 +888,11 @@ impl QueryEngine {
         self.mcp_registry = Some(registry);
     }
 
+    /// The MCP servers of this engine, if its host runs any.
+    pub fn mcp_manager(&self) -> Option<Arc<crate::mcp::McpServerManager>> {
+        self.mcp_registry.as_ref().map(|registry| registry.server_manager())
+    }
+
     pub fn with_skills_manager(mut self, manager: Arc<Mutex<SkillsManager>>) -> Self {
         self.skills_manager = Some(manager);
         self
@@ -931,6 +936,15 @@ impl QueryEngine {
     pub fn set_vault_frontend(&self, enabled: bool) {
         self.vault_frontend
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Lends the Vault to the next turn if the user typed it in the Desktop
+    /// window and the Vault is unlocked. Queued, H5 and scheduled input is not.
+    pub fn lend_desktop_vault(&self, typed: bool) {
+        let available = deepseek_code_vault::is_desktop()
+            && deepseek_code_vault::Vault::frontend(self.db_manager.data_dir())
+                .is_ok_and(|vault| vault.available_to_frontend());
+        self.set_vault_frontend(available && typed);
+        self.set_vault_waits_for_user(available && !typed);
     }
     /// The local frontend is available but this input lacks foreground authorization.
     pub fn set_vault_waits_for_user(&self, waits: bool) {
@@ -2273,8 +2287,13 @@ impl QueryEngine {
         .with_permission_mailbox(self.permission_mailbox.clone())
         .with_permission_manager(permissions.clone())
         .with_auto_manual_interactive(
-            self.auto_manual_interactive
-                .load(std::sync::atomic::Ordering::Relaxed),
+            // Somebody in the chat answers the questions of an IM turn. The
+            // origin saved with the session would also match later turns that
+            // nobody watches, so only this request's own origin counts.
+            request.session_origin.as_ref().is_some_and(|origin| origin.surface == "im")
+                || self
+                    .auto_manual_interactive
+                    .load(std::sync::atomic::Ordering::Relaxed),
         )
         .with_permission_host(
             self.permission_host_available
