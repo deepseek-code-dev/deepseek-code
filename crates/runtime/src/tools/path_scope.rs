@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 tokio::task_local! { static ALLOWED: Vec<PathBuf>; }
+tokio::task_local! { static READ_ANYWHERE: bool; }
 tokio::task_local! { static EXACT_WRITE: Option<PathBuf>; }
 tokio::task_local! { static EXACT_COMMAND: Option<String>; }
 tokio::task_local! { static EXACT_FETCH: Option<String>; }
@@ -207,6 +208,18 @@ pub(super) fn external_reads() -> bool {
     plan_mode() || auto_mode()
 }
 
+/// Whether a read command in a system shell may open any file, as the same
+/// command does in the built-in shell. A confined account stays in its folders.
+pub(super) fn shell_reads_anywhere() -> bool {
+    (external_reads() || bypass_permissions()) && crate::runtime::confined_workspace().is_none()
+}
+
+/// For `dcl tool`, which runs in a process of its own without the session and
+/// only reads.
+pub(super) fn sync_read_anywhere<R>(on: bool, work: impl FnOnce() -> R) -> R {
+    READ_ANYWHERE.sync_scope(on, work)
+}
+
 fn auto_mode() -> bool {
     PERMISSIONS
         .try_with(|manager| {
@@ -318,7 +331,7 @@ pub(super) fn plan_mode() -> bool {
 
 pub(super) fn allows(canonical: &Path) -> bool {
     // The permission gate still enforces explicit rules before tool execution.
-    if bypass_permissions() {
+    if bypass_permissions() || READ_ANYWHERE.try_with(|on| *on).unwrap_or(false) {
         return true;
     }
     if (auto_mode() || session_edits())

@@ -66,7 +66,7 @@
 
 **为什么采用 `brush` 内置命令 + 非 `brush` 公开子命令 `dcl tool` shim，而非 `ToolScript` 编排**
 - **Token 更省**：无需额外常驻 Tool schema（仅在 `Bash` 说明里加一行），模型在所有 Shell 中统一使用简短命令 `dc-glob` / `dc-grep` / `dc-read`，且输出可直接通过管道 `|` / `head` / `awk` 过滤后再进上下文。
-- **性能更优**：`brush` 会话通过 `brush_core::builtins::Builtin` 在 Rust 进程内直接调用 `search::glob` / `search::grep` / `read::execute`（零子进程开销）；非 `brush` 宿主 Shell（bash、zsh、Git Bash、PowerShell、cmd）由 `<DATA_DIR>/state/tool-shims/` 下的轻量 PATH shim 转发至公开子命令 `dcl tool <glob|grep|read>`，并在 `cli_main` 入口早分支执行（不初始化 Tokio 多线程与 DB），同时通过 `DEEPSEEK_CODE_TOOL_ALLOWED_ROOTS` 透传 `path_scope::allowed_roots()`。
+- **性能更优**：`brush` 会话通过 `brush_core::builtins::Builtin` 在 Rust 进程内直接调用 `search::glob` / `search::grep` / `read::execute`（零子进程开销）；非 `brush` 宿主 Shell（bash、zsh、Git Bash、PowerShell、cmd）由 `<DATA_DIR>/state/tool-shims/` 下的轻量 PATH shim 转发至公开子命令 `dcl tool <glob|grep|read>`，并在 `cli_main` 入口早分支执行（不初始化 Tokio 多线程与 DB），同时通过 `DEEPSEEK_CODE_TOOL_ALLOWED_ROOTS` 透传 `path_scope::allowed_roots()`，并通过 `DEEPSEEK_CODE_TOOL_READ_ANYWHERE` 告知当前权限模式是否允许读取任意位置（bypass、Auto、plan 为 `1`，受限账号始终为 `0`）。
 - **公开 `dcl brush` 替代隐藏自重入 `--exec-brush`**：`detach: true` 与 OS 沙箱独立子进程直接调用正式公开的 `dcl brush [-o pipefail] -c "<script>"`，移除隐藏的 `--exec-brush` 内部标志，用户也可在终端直接运行内置 `brush` Shell。
 - **其余命令经桥接转发**（`brush_mcp.rs`、`vault.rs`、`brush_shell.rs` 的 `SHIMS` 与 `ensure_mcp_shims`）：`dc-todo-*`、`dc-vault` 和 `<server>__<tool>` 的 shim 执行 `dcl brush --command NAME "$@"`，由同一份内置命令实现处理。待办的会话通过环境变量传入；MCP 和 Vault 通过每次调用独立的本地回环桥回到宿主，桥随命令结束关闭。
 - **Vault 的放行条件**：前台命令必须写明 `dc-vault`，引用的凭据名和字段名必须出现在命令中（或使用 `--env-file`）。桥的地址和令牌在环境变量里，脚本启动的其他程序也能看到，这条规则防止它们读取命令没有提到的凭据。

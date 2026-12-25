@@ -834,6 +834,10 @@ const DC_READ_USAGE: &str =
 /// `dcl tool` shims so external shells share the same read boundary.
 pub const TOOL_ALLOWED_ROOTS_ENV: &str = "DEEPSEEK_CODE_TOOL_ALLOWED_ROOTS";
 
+/// `1` when the session's mode lets those shims read any file, else `0`. Always
+/// set, so that a dcl started from such a shell does not pass on its parent's.
+pub const TOOL_READ_ANYWHERE_ENV: &str = "DEEPSEEK_CODE_TOOL_READ_ANYWHERE";
+
 /// Whether the process's stdin is a pipe or regular file (as opposed to a TTY
 /// or null device such as `NUL` / `/dev/null`).
 fn process_stdin_is_piped() -> bool {
@@ -903,11 +907,14 @@ pub fn run_dc_tool_from_env(tool: &str, args: &[String]) -> i32 {
     let roots: Vec<PathBuf> = std::env::var_os(TOOL_ALLOWED_ROOTS_ENV)
         .map(|raw| std::env::split_paths(&raw).collect())
         .unwrap_or_default();
-    let outcome = if roots.is_empty() {
-        run_dc_tool_cli(tool, args, &cwd)
-    } else {
-        super::path_scope::sync_scope_allowed(roots, || run_dc_tool_cli(tool, args, &cwd))
-    };
+    let anywhere = std::env::var_os(TOOL_READ_ANYWHERE_ENV).is_some_and(|value| value == "1");
+    let outcome = super::path_scope::sync_read_anywhere(anywhere, || {
+        if roots.is_empty() {
+            run_dc_tool_cli(tool, args, &cwd)
+        } else {
+            super::path_scope::sync_scope_allowed(roots, || run_dc_tool_cli(tool, args, &cwd))
+        }
+    });
     match outcome {
         Ok((stdout, stderr, code)) => {
             if !stdout.is_empty() {
@@ -996,13 +1003,15 @@ fn write_shim(dir: &Path, name: &str, exe: &str, args: &str) -> std::io::Result<
     Ok(())
 }
 
-/// Puts the directories in front of PATH and passes on the folders `dc-read` may read.
+/// Puts the directories in front of PATH and passes on what `dc-read` may read.
 pub(crate) fn tool_shim_env(mut paths: Vec<PathBuf>) -> Vec<(&'static str, OsString)> {
     if let Some(existing) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&existing));
     }
     let mut env = Vec::new();
     env.extend(std::env::join_paths(paths).ok().map(|path| ("PATH", path)));
+    let anywhere = super::path_scope::shell_reads_anywhere();
+    env.push((TOOL_READ_ANYWHERE_ENV, if anywhere { "1" } else { "0" }.into()));
     let allowed = super::path_scope::allowed_roots();
     if !allowed.is_empty() {
         env.extend(std::env::join_paths(allowed).ok().map(|roots| (TOOL_ALLOWED_ROOTS_ENV, roots)));

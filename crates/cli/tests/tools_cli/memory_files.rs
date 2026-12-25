@@ -5,6 +5,9 @@ mod remote_development;
 #[cfg(unix)]
 #[path = "removed_add_dir.rs"]
 mod removed_add_dir;
+#[cfg(unix)]
+#[path = "shell_read_scope.rs"]
+mod shell_read_scope;
 #[path = "removed_workspace.rs"]
 mod removed_workspace;
 #[cfg(unix)]
