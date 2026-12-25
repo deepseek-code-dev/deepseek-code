@@ -12,9 +12,9 @@ node scripts/regression.mjs        # 与 origin/main 相比的改动
 
 - `FAILED … twice`：真的失败。先在未修改的代码上跑同一个测试，区分是这次引入的还是原有问题。
 - `UNSTABLE`：并行时失败、单独通过。要找出原因并修好，不能只当作机器忙。
-- `Everything passed`：没有失败。仍要看有没有 `UNSTABLE`。
+- `Everything that ran passed`：没有失败。仍要看有没有 `UNSTABLE`。
 
-`--list` 只显示会跑什么，`--base <提交>` 换比较的起点，`--all` 跑全部。改到 Desktop 会编译检查；改到 `src/` 另按 [Desktop 回归测试](desktop-regression-tests.md) 执行。
+`--list` 只显示会跑什么，`--base <提交>` 换比较的起点，`--all` 跑全部，`--skip <包名,…>` 跳过本机编译不了的包（报告里会列为 `NOT TESTED`）。改到 Desktop 会编译检查；改到 `src/` 另按 [Desktop 回归测试](desktop-regression-tests.md) 执行。
 
 推送分支后，GitHub 的 `Core tests` 会自动跑一组核心测试，合并前必须通过。它不包括终端界面、Super Agent 等较慢的测试，不能代替上面的脚本。
 

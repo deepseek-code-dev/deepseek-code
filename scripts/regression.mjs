@@ -5,6 +5,8 @@
 //   node scripts/regression.mjs --base HEAD~3   changes since another commit
 //   node scripts/regression.mjs --all           every crate below
 //   node scripts/regression.mjs --list          only show what would run
+//   node scripts/regression.mjs --skip a,b      leave out packages that cannot be
+//                                               built here; the report names them
 //
 // Everything is built once, then the test programs run next to each other. A
 // test that fails runs once more alone, and the report names it either way.
@@ -56,8 +58,11 @@ for (let size = -1; size !== affected.size;) {
   packages.filter((p) => p.uses.some((name) => affected.has(name))).forEach((p) => affected.add(p.name));
 }
 
+const skipped = (option('--skip') ? args[args.indexOf('--skip') + 1].split(',') : [])
+  .filter((name) => affected.delete(name));
 const tested = [...affected].filter((name) => name !== DESKTOP).sort();
 console.log(`${changed.length} changed files. Tests: ${tested.join(', ') || 'none'}`);
+if (skipped.length) console.log(`NOT TESTED: ${skipped.join(', ')}`);
 if (affected.has(DESKTOP)) console.log(`Compile only: ${DESKTOP}`);
 if (changed.some((file) => file.startsWith('src/'))) {
   console.log('Changed src/: also run npx tsc --noEmit and npm run test:run');
@@ -134,5 +139,6 @@ if (affected.has(DESKTOP)) {
   cargo(['check', '--locked', '--quiet', '--jobs', String(jobs), '-p', DESKTOP, '--all-targets']);
   console.log(`ok     ${DESKTOP}: compiles`);
 }
-console.log(failures ? `${failures} failed` : 'Everything passed');
+if (skipped.length) console.log(`NOT TESTED: ${skipped.join(', ')}`);
+console.log(failures ? `${failures} failed` : 'Everything that ran passed');
 process.exit(failures ? 1 : 0);
