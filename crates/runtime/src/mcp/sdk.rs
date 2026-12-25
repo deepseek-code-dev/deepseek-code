@@ -20,6 +20,10 @@ pub trait Host: Send + Sync {
         message: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
     fn close(&self);
+    /// How long one exchange may take. A host whose tools ask the user needs more.
+    fn patience(&self) -> Duration {
+        Duration::from_secs(60)
+    }
 }
 
 pub fn validate_names(value: &Value) -> Result<Vec<String>> {
@@ -70,7 +74,7 @@ impl Run {
             "SDK MCP run has ended"
         );
         let result =
-            tokio::time::timeout(Duration::from_secs(60), self.host.exchange(server, message))
+            tokio::time::timeout(self.host.patience(), self.host.exchange(server, message))
                 .await
                 .context("SDK MCP request timed out")??;
         ensure!(

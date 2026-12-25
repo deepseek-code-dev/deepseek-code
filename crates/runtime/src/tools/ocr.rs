@@ -27,7 +27,37 @@ pub(crate) async fn with_event_sender<F: std::future::Future>(
     EVENT_TX.scope(sender, future).await
 }
 
+/// What the model gets where the operating system recognizes the text.
+fn system_definition(mut definition: ToolDefinition) -> ToolDefinition {
+    definition.summary =
+        Some("Read text from a local image or a crop region on this device".into());
+    definition.description = "Recognize the text in an image file on this device and return its \
+lines with confidence and corners. Use this when a photo or screenshot contains text you need to \
+read: pass its path and an optional region, and scale 2-4 to enlarge a small crop. The image is not \
+uploaded by this tool; only the returned text becomes a normal tool result. Recognition can misread \
+look-alike characters, so verify exact identifiers and numbers before relying on them. Paths may be \
+absolute or relative to the workspace. Supports PNG, JPEG, GIF and WebP up to 20 MiB."
+        .into();
+    if let Some(properties) = definition.input_schema["properties"].as_object_mut() {
+        properties.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "path" | "region" | "scale" | "min_confidence" | "rotate"
+            )
+        });
+    }
+    definition
+}
+
 pub fn definition() -> ToolDefinition {
+    let definition = worker_definition();
+    if crate::ocr::in_process() {
+        return system_definition(definition);
+    }
+    definition
+}
+
+fn worker_definition() -> ToolDefinition {
     ToolDefinition {
         summary: Some(
             "Read text from a local image or a crop region with local PP-OCRv6 OCR".into(),

@@ -134,6 +134,10 @@ pub fn offers(tool: &str) -> bool {
 }
 
 fn needs_program(tool: &str) -> bool {
+    // The recognizer of the operating system needs none.
+    if tool == "OcrImage" && crate::ocr::in_process() {
+        return false;
+    }
     TOOLS.contains(&tool) || crate::tools::external_agents::is_external_agent(tool)
 }
 

@@ -2792,6 +2792,7 @@ cargo check --locked -p deepseek-code-desktop --all-targets
 2. `OcrImage` 是延迟加载工具：默认不在请求里，模型先 `ToolLoad(names:["OcrImage"])`；它读取工作区/`Read` 允许路径，也接受 OCR 缓存目录中的路径，其他越界路径仍拒绝。
 3. `region` 以原图像素裁剪：起点越界或宽高为 0 返回 `unsupported_input`，右/下越界夹取；`scale` 在参考缩放/补边之后应用（1～4），检测输入始终 ≤4 MP，放不下时降到最大可用倍数并回带实际 `scale`；响应 `width`/`height` 是原图尺寸，`Line.quad` 是原图像素坐标。
 4. 识别宽度按长宽比保留：1900×20 的终端行需要约 4560 像素宽；固定 1024 压缩会丢字符。测试用真实截图或宽图覆盖。
+5. iOS，以及设置了 `DEEPSEEK_CODE_NO_SUBPROCESS=1` 的 macOS 不启动 worker，由系统的 Vision 在进程内识别（`ocr/apple.rs`）。工具参数只有 `path`、`region`、`scale`、`min_confidence`、`rotate`；扫描版 PDF 返回 `unavailable`。这部分测试只能在 Mac 上运行：`cargo test --locked -p deepseek-code-runtime --lib ocr::apple`。
 
 自动回归：
 
