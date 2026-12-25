@@ -2036,6 +2036,7 @@ mod j1_tests {
     #[tokio::test]
     async fn b_state_persistence_failure_is_reported_without_claiming_a_repair() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _permissions = crate::test_permissions::obey_permission_bits();
         let root = tempfile::tempdir().unwrap();
         let worker = fake_worker(
             root.path(),
@@ -2086,6 +2087,7 @@ mod j1_tests {
     #[tokio::test]
     async fn c_task_record_failure_is_reported_alongside_the_start_cause() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _permissions = crate::test_permissions::obey_permission_bits();
         let root = tempfile::tempdir().unwrap();
         let spec = start_spec(root.path());
         let session = spec.session.clone();
