@@ -5,7 +5,6 @@ name: Core tests
 
 on:
   push:
-    branches-ignore: ['docs/**']
   pull_request:
   workflow_dispatch:
 
