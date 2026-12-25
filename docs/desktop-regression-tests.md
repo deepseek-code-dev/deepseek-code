@@ -183,11 +183,11 @@ Vite 默认只绑定 `127.0.0.1`。需要从另一台机器打开界面时，用
 4. 已输出部分正文后断流：已显示内容只出现一次，不重复写入历史；卡片显示流式中断、HTTP 200 与实际尝试次数。
 5. 服务端把用户提问回显到 `error.message`：卡片只显示类别与已知错误标识，页面全文不含提问内容。
 
-共享 TLS 重试的自动化入口见 `cli-regression-tests.md` K2。Desktop D2 验收增加：本地可信 TLS 服务在握手阶段和握手后分别首次返回 BadRecordMac、第二次成功时只显示一份回答；持续失败的卡片与快照次数一致（握手失败为 connect，握手后为 send）；证书失败只尝试一次。已有内容后告警不得重复输出。core 单测不替代这一窗口验收。
+Desktop D2 验收增加：本地可信 TLS 服务在握手阶段和握手后分别首次返回 BadRecordMac、第二次成功时只显示一份回答；持续失败的卡片与快照次数一致（握手失败为 connect，握手后为 send）；证书失败只尝试一次。已有内容后告警不得重复输出。core 单测不替代这一窗口验收。
 
 ### D3. 共享压缩逻辑（与 CLI 相同的 core 路径）
 
-Desktop 的自动压缩、手动压缩和局部摘要都调用 `crates/runtime` 的同一套摘要实现，不需要单独一套断言。改动 `native_engine/generation.rs`、`services/compaction*` 时，先按 `cli-regression-tests.md` 的 L 节跑完整回归，再在桌面窗口确认：
+Desktop 的自动压缩、手动压缩和局部摘要都调用 `crates/runtime` 的同一套摘要实现，不需要单独一套断言。改动 `native_engine/generation.rs`、`services/compaction*` 时，先按 `cli-regression-tests.md` 跑回归，并做 `cli-manual-checks.md` 的 L 节，再在桌面窗口确认：
 
 1. 超长会话在轮次开始前自动压缩，界面的进度行依次显示分段、合并层和最终摘要；压缩完成后原请求只继续一次，回答基于摘要而不是整段原文。
 2. 手动压缩（输入框上方的压缩入口）显示同一套进度；压缩完成后历史记录仍可回看。
@@ -201,7 +201,7 @@ Desktop 的自动压缩、手动压缩和局部摘要都调用 `crates/runtime` 
 
 ### D4. 技能目录（共享 core 路径）
 
-Desktop 的模型技能列表和 `Skill` 工具与 CLI 共用 `crates/runtime` 的发现入口，改动 `skills/discovery.rs`、`native_engine/engine_core.rs` 的技能列表或 `native_engine/skill_tool.rs` 时，除 `docs/cli-regression-tests.md` 的 N 节外，在桌面窗口确认：
+Desktop 的模型技能列表和 `Skill` 工具与 CLI 共用 `crates/runtime` 的发现入口，改动 `skills/discovery.rs`、`native_engine/engine_core.rs` 的技能列表或 `native_engine/skill_tool.rs` 时，除 `docs/cli-manual-checks.md` 的 N 节外，在桌面窗口确认：
 
 1. 用独立数据目录启动 Desktop，只在 `<数据目录>/skills/<名称>/SKILL.md` 放一个技能，发送普通请求：模型的 `Available skills` 含该名称。
 2. 让模型调用 `Skill`：工具成功，说明中的技能目录是数据目录下的真实路径，引用 `references/...` 可读取。
@@ -221,7 +221,7 @@ Desktop 的模型技能列表和 `Skill` 工具与 CLI 共用 `crates/runtime` �
 
 Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/src/bridge/routes/chat.rs` 把引擎事件转成 SSE：`{"type":"resource_alert","kind":"cpu|memory|disk","summary":"...","details":"..."}`。前端由 `src/api.ts`、`src/api/chat.ts`、`src/api/conversations.ts` 转发到 `onSystem('resource_alert', summary, parsed)`；`src/features/streaming/createStreamCallbacks.ts` 的 `onSystemEvents` 与 `onSystemEventsLight` 调用 `onResourceAlert`，`MainContent` 以底部警告 toast 显示 `System resource warning: <summary>`（8 秒后自动消失），不改写流式正文、工具步骤或加载状态。
 
-1. 在隔离数据目录压低阈值（配置见 `cli-regression-tests.md` 的 I43），用真实 Desktop 窗口发送消息：Bridge SSE 出现 `resource_alert`，界面显示非阻塞警告；连续告警不打断回答，空或缺失 `summary` 不显示。
+1. 在隔离数据目录压低阈值（配置见 `cli-manual-checks.md` 的 I43），用真实 Desktop 窗口发送消息：Bridge SSE 出现 `resource_alert`，界面显示非阻塞警告；连续告警不打断回答，空或缺失 `summary` 不显示。
 2. 恢复会话、EnterWorktree/ExitWorktree 后再次触发磁盘告警：`details` 中的目标工作区跟随当前工作区，恢复前已过期的告警不再显示。
 3. 自动检查：
 
@@ -308,11 +308,11 @@ Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/
 - 轮询与请求合并（`QueueDock`、`PlanApprovalController`、`useVisiblePolling`、`utils/inflight.ts`）、压缩与缓存（`bridge/mod.rs` 的静态文件）、`routes/conversations.rs` 的快照共享：E11、E13、D1、D2
 - `utils/networkError.ts`、`utils/chatErrors.ts`、`MainContent` 的发送失败处理：E12、D1
 - `lib.rs` 的运行时（`build_runtime`）、Desktop 和 dcd-server 入口：E10、D1、D2
-- `crates/runtime` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-regression-tests.md` 的 L 节
+- `crates/runtime` 的摘要实现（`native_engine/generation.rs`、`services/compaction*`）：D3，以及 `cli-manual-checks.md` 的 L 节
 - 语音输入（`VoiceInput`、`peripheral.rs` 的 `voice_transcribe`）：Desktop 中配置音频转写后端，录音 5 秒后停止并转写，文本正确；录音以二进制传给后端（无 JSON 数字数组）。浏览器的 HTTP 和 HTTPS 页面点击麦克风都提示需要桌面应用，不请求录音权限；网页的服务设置仍能保存转写配置。
 - `features/trajectory/`（工具调用分组）：D6
 - `ToolPermissionPrompt`、`ToolDiffView`、`features/trajectory/WorkDetails` 的 Python 和 Node 分支：D1、D6，以及下方两种工具的审批与展示
-- `crates/runtime` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-regression-tests.md` 的 N 节
+- `crates/runtime` 的技能发现、模型技能列表和 `Skill` 工具：D4，以及 `cli-manual-checks.md` 的 N 节
 - 其他范围：至少跑 D1
 
 ### WebFetch 明文 HTTP 审批

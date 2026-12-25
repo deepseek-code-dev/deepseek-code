@@ -146,7 +146,7 @@ npx tsc --noEmit && npm run test:run
 cargo test --locked -p deepseek-code-core -p deepseek-code-runtime --lib --tests
 ```
 
-The checks for each area are in [docs/cli-regression-tests.md](docs/cli-regression-tests.md) and [docs/desktop-regression-tests.md](docs/desktop-regression-tests.md).
+How to run the regression tests is in [docs/cli-regression-tests.md](docs/cli-regression-tests.md) and [docs/desktop-regression-tests.md](docs/desktop-regression-tests.md).
 
 ## License
 
