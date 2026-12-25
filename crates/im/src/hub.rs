@@ -1321,7 +1321,13 @@ mod tests {
         hub.inject_event(make_msg("id-1", "first")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
         hub.inject_event(make_msg("id-2", "second")).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        // Two notices and two answers; a busy computer may take longer.
+        for _ in 0..1000 {
+            if ch.sent.lock().await.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         assert_eq!(agent.max_concurrent.load(Ordering::SeqCst), 1);
         assert_eq!(*agent.prompts_seen.lock().await, vec!["first", "second"]);
