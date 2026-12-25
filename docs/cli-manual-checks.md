@@ -1329,6 +1329,14 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 4. **合并步骤**：Browser 工具说明要求先一次看全控件，再把可预料的步骤写进一段脚本。
 5. **共用服务**：停止或重启不是本会话启动的 dsb 服务会报 `PROTECTED_BROWSER_SERVICE`；`--yolo` 且处于 bypass 模式时全部放行（含 `--force` 和 `wipe-profile`）。`dsb server restart --help` 在任何模式下都不拦。
 
+### I65a. `--yolo` 下推送不再提问
+
+改动范围：`crates/runtime/src/native_engine/tool_loop/setup.rs`。
+
+1. 用 `dcl --yolo` 打开一个本地分支比上游多出几个旧提交的仓库，输入“提交并推送”。应直接推送当前分支，不弹选择题；最后的说明要提到一并推送的旧提交。
+2. 不要求推送时，不得自行推送；没有明确要求时不得强制推送。
+3. 普通权限模式的行为不变。
+
 ### I66. `!` 命令边运行边显示输出
 
 改动范围：`crates/cli/src/shell_mode.rs`、`crates/runtime/src/tools/brush_shell.rs`。

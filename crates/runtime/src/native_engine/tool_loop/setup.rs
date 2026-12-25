@@ -1,6 +1,10 @@
 //! Construction and host configuration of the executor.
 use super::*;
 
+/// Sent in bypass mode with `--yolo` or `--full-access`: without it, a branch
+/// with earlier unpushed commits made the model ask what to push.
+const YOLO_PUSH: &str = "\nThis session runs with full access. When the user asks to push, do it without asking for confirmation or for the scope: push the current branch to its upstream, or to a branch of the same name when it has none. A push also publishes the earlier unpushed commits of the branch; that is expected, so mention them in the final report instead of asking. Never use AskUserQuestion for an ordinary push. This does not allow a push that nobody asked for, or a force push that was not explicitly requested.\n";
+
 impl ToolLoopExecutor {
     pub fn with_response_schema(mut self, schema: Option<Value>) -> Result<Self> {
         if let Some(schema) = &schema {
@@ -376,6 +380,10 @@ impl ToolLoopExecutor {
     pub fn with_permission_manager(mut self, manager: Arc<PermissionManager>) -> Self {
         if manager.get_mode() == crate::permissions::PermissionMode::PlanMode {
             self.system_prompt.get_or_insert_with(String::new).push_str("\nThis turn starts in plan mode. Investigate and prepare a plan before implementation. Shell commands, including builds and tests, run directly unless the shared danger filter rejects them or an explicit ask/deny rule applies. Direct project editing tools remain blocked. Save a concrete Markdown implementation and verification plan to the dedicated session plan file, then call ExitPlanMode (the legacy plan text parameter is also accepted). It requests explicit user approval of the execution mode, including a return to bypass when offered. Read, Glob and Grep may inspect files outside the project. CodeGraph initialization and index refresh may generate indexes in external reference directories using Shell; use an explicit directory in the command. MCP tools default to read-only unless their readOnlyHint explicitly says otherwise. Do not claim approval without a successful ExitPlanMode result.\n");
+        } else if manager.get_mode() == crate::permissions::PermissionMode::BypassPermissions
+            && crate::permissions::full_access()
+        {
+            self.system_prompt.get_or_insert_with(String::new).push_str(YOLO_PUSH);
         }
         self.permission_manager = Some(manager);
         self

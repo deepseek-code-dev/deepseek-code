@@ -126,6 +126,29 @@ async fn full_access_in_bypass_mode_may_stop_any_browser_service() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn only_full_access_in_bypass_mode_pushes_without_a_question() -> Result<()> {
+    for (full_access, mode, expected) in [
+        (true, PermissionMode::BypassPermissions, true),
+        (false, PermissionMode::BypassPermissions, false),
+        (true, PermissionMode::PlanMode, false),
+        (true, PermissionMode::AskPermissions, false),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+        manager.set_mode(mode.clone());
+        let ex = crate::permissions::with_full_access(full_access, async {
+            ex.with_permission_manager(manager)
+        })
+        .await;
+        let told = ex
+            .system_prompt
+            .is_some_and(|prompt| prompt.contains("Never use AskUserQuestion for an ordinary push"));
+        assert_eq!(told, expected, "{full_access} {mode:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn failures_are_keyed_by_action_and_reserve_the_last_retry() {
     let mut state = Recovery::default();
