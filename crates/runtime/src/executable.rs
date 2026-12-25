@@ -152,10 +152,16 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn loaded_build_is_the_process_image_not_the_install_name() {
+        use std::io::{Read, Write};
         let mut child = std::process::Command::new("/bin/cat")
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // On Linux spawn can return just before the kernel swaps the image. An
+        // answer proves that cat itself is running.
+        child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
         let child_image = loaded_build(child.id());
         drop(child.stdin.take());
         child.wait().unwrap();
