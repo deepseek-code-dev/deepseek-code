@@ -481,7 +481,9 @@ mod tests {
             )
             .with_search_config_path(crate::data_layout::DataLayout::from_root(&data).config_file("settings.json"))
         };
-        let remote = executor(&project.local);
+        // The record is found below the default data directory only.
+        let mut remote = executor(&project.local);
+        remote.remote = Some(project);
         let there = |name: &str, input: Value| remote.remote_for(name, &input).is_some();
         assert!(there("Glob", json!({"pattern":"*"})));
         assert!(!there("Glob", json!({"pattern":"*","path":own})));

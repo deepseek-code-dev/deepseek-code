@@ -119,7 +119,8 @@ impl ToolLoopExecutor {
     pub(super) fn vault_guard(&self, name: &str, input: &Value, id: &str) -> Option<Fault> {
         match name {
             "Bash" if direct_query(input["command"].as_str()?) => {}
-            "Browser" if browser_operation(input)? => {}
+            // The browser of a remote host never gets a secret; it says so itself.
+            "Browser" if input["host"] != "remote" && browser_operation(input)? => {}
             _ => return None,
         }
         let Some(root) = self.vault_root_for_call(name, input, Some(id)) else {

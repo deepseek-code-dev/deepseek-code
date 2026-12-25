@@ -3420,7 +3420,7 @@ async fn responses_resume_keeps_reminders_after_tool_images() {
         std::fs::write(root.path().join(name), bytes).unwrap();
     }
     let server = ResponsesServer::scripted(|step| {
-        if step > 0 {
+        if step > 1 {
             return responses_text("Done");
         }
         let mut output = Vec::new();
