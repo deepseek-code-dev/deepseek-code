@@ -1,322 +1,155 @@
-> CLI ? Desktop ??? Cargo workspace ?? Rust ????? CLI??????? CLI ????? [docs/cli.md](docs/cli.md)?
+<p align="center">
+  <img src="public/icon-192.png" width="96" alt="">
+</p>
 
+<h1 align="center">DeepSeek Code</h1>
 
+<p align="center">
+  An open source AI coding agent for the terminal, the desktop and the browser.<br>
+  Use the model you like. The work happens on your computer.
+</p>
 
+<p align="center">
+  <a href="https://github.com/deepseek-code-dev/deepseek-code/releases/latest"><img src="https://img.shields.io/github/v/release/deepseek-code-dev/deepseek-code?color=4560f6" alt="Latest release"></a>
+  <a href="https://github.com/deepseek-code-dev/deepseek-code/actions/workflows/build.yml"><img src="https://github.com/deepseek-code-dev/deepseek-code/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4560f6" alt="License: Apache-2.0"></a>
+</p>
 
-<img width="1727" height="1097" alt="52ba2ab78fb1847f8635a9f984779382" src="https://github.com/user-attachments/assets/6ff88823-786f-4211-bb18-6cae6f7ec593" />
+<p align="center">
+  <a href="https://deepseek-code.dev/en/">Website</a> |
+  <a href="https://deepseek-code.io.nexus/">Documentation (Chinese)</a> |
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-# deepseek-code-desktop
+![dcl fixes two failing tests in a terminal](docs/images/terminal.webp)
 
-A desktop client for AI chat assistants, built with Tauri 2.0, Rust, and React. Provides a native-feeling GUI for interacting with Claude and other LLM providers, with local data persistence and a plugin-style architecture for extending functionality.
-
----
-
-## What This Is
-
-This is a personal/community desktop application that wraps AI chat APIs in a native window. It is not an official Anthropic product, and it is not a polished commercial release. It is under active development: features change frequently, some things are incomplete, and you should expect rough edges.
-
-The app uses Tauri 2.0's Rust backend to handle file system access, process management, SQLite storage, and HTTP proxying, while the React 19 frontend provides the chat UI, settings panels, and auxiliary views.
-
----
-
-## Clients
-
-| Client | Command | Use it for |
-|---|---|---|
-| Desktop | `dcd` | Chat, projects and knowledge in a graphical window |
-| CLI | `dcl` | Coding, automation and remote development in a terminal |
-| DCLite | `dclite` | A binary of about 1 MB with Bash as its only tool, for routers, boards and small Linux servers |
-
-Each one is built and installed on its own. They can share the provider settings in `~/.deepseek-code/config/config.json`.
-Build DCLite with `cargo build --locked --profile lite -p deepseek-code-cli-lite`; its [manual](https://deepseek-code.io.nexus/dclite/) (Chinese) lists the protocols and the settings of common providers.
-
----
+DeepSeek Code reads your code, edits files, runs commands and tests, and asks first when an action needs your approval.
 
 ## Features
 
-### Chat and Models
-- Multi-provider chat with streaming responses (SSE)
-- Multiple model support across Anthropic, OpenAI, DeepSeek, and other compatible APIs
-- Chat history persistence in SQLite
-- Context-aware memory system that surfaces relevant past conversations
-- Markdown rendering with syntax highlighting, KaTeX math, and Mermaid diagrams
-- Voice input support
+- **Many models.** Connect DeepSeek, Claude, GPT, Gemini, Kimi, GLM, Qwen, OpenRouter or your own gateway over the Anthropic, OpenAI Responses, Chat Completions or Gemini protocol. Change models without losing the conversation.
+- **Lower cost in long conversations.** Requests keep a stable start so that prompt caches keep working, and long tool output is cut to what matters.
+- **Fewer round trips.** Reads run in parallel, one Bash call can edit, test and return the changes, and ToolScript combines tools in a short script.
+- **You stay in control.** Approval rules, a plan mode, `/rewind` for edits, and a command sandbox on Linux and macOS.
+- **Remote projects.** `dcl --ssh host:/path` works on a server while the conversation and your keys stay on your computer.
+- **Extensible.** MCP servers, skills, hooks, plugins, sub-agents, scheduled tasks, and an SDK with ACP and JSON streams.
 
-### Tooling and Extensions
-- MCP (Model Context Protocol) server integration -- connect external tools that the AI can invoke, including the [optional local Codex Node REPL and platform support](docs/codex-node-repl.md)
-- Multi-agent orchestration -- coordinate multiple AI agents working on subtasks in parallel
-- Skills system -- user-extensible plugin modules for specialized capabilities
-- Slash commands for quick actions within the chat input
-- Built-in terminal panel (xterm.js)
-- Code diff viewer for reviewing AI-generated code changes
-- Code execution panel for running code snippets
+## Clients
 
-### Panels and Views
-- File explorer for browsing the local filesystem
-- Knowledge base panel for managing reference documents
-- Research panel for multi-step web research workflows
-- Artifact preview for rendered HTML/JSX/WebGPU outputs
-- Live preview panel for web content
-- Document panel with DOCX and PDF preview
-- Swarm collaboration view for multi-agent task management
-- IM integration panel (Feishu/WeChat)
-- Analytics and cost tracking dashboard
-- GitHub integration panel
-- App Studio for building mini-apps within the desktop
+| Client | Program | Use it for |
+|---|---|---|
+| Desktop | `dcd` | Chat, projects and knowledge in a graphical window |
+| CLI | `dcl` | Coding, automation and remote development in a terminal |
+| Server | `dc-server` | The same interface in a browser, also on a phone |
+| DCLite | `dclite` | A binary of about 1 MB with Bash as its only tool, for routers, boards and small Linux servers |
 
-### Desktop Integration
-- System tray icon
-- Native file dialogs
-- Clipboard integration
-- Desktop notifications
-- Automatic updater (checks for new releases)
+Desktop, CLI and server share one Rust engine. On the same computer, Desktop and the CLI also share conversations and settings; DCLite can use the same provider settings. DCLite has its own [manual](https://deepseek-code.io.nexus/dclite/) (Chinese).
 
-### Permissions
-- Configurable permission modes: ask every time, auto-accept edits, plan-only, or full bypass
-- Per-tool permission controls
+![A conversation started in the terminal, opened in the graphical interface](docs/images/desktop.webp)
 
----
+## Install
 
-## Tech Stack
+### Command line
 
-### Frontend
-| Technology | Purpose |
-|------------|---------|
-| React 19 | UI framework |
-| TypeScript 5.7 | Type system |
-| Vite 6 | Build tooling |
-| Tailwind CSS 3 | Utility-first styling |
-| Zustand 5 | State management |
-| React Router 6 | Client-side routing |
-| xterm.js 5 | Terminal emulation |
-| KaTeX | Math rendering |
-| Mermaid | Diagram rendering |
-| recharts | Charting |
-| highlight.js / react-syntax-highlighter | Code highlighting |
-| react-markdown / remark / rehype | Markdown pipeline |
-
-### Backend (Rust)
-| Technology | Purpose |
-|------------|---------|
-| Tauri 2.0 | Desktop application framework |
-| Axum 0.8 | Internal HTTP bridge between frontend and backend |
-| Tokio 1 | Async runtime |
-| rusqlite 0.31 (bundled) | Local SQLite database |
-| reqwest 0.12 | HTTP client for AI API calls |
-| Tower HTTP 0.6 | HTTP middleware (CORS) |
-| Tracing / OpenTelemetry | Structured logging and telemetry |
-| Serde / serde_json | Serialization |
-| UUID 1 / Chrono 0.4 | Identifiers and timestamps |
-| diffy 0.4 | Text diffing for code review |
-| notify 6 | Filesystem watcher |
-| enigo 0.2 | Input simulation |
-| Prometheus 0.13 | Metrics exposition |
-
----
-
-## Project Structure
-
-```
-deepseek-code-desktop/
-├── src/                          # React frontend source
-│   ├── components/               # UI components
-│   │   ├── chat/                 # Chat interface components
-│   │   ├── swarm/                # Swarm collaboration components
-│   │   ├── ui/                   # Shared UI primitives
-│   │   └── ...                   # ~80+ component files
-│   ├── features/                 # Feature modules
-│   │   ├── chat/                 # Chat feature logic
-│   │   ├── streaming/            # SSE stream handling
-│   │   ├── skills/               # Skills integration
-│   │   ├── slash-commands/       # Slash command handling
-│   │   └── ...
-│   ├── stores/                   # Zustand state stores
-│   ├── hooks/                    # React custom hooks
-│   ├── services/                 # API service layer
-│   ├── types/                    # TypeScript type definitions
-│   ├── utils/                    # Utility functions
-│   ├── locales/                  # i18n localization
-│   ├── assets/                   # Static assets
-│   ├── App.tsx                   # Root application component
-│   └── main.tsx                  # Entry point
-├── src-tauri/                    # Rust backend source
-│   ├── src/
-│   │   ├── main.rs               # Tauri entry point
-│   │   ├── lib.rs                # Library root
-│   │   ├── bridge/               # Axum HTTP API server
-│   │   ├── engine/               # AI engine integration
-│   │   ├── native_engine/        # Native engine logic
-│   │   ├── memory/               # Conversation memory system
-│   │   ├── db/                   # SQLite database layer
-│   │   ├── mcp/                  # MCP client/server
-│   │   ├── multiagent/           # Multi-agent orchestration
-│   │   ├── orchestration/        # Task orchestration
-│   │   ├── permissions/          # Permission management
-│   │   ├── skills/               # Skills loader
-│   │   ├── tools/                # Tool implementations
-│   │   ├── worktree/             # Git worktree management
-│   │   ├── terminal/             # Terminal backend
-│   │   ├── diff/                 # Diff utilities
-│   │   ├── streaming/            # SSE streaming
-│   │   ├── im_integration/       # IM platform integration
-│   │   ├── knowledge/            # Knowledge base
-│   │   ├── research/             # Research engine
-│   │   ├── config/               # Configuration management
-│   │   ├── analytics/            # Usage analytics
-│   │   ├── cost_tracker/         # API cost tracking
-│   │   ├── web_search/           # Web search integration
-│   │   ├── sandbox/              # Code execution sandbox
-│   │   ├── project/              # Project management
-│   │   ├── agent_bus/            # Agent communication bus
-│   │   ├── git/                  # Git integration
-│   │   ├── github/               # GitHub integration
-│   │   ├── fs/                   # Filesystem operations
-│   │   ├── process/              # Process management
-│   │   ├── notification/         # Desktop notifications
-│   │   ├── updater/              # Auto-update logic
-│   │   ├── watcher/              # File system watcher
-│   │   ├── scheduler/            # Task scheduler
-│   │   ├── computer_use/         # Computer use (input simulation)
-│   │   ├── app_studio/           # App Studio backend
-│   │   ├── remotion/             # Remotion video rendering
-│   │   ├── document/             # Document handling
-│   │   ├── commands/             # Custom commands
-│   │   ├── slash_commands/       # Slash commands backend
-│   │   ├── api/                  # External API clients
-│   │   ├── prompt/               # Prompt templates
-│   │   ├── logger/               # Logging infrastructure
-│   │   ├── metrics/              # Metrics collection
-│   │   ├── cache/                # Caching layer
-│   │   ├── clipboard/            # Clipboard operations
-│   │   ├── upload/               # File upload handling
-│   │   ├── prefetch/             # Data prefetching
-│   │   ├── ide/                  # IDE integration
-│   │   └── superpowers/          # Superpowers module
-│   ├── Cargo.toml                # Rust dependencies
-│   └── tauri.conf.json           # Tauri configuration
-├── package.json                  # Node.js dependencies
-├── vite.config.ts                # Vite configuration
-├── tailwind.config.js            # Tailwind configuration
-├── tsconfig.json                 # TypeScript configuration
-├── postcss.config.js             # PostCSS configuration
-├── vitest.config.ts              # Test configuration
-├── index.html                    # HTML entry point
-├── scripts/                      # Build and utility scripts
-├── docs/                         # Project documentation
-└── data/                         # Bundled data files
-```
-
----
-
-## Build Instructions
-
-### Prerequisites
-- **Rust** 1.70+ (install via [rustup](https://rustup.rs))
-- **Node.js** 18+ (recommend [nvm](https://github.com/nvm-sh/nvm) or [fnm](https://github.com/Schniz/fnm))
-- **Platform-specific Tauri dependencies**:
-  - Windows: Microsoft Visual Studio C++ Build Tools, WebView2 (pre-installed on Windows 10+)
-  - macOS: Xcode Command Line Tools
-  - Linux: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, and other system libraries
-  - See [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for full details
-
-### Development
+macOS (Apple silicon) and Linux (x64):
 
 ```bash
-# Clone the repository
-git clone <repo-url>
-cd deepseek-code-desktop
-
-# Install frontend dependencies
-npm install
-
-# Start the development server with hot reload
-npx tauri dev
+curl -fsSL https://deepseek-code.dev/install.sh | sh
 ```
 
-This launches both the Vite dev server (frontend) and the Tauri Rust backend. The frontend hot-reloads on file changes; Rust changes require a rebuild (Tauri handles this automatically on save).
+Windows (x64), in PowerShell:
 
-### Production Build
+```powershell
+irm https://deepseek-code.dev/install.ps1 | iex
+```
+
+The scripts check the SHA-256 of the download. On Linux, `dcl` needs glibc 2.35 or later, `libasound2` and `libxdo3`.
+
+### Desktop
+
+Download an installer from the [latest release](https://github.com/deepseek-code-dev/deepseek-code/releases/latest):
+
+| System | File |
+|---|---|
+| Windows x64 | `dcd-windows-x64-setup.exe` or `dcd-windows-x64.msi` |
+| macOS, Apple silicon | `dcd-macos-arm64.dmg` |
+| Linux x64 | `dcd-linux-x64.deb`, `.rpm` or `.AppImage` |
+
+The installers aren't signed yet. On macOS, run `xattr -cr /Applications/dcd.app` once before you open the app. On Windows, SmartScreen may warn you.
+
+`dc-server` and `dclite` are built from source for now.
+
+## Get started
 
 ```bash
-# Build for the current platform
-npx tauri build
-
-# Build artifacts are placed in:
-#   target/release/dcd.exe (Windows executable)
-#   target/release/bundle/ (dcd installers)
+cd your-project
+dcl
 ```
 
-Build the standalone Rust CLI with `cargo build --locked -p deepseek-code-cli --release`.
-The executable is `target/release/dcl.exe` on Windows and does not require Node.js.
-Use `npm run build:all` to collect `cli/dcl.exe`, `desktop/dcd.exe`, and installers under `artifacts/<build>/`.
-On other platforms the executable names are `dcl` and `dcd` (without `.exe`).
-Node.js is still used for the Desktop frontend, npm build scripts, and optional JavaScript plugins or MCP servers.
-In an interactive CLI session, use `/provider` to configure or select a provider, `/model` to select a model,
-and `/test` to test the connection without changing conversation history. Provider credentials can be referenced
-by environment variable name; set those variables before launching the CLI.
+The first start asks for a model provider. With `DEEPSEEK_API_KEY` set, `dcl` uses DeepSeek right away. Then say what you need in plain words. Some useful commands:
 
-### Running Tests
+| Command | What it does |
+|---|---|
+| `/provider`, `/model` | Add a provider, change the model |
+| `/permissions` | Decide what needs your approval |
+| `/rewind` | Undo the edits of a turn |
+| `dcl --continue` | Continue the last conversation in this folder |
+| `dcl -p "fix the failing test"` | Run one task and exit, for scripts and CI |
+
+The [documentation](https://deepseek-code.io.nexus/) covers everything else.
+
+## Privacy
+
+Conversations, settings and logs are stored on your computer, in `~/.deepseek-code`. What the model needs, including parts of your code and tool results, is sent to the provider you choose. A key that you enter directly is saved there in plain text; you can name an environment variable instead.
+
+## Build from source
+
+You need Rust (stable) and, for Desktop and the web interface, Node.js 22 or later and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). On Debian or Ubuntu the CLI needs `build-essential pkg-config libasound2-dev libxdo-dev`.
 
 ```bash
-# Frontend tests (Vitest)
-npm test
+git clone https://github.com/deepseek-code-dev/deepseek-code.git
+cd deepseek-code
 
-# Frontend tests with coverage
-npm run test:coverage
+# CLI: target/release/dcl
+cargo build --locked --release -p deepseek-code-cli
 
-# Rust tests
-cd src-tauri && cargo test
+# Desktop, in development mode
+npm ci
+npm run tauri -- dev
+
+# CLI, Desktop and installers: artifacts/
+npm run build:all
+
+# DCLite: target/lite/dclite
+cargo build --locked --profile lite -p deepseek-code-cli-lite
 ```
 
----
+## Project layout
 
-## Development Status
+| Path | Contents |
+|---|---|
+| `crates/runtime` | The shared engine: model requests, tools, permissions, storage |
+| `crates/core` | The agent loop and tool registry, without dependencies |
+| `crates/cli`, `crates/tui`, `crates/cli-lite` | `dcl`, terminal rendering, `dclite` |
+| `crates/server`, `src-tauri` | `dc-server` and the Desktop shell |
+| `src` | The React interface of Desktop and the web |
+| `docs` | Design notes and test instructions |
 
-This project is **under active development**. It is not production-ready software and does not have official releases or published installers. Key caveats:
-
-- APIs and internal interfaces may change without notice between commits
-- Some features are partially implemented or experimental
-- Configuration currently requires editing files directly; there is no first-run setup wizard
-- The UI has areas that need polish and accessibility work
-- Test coverage is uneven across the codebase
-- Documentation is sparse and mainly lives in source comments and the `docs/` directory
-
-If you want to try it, build from source following the instructions above. Expect to encounter bugs and incomplete features.
-
----
+[AGENTS.md](AGENTS.md) has the full map, code style and test commands.
 
 ## Contributing
 
-Contributions are welcome. Here is the process:
+Bug reports and pull requests are welcome. For a large change, please open an [issue](https://github.com/deepseek-code-dev/deepseek-code/issues) first. Before you send a pull request, run the tests that belong to your change:
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/your-feature`)
-3. Make your changes
-4. Run the existing tests to make sure nothing is broken
-5. Commit using [Conventional Commits](https://www.conventionalcommits.org/) style (`git commit -m 'feat: add your feature'`)
-6. Push to your fork and open a pull request
+```bash
+npx tsc --noEmit && npm run test:run
+cargo test --locked -p deepseek-code-core -p deepseek-code-runtime --lib --tests
+```
 
-### Code conventions
-- **Rust**: Format with `rustfmt`, pass `cargo clippy` without warnings
-- **TypeScript**: Follow the project's ESLint configuration
-- **Commits**: Use conventional commit prefixes (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`, `test:`)
-
-Before starting on a large change, consider opening an issue to discuss the approach first.
-
----
+The checks for each area are in [docs/cli-regression-tests.md](docs/cli-regression-tests.md) and [docs/desktop-regression-tests.md](docs/desktop-regression-tests.md).
 
 ## License
 
 [Apache License 2.0](LICENSE). Versions published before 2026-12-25 were under the MIT License; see [NOTICE](NOTICE).
 
----
-
-## Acknowledgments
-
-Built on excellent open-source projects:
-- [Tauri](https://tauri.app/) -- desktop application framework
-- [React](https://react.dev/) -- UI library
-- [Axum](https://github.com/tokio-rs/axum) -- Rust web framework
-- [SQLite](https://www.sqlite.org/) -- embedded database
-- [Zustand](https://github.com/pmndrs/zustand) -- state management
-- [xterm.js](https://xtermjs.org/) -- terminal emulator
+DeepSeek Code is an independent project and is not affiliated with DeepSeek, Anthropic or OpenAI.
