@@ -378,10 +378,11 @@ mod tests {
         ex.remind_vault_guide("Bash", &query);
         assert!(ex.pending_tool_load_reminders.is_empty());
         let denial = ex.recovery_denial("Bash", &query, "first").unwrap();
-        assert!(denial.contains("VAULT_WORKER_ROUTE") && denial.contains("lock state unknown") && denial.contains("signing in"));
+        assert!(denial.contains("VAULT_WORKER_ROUTE") && denial.contains("lock state unknown"));
         assert!(ex.vault_for_call("Bash", &query, Some("first")).is_none());
         let first = ex.recovery_reminder(1, &[], &[])?.unwrap();
         assert!(first.contains("worker") && !first.contains("/vault"));
+        assert!(first.contains("signing in and other login steps"));
         assert!(!denial.contains("mockalias") && !first.contains("mockalias"));
         ex.record_anchored("call:first".into(), vec![first]);
         ex.recovery = Default::default();
