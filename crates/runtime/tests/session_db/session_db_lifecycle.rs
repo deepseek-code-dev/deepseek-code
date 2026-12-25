@@ -600,6 +600,22 @@ fn journal_paths_and_cross_root_identity_are_checked_before_use() {
 
 #[test]
 fn session_capacity_is_process_wide_and_releases_after_snapshots() {
+    // Every permit of the process is taken here. A test in the same process
+    // that holds one and waits for a second would stop this one until the
+    // first reader gives up.
+    const ALONE: &str = "I46_SESSION_CAPACITY_CHILD";
+    if std::env::var_os(ALONE).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_db_lifecycle::session_capacity_is_process_wide_and_releases_after_snapshots",
+            ])
+            .env(ALONE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let dirs = [tempdir().unwrap(), tempdir().unwrap()];
     let stores: Vec<_> = dirs
         .iter()
