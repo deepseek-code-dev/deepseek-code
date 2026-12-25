@@ -15,7 +15,7 @@ pub const APP_ID: &str = "bot";
 pub const DEFAULT_BOT_TYPE: &str = "3";
 
 /// Default `base_info.bot_agent` identifier.
-pub const DEFAULT_BOT_AGENT: &str = "deepseek-code-im/3.1.0";
+pub const DEFAULT_BOT_AGENT: &str = concat!("deepseek-code-im/", env!("CARGO_PKG_VERSION"));
 
 /// Default channel version (`2.4.10` → `132106`).
 /// Runtime-overridable via `DEEPSEEK_CODE_WECHAT_ILINK_VERSION` so version-floor

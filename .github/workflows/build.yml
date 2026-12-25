@@ -71,16 +71,54 @@ jobs:
       - name: Build dcl, dcd and installers
         run: npm run build:all
 
+      # A release offers each program on its own, under a name without the
+      # version, so that releases/latest/download/<name> stays valid.
+      - name: Collect release files
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$PWD/release"
+          mkdir -p "$out"
+          cd artifacts/*/
+          case "$RUNNER_OS" in
+            Windows)
+              (cd cli && 7z a "$(cygpath -w "$out")\\dcl-windows-x64.zip" .)
+              cp desktop/bundle/nsis/*-setup.exe "$out/dcd-windows-x64-setup.exe"
+              cp desktop/bundle/msi/*.msi "$out/dcd-windows-x64.msi"
+              ;;
+            Linux)
+              tar -czf "$out/dcl-linux-x64.tar.gz" -C cli .
+              cp desktop/bundle/deb/*.deb "$out/dcd-linux-x64.deb"
+              cp desktop/bundle/rpm/*.rpm "$out/dcd-linux-x64.rpm"
+              cp desktop/bundle/appimage/*.AppImage "$out/dcd-linux-x64.AppImage"
+              ;;
+            macOS)
+              tar -czf "$out/dcl-macos-arm64.tar.gz" -C cli .
+              cp desktop/bundle/dmg/*.dmg "$out/dcd-macos-arm64.dmg"
+              ;;
+          esac
+          ls -l "$out"
+
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: release-${{ matrix.artifact }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Package (Windows)
-        if: runner.os == 'Windows'
+        if: github.ref_type != 'tag' && runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path artifacts\* -DestinationPath "dcl-dcd-${{ matrix.artifact }}.zip" -Force
 
       - name: Package (Linux/macOS)
-        if: runner.os != 'Windows'
+        if: github.ref_type != 'tag' && runner.os != 'Windows'
         run: tar -czf "dcl-dcd-${{ matrix.artifact }}.tar.gz" -C artifacts .
 
       - uses: actions/upload-artifact@v4
+        if: github.ref_type != 'tag'
         with:
           name: dcl-dcd-${{ matrix.artifact }}
           path: dcl-dcd-${{ matrix.artifact }}.*
@@ -98,12 +136,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release
           merge-multiple: true
+
+      - name: Write checksums
+        run: cd release && sha256sum -- * > /tmp/SHA256SUMS && mv /tmp/SHA256SUMS .
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           tag="${{ github.ref_name }}"
           if gh release view "$tag" >/dev/null 2>&1; then

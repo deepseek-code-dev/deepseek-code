@@ -254,7 +254,7 @@ describe('general preferences', () => {
     expect(screen.getByRole('heading', { name: en.settings.userMode })).toBeInTheDocument();
     expect(screen.queryByRole('spinbutton', { name: 'Font size' })).not.toBeInTheDocument();
     fireEvent.click(about);
-    expect(screen.getByText('v3.1.0')).toBeInTheDocument();
+    expect(screen.getByText('v1.0.0')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: en.settings.personalInfo })).not.toBeInTheDocument();
   });
 

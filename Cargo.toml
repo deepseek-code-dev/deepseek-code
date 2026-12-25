@@ -16,7 +16,7 @@ crossterm = { path = "vendor/crossterm" }
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
 
 [workspace.package]
-version = "3.1.0"
+version = "1.0.0"
 edition = "2021"
 
 # Keep line tables for workspace code so test failures still name a file and

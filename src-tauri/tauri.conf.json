@@ -1,7 +1,7 @@
 {
   "productName": "dcd",
   "mainBinaryName": "dcd",
-  "version": "3.1.0",
+  "version": "1.0.0",
   "identifier": "dev.deepseek-code.code",
   "build": {
     "beforeDevCommand": "npm run dev -- --port 5200",

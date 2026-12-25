@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-acp"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2449,7 +2449,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-app-server"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2462,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-app-server-protocol"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-cli"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-cli-lite"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "crossterm 0.28.1",
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-computer-control"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-computer-use"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2580,15 +2580,15 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-core"
-version = "3.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "deepseek-code-design-converter"
-version = "3.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "deepseek-code-desktop"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-embedded-python"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "deepseek-code-runtime",
@@ -2672,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-foundation"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-headless"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-im"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-ocr-protocol"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2744,7 +2744,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-ocr-worker"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "deepseek-code-ocr-protocol",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-platform"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-provider-client"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-provider-config"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-remote-host"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-runtime"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-server"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-tool-lsp"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "deepseek-code-foundation",
@@ -2978,7 +2978,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-toolscript"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-tts"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-tui"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "crossterm 0.28.1",
  "pulldown-cmark",
@@ -3026,7 +3026,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-users"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "deepseek-code-vault"
-version = "3.1.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
