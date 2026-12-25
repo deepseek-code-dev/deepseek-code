@@ -141,6 +141,16 @@ impl Stores {
     pub fn next_desktop_input(&self, id: &str) -> Result<Option<QueueItem>> {
         self.open_session(id)?.desktop_dispatch_candidate()
     }
+    /// The last input in the queue, and the last one that the user typed. A
+    /// later message has a higher number.
+    pub fn last_inputs(&self, id: &str) -> Result<(i64, i64)> {
+        let items = self.open_session(id)?.queue_items()?;
+        let last = |typed: bool| {
+            let of = |item: &&QueueItem| !typed || item.prompt_origin == "typed";
+            items.iter().filter(of).map(|item| item.id).max().unwrap_or(0)
+        };
+        Ok((last(false), last(true)))
+    }
     pub fn start_desktop_input(
         &self,
         id: &str,

@@ -1623,7 +1623,7 @@ fn monitor_notifications(
 /// A detached turn still owns execution. Leave input queued for its owner
 /// rather than yielding the idle editor to start a competing turn.
 pub(crate) fn next_idle_input(session: &Session) -> Result<Option<deepseek_code_core::services::input_queue::QueueItem>> {
-    if session.waiting_for_continue() {
+    if session.still_waiting()? {
         return Ok(None);
     }
     let item = session.store.db.next_desktop_input(&session.id)?;
@@ -1835,6 +1835,25 @@ mod worker_config_tests {
         }
         assert!(requests.lock().unwrap().is_empty());
         assert!(store.db.pending_input(&id, is_notification).unwrap());
+        // Another report changes nothing; a message from the user ends the wait.
+        let queue = |origin, text: &str| {
+            let saved = store.db.open_session(&id).unwrap();
+            saved.enqueue_cli_input(origin, text).unwrap();
+        };
+        use deepseek_code_core::services::input_queue::QueueOrigin;
+        queue(QueueOrigin::TaskNotification, notification);
+        assert!(next_idle_input(&session).unwrap().is_none());
+        session.hold_automatic_wake();
+        queue(QueueOrigin::User, "NEW_MESSAGE");
+        assert!(session.waiting_for_continue());
+        assert!(next_idle_input(&session).unwrap().is_some());
+        assert!(!session.waiting_for_continue());
+        // Input that was queued before the wait does not end it.
+        session.hold_automatic_wake();
+        assert!(next_idle_input(&session).unwrap().is_none());
+        for item in store.db.open_session(&id).unwrap().queue_items().unwrap().iter().skip(1) {
+            deepseek_code_core::services::input_queue::remove(&store.db, &id, item.id, item.revision).unwrap();
+        }
         assert!(session
             .resume_saved(&paths, "missing-session")
             .await

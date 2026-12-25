@@ -204,6 +204,9 @@ pub struct Session {
     pub(crate) binding: deepseek_code_core::native_engine::session_binding::ActiveBinding,
     /// Restored sessions wait for explicit input before allowing idle model work.
     waiting_for_continue: std::sync::atomic::AtomicBool,
+    /// The last queued input when that wait began. A message the user sends
+    /// afterwards is explicit input; what was queued before is not.
+    inputs_before_wait: std::sync::atomic::AtomicI64,
     /// Claimed notices may arrive just after a resumed screen displayed their committed rows.
     pub(crate) replayed_peer_notices: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Model requests spent in the current user-submitted run, for `--max-requests`.

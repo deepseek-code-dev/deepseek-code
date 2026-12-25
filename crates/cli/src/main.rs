@@ -2497,7 +2497,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     // A finished background command starts a turn; `wake_for_notifications`
                     // renders its `↳ ...` trigger header at the start of the resumed turn,
                     // so only print non-waking notices (e.g. stopped commands) here.
-                    if last_occupancy_error.is_empty() && !session.waiting_for_continue() && !composer.is_pending()
+                    if last_occupancy_error.is_empty() && !composer.is_pending()
                         && background_commands::next_idle_input(&session).ok().flatten().is_some()
                         && input.as_mut().expect("interactive reader").yield_prompt().await? {
                         for notice in notices {

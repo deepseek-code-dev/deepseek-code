@@ -193,7 +193,25 @@ impl Session {
     /// the user submits explicit input. Used while another process owns the
     /// session, so observation never auto-submits queued work.
     pub(crate) fn hold_automatic_wake(&self) {
-        self.waiting_for_continue
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        let last = self.store.db.last_inputs(&self.id).map_or(i64::MAX, |(last, _)| last);
+        self.inputs_before_wait.store(last, Relaxed);
+        self.waiting_for_continue.store(true, Relaxed);
+    }
+
+    /// Ends the wait of a restored session when the user has sent it a message
+    /// since, for example with `dcl sessions send`. Returns whether it still waits.
+    pub(crate) fn still_waiting(&self) -> Result<bool> {
+        if !self.waiting_for_continue() {
+            return Ok(false);
+        }
+        let (_, typed) = self.store.db.last_inputs(&self.id)?;
+        if typed <= self.inputs_before_wait.load(std::sync::atomic::Ordering::Relaxed)
+            || crate::observe::execution_lease_active(self)?
+        {
+            return Ok(true);
+        }
+        self.allow_automatic_wake();
+        Ok(false)
     }
 }

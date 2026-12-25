@@ -263,7 +263,7 @@ Windows Terminal / ConPTY 另验。按 `A` 后空值报错仍可输入，粘贴 
 - **重启后继续**：在空闲可写会话运行 `/restart --continue`，或让本地 mock 调用 `Restart({"auto_continue":true})` 后正常结束本轮。替换进程应恢复相同会话，不按键便按 `/continue` 继续一次。随后执行无参数 `/restart`，应停在输入框；`Restart({})` 也应等待输入。
 - **macOS 同路径更新**：在隔离 data-dir 和 PTY 中，用正式旧版副本向本地 mock 提交一轮，再把同版本号的不同构建原子替换到副本路径。分别由旧端发起 `/restart` 和 `Restart`。在 mock 收到下一轮时用 `lsof` 将连接来源端口对应到 engine PID，核对 engine 和 supervisor 的加载 inode 都属于新文件；旧代已停止，会话 ID 和首轮历史保留。同一新构建再复制替换一次，重启应保留原 PID。另测普通 `--resume` 不换代；有活动请求或后台 shell 时不切换、不自动续跑，原工作仍能完成。
 - **重启交接显示**：让 mock 留下一项进行中的 Todo，再传 `auto_continue: true` 和 `reason` 调用 `Restart`。运行时和恢复后，标题括号内都应显示实参，无参时没有括号。检查恢复后的最后一段答复：正文保留，与 `● Restart complete; continuing this session.` 之间恰好空一行，没有上一轮 Todos、耗时或等待输入提示。续做回合仍能读到该 Todo；另行 `--resume` 时仍显示正常页脚和等待提示。
-6. **没有活动任务**：显示 `Session restored; waiting for input`，`/continue` 正常继续，通知只在继续后才唤醒模型。
+6. **没有活动任务**：显示 `Session restored; waiting for input`，`/continue` 正常继续，通知只在继续后才唤醒模型。等待期间用 `dcl sessions send <ID>` 新发的消息会立即开始执行；恢复前就在队列里的输入仍等 `/continue`。
 7. 恢复后的历史里，没有结果的工具调用显示 `No result recorded`。
 
 #### D8. 直连无头回合的实时观察

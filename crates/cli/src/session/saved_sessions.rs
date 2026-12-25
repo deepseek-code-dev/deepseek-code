@@ -332,8 +332,7 @@ impl Session {
         self.store = SessionStore::new(Arc::new(shard.scoped_stores()));
         self.id = id.to_owned();
         drop(guard);
-        self.waiting_for_continue
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.hold_automatic_wake();
         self.replace_coordination().await;
         if prepared == Some(true) {
             self.finish_committed_start_hooks("resume").await;
@@ -430,8 +429,7 @@ impl Session {
         self.store = SessionStore::new(Arc::new(shard.scoped_stores()));
         self.id = id.to_owned();
         drop(guard);
-        self.waiting_for_continue
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.hold_automatic_wake();
         // Close the previous incarnation, but never register the missing folder.
         // The launch context stays for the next writable resume.
         self.close_coordination().await;

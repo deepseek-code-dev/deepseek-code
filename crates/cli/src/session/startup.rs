@@ -467,6 +467,7 @@ impl Session {
             }
         };
         let store = SessionStore::new(Arc::new(selected.scoped_stores()));
+        let inputs_before_wait = store.db.last_inputs(&id).map_or(i64::MAX, |(last, _)| last);
         binding.track_session(selected);
         let mut manager =
             ProviderManager::in_memory(Vec::new(), paths.layout().config_file("providers.json"));
@@ -521,6 +522,7 @@ impl Session {
             request_launch: std::sync::Mutex::new(request_launch),
             launch_binding_rejected,
             waiting_for_continue: std::sync::atomic::AtomicBool::new(resumed_id.is_some()),
+            inputs_before_wait: std::sync::atomic::AtomicI64::new(inputs_before_wait),
             replayed_peer_notices: Default::default(),
             run_model_requests: Default::default(),
             run_turns: Default::default(),
