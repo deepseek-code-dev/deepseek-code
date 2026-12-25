@@ -1,7 +1,7 @@
 # Path, token, matching lines, SHA-256 of sorted trimmed matching lines, reviewed use
 crates/cli/src/headless/migrate_app_server.rs	Connection::open	1	104c173212612815127c022045683cb2bbd9e39e245096b2ea8f59185f574157	Offline migration opens the standalone app-server database read-only.
 crates/cli/src/headless/migrate_app_server/tests.rs	Connection::open	1	89e33738c748a2373692e405007ccdc8457908e7f5d79025a664d2bbd1b19396	Migration fixture creates a temporary standalone app-server database.
-crates/cli/src/session.rs	peripheral_settings	1	2e73669011043d75c193c49ee7662a3933d3d7e964223b3c53bc48566e681770	Colocated test setup or SQL fault injection for session
+crates/cli/src/session/event_tests.rs	peripheral_settings	1	2e73669011043d75c193c49ee7662a3933d3d7e964223b3c53bc48566e681770	Colocated test setup or SQL fault injection for session
 crates/cli/src/session_binding_tests.rs	peripheral_settings	2	a33d15d3e1f07c379e02573309df6ac58b6ad4f5de69682f2eb5b5d41a844f7d	Colocated test setup or SQL fault injection for session_binding_tests
 crates/cli/src/session_origin_tests.rs	peripheral_settings	1	52fab50d09af17108b553b2b595cda705fcbd8c552b1daba9beb2d24a17580a3	Producer and queued-compaction fixtures inspect durable receipts on the admitted rows.
 crates/cli/src/startup_contention_tests.rs	Connection::open	1	556ec7ec48a423d89404683a7813e63e3d33aa93bfbaf326bd5e396c47294afa	Colocated test setup or SQL fault injection for startup_contention_tests

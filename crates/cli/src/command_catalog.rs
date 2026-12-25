@@ -55,6 +55,7 @@ fn native_dispatcher_words_are_reserved_for_project_aliases() {
     let mut dispatchers = ["main.rs", "mcp_menu.rs", "repl.rs", "terminal/live.rs"]
         .map(|file| src.join(file))
         .to_vec();
+    dispatchers.extend(["state.rs", "event_loop.rs"].map(|file| src.join("terminal/live").join(file)));
     for entry in std::fs::read_dir(&src).unwrap() {
         let path = entry.unwrap().path();
         if path
