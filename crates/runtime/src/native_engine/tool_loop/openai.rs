@@ -1226,7 +1226,6 @@ impl ToolLoopExecutor {
                 });
 
                 conversation_messages.extend(tool_results);
-                self.anchor_response(step_request_id.as_deref(), conversation_messages.len());
                 if !tool_images.is_empty() {
                     conversation_messages.push(OpenAIMessage {
                         role: "user".into(),
@@ -1237,6 +1236,8 @@ impl ToolLoopExecutor {
                         provider_content: None,
                     });
                 }
+                // Reminders follow the images, here and in every later rebuild.
+                self.anchor_response(step_request_id.as_deref(), conversation_messages.len());
                 let python_available =
                     inline_python_calls > 0 && self.python_tool_available_or_loadable();
                 let grep_available =

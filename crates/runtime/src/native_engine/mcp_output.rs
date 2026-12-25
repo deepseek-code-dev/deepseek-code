@@ -403,6 +403,16 @@ fn has_restored_tool_image(blocks: &[Value], id: &str) -> bool {
     })
 }
 
+/// The images of the tool results before it. The row ends the exchange, so the
+/// reminders sent after that response follow it and not the results.
+fn image_row(before: &[Value], parts: Vec<Value>) -> Value {
+    let mut row = json!({"role":"user","content":parts});
+    if let Some(id) = before.last().and_then(|last| last.get("_response_id")) {
+        row["_response_id"] = id.clone();
+    }
+    row
+}
+
 /// Restore typed content from durable sidecars while leaving ordinary/native
 /// output strings alone. The display match prevents stale tool-ID reuse.
 pub(crate) fn restore_history(
@@ -426,7 +436,8 @@ pub(crate) fn restore_history(
                 .flat_map(|(_, parts)| parts)
                 .collect();
             if !missing.is_empty() {
-                restored.push(json!({"role":"user","content":missing}));
+                let row = image_row(&restored, missing);
+                restored.push(row);
             }
         }
         if message["role"] == "tool" {
@@ -470,7 +481,8 @@ pub(crate) fn restore_history(
     }
     if !images.is_empty() {
         let parts: Vec<Value> = images.into_iter().flat_map(|(_, parts)| parts).collect();
-        restored.push(json!({"role":"user","content":parts}));
+        let row = image_row(&restored, parts);
+        restored.push(row);
     }
     *history = restored;
     Ok(())
@@ -621,8 +633,9 @@ mod tests {
             .save(&conn, "session", "owner:inv-turn-1", "image", false)
             .unwrap();
         let mut history = vec![json!({"role":"tool", "tool_call_id":"wire",
-            "_tool_occurrence_id":"owner:inv-turn-1", "content":"image"})];
+            "_tool_occurrence_id":"owner:inv-turn-1", "content":"image", "_response_id":"request"})];
         restore_history(&mut history, &conn, "session").unwrap();
+        assert_eq!(history[1]["_response_id"], "request");
         assert_eq!(
             history[1]["content"],
             json!(output.openai_images("inv-turn-1"))

@@ -3408,6 +3408,68 @@ async fn responses_resume_keeps_reminders_after_their_parallel_tool_batch() {
     }
 }
 
+/// Two images read one by one earn a reminder. It follows the images in the
+/// next request, and in the same place in every later one.
+#[tokio::test]
+async fn responses_resume_keeps_reminders_after_tool_images() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["one.png", "two.png"] {
+        use base64::Engine;
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";
+        let bytes = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+        std::fs::write(root.path().join(name), bytes).unwrap();
+    }
+    let server = ResponsesServer::scripted(|step| {
+        if step > 0 {
+            return responses_text("Done");
+        }
+        let mut output = Vec::new();
+        let mut stream = String::new();
+        for (i, file) in ["one.png", "two.png"].iter().enumerate() {
+            let item = json!({"type":"function_call", "id":format!("fc-{i}"), "call_id":format!("Read_{i}"),
+                "name":"Read", "arguments":json!({"file_path":file}).to_string()});
+            stream += &responses_frame(json!({"type":"response.output_item.done",
+                "output_index":i, "item":item}));
+            output.push(item);
+        }
+        stream += &responses_frame(json!({"type":"response.completed","response":{
+            "id":"r-0","model":"fixture-model","status":"completed","output":output,
+            "usage":{"input_tokens":20,"output_tokens":10,"total_tokens":30}}}));
+        stream
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let mut args = vec![
+        "--permission-mode",
+        "bypass",
+        "--provider",
+        "responses-fixture",
+        "--model",
+        "fixture-model",
+    ];
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Look at both images")).await;
+    let result = client.result().await;
+    assert_eq!(result["is_error"], false, "{result}");
+    assert!(client.finish().await.0.success());
+    args.extend(["--resume", result["session_id"].as_str().unwrap()]);
+    let mut client = Client::start_configured(root.path(), &args);
+    client.send(user("Continue")).await;
+    assert_eq!(client.result().await["is_error"], false);
+    assert!(client.finish().await.0.success());
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let sent = requests[1]["input"].as_array().unwrap();
+    let resumed = requests[2]["input"].as_array().unwrap();
+    let find = |text: &str| sent.iter().position(|row| row["role"] == "user" && row.to_string().contains(text));
+    let images = find("input_image").expect("the images are sent");
+    assert_eq!(find("Read multiple files in a single `Read` call"), Some(images + 1), "{sent:#?}");
+    for (i, item) in sent.iter().enumerate() {
+        assert_eq!(item, &resumed[i], "Responses changed prefix at {i}");
+    }
+}
+
 #[tokio::test]
 async fn responses_resume_preserves_answer_reminder_and_followup_tool_prefix() {
     let root = tempfile::tempdir().unwrap();
