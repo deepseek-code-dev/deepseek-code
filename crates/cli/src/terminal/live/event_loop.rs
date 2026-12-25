@@ -358,7 +358,7 @@ pub(super) fn run(
                     } else {
                         std::mem::take(&mut state.draft)
                     };
-                    if !draft.characters.is_empty() {
+                    if !draft.chars.is_empty() {
                         let _ = actions.send(Action::Draft(draft.into_pending()));
                     }
                     for call in std::mem::take(&mut state.running) {
@@ -503,7 +503,7 @@ pub(super) fn run(
                 }
                 continue;
             }
-            if crate::terminal::shortcuts::requested_in_input(&event, state.draft.characters.is_empty()) {
+            if crate::terminal::shortcuts::requested_in_input(&event, state.draft.chars.is_empty()) {
                 selection.clear()?;
                 let background = screen.covered_rows();
                 crate::terminal::shortcuts::show(crate::terminal::shortcuts::Context::Running, &background, &mut || input_reader.next(Duration::from_millis(25)))?;
@@ -603,7 +603,7 @@ pub(super) fn run(
                         continue;
                     }
                     let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                    let before: String = state.draft.characters.iter().collect();
+                    let before: String = state.draft.text();
                     if state.choice_key(key) || state.mcp_menu_key(key, actions) || state.queue_alias_key(key, &before, actions) || state.menu_key(key) {
                     } else if control && matches!(key.code, KeyCode::Char('y' | 'n')) && state.goal_proposal.is_some() && state.answer.is_none() {
                         state.decide_goal(key.code == KeyCode::Char('y'), actions);
@@ -612,12 +612,10 @@ pub(super) fn run(
                         // message being written as [Image #N].
                         match crate::images::paste() {
                             Some(crate::images::Pasted::Image(placeholder)) => {
-                                state.undo.push(state.draft.clone());
                                 state.draft.insert(&placeholder);
                             }
                             Some(crate::images::Pasted::Text(text)) => {
-                                state.undo.push(state.draft.clone());
-                                if let Some(warning) = state.draft.insert_paste(&text) {
+                                if let Some(warning) = state.draft.paste(&text) {
                                     screen.log(&warning)?;
                                 }
                             }
@@ -669,7 +667,6 @@ pub(super) fn run(
                             input_reader.next(Duration::from_millis(25))
                         })?;
                         if let Some(text) = choice {
-                            state.undo.push(state.draft.clone());
                             state.draft.set(&text);
                             state.history_index = state.history.len();
                         }
@@ -679,7 +676,7 @@ pub(super) fn run(
                         screen.clear()?;
                     } else if control
                         && key.code == KeyCode::Char('d')
-                        && state.draft.characters.is_empty()
+                        && state.draft.chars.is_empty()
                     {
                         let _ = actions.send(Action::Submit("/exit".into()));
                         cancel("Ctrl+D");
@@ -696,12 +693,12 @@ pub(super) fn run(
                         );
                     } else if matches!(key.code, KeyCode::Up | KeyCode::Down)
                         && state.answer.is_none()
-                        && state.draft.move_row(key.code == KeyCode::Down)
+                        && state.draft.move_row(&input_prompt(), key.code == KeyCode::Down)
                     {
                         // Up and Down move between the rows of a multi-line draft first.
                     } else if key.code == KeyCode::Up
                         && state.answer.is_none()
-                        && state.draft.characters.is_empty()
+                        && state.draft.chars.is_empty()
                         && !state.queued.is_empty()
                     {
                         let _ = actions.send(Action::EditQueued);
@@ -710,7 +707,7 @@ pub(super) fn run(
                         && state.history_index > 0
                     {
                         if state.history_index == state.history.len() {
-                            state.history_draft = state.draft.characters.iter().collect();
+                            state.history_draft = state.draft.chars.iter().collect();
                         }
                         state.history_index -= 1;
                         state.draft.set(&state.history[state.history_index]);
@@ -727,7 +724,7 @@ pub(super) fn run(
                     } else if key.code == KeyCode::Down
                         && key.modifiers.is_empty()
                         && state.answer.is_none()
-                        && state.draft.characters.is_empty()
+                        && state.draft.chars.is_empty()
                         && state.history_index == state.history.len()
                         && state.shells + state.monitors + state.crons > 0
                     {
@@ -748,23 +745,8 @@ pub(super) fn run(
                         // The prompt's editing shortcuts, during the turn too.
                     } else {
                         match key.code {
-                            KeyCode::Enter
-                                if key.modifiers.contains(KeyModifiers::SHIFT)
-                                    || key.modifiers.contains(KeyModifiers::ALT) =>
-                            {
-                                state.draft.insert("\n")
-                            }
-                            KeyCode::Char('j') if control => state.draft.insert("\n"),
-                            // A trailing backslash continues on a new line, as at the idle prompt.
-                            KeyCode::Enter
-                                if state.answer.is_none()
-                                    && state.draft.cursor == state.draft.characters.len()
-                                    && state.draft.characters.last() == Some(&'\\') =>
-                            {
-                                state.draft.cut(state.draft.cursor - 1..state.draft.cursor);
-                                state.draft.cursor = state.draft.characters.len();
-                                state.draft.insert("\n");
-                            }
+                            // Not Tab or a plain Enter.
+                            _ if state.draft.edit(key) => {}
                             KeyCode::Tab if state.answer.is_none() => {
                                 state.queue_message(actions);
                             }
@@ -773,42 +755,15 @@ pub(super) fn run(
                                     screen.log(&message)?;
                                 }
                             }
-                            KeyCode::Backspace if state.draft.cursor > 0 => {
-                                state.undo.push(state.draft.clone());
-                                state.draft.cursor -= 1;
-                                state.draft.cut(state.draft.cursor..state.draft.cursor + 1);
-                            }
-                            KeyCode::Delete
-                                if state.draft.cursor < state.draft.characters.len() =>
-                            {
-                                state.undo.push(state.draft.clone());
-                                state.draft.cut(state.draft.cursor..state.draft.cursor + 1);
-                            }
-                            KeyCode::Left => {
-                                state.draft.cursor = state.draft.cursor.saturating_sub(1)
-                            }
-                            KeyCode::Right => {
-                                state.draft.cursor =
-                                    (state.draft.cursor + 1).min(state.draft.characters.len())
-                            }
-                            KeyCode::Home => state.draft.cursor = 0,
-                            KeyCode::End => state.draft.cursor = state.draft.characters.len(),
-                            KeyCode::Char(ch)
-                                if !key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                            {
-                                state.undo.push(state.draft.clone());
-                                state.draft.insert(&ch.to_string())
-                            }
                             _ => {}
                         }
                     }
-                    if state.draft.characters.iter().collect::<String>() != before {
+                    if state.draft.text() != before {
                         // A changed draft opens the menu again at its first match.
                         state.menu_hidden = false;
                         state.menu_selected = 0;
                     }
+                    state.settle_draft();
                     dirty = true;
                 }
                 Event::Mouse(mouse) => {
@@ -1152,12 +1107,11 @@ pub(super) fn run(
                     if state.answer.is_some() {
                         state.draft.insert(&text);
                     } else {
-                        state.undo.push(state.draft.clone());
                         if let Some(path) = crate::images::pasted_path(&text) {
                             state
                                 .draft
                                 .insert(&format!("{} ", crate::images::attach(path)));
-                        } else if let Some(warning) = state.draft.insert_paste(&text) {
+                        } else if let Some(warning) = state.draft.paste(&text) {
                             screen.log(&warning)?;
                         }
                     }
@@ -1227,9 +1181,7 @@ pub(super) fn run(
                 dirty = true;
             }
         }
-        if crate::vault_panel::has_arguments(&state.draft.characters) {
-            state.draft.set(crate::vault_panel::REJECTED);
-        }
+        state.settle_draft();
         if last_tick.elapsed() >= Duration::from_millis(120) {
             last_tick = Instant::now();
             state.frame = state.frame.wrapping_add(1);

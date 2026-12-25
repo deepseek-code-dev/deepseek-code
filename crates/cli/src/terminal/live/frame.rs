@@ -686,11 +686,11 @@ impl Frame {
         let color = std::env::var_os("NO_COLOR").is_none();
         let prompt = if state.answer.is_some() { "Answer \u{203a} ".to_owned() } else { format!("{} ", crate::terminal::prompt_glyph()) };
         let prompt_width = prompt.chars().count();
-        let queued_placeholder = state.draft.characters.is_empty() && !state.queued.is_empty() && state.answer.is_none();
+        let queued_placeholder = state.draft.chars.is_empty() && !state.queued.is_empty() && state.answer.is_none();
         let (draft_rows, draft_cursor_row, draft_column) = if queued_placeholder {
             (vec![format!("{prompt}\x1b[2mPress up to edit queued messages\x1b[0m")], 0, prompt_width)
         } else {
-            let (rows, row, column) = state.draft.rows(&prompt, width);
+            let (rows, row, column) = input_rows(&state.draft, &prompt, width);
             (if rows.is_empty() { vec![prompt.clone()] } else { rows }, row, column)
         };
         let draft_height = draft_rows.len();

@@ -992,19 +992,19 @@ fn agent_panel_terminal_fixture() {
 
 #[test]
 fn draft_rows_show_real_lines_and_scroll_with_the_cursor() {
-    let mut draft = Draft::default();
+    let mut draft = InputText::default();
     draft.insert("one\ntwo");
-    let (rows, row, column) = draft.rows("> ", 40);
+    let (rows, row, column) = input_rows(&draft, "> ", 40);
     assert_eq!(rows, ["> one", "  two"]);
     assert_eq!((row, column), (1, 5));
-    assert!(draft.move_row(false));
-    assert_eq!(draft.rows("> ", 40).1, 0);
-    assert!(!draft.move_row(false), "the first row leaves Up to history");
-    assert!(draft.move_row(true));
+    assert!(draft.move_row("> ", false));
+    assert_eq!(input_rows(&draft, "> ", 40).1, 0);
+    assert!(!draft.move_row("> ", false), "the first row leaves Up to history");
+    assert!(draft.move_row("> ", true));
 
-    let mut tall = Draft::default();
+    let mut tall = InputText::default();
     tall.insert(&(0..20).map(|i| format!("r{i}")).collect::<Vec<_>>().join("\n"));
-    let (rows, row, _) = tall.rows("> ", 40);
+    let (rows, row, _) = input_rows(&tall, "> ", 40);
     assert_eq!(rows.len(), MAX_DRAFT_ROWS);
     assert!(rows.last().unwrap().contains("r19"));
     assert_eq!(row, MAX_DRAFT_ROWS - 1);
@@ -1201,23 +1201,23 @@ fn detailed_transcript_renders_completed_blocks_once_with_wrapped_diff_colors() 
 
 #[test]
 fn large_paste_displays_label_but_submits_original_text() {
-    let mut draft = Draft::default();
+    let mut draft = InputText::default();
     let text = "中文\n".repeat(100);
-    assert!(draft.insert_paste(&text).is_none());
-    assert!(draft.rows("", 80).0[0].starts_with("[Pasted Content 300 chars]"));
+    assert!(draft.paste(&text).is_none());
+    assert!(input_rows(&draft, "", 80).0[0].starts_with("[Pasted Content 300 chars]"));
     draft.insert(" more");
-    assert!(draft.rows("", 80).0[0].contains("chars] more"));
+    assert!(input_rows(&draft, "", 80).0[0].contains("chars] more"));
     assert_eq!(draft.take(), format!("{text} more"));
 }
 
 #[test]
 fn paste_label_preserves_typed_prefix_and_suffix() {
-    let mut draft = Draft::default();
+    let mut draft = InputText::default();
     draft.insert("before after");
     draft.cursor = 7;
     let pasted = "line\n".repeat(100);
-    assert!(draft.insert_paste(&pasted).is_none());
-    let (rows, _, col) = draft.rows("", 120);
+    assert!(draft.paste(&pasted).is_none());
+    let (rows, _, col) = input_rows(&draft, "", 120);
     let visible = &rows[0];
     assert_eq!(col, visible.len() - "after".len());
     assert!(visible.starts_with("before [Pasted Content"), "{visible}");
@@ -1231,17 +1231,17 @@ fn paste_label_preserves_typed_prefix_and_suffix() {
 }
 #[test]
 fn multiple_pastes_can_exceed_the_old_live_draft_limit_without_truncation() {
-    let mut draft = Draft::default();
+    let mut draft = InputText::default();
     draft.insert("keep ");
     let text = "x".repeat(32_768);
-    assert!(draft.insert_paste(&text).is_none());
+    assert!(draft.paste(&text).is_none());
     draft.insert(" and ");
-    assert!(draft.insert_paste(&text).is_none());
+    assert!(draft.paste(&text).is_none());
     draft.insert(" end");
-    let rows = draft.rows("", 120).0;
+    let rows = input_rows(&draft, "", 120).0;
     assert_eq!(rows[0].matches("[Pasted Content").count(), 2);
     assert_eq!(draft.take(), format!("keep {text} and {text} end"));
-    assert!(draft.insert_paste("first\r\n\n中文").is_none());
+    assert!(draft.paste("first\r\n\n中文").is_none());
     assert_eq!(draft.take(), "first\n\n中文");
 }
 #[test]
@@ -1806,7 +1806,7 @@ fn slash_menu_lists_only_commands_that_run_during_a_turn() {
     );
     state.draft.set("/bt");
     assert!(state.menu_key(crossterm::event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
-    assert_eq!(state.draft.characters.iter().collect::<String>(), "/btw ");
+    assert_eq!(state.draft.chars.iter().collect::<String>(), "/btw ");
     assert!(state.menu().is_empty());
     state.draft.set("/zz");
     assert!(state.menu().is_empty());

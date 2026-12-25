@@ -17,6 +17,7 @@ use details_panel::*;
 use observations::*;
 use overlay::*;
 use screen::*;
+use crate::terminal::input_text::{is_undo, InputText, Undo};
 pub(crate) use completion::{argument_matches, matches};
 pub(crate) use details_panel::{DetailsPanel, DisplayLine, HitTarget, TextStyle};
 pub(crate) use screen::Screen;
@@ -153,50 +154,6 @@ impl Drop for RawMode {
     }
 }
 /// Moves the cursor between the rows of a multi-line prompt; false at the edges.
-fn vertical_move(buffer: &mut Buffer, prompt: &str, down: bool) -> bool {
-    let width = (crate::terminal::size().0 as usize)
-        .saturating_sub(1)
-        .max(4);
-    let Some(cursor) = crate::terminal::prompt_display::vertical_cursor(
-        prompt,
-        &buffer.chars,
-        buffer.cursor,
-        width,
-        down,
-    ) else {
-        return false;
-    };
-    buffer.cursor = cursor;
-    true
-}
-
-#[derive(Default, Clone)]
-struct Buffer {
-    chars: Vec<char>,
-    cursor: usize,
-    pastes: crate::terminal::paste_input::Pastes,
-}
-impl Buffer {
-    fn text(&self) -> String {
-        self.chars.iter().collect()
-    }
-    fn set(&mut self, text: &str) {
-        self.pastes = Default::default();
-        self.chars = text.chars().collect();
-        self.cursor = self.chars.len();
-    }
-    fn insert(&mut self, text: &str) {
-        self.pastes.insert(&mut self.chars, &mut self.cursor, text);
-    }
-    fn paste(&mut self, text: &str) -> Option<String> {
-        self.pastes.paste(&mut self.chars, &mut self.cursor, text)
-    }
-    fn delete(&mut self, range: std::ops::Range<usize>) {
-        self.pastes.delete(range.clone());
-        self.chars.drain(range);
-    }
-}
-
 fn move_screen_row(out: &mut impl Write, current: &mut usize, target: usize) -> io::Result<()> {
     if target < *current {
         queue!(out, MoveUp((*current - target) as u16))?;
@@ -359,14 +316,14 @@ impl PromptEditor {
         self.permission_mode = mode;
     }
 
-    fn preserve_cycle_draft(&mut self, buffer: &Buffer) {
+    fn preserve_cycle_draft(&mut self, buffer: &InputText) {
         self.pending_draft = buffer.chars.iter().collect();
         self.pending_cursor = Some(buffer.cursor);
         self.pending_paste = buffer.pastes.clone();
     }
 
-    fn resume_buffer(&mut self) -> Buffer {
-        let mut buffer = Buffer::default();
+    fn resume_buffer(&mut self) -> InputText {
+        let mut buffer = InputText::default();
         buffer.set(&std::mem::take(&mut self.pending_draft));
         if let Some(cursor) = self.pending_cursor.take() {
             buffer.cursor = cursor.min(buffer.chars.len());

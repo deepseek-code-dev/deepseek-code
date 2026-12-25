@@ -440,6 +440,7 @@ pub enum OutputFormat {
 pub mod input;
 pub mod progress;
 pub mod prompt_display;
+pub(crate) mod input_text;
 pub mod live;
 pub(crate) mod subagents;
 pub(crate) mod agent_transcript;

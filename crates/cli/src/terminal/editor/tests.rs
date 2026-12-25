@@ -282,7 +282,7 @@ fn watched_pastes_preserve_instructions_and_expand_only_at_the_cursor() {
     assert_eq!(buffer.text(), text);
     buffer.cursor = 0;
     buffer.insert("ab");
-    buffer.delete(0..1);
+    buffer.cut(0..1);
     let (shown, pos) = buffer.pastes.display(&buffer.chars, 1);
     assert_eq!(pos, 1);
     assert_eq!(
@@ -300,7 +300,7 @@ fn watched_pastes_preserve_instructions_and_expand_only_at_the_cursor() {
 fn permission_cycle_preserves_multiline_unicode_draft_cursor_and_history() {
     let mut editor = PromptEditor::default();
     editor.history.push("previous".into());
-    let mut buffer = Buffer::default();
+    let mut buffer = InputText::default();
     buffer.set("hello ");
     assert!(buffer.paste("中文\nworld\nthird").is_none());
     buffer.cursor = 3;
@@ -1799,7 +1799,7 @@ fn empty_or_short_terminal_details_do_not_overflow_budget() {
 }
 #[test]
 fn pasted_unicode_is_editable_and_control_codes_are_removed() {
-    let mut b = Buffer::default();
+    let mut b = InputText::default();
     b.insert("中🙂\r\ntext\u{1b}");
     assert_eq!(b.text(), "中🙂\ntext");
     b.cursor = 1;

@@ -47,8 +47,8 @@ pub(super) struct State {
     pub(super) phase: Phase,
     pub(super) hook_activity: Option<String>,
     pub(super) context_started: Instant,
-    pub(super) draft: Draft,
-    pub(super) saved_draft: Option<Draft>,
+    pub(super) draft: InputText,
+    pub(super) saved_draft: Option<InputText>,
     /// Text typed during a plain permission prompt; it returns to the input
     /// box when the prompt closes instead of answering it.
     pub(super) typeahead: String,
@@ -99,7 +99,7 @@ pub(super) struct State {
     pub(super) foreground_agents: Vec<(crate::background_commands::HistoryAddress, String)>,
     pub(super) agent_panel: Vec<crate::background_commands::Agent>,
     /// Draft states before each edit, for ctrl+_.
-    pub(super) undo: Vec<Draft>,
+    pub(super) undo: Undo,
     /// When reasoning began and last streamed, for "Thought for 2s".
     pub(super) thinking_span: Option<(Instant, Instant)>,
     pub(super) thinking_characters: usize,
@@ -247,7 +247,7 @@ impl State {
             phase: Phase::Idle,
             hook_activity: None,
             context_started: Instant::now(),
-            draft: Draft::default(),
+            draft: InputText::default(),
             saved_draft: None,
             typeahead: String::new(),
             kept: String::new(),
@@ -289,7 +289,7 @@ impl State {
             agents: 0,
             foreground_agents: Vec::new(),
             agent_panel: Vec::new(),
-            undo: Vec::new(),
+            undo: Undo::default(),
             thinking_span: None,
             thinking_characters: 0,
             thinking_entry: None,
@@ -319,7 +319,7 @@ impl State {
             .filter(|(name, _)| LIVE_COMMANDS.contains(name))
             .map(|(name, description)| (name.to_string(), description.to_string()))
             .collect();
-        let text: String = self.draft.characters.iter().collect();
+        let text: String = self.draft.chars.iter().collect();
         crate::terminal::input::editor::matches(&commands, &text).into_iter().map(|index| commands[index].clone()).collect()
     }
     /// Menu keys: arrows move, Tab or Enter fills in the command. True when
@@ -330,7 +330,7 @@ impl State {
             return false;
         }
         let selected = self.menu_selected.min(items.len() - 1);
-        let text: String = self.draft.characters.iter().collect();
+        let text: String = self.draft.chars.iter().collect();
         match key.code {
             KeyCode::Up => self.menu_selected = (selected + items.len() - 1) % items.len(),
             KeyCode::Down => self.menu_selected = (selected + 1) % items.len(),
@@ -496,10 +496,10 @@ impl State {
     }
     /// The draft the prompt hid, with anything typed ahead appended at the
     /// end; the kept text comes first, then the buffer. Both are cleared.
-    pub(super) fn saved_draft_with_typeahead(&mut self) -> Draft {
+    pub(super) fn saved_draft_with_typeahead(&mut self) -> InputText {
         let mut draft = self.saved_draft.take().unwrap_or_default();
         if !self.kept.is_empty() || !self.typeahead.is_empty() {
-            draft.cursor = draft.characters.len();
+            draft.cursor = draft.chars.len();
             let kept = std::mem::take(&mut self.kept);
             let typeahead = std::mem::take(&mut self.typeahead);
             draft.insert(&kept);
@@ -599,7 +599,7 @@ impl State {
         self.history_draft = String::new();
     }
     pub(super) fn queue_message(&mut self, actions: &async_mpsc::UnboundedSender<Action>) -> bool {
-        if self.answer.is_some() || self.draft.characters.iter().all(|ch| ch.is_whitespace()) {
+        if self.answer.is_some() || self.draft.chars.iter().all(|ch| ch.is_whitespace()) {
             return false;
         }
         let text = self.draft.take();
@@ -631,7 +631,7 @@ impl State {
         }
         if key.code == KeyCode::Enter
             && text.ends_with('\\')
-            && self.draft.cursor == self.draft.characters.len()
+            && self.draft.cursor == self.draft.chars.len()
         {
             return false;
         }
@@ -642,6 +642,17 @@ impl State {
         aliases::load(data, &self.workspace)
             .is_ok_and(|aliases| aliases.entries.iter().any(|a| a.name == name))
             && self.queue_message(actions)
+    }
+
+    /// After anything that may change the draft: keeps secrets out of it and
+    /// notes it for ctrl+_. An answer to a question is not the draft.
+    pub(super) fn settle_draft(&mut self) {
+        if crate::vault_panel::has_arguments(&self.draft.chars) {
+            self.draft.set(crate::vault_panel::REJECTED);
+        }
+        if self.answer.is_none() {
+            self.undo.record(&self.draft);
+        }
     }
 
     pub(super) fn submit(&mut self, actions: &async_mpsc::UnboundedSender<Action>) -> Option<String> {
@@ -718,65 +729,15 @@ impl State {
 /// reference CLI: Ctrl+A/E, Ctrl+U/K and Ctrl+Y, ctrl+_ undo, `\` + Enter,
 /// ctrl+g and ctrl+s. True when the key was one of them.
 pub(super) fn edit_draft(state: &mut State, screen: &mut Frame, key: crossterm::event::KeyEvent) -> io::Result<bool> {
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let before = state.draft.clone();
-    match key.code {
-        KeyCode::Char('a') if control => state.draft.cursor = 0,
-        KeyCode::Char('e') if control => state.draft.cursor = state.draft.characters.len(),
-        KeyCode::Char('u') if control => {
-            let cut = state.draft.cut(0..state.draft.cursor);
-            state.draft.cursor = 0;
-            if !cut.is_empty() {
-                *crate::terminal::killed() = cut;
-            }
-        }
-        KeyCode::Char('k') if control => {
-            let cut = state
-                .draft
-                .cut(state.draft.cursor..state.draft.characters.len());
-            if !cut.is_empty() {
-                *crate::terminal::killed() = cut;
-            }
-        }
-        KeyCode::Char('y') if control => {
-            let killed = crate::terminal::killed().clone();
-            state.draft.insert(&killed);
-        }
-        KeyCode::Char('\x1f') | KeyCode::Char('_' | '7' | '/' | '-') if control || key.code == KeyCode::Char('\x1f') => {
-            if let Some(previous) = state.undo.pop() {
-                state.draft = previous;
-            }
-            return Ok(true);
-        }
-        KeyCode::Char('s') if control => {
-            let mut stash = crate::terminal::stash();
-            if state.draft.characters.is_empty() {
-                if let Some(text) = stash.0.take() {
-                    state.draft.set(&text);
-                }
-            } else {
-                *stash = (Some(state.draft.take()), false);
-            }
-        }
-        KeyCode::Char('g') if control => {
-            screen.clear()?;
-            let edited = crate::terminal::input::editor::edit_externally(&state.draft.characters.iter().collect::<String>())?;
-            state.draft.set(&edited);
-            screen.size = (0, 0);
-        }
-        KeyCode::Enter
-            if key.modifiers.is_empty()
-                && state.draft.cursor == state.draft.characters.len()
-                && state.draft.characters.last() == Some(&'\\') =>
-        {
-            state.draft.cut(state.draft.cursor - 1..state.draft.cursor);
-            state.draft.cursor = state.draft.characters.len();
-            state.draft.insert("\n");
-        }
-        _ => return Ok(false),
-    }
-    if state.draft.characters != before.characters {
-        state.undo.push(before);
+    if is_undo(key) {
+        state.undo.back(&mut state.draft);
+    } else if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
+        screen.clear()?;
+        let edited = crate::terminal::input::editor::edit_externally(&state.draft.text())?;
+        state.draft.set(&edited);
+        screen.size = (0, 0);
+    } else {
+        return Ok(state.draft.shortcut(key));
     }
     Ok(true)
 }

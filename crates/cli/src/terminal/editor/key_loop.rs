@@ -24,9 +24,7 @@ impl PromptEditor {
                 stash.1 = false;
             }
         }
-        // Undo history: each change pushes the state before it.
-        let mut undo = Vec::new();
-        let mut last_state = buffer.clone();
+        let mut undo = Undo::new(&buffer);
         let mut kill_hint = false;
         let mut copy_feedback = self.paste_warning.take();
         let mut selection_copy: Option<(usize, bool)> = None;
@@ -190,13 +188,7 @@ impl PromptEditor {
             // counter is polled even when the footer shows none; the frame diff
             // below repaints the footer whenever the label changes.
             self.poll_background(&mut last_shell_count, std::time::Instant::now());
-            if buffer.chars != last_state.chars {
-                undo.push(std::mem::replace(&mut last_state, buffer.clone()));
-                if undo.len() > 200 {
-                    undo.remove(0);
-                }
-            }
-            last_state.cursor = buffer.cursor;
+            undo.record(&buffer);
             let (cols, rows) = crate::terminal::size();
             let width = cols.saturating_sub(1).max(4) as usize;
             if last_agents.elapsed() >= std::time::Duration::from_secs(1) {
@@ -1227,25 +1219,10 @@ impl PromptEditor {
                     selection_copy = None;
                     selection_copy_at = None;
                     let killing = control && matches!(key.code, KeyCode::Char('u' | 'k'));
-                    if killing {
-                        let cut: String = if key.code == KeyCode::Char('u') {
-                            buffer.chars[..buffer.cursor].iter().collect()
-                        } else {
-                            buffer.chars[buffer.cursor..].iter().collect()
-                        };
-                        if !cut.is_empty() {
-                            *crate::terminal::killed() = cut;
-                        }
-                    }
-                    kill_hint = killing && !crate::terminal::killed().is_empty();
+                    kill_hint = false;
                     // Shortcuts from the reference CLI's `?` panel.
-                    if (control && matches!(key.code, KeyCode::Char('_' | '7' | '/' | '-')))
-                        || key.code == KeyCode::Char('\x1f')
-                    {
-                        if let Some(previous) = undo.pop() {
-                            buffer = previous;
-                            last_state = buffer.clone();
-                        }
+                    if is_undo(key) {
+                        undo.back(&mut buffer);
                         continue;
                     }
                     if key.modifiers.contains(KeyModifiers::ALT)
@@ -1268,23 +1245,6 @@ impl PromptEditor {
                         } else {
                             crate::terminal::TODOS_VISIBLE
                                 .fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        continue;
-                    }
-                    if control && key.code == KeyCode::Char('y') {
-                        let killed = crate::terminal::killed().clone();
-                        buffer.insert(&killed);
-                        continue;
-                    }
-                    if control && key.code == KeyCode::Char('s') {
-                        let mut stash = crate::terminal::stash();
-                        if buffer.chars.is_empty() {
-                            if let Some(text) = stash.0.take() {
-                                buffer.set(&text);
-                            }
-                        } else {
-                            *stash = (Some(buffer.text()), false);
-                            buffer.set("");
                         }
                         continue;
                     }
@@ -1316,16 +1276,9 @@ impl PromptEditor {
                         }
                         continue;
                     }
-                    if key.code == KeyCode::Enter
-                        && key.modifiers.is_empty()
-                        && items.is_empty()
-                        && buffer.cursor == buffer.chars.len()
-                        && buffer.chars.last() == Some(&'\\')
-                    {
-                        // A trailing backslash continues on a new line.
-                        buffer.delete(buffer.cursor - 1..buffer.cursor);
-                        buffer.cursor = buffer.chars.len();
-                        buffer.insert("\n");
+                    if (key.code != KeyCode::Enter || items.is_empty()) && buffer.shortcut(key) {
+                        self.suggestion = None;
+                        kill_hint = killing && !crate::terminal::killed().is_empty();
                         continue;
                     }
                     if control && key.code == KeyCode::Char('c') {
@@ -1351,8 +1304,9 @@ impl PromptEditor {
                         }
                         if let (Some(normal), KeyCode::Char(ch)) = (vim_normal.as_mut(), key.code) {
                             use crate::terminal::vim::Outcome;
+                            let before = buffer.chars.clone();
                             let outcome = normal.key(ch, &mut buffer.chars, &mut buffer.cursor);
-                            if buffer.chars != last_state.chars {
+                            if buffer.chars != before {
                                 buffer.pastes = Default::default();
                             }
                             match outcome {
@@ -1495,14 +1449,10 @@ impl PromptEditor {
                     }
                     match key.code {
                         KeyCode::Enter
-                            if key
-                                .modifiers
-                                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                            if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                         {
-                            buffer.insert("\n")
+                            buffer.edit(key);
                         }
-                        // Works where the terminal keeps Alt+Enter for itself.
-                        KeyCode::Char('j') if control => buffer.insert("\n"),
                         KeyCode::Tab | KeyCode::Enter
                             if !items.is_empty()
                                 && (key.code == KeyCode::Tab
@@ -1604,11 +1554,7 @@ impl PromptEditor {
                         }
                         KeyCode::Up | KeyCode::Down
                             if items.is_empty()
-                                && vertical_move(
-                                    &mut buffer,
-                                    &prompt,
-                                    key.code == KeyCode::Down,
-                                ) => {}
+                                && buffer.move_row(&prompt, key.code == KeyCode::Down) => {}
                         KeyCode::Up => {
                             if history_pos == self.history.len() {
                                 draft = buffer.text();
@@ -1648,38 +1594,11 @@ impl PromptEditor {
                                 });
                             }
                         }
-                        KeyCode::Left => buffer.cursor = buffer.cursor.saturating_sub(1),
-                        KeyCode::Right => {
-                            buffer.cursor = (buffer.cursor + 1).min(buffer.chars.len())
-                        }
-                        KeyCode::Home => buffer.cursor = 0,
-                        KeyCode::End => buffer.cursor = buffer.chars.len(),
-                        KeyCode::Backspace => {
-                            if buffer.cursor > 0 {
-                                buffer.cursor -= 1;
-                                buffer.delete(buffer.cursor..buffer.cursor + 1);
+                        _ if buffer.edit(key) => {
+                            if matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+                                selected = 0;
+                                menu_hidden = false;
                             }
-                            selected = 0;
-                            menu_hidden = false;
-                        }
-                        KeyCode::Delete => {
-                            if buffer.cursor < buffer.chars.len() {
-                                buffer.delete(buffer.cursor..buffer.cursor + 1);
-                            }
-                        }
-                        KeyCode::Char('a') if control => buffer.cursor = 0,
-                        KeyCode::Char('e') if control => buffer.cursor = buffer.chars.len(),
-                        KeyCode::Char('u') if control => {
-                            buffer.delete(0..buffer.cursor);
-                            buffer.cursor = 0;
-                        }
-                        KeyCode::Char('k') if control => {
-                            buffer.delete(buffer.cursor..buffer.chars.len())
-                        }
-                        KeyCode::Char(ch) if !control => {
-                            buffer.insert(&ch.to_string());
-                            selected = 0;
-                            menu_hidden = false;
                         }
                         _ => {}
                     }

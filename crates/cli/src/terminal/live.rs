@@ -22,6 +22,7 @@ pub(crate) use inspection::show_inspection;
 pub use turn_display::TurnDisplay;
 
 use super::change_view;
+use super::input_text::{is_undo, InputText, Undo};
 use super::tool_view::Gathering;
 use crate::background_commands::panel as tasks_panel;
 #[cfg(test)]
@@ -160,62 +161,20 @@ struct Group {
     /// The latest call, shown under the line while the group grows.
     hint: String,
 }
-#[derive(Default, Clone)]
-struct Draft {
-    pastes: super::paste_input::Pastes,
-    characters: Vec<char>,
-    cursor: usize,
+/// The input box rows, prompt included, with the cursor's row among them and
+/// its column. Tall text scrolls with the cursor, as at the idle prompt.
+fn input_rows(input: &InputText, prompt: &str, width: usize) -> (Vec<String>, usize, usize) {
+    let prompt_width = prompt.chars().count();
+    let (shown, cursor) = input.pastes.display(&input.chars, input.cursor);
+    let (rows, positions) = super::prompt_display::layout(prompt, &shown, width.max(4));
+    let (row, cell) = positions.get(cursor).copied().unwrap_or((0, prompt_width));
+    let shown = super::prompt_display::viewport(rows.len().max(1), row, MAX_DRAFT_ROWS);
+    (rows.get(shown.clone()).map(<[String]>::to_vec).unwrap_or_default(), row - shown.start, cell)
 }
-impl Draft {
-    fn into_pending(self) -> super::input::PendingDraft {
-        super::input::PendingDraft {
-            text: self.characters.into_iter().collect(),
-            cursor: Some(self.cursor),
-            pastes: self.pastes,
-        }
-    }
-    fn insert_paste(&mut self, text: &str) -> Option<String> {
-        self.pastes
-            .paste(&mut self.characters, &mut self.cursor, text)
-    }
-    fn insert(&mut self, text: &str) {
-        self.pastes
-            .insert(&mut self.characters, &mut self.cursor, text);
-    }
-    fn cut(&mut self, range: std::ops::Range<usize>) -> String {
-        self.pastes.delete(range.clone());
-        self.characters.drain(range).collect()
-    }
-    fn take(&mut self) -> String {
-        self.pastes = Default::default();
-        self.cursor = 0;
-        std::mem::take(&mut self.characters).into_iter().collect()
-    }
-    fn set(&mut self, text: &str) {
-        self.pastes = Default::default();
-        self.characters.clear();
-        self.cursor = 0;
-        self.insert(text);
-    }
-    /// The input box rows, prompt included, with the cursor's row among them and
-    /// its column. Tall text scrolls with the cursor, as at the idle prompt.
-    fn rows(&self, prompt: &str, width: usize) -> (Vec<String>, usize, usize) {
-        let prompt_width = prompt.chars().count();
-        let (shown, cursor) = self.pastes.display(&self.characters, self.cursor);
-        let (rows, positions) = super::prompt_display::layout(prompt, &shown, width.max(4));
-        let (row, cell) = positions.get(cursor).copied().unwrap_or((0, prompt_width));
-        let shown = super::prompt_display::viewport(rows.len().max(1), row, MAX_DRAFT_ROWS);
-        (rows.get(shown.clone()).map(<[String]>::to_vec).unwrap_or_default(), row - shown.start, cell)
-    }
-    fn move_row(&mut self, down: bool) -> bool {
-        let width = (crate::terminal::size().0 as usize).saturating_sub(1).max(4);
-        let prompt = format!("{} ", crate::terminal::prompt_glyph());
-        let Some(cursor) = super::prompt_display::vertical_cursor(&prompt, &self.characters, self.cursor, width, down) else {
-            return false;
-        };
-        self.cursor = cursor;
-        true
-    }
+
+/// What stands before the first row of the input.
+fn input_prompt() -> String {
+    format!("{} ", crate::terminal::prompt_glyph())
 }
 
 #[cfg(test)]
