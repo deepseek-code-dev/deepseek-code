@@ -7,7 +7,7 @@ use brush_core::{ExecutionContext, ExecutionResult};
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 /// One call. The command owns the streams and closes them by dropping them.
 pub struct HostCall<'a> {
@@ -31,16 +31,18 @@ pub struct HostCommand {
     pub run: Box<dyn Fn(HostCall<'_>) -> u8 + Send + Sync>,
 }
 
-static COMMANDS: OnceLock<Vec<HostCommand>> = OnceLock::new();
+static COMMANDS: RwLock<&[HostCommand]> = RwLock::new(&[]);
 
-/// Adds the commands. The host calls it once, before it creates the engine, as
-/// the tool descriptions must not change within a session. False if it did before.
-pub fn register(commands: Vec<HostCommand>) -> bool {
-    COMMANDS.set(commands).is_ok()
+/// Sets the commands. The host calls it before it creates an engine, as the tool
+/// descriptions must not change within a session. An engine started later in the
+/// same process can have other commands; running scripts keep the earlier ones,
+/// which are never freed.
+pub fn register(commands: Vec<HostCommand>) {
+    *COMMANDS.write().unwrap_or_else(|error| error.into_inner()) = commands.leak();
 }
 
 pub(super) fn all() -> &'static [HostCommand] {
-    COMMANDS.get().map_or(&[], Vec::as_slice)
+    *COMMANDS.read().unwrap_or_else(|error| error.into_inner())
 }
 
 /// The names for a sentence, or nothing if there are none.
@@ -144,12 +146,12 @@ mod tests {
     /// The registry holds for the whole process, so one test covers it.
     #[tokio::test]
     async fn host_commands_take_part_in_scripts_and_stop_with_them() {
-        assert!(register(vec![
+        register(vec![command("host-old", upper)]);
+        register(vec![
             command("host-upper", upper),
             command("host-wait", wait),
             command("host-panic", |_| panic!("expected by the test")),
-        ]));
-        assert!(!register(Vec::new()));
+        ]);
         assert_eq!(names().unwrap(), "`host-upper`, `host-wait`, `host-panic`");
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();

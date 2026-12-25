@@ -20,9 +20,10 @@ if [ ! -d "$store" ]; then
     mv "$store.part" "$store"
 fi
 
-# The tools take a path relative to the Xcode project.
-framework=../../../target/ios-python/$version/Python.xcframework
-source "$PROJECT_DIR/$framework/build/utils.sh"
+# The tools take a path relative to PROJECT_DIR. ds-go's project uses this script too.
+export PROJECT_DIR=$root
+framework=target/ios-python/$version/Python.xcframework
+source "$root/$framework/build/utils.sh"
 case $EFFECTIVE_PLATFORM_NAME in
     -iphonesimulator) slice=ios-arm64_x86_64-simulator ;;
     *) slice=ios-arm64 ;;
@@ -36,10 +37,10 @@ library=python/lib/python${version%.*}
 rm -rf "$home"
 mkdir -p "$CODESIGNING_FOLDER_PATH/$library" "$CODESIGNING_FOLDER_PATH/Frameworks"
 rsync -a --exclude test --exclude idlelib --exclude tkinter --exclude turtledemo --exclude __pycache__ \
-    "$PROJECT_DIR/$framework/lib/python${version%.*}/" "$CODESIGNING_FOLDER_PATH/$library/"
-rsync -a "$PROJECT_DIR/$framework/$slice/lib-$ARCHS/python${version%.*}/" "$CODESIGNING_FOLDER_PATH/$library/"
+    "$root/$framework/lib/python${version%.*}/" "$CODESIGNING_FOLDER_PATH/$library/"
+rsync -a "$root/$framework/$slice/lib-$ARCHS/python${version%.*}/" "$CODESIGNING_FOLDER_PATH/$library/"
 unzip -p "$CODESIGNING_FOLDER_PATH/$library"/ensurepip/_bundled/pip-*.whl pip/_vendor/certifi/cacert.pem >"$home/cacert.pem"
 process_dylibs "$framework" "$library/lib-dynload"
 
-rsync -a --delete --exclude Headers --exclude include "$PROJECT_DIR/$framework/$slice/Python.framework" "$CODESIGNING_FOLDER_PATH/Frameworks/"
+rsync -a --delete --exclude Headers --exclude include "$root/$framework/$slice/Python.framework" "$CODESIGNING_FOLDER_PATH/Frameworks/"
 codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$CODESIGNING_FOLDER_PATH/Frameworks/Python.framework"
