@@ -461,7 +461,7 @@ impl ImHub {
         }
 
         // 3. Flush any pending proactive notifications now that reply window is open
-        self.flush_pending_notifications(&ch, &msg.target).await;
+        Self::flush_pending_notifications(&self.state, ch.as_ref(), &msg.target).await?;
 
         let conv_key = msg.target.conversation_key();
 
@@ -978,17 +978,18 @@ impl ImHub {
         msg: OutboundMessage,
     ) -> ImResult<()> {
         let text_copy = msg.text.clone();
+        let file_path = msg.attachments.first().map(|file| file.path.clone());
         let receipt = match ch.send(target, msg).await {
             Ok(receipt) => receipt,
             // Kept for when the user writes next, like any notification.
-            Err(ImError::ReplyWindowClosed(_)) if !text_copy.is_empty() => {
+            Err(ImError::ReplyWindowClosed(_)) if !text_copy.is_empty() || file_path.is_some() => {
                 return self
                     .state
                     .enqueue_pending_notification(PendingNotification {
                         id: uuid::Uuid::new_v4().to_string(),
                         target: target.clone(),
                         text: text_copy,
-                        file_path: None,
+                        file_path,
                         created_at: Utc::now(),
                     })
                     .await;
@@ -1004,33 +1005,44 @@ impl ImHub {
         Ok(())
     }
 
-    async fn flush_pending_notifications(&self, ch: &Arc<dyn ImChannel>, target: &ChatTarget) {
-        let Ok(due) = self.state.drain_pending_for(target).await else {
-            return;
-        };
-        for notif in due {
+    pub(crate) async fn flush_pending_notifications(
+        state: &ImStateStore,
+        ch: &dyn ImChannel,
+        target: &ChatTarget,
+    ) -> ImResult<()> {
+        let mut due = state.drain_pending_for(target).await?.into_iter();
+        while let Some(notif) = due.next() {
             let mut msg = OutboundMessage::text(notif.text.clone());
             if let Some(ref p) = notif.file_path {
-                if p.exists() {
-                    let filename = p
+                // Never deliver a caption alone or follow a replacement symlink.
+                if !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    tracing::warn!(module = "IM_Hub", "Skipping unavailable queued attachment");
+                    continue;
+                }
+                msg.attachments.push(Attachment {
+                    kind: AttachmentKind::from_path(p),
+                    path: p.clone(),
+                    filename: p
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("file")
-                        .to_string();
-                    msg.attachments.push(Attachment {
-                        kind: AttachmentKind::from_path(p),
-                        path: p.clone(),
-                        filename,
-                        mime_type: None,
-                        transcript: None,
-                    });
-                }
+                        .to_string(),
+                    mime_type: None,
+                    transcript: None,
+                });
             }
-            if let Err(ImError::ReplyWindowClosed(_)) = ch.send(target, msg).await {
-                let _ = self.state.enqueue_pending_notification(notif).await;
-                break;
+            match ch.send(target, msg).await {
+                Err(ImError::ReplyWindowClosed(_)) => {
+                    // The rest was drained too. Restore it in order without resetting its age.
+                    return state
+                        .enqueue_pending_batch(std::iter::once(notif).chain(due))
+                        .await;
+                }
+                Err(_) => tracing::warn!(module = "IM_Hub", "Queued delivery not confirmed"),
+                Ok(_) => {}
             }
         }
+        Ok(())
     }
 }
 

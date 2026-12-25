@@ -14,6 +14,10 @@
 //! Chat ids are `user:{openid}` for private chats and `group:{group_openid}`
 //! for groups.
 
+mod upload;
+#[cfg(test)]
+mod upload_tests;
+
 use crate::channel::{
     AuthState, ButtonMode, ChannelCapabilities, ChannelStatus, ChatTarget, DeliveryReceipt,
     ImChannel, InboundEvent, InboundMessage, LoginSession, OutboundMessage, StreamMode,
@@ -49,7 +53,7 @@ pub const GROUP_PASSIVE_REPLIES: u32 = 5;
 /// permission); the same content is then sent as plain text.
 const MARKDOWN_REFUSED: i64 = 40_034_090;
 const C2C_REPLY_WINDOW: Duration = Duration::from_secs(60 * 60);
-const GROUP_REPLY_WINDOW: Duration = Duration::from_secs(5 * 60);
+const GROUP_REPLY_WINDOW: Duration = Duration::from_secs(60 * 60);
 const BIND_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const BIND_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 
@@ -68,6 +72,16 @@ pub struct QqAccount {
 enum Scope {
     User,
     Group,
+}
+
+impl Scope {
+    fn endpoint(self, api: &str, id: &str) -> String {
+        let kind = match self {
+            Self::User => "users",
+            Self::Group => "groups",
+        };
+        format!("{api}/v2/{kind}/{id}")
+    }
 }
 
 /// Splits `user:{openid}` / `group:{openid}`; a bare id is a private chat.
@@ -90,12 +104,12 @@ struct ReplyWindow {
 }
 
 impl ReplyWindow {
-    fn open(&self) -> bool {
+    fn fits(&self, count: u32) -> bool {
         let (replies, window) = match self.scope {
             Scope::User => (C2C_PASSIVE_REPLIES, C2C_REPLY_WINDOW),
             Scope::Group => (GROUP_PASSIVE_REPLIES, GROUP_REPLY_WINDOW),
         };
-        self.used < replies && self.received.elapsed() < window
+        self.used.saturating_add(count) <= replies && self.received.elapsed() < window
     }
 }
 
@@ -130,6 +144,7 @@ impl QqChannel {
         bind_base: impl Into<String>,
     ) -> ImResult<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ImError::Transport(format!("reqwest build failed: {e}")))?;
         Ok(Self {
@@ -196,21 +211,23 @@ impl QqChannel {
         scope: Scope,
         id: &str,
         body: &Value,
-    ) -> Result<Value, QqSendError> {
+    ) -> Result<String, QqSendError> {
         let token = self.token(account).await.map_err(QqSendError::Other)?;
-        let path = match scope {
-            Scope::User => format!("/v2/users/{id}/messages"),
-            Scope::Group => format!("/v2/groups/{id}/messages"),
-        };
+        let base = scope.endpoint(&self.endpoints.api_base, id);
         let response = self
             .client
-            .post(format!("{}{path}", self.endpoints.api_base))
+            .post(format!("{base}/messages"))
             .header("Authorization", format!("QQBot {token}"))
             .timeout(Duration::from_secs(15))
             .json(body)
             .send()
             .await
-            .map_err(|e| QqSendError::Other(ImError::Transport(format!("qq send failed: {e}"))))?;
+            .map_err(|e| {
+                QqSendError::Other(ImError::Transport(format!(
+                    "qq send failed: {}",
+                    e.without_url()
+                )))
+            })?;
         let status = response.status();
         let value: Value = response.json().await.unwrap_or(Value::Null);
         if status.is_success()
@@ -218,27 +235,40 @@ impl QqChannel {
                 .get("code")
                 .is_none_or(|code| code.as_i64() == Some(0))
         {
-            return Ok(value);
+            return value["id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    QqSendError::Other(ImError::Protocol("qq send: missing message ID".into()))
+                });
         }
+        let code = value["code"].as_i64();
         Err(QqSendError::Refused {
-            code: value["code"].as_i64(),
-            message: format!(
-                "qq send refused (HTTP {status}): {} {}",
-                value["code"],
-                value["message"].as_str().unwrap_or("")
-            ),
+            code,
+            message: format!("qq send refused (HTTP {status}, code={code:?})"),
         })
     }
 
     /// Sends as Markdown, or as plain text when the bot may not send Markdown.
-    async fn post_text(&self, account: &QqAccount, scope: Scope, id: &str, text: &str, reply: Option<(&str, u32)>) -> Result<Value, QqSendError> {
+    async fn post_text(
+        &self,
+        account: &QqAccount,
+        scope: Scope,
+        id: &str,
+        text: &str,
+        reply: Option<(&str, u32)>,
+    ) -> Result<String, QqSendError> {
         let mut body = json!({ "markdown": { "content": text }, "msg_type": 2 });
         if let Some((msg_id, seq)) = reply {
             body["msg_id"] = json!(msg_id);
             body["msg_seq"] = json!(seq);
         }
         match self.post_message(account, scope, id, &body).await {
-            Err(QqSendError::Refused { code: Some(MARKDOWN_REFUSED), .. }) => {
+            Err(QqSendError::Refused {
+                code: Some(MARKDOWN_REFUSED),
+                ..
+            }) => {
                 let mut plain = body;
                 plain["msg_type"] = json!(0);
                 plain["content"] = json!(text);
@@ -252,7 +282,10 @@ impl QqChannel {
 
 enum QqSendError {
     /// The platform answered with a refusal.
-    Refused { code: Option<i64>, message: String },
+    Refused {
+        code: Option<i64>,
+        message: String,
+    },
     Other(ImError),
 }
 
@@ -714,11 +747,11 @@ impl ImChannel for QqChannel {
             stream_mode: StreamMode::None,
             buttons: ButtonMode::None,
             supports_typing: false,
-            supports_media_send: false,
+            supports_media_send: true,
             supports_quote: false,
             supports_qr_login: true,
             max_text_chars: 4_000,
-            max_file_bytes: 0,
+            max_file_bytes: upload::MAX_FILE_BYTES,
             reply_window_quota: Some(C2C_PASSIVE_REPLIES),
         }
     }
@@ -816,58 +849,125 @@ impl ImChannel for QqChannel {
     async fn send(&self, target: &ChatTarget, msg: OutboundMessage) -> ImResult<DeliveryReceipt> {
         let account = self.load_account(&target.account_id).await?;
         let (scope, id) = parse_chat_id(&target.chat_id);
-        let mut text = msg.text.trim().to_string();
-        if text.is_empty() {
-            if msg.attachments.is_empty() {
-                return Err(ImError::Protocol("qq: empty message".into()));
-            }
-            text = msg
-                .attachments
-                .iter()
-                .map(|a| a.filename.clone())
-                .collect::<Vec<_>>()
-                .join(", ");
+        if target.thread_id.is_some()
+            || id.is_empty()
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err(ImError::Protocol("qq: invalid destination".into()));
         }
-        let key = (target.account_id.clone(), target.chat_id.clone());
+        let text = msg.text.trim();
+        let file = match msg.attachments.as_slice() {
+            [] if text.is_empty() => return Err(ImError::Protocol("qq: empty message".into())),
+            [] => None,
+            [file] if msg.buttons.is_empty() => Some(upload::Upload::open(file).await?),
+            _ => {
+                return Err(ImError::Protocol(
+                    "qq: send one file without buttons".into(),
+                ))
+            }
+        };
+        let chat = match scope {
+            Scope::User => format!("user:{id}"),
+            Scope::Group => format!("group:{id}"),
+        };
+        let key = (target.account_id.clone(), chat);
+        // A type-7 message cannot carry text. Keep both sequence numbers together.
+        let count = if file.is_some() && !text.is_empty() {
+            2
+        } else {
+            1
+        };
+        let media = if let Some(file) = file {
+            if !msg.proactive
+                && !self
+                    .windows
+                    .lock()
+                    .await
+                    .get(&key)
+                    .is_some_and(|w| w.fits(count))
+            {
+                return Err(ImError::ReplyWindowClosed(
+                    "qq: waiting for the next message".into(),
+                ));
+            }
+            let base = scope.endpoint(&self.endpoints.api_base, id);
+            Some(self.upload_file(&account, &base, file).await?)
+        } else {
+            None
+        };
         let passive = {
             let mut windows = self.windows.lock().await;
             match windows.get_mut(&key) {
-                Some(window) if window.open() => {
-                    window.used += 1;
-                    Some((window.msg_id.clone(), window.used))
+                Some(window) if window.fits(count) => {
+                    let first = window.used + 1;
+                    window.used += count;
+                    Some((window.msg_id.clone(), first))
                 }
                 _ => None,
             }
         };
         if passive.is_none() && !msg.proactive {
+            if media.is_some() {
+                return Err(ImError::ReplyWindowClosed(
+                    "qq: reply window expired during upload".into(),
+                ));
+            }
             // The replies to this message are used up: keep the rest of the
             // answer until the user writes again, when the hub sends it on.
             self.state
                 .enqueue_pending_notification(PendingNotification {
                     id: uuid::Uuid::new_v4().to_string(),
                     target: target.clone(),
-                    text,
+                    text: text.to_string(),
                     file_path: None,
                     created_at: Utc::now(),
                 })
                 .await?;
-            return Ok(DeliveryReceipt { message_id: format!("queued-{}", uuid::Uuid::new_v4()), sent_at: Utc::now() });
+            return Ok(DeliveryReceipt {
+                message_id: format!("queued-{}", uuid::Uuid::new_v4()),
+                sent_at: Utc::now(),
+            });
         }
-        let reply = passive.as_ref().map(|(msg_id, seq)| (msg_id.as_str(), *seq));
-        let response = match self.post_text(&account, scope, id, &text, reply).await {
-            Ok(response) => response,
-            // A proactive message without a reply to quote meets the
-            // platform's small active quota; its caller queues a refusal.
-            Err(QqSendError::Refused { message, .. }) if passive.is_none() => {
+        let reply = passive
+            .as_ref()
+            .map(|(msg_id, seq)| (msg_id.as_str(), *seq));
+        let result = if let Some(info) = media.as_ref() {
+            let mut body = json!({"msg_type":7, "media":{"file_info":info}});
+            if let Some((msg_id, seq)) = reply {
+                body["msg_id"] = json!(msg_id);
+                body["msg_seq"] = json!(seq);
+            }
+            self.post_message(&account, scope, id, &body).await
+        } else {
+            self.post_text(&account, scope, id, text, reply).await
+        };
+        let message_id = match result {
+            Ok(id) => id,
+            // Only a known quota/window refusal may requeue a file. Never
+            // replay a permission failure or an ambiguous network result.
+            Err(QqSendError::Refused { code, message })
+                if (passive.is_none() && (media.is_none() || code == Some(40_034_100)))
+                    || (passive.is_some() && matches!(code, Some(40_034_005 | 40_034_128))) =>
+            {
                 return Err(ImError::ReplyWindowClosed(message))
             }
             Err(err) => return Err(err.into()),
         };
+        if media.is_some() && !text.is_empty() {
+            let next = reply.map(|(id, seq)| (id, seq + 1));
+            self.post_text(&account, scope, id, text, next)
+                .await
+                .map_err(|err| {
+                    ImError::Protocol(format!(
+                        "qq: file already sent; comment not confirmed: {}",
+                        ImError::from(err)
+                    ))
+                })?;
+        }
         Ok(DeliveryReceipt {
-            message_id: response["id"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            message_id,
             sent_at: Utc::now(),
         })
     }

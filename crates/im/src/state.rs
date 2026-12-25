@@ -460,11 +460,22 @@ impl ImStateStore {
         .await
     }
 
-    pub async fn enqueue_pending_notification(&self, notif: PendingNotification) -> ImResult<()> {
+    pub async fn enqueue_pending_notification(&self, mut notif: PendingNotification) -> ImResult<()> {
+        // Bare QQ openids address the same private chat as inbound `user:` ids.
+        if notif.target.channel_id == "qq" && !notif.target.chat_id.contains(':') {
+            notif.target.chat_id.insert_str(0, "user:");
+        }
+        self.enqueue_pending_batch([notif]).await
+    }
+
+    pub(crate) async fn enqueue_pending_batch(
+        &self,
+        notifications: impl IntoIterator<Item = PendingNotification>,
+    ) -> ImResult<()> {
         self.update(|s| {
             let cutoff = Utc::now() - Duration::hours(PENDING_NOTIFICATION_MAX_AGE_HOURS);
+            s.pending_notifications.extend(notifications);
             s.pending_notifications.retain(|n| n.created_at >= cutoff);
-            s.pending_notifications.push(notif);
             if s.pending_notifications.len() > MAX_PENDING_NOTIFICATIONS {
                 let excess = s.pending_notifications.len() - MAX_PENDING_NOTIFICATIONS;
                 s.pending_notifications.drain(0..excess);

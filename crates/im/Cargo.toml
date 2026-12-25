@@ -29,6 +29,7 @@ cipher = { version = "0.4", features = ["block-padding"] }
 ecb = "0.1"
 hex = "0.4"
 md-5 = "0.10"
+sha1 = "0.10" # QQ upload_prepare compatibility checksum
 qrcode = "0.14"
 rand = "0.8"
 

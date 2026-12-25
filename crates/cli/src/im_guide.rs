@@ -138,20 +138,21 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
             "QQ (QQ Open Platform bot)
   1. dcl im login qq [--name ALIAS]
      Scan the QR code with mobile QQ and confirm; this creates a bot bound to you.
-     An existing bot from https://q.qq.com works too:
-     dcl im login qq --app-id APPID --app-secret APPSECRET
+     For an existing bot from https://q.qq.com, set DCL_IM_QQ_APP_SECRET securely,
+     then run dcl im login qq --app-id APPID.
   2. dcl im run, then message the bot in QQ. In a group, add the bot and @ it.
-  Replies render as Markdown. QQ accepts 4 replies per private message (within
-  60 minutes) and 5 per group @-message (within 5 minutes); the rest of a long
-  answer arrives after your next message.",
+  Within 60 minutes QQ accepts 4 replies per private message or 5 per group @mention.
+  ImNotify can send one file up to 200 MiB. An optional comment is a second message.
+  A queued notification waits for another message in the same chat.",
             "QQ（QQ 开放平台机器人）
   1. dcl im login qq [--name 备注名]
      用手机 QQ 扫码并确认，会创建一个绑定到你的机器人。
-     也可使用 https://q.qq.com 上已有的机器人：
-     dcl im login qq --app-id APPID --app-secret APPSECRET
+     使用 https://q.qq.com 上已有的机器人时，先安全设置 DCL_IM_QQ_APP_SECRET，
+     再运行 dcl im login qq --app-id APPID。
   2. dcl im run，然后在 QQ 里给机器人发消息。群聊中先把机器人拉进群，再 @ 它。
-  回复以 Markdown 显示。QQ 对每条私聊消息最多接受 4 条回复（60 分钟内），
-  群聊 @ 消息 5 条（5 分钟内）；长回答的剩余部分在你下次发消息后补发。",
+  60 分钟内，每条私聊消息最多回复 4 条，每条群聊 @ 消息最多回复 5 条。
+  ImNotify 每次可发一个不超过 200 MiB 的文件，说明文字另占一条消息。
+  待发通知会在同一聊天收到新消息时尝试补发。",
         ),
         _ => return None,
     };

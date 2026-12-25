@@ -152,6 +152,9 @@ fn im_slash_command_lists_status_and_guides_without_a_model() {
         if prompt == "/im slack manifest" {
             assert!(stdout.contains("socket_mode_enabled: true"));
         }
+        if prompt == "/im qq" {
+            assert!(stdout.contains("DCL_IM_QQ_APP_SECRET") && stdout.contains("200 MiB"));
+        }
     }
     let unknown = one_shot(dir.path(), "/im matrix");
     assert!(!unknown.status.success());
