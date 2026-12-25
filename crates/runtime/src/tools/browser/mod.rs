@@ -40,6 +40,15 @@ struct BrowserError {
     target: Option<BrowserTarget>,
 }
 
+/// What the fixed look at a page after an uncertain action found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OriginCheck {
+    Checked,
+    /// The page is gone, so no later check of it can succeed either.
+    Closed,
+    Failed,
+}
+
 pub(crate) fn unknown_target(error: &anyhow::Error) -> Option<&BrowserTarget> {
     error.downcast_ref::<BrowserError>()?.target.as_ref()
 }
@@ -360,7 +369,7 @@ impl Backend {
         root: &Path,
         session: &str,
         target: &BrowserTarget,
-    ) -> bool {
+    ) -> OriginCheck {
         let matches = || {
             target.session == session
                 && target.base == self.base
@@ -368,24 +377,36 @@ impl Backend {
                     == Some(target.id)
         };
         if !matches() {
-            return false;
+            return OriginCheck::Failed;
         }
         let params = json!({"code":ORIGIN_CHECK,"args":{},"state":false,
             "timeoutMs":5000,"sensitive":true});
         let timeout = self.timeout.min(Duration::from_secs(7));
         let Ok(reply) = self.command(target.id, "run_script", params, timeout).await else {
-            return false;
+            return OriginCheck::Failed;
         };
+        if !matches() {
+            return OriginCheck::Failed;
+        }
+        // Fixed texts of dsb and Playwright. The message itself is not passed on.
+        if reply["ok"] == false
+            && reply["msg"].as_str().is_some_and(|text| {
+                text.starts_with("Target page, context or browser has been closed")
+                    || text.starts_with("No page for this task")
+            })
+        {
+            return OriginCheck::Closed;
+        }
         // An opaque origin is serialized as the string "null", never JSON null.
-        matches()
-            && reply["ok"] == true
+        let checked = reply["ok"] == true
             && reply["data"]["result"].as_str().is_some_and(|origin| {
                 origin == "null"
                     || reqwest::Url::parse(origin).is_ok_and(|url| {
                         matches!(url.scheme(), "http" | "https")
                             && url.origin().ascii_serialization() == origin
                     })
-            })
+            });
+        if checked { OriginCheck::Checked } else { OriginCheck::Failed }
     }
 
     fn vault_access(&self) -> Result<deepseek_code_vault::References> {

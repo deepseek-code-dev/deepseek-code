@@ -56,6 +56,9 @@ pub(crate) async fn mock() -> (Backend, Calls) {
         }
         assert_eq!(body["method"], "run_script");
         let data = match body["params"]["code"].as_str().unwrap() {
+            ORIGIN_CHECK if body["id"] == "76" => {
+                return Json(json!({"ok":false,"msg":"Target page, context or browser has been closed\nprivate"}));
+            }
             ORIGIN_CHECK => {
                 let first = calls
                     .lock()
@@ -324,11 +327,11 @@ async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> 
         Ok::<_, anyhow::Error>(target)
     })
     .await?;
-    assert!(!b.check_origin(root, "another", &target).await);
+    assert_eq!(b.check_origin(root, "another", &target).await, OriginCheck::Failed);
     let mut wrong_task = target.clone();
     wrong_task.id = 73;
-    assert!(!b.check_origin(root, "V", &wrong_task).await);
-    assert!(b.check_origin(root, "V", &target).await);
+    assert_eq!(b.check_origin(root, "V", &wrong_task).await, OriginCheck::Failed);
+    assert_eq!(b.check_origin(root, "V", &target).await, OriginCheck::Checked);
     assert_eq!(
         input["args"]["nested"][2]["header"],
         "Bearer vault://login/token"

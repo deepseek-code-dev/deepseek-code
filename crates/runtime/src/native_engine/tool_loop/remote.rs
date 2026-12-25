@@ -430,7 +430,10 @@ impl RemoteSession {
             let typed = typed.and_then(|id| id.as_str().map(str::to_owned));
             let run = self.runner.run_builtin(name, &input, id, &self.root, approved);
             return HOST_TYPED_MESSAGE.scope(typed, Box::pin(run)).await.map_err(|error| {
-                let checked = error.downcast_ref() == Some(&recovery::Fault::OriginChecked);
+                let checked = matches!(
+                    error.downcast_ref(),
+                    Some(recovery::Fault::OriginChecked | recovery::Fault::PageClosed)
+                );
                 anyhow!(pack_failure(&error, checked))
             });
         }

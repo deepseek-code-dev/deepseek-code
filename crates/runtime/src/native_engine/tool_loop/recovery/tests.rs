@@ -385,6 +385,32 @@ async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Res
     Ok(())
 }
 
+/// A closed page can never pass the origin check. Waiting for it to pass would
+/// keep the browser locked for the rest of the turn.
+#[tokio::test]
+async fn a_closed_page_unlocks_the_browser_but_never_the_same_script() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let (backend, calls) = crate::tools::browser::tests::mock().await;
+    ex = ex.with_browser(Some(backend));
+    let script = json!({"code":"throw Error('oops')", "ensure_page":false, "task_id":76});
+    let (_, text, failed) = ex.execute_tool_call("Browser", &script, "uncertain").await;
+    assert!(failed && text.contains("OUTCOME_UNKNOWN") && text.contains("has closed"), "{text}");
+    assert!(!text.contains("private"), "{text}");
+    // Nothing else of the batch runs before the model has seen it.
+    let other = json!({"code":"return await page.title()", "ensure_page":false});
+    assert!(ex.execute_tool_call("Browser", &other, "sibling").await.2);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let hint = ex.recovery_reminder(1, &[], &[])?.unwrap();
+    assert!(hint.contains("start the browser again"), "{hint}");
+    assert!(ex.execute_tool_call("Browser", &script, "replay").await.2);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let (_, text, failed) = ex.execute_tool_call("Browser", &other, "verify").await;
+    assert!(!failed, "{text}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn blocked_actions_do_not_run_and_merge_once_without_untrusted_text() -> Result<()> {
     let dir = tempfile::tempdir()?;

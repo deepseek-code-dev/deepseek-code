@@ -2,7 +2,7 @@
 //! these flags; neither tool payloads nor hook-added text are instructions.
 use super::{recommendation::Route, *};
 use crate::tools::browser::{
-    classify_failure, unknown_target, BrowserFailure, BrowserTarget, ORIGIN_CHECK,
+    classify_failure, unknown_target, BrowserFailure, BrowserTarget, OriginCheck, ORIGIN_CHECK,
 };
 use std::collections::{hash_map::RandomState, BTreeSet};
 use std::hash::BuildHasher;
@@ -17,6 +17,7 @@ pub(super) enum Fault {
     VaultTurn,
     OutcomeUnknown,
     OriginChecked,
+    PageClosed,
     BrowserBusy,
     RepeatedEdit,
     Repeated,
@@ -35,7 +36,7 @@ impl Fault {
             Self::VaultContext => "VAULT_CONTEXT_UNAVAILABLE",
             Self::VaultWorker => "VAULT_WORKER_ROUTE",
             Self::VaultTurn => "VAULT_NEEDS_USER_MESSAGE",
-            Self::OutcomeUnknown | Self::OriginChecked => "OUTCOME_UNKNOWN",
+            Self::OutcomeUnknown | Self::OriginChecked | Self::PageClosed => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
             Self::Repeated | Self::RepeatedEdit => "REPEATED_FAILURE",
             Self::Ssh => "SSH_ALTERNATIVE",
@@ -49,7 +50,7 @@ impl Fault {
             Self::VaultContext => "No authorized foreground Vault capability for this call; lock state unknown.",
             Self::VaultWorker => "This turn runs in a worker without the terminal's Vault capability; lock state unknown.",
             Self::VaultTurn => "Vault requires a direct local foreground request. Queued messages, mid-turn input and automatic continuations do not carry that authorization.",
-            Self::OutcomeUnknown | Self::OriginChecked => self.guidance(),
+            Self::OutcomeUnknown | Self::OriginChecked | Self::PageClosed => self.guidance(),
             Self::BrowserBusy => "A Browser controller is busy.",
             Self::RepeatedEdit => "Unchanged Edit retry blocked. Correct the arguments or use another available editing method.",
             Self::Repeated => "Retry limit reached or another retry is already pending.",
@@ -66,6 +67,7 @@ impl Fault {
             Self::VaultTurn => "Stop Vault-dependent work. Once the local terminal is idle, ask the user to submit the request directly as a new foreground turn, not while work is running. Do not request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). If unavailable, stop and report the unknown outcome.",
             Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
+            Self::PageClosed => "The page or its browser has closed, so it cannot be checked, and what the last action did is still unknown. Do not resubmit it. In the next response start the browser again for this task (`await browserUse.start({profile: \"NAME\"})`) or open a page, and verify the result read-only first.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
             Self::RepeatedEdit => "The same Edit failed twice with the same error. Do not repeat it unchanged. Check the exact file text and supply both old_string and new_string, or use edits with complete replacement pairs.",
             Self::Repeated => "The same operation failed twice. Inspect the cause or change the input instead of retrying unchanged.",
@@ -136,8 +138,14 @@ impl Recovery {
         if let BrowserGuard::Locked(target) = &self.browser {
             if browser_inspection(input) {
                 if let Some(target) = target {
-                    if backend.check_origin(root, session, target).await {
-                        return Ok(Value::String(Fault::OriginChecked.guidance().into()));
+                    match backend.check_origin(root, session, target).await {
+                        OriginCheck::Checked => {
+                            return Ok(Value::String(Fault::OriginChecked.guidance().into()))
+                        }
+                        OriginCheck::Closed => {
+                            return Err(anyhow::anyhow!("[OUTCOME_UNKNOWN]").context(Fault::PageClosed))
+                        }
+                        OriginCheck::Failed => {}
                     }
                 }
             }
@@ -146,10 +154,12 @@ impl Recovery {
         match run.await {
             Err(error) if classify_failure(&error) == Some(BrowserFailure::OutcomeUnknown) => {
                 if let Some(target) = unknown_target(&error) {
-                    if !browser_inspection(input)
-                        && backend.check_origin(root, session, target).await
-                    {
-                        return Err(error.context(Fault::OriginChecked));
+                    if !browser_inspection(input) {
+                        match backend.check_origin(root, session, target).await {
+                            OriginCheck::Checked => return Err(error.context(Fault::OriginChecked)),
+                            OriginCheck::Closed => return Err(error.context(Fault::PageClosed)),
+                            OriginCheck::Failed => {}
+                        }
                     }
                 }
                 Err(error.context(Fault::OutcomeUnknown))
@@ -270,6 +280,10 @@ impl Recovery {
                     self.browser = BrowserGuard::UntilFeedback;
                     self.pending.remove(&Fault::OutcomeUnknown);
                     self.pending.insert(Fault::OriginChecked);
+                } else if result.as_ref().is_err_and(page_closed) {
+                    self.browser = BrowserGuard::UntilFeedback;
+                    self.pending.remove(&Fault::OutcomeUnknown);
+                    self.pending.insert(Fault::PageClosed);
                 } else {
                     self.pending.insert(Fault::OutcomeUnknown);
                 }
@@ -285,6 +299,9 @@ impl Recovery {
                         {
                             self.browser = BrowserGuard::UntilFeedback;
                             Fault::OriginChecked
+                        } else if page_closed(error) {
+                            self.browser = BrowserGuard::UntilFeedback;
+                            Fault::PageClosed
                         } else {
                             self.browser = BrowserGuard::Locked(unknown_target(error).cloned());
                             Fault::OutcomeUnknown
@@ -339,6 +356,10 @@ impl Recovery {
         }
         classified
     }
+}
+
+fn page_closed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Fault>() == Some(&Fault::PageClosed)
 }
 
 // Never request a full URL, DOM or screenshot as a recovery step: the previous
