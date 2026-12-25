@@ -5314,7 +5314,6 @@ mod tests {
 
         let request_id = uuid::Uuid::new_v4().to_string();
         serve_gate::arm(&request_id);
-        scan_gate::arm(&fixture.id);
         let mut stream = UnixStream::connect(fixture.endpoint()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
@@ -5322,13 +5321,16 @@ mod tests {
         let mut request = envelope_with(&fixture, "resize", &request_id);
         request["rows"] = json!(40);
         request["cols"] = json!(120);
-        // Long enough for a slow computer to reach the barrier in time.
+        // Long enough for a slow computer to hold the scan before it expires.
         request["timeout_ms"] = json!(2_000);
         send_frame(&mut stream, &request);
         assert!(
             serve_gate::entered(Instant::now() + BUDGET),
             "the owner never reached the claim barrier"
         );
+        // Only now: a scan held before the connection is accepted would keep
+        // the request from ever reaching the owner.
+        scan_gate::arm(&fixture.id);
         assert!(
             scan_gate::entered(Instant::now() + BUDGET),
             "the accept thread never reached the scan barrier"
