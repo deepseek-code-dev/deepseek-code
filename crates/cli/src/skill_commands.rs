@@ -163,8 +163,7 @@ pub async fn prepare_invocation(
         // The engine owns resources so they live in the worker that reads them.
         return Ok(PreparedInvocation::NotHandled);
     }
-    let template = skill.render_template(arguments.trim(), &session.id)?;
-    let segments = invocation::parse(&template)?;
+    let segments = skill.render_plan(arguments.trim(), &session.id)?;
     let fork = skill.context.as_deref() == Some("fork");
     if !fork
         && !segments

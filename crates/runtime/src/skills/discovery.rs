@@ -1,4 +1,6 @@
 //! Read-only discovery of user/project Claude skill and command files.
+mod render;
+
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -35,46 +37,6 @@ impl SkillCommand {
     /// Whether the model's skill list names it.
     pub fn listed(&self) -> bool {
         self.model_invocable() && !self.always_inline && !self.unlisted
-    }
-    pub fn render(&self, arguments: &str, session_id: &str) -> Result<String> {
-        ensure!(
-            self.user_invocable,
-            "Skill /{} is not user-invocable",
-            self.name
-        );
-        ensure!(
-            self.context.as_deref() != Some("fork"),
-            "Skill /{} requires host-managed fork isolation; invoke it through the CLI skill handler",
-            self.name
-        );
-        let template = self.render_template(arguments, session_id)?;
-        ensure!(
-            !super::invocation::parse(&template)?.iter().any(|part| matches!(part, super::invocation::Segment::Shell(_))),
-            "Skill /{} requires host-managed shell approval; invoke it through the CLI skill handler",
-            self.name
-        );
-        Ok(template)
-    }
-
-    /// Pure substitution only. Hosts must handle fork isolation and explicitly
-    /// authorize any parsed shell commands before sending this text to a model.
-    pub fn render_template(&self, arguments: &str, session_id: &str) -> Result<String> {
-        ensure!(
-            self.user_invocable,
-            "Skill /{} is not user-invocable",
-            self.name
-        );
-        let mut text = expand_arguments(&self.content, arguments)?;
-        text = text.replace("${CLAUDE_SESSION_ID}", session_id).replace(
-            "${CLAUDE_SKILL_DIR}",
-            &self
-                .path
-                .parent()
-                .unwrap_or(Path::new("."))
-                .to_string_lossy()
-                .replace('\\', "/"),
-        );
-        Ok(format!("Skill /{} from {}\nResolve referenced files relative to this skill directory: {}\n\n{}", self.name, self.path.display(), self.path.parent().unwrap_or(Path::new(".")).display(), text))
     }
 }
 
@@ -932,30 +894,6 @@ fn split_arguments(arguments: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
-fn expand_arguments(content: &str, arguments: &str) -> Result<String> {
-    let words = split_arguments(arguments)?;
-    let pattern = regex::Regex::new(r"\$ARGUMENTS\[(\d+)\]|\$(\d+)|\$ARGUMENTS\b")?;
-    let had_placeholder = pattern.is_match(content);
-    let mut rendered = pattern
-        .replace_all(content, |captures: &regex::Captures<'_>| {
-            if let Some(index) = captures.get(1).or_else(|| captures.get(2)) {
-                return index
-                    .as_str()
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| words.get(i))
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            arguments.to_owned()
-        })
-        .into_owned();
-    if !had_placeholder && !arguments.trim().is_empty() {
-        rendered.push_str(&format!("\n\nUser arguments: {arguments}"));
-    }
-    Ok(rendered)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1020,20 +958,6 @@ mod tests {
             .contains("src/main.rs"));
         assert!(!found["hidden"].user_invocable);
         assert!(found["hidden"].render("", "id").is_err());
-    }
-
-    #[test]
-    fn argument_expansion_preserves_quotes_and_does_not_recursively_expand_user_input() {
-        assert_eq!(
-            expand_arguments("$0|$1|$ARGUMENTS[2]", "'two words' second third").unwrap(),
-            "two words|second|third"
-        );
-        assert_eq!(expand_arguments("$ARGUMENTS", "$0").unwrap(), "$0");
-        assert_eq!(
-            expand_arguments("Instructions", "foo").unwrap(),
-            "Instructions\n\nUser arguments: foo"
-        );
-        assert!(expand_arguments("$0", "'unclosed").is_err());
     }
 
     #[test]

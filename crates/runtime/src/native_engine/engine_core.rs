@@ -1481,23 +1481,12 @@ impl QueryEngine {
                     &skill.path,
                     &plugin_context.paths.data_dir,
                 );
-                let requires_execution = if bundled {
-                    true
-                } else {
-                    let template = skill.render_template(&arguments, &conv_id)?;
-                    skill.context.as_deref() == Some("fork")
-                        || crate::skills::invocation::parse(&template)?
-                            .iter()
-                            .any(|part| {
-                                matches!(part, crate::skills::invocation::Segment::Shell(_))
-                            })
-                };
-                if requires_execution {
-                    pending_user_skill =
-                        Some(serde_json::json!({"skill":command,"args":arguments}));
+                let inline = if bundled {
                     None
                 } else {
-                    let content = skill.render(&arguments, &conv_id)?;
+                    skill.render_inline(&arguments, &conv_id)?
+                };
+                if let Some(content) = inline {
                     Some((
                         content.clone(),
                         crate::services::turn_context::InvokedSkill {
@@ -1506,6 +1495,10 @@ impl QueryEngine {
                             content,
                         },
                     ))
+                } else {
+                    pending_user_skill =
+                        Some(serde_json::json!({"skill":command,"args":arguments}));
+                    None
                 }
             } else if let Some(manager) = &self.skills_manager {
                 let skills = manager.lock().await.list_enabled_skills().await?;
