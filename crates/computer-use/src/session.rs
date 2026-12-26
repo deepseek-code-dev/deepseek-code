@@ -652,11 +652,21 @@ impl CuaSession {
                     // A failed refresh must not leave the old indexes usable.
                     self.invalidate_app(&req.app).await;
                     let tree = self.backend.get_ax_tree(&req).await?;
-                    if tree.snapshot.tree_truncated
-                        || tree.nodes.is_empty()
-                        || tree.nodes.len() != tree.snapshot.elements.len()
-                    {
-                        return Err(CuaError::Platform("Incomplete structured AX tree".into()));
+                    let read = tree.nodes.len();
+                    let limit = req.effective_max_nodes();
+                    let reason = if read == 0 || read != tree.snapshot.elements.len() {
+                        "the controls could not be described"
+                    } else if !tree.snapshot.tree_truncated {
+                        ""
+                    } else if read >= limit {
+                        "the node limit was reached; raise max_tree_nodes"
+                    } else {
+                        "a part is too deep (max_tree_depth), listed twice or in another program"
+                    };
+                    if !reason.is_empty() {
+                        return Err(CuaError::Platform(format!(
+                            "Incomplete structured AX tree: {read} controls read, limit {limit}; {reason}"
+                        )));
                     }
                     let snap = self.cache_snapshot(req, tree.snapshot, true, true).await?;
                     let mut value = snapshot_to_json(&snap, None);

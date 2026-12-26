@@ -61,6 +61,8 @@ pub(super) struct Details {
     interfaces: Vec<&'static str>,
     primary: Option<String>,
     url: Option<String>,
+    /// Children the program lists without describing them.
+    pub(super) undescribed: usize,
 }
 
 impl Details {
@@ -147,6 +149,9 @@ impl Details {
             "enabled":node.enabled, "editable":node.editable, "focused":node.focused,
             "is_password":node.is_password,
         });
+        if self.undescribed > 0 {
+            result["undescribed_children"] = self.undescribed.into();
+        }
         if !node.is_password {
             let mut clipped = false;
             let mut limited = |s: &str| {

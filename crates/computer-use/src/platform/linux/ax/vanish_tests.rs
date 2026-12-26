@@ -41,7 +41,10 @@ impl Control {
     }
 
     fn get_children(&self) -> Vec<Object> {
-        let object = |name: &&str| (APP.to_string(), path(name));
+        let object = |name: &&str| match *name {
+            "null" => (APP.to_string(), OwnedObjectPath::try_from(NULL_PATH).unwrap()),
+            name => (APP.to_string(), path(name)),
+        };
         self.children.iter().map(object).collect()
     }
 
@@ -75,7 +78,7 @@ async fn program(victim: &'static str) -> (Connection, Registry) {
         .unwrap()
         .p2p();
     for (name, children) in [
-        ("root", vec!["first", "doomed", "last"]),
+        ("root", vec!["null", "first", "doomed", "null", "last"]),
         ("first", vec![]),
         ("doomed", vec![]),
         ("last", vec![]),
@@ -129,7 +132,9 @@ async fn a_vanished_control_is_left_out_and_the_others_keep_their_actions() {
                 (2, "last", "press last".to_string()),
             ]
         );
-        assert_eq!(details.len(), if structured { 3 } else { 0 });
+        // Null references are neither controls nor a sign of an unread part.
+        let undescribed: Vec<_> = details.iter().map(|info| info.undescribed).collect();
+        assert_eq!(undescribed, if structured { vec![2, 0, 0] } else { vec![] });
     }
 }
 

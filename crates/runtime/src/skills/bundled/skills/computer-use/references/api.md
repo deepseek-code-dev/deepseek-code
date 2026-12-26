@@ -66,6 +66,7 @@ type AXNode = {
   actions?: string[]; primary_action?: string; interfaces?: string[];
   attributes?: Record<string, string>; // selected AT-SPI attributes, not HTML
   url?: string; // HTTP(S) web document/link route without query, fragment or credentials
+  undescribed_children?: number; // children the app lists but gives no data for, such as some search rows; take a screenshot to see them
 };
 type AXTree = Omit<AppSnapshot, 'rendered_tree'> & { nodes: AXNode[]; window_focused: boolean };
 

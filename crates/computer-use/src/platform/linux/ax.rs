@@ -10,6 +10,7 @@ use zbus::{proxy::CacheProperties, zvariant::OwnedObjectPath, Connection, Proxy}
 
 mod structured;
 
+const NULL_PATH: &str = "/org/a11y/atspi/null";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
 const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
@@ -531,6 +532,14 @@ async fn walk_from(
         if depth >= max_depth {
             truncated |= !children.is_empty();
             continue;
+        }
+        let listed = children.len();
+        let mut children = children;
+        // A program lists a child it cannot describe as the null object, for
+        // example rows without accessibility data. There is nothing to read.
+        children.retain(|child| child.1.as_str() != NULL_PATH);
+        if let Some(info) = details.as_deref_mut().and_then(|all| all.last_mut()) {
+            info.undescribed = listed - children.len();
         }
         for child in children.into_iter().rev() {
             if child.0 == obj.0 {
