@@ -351,13 +351,14 @@ impl ToolLoopExecutor {
             // A replacement shares the step's remaining connection attempts.
             let mut replacement: Option<(String, u32)> = None;
             let mut connection_interrupted = false;
+            let continuation_attempts = state.continuation_attempts.take();
             let can_continue =
                 state.output_recoveries < MAX_OUTPUT_RECOVERIES && round.can_continue;
             let step_request_id: Option<String>;
             'attempt: loop {
                 // A pending replacement never opens for a consumer that has
                 // already gone away.
-                if replacement.is_some() && self.event_tx.is_closed() {
+                if (replacement.is_some() || continuation_attempts.is_some()) && self.event_tx.is_closed() {
                     staged.clear();
                     openai_tool_args.clear();
                     return Ok(Break((full_text, Some("interrupted".to_string()))));
@@ -418,7 +419,11 @@ impl ToolLoopExecutor {
                 context_capture.suggestion = self.suggestion.clone();
                 context_capture.session_prefix_len = self.session_prefix.len();
 
-                let stream = match &replacement {
+                let stream = match replacement
+                    .as_ref()
+                    .map(|(_, n)| *n)
+                    .or(continuation_attempts)
+                {
                     None => {
                         self.openai_client
                             .send_message_stream_counted(
@@ -432,11 +437,11 @@ impl ToolLoopExecutor {
                             .await
                     }
                     // An already closed receiver must not poll the opener at all.
-                    Some((_, remaining)) => {
+                    Some(remaining) => {
                         // A proxy may still be restarting on the first reconnect.
                         // The opt-in Chat replay still authorizes only one POST.
-                        let budget = if codex {
-                            crate::performance::AttemptBudget::new(*remaining)
+                        let budget = if codex || replacement.is_none() {
+                            crate::performance::AttemptBudget::new(remaining)
                         } else {
                             crate::performance::AttemptBudget::single_attempt()
                         };
@@ -503,7 +508,7 @@ impl ToolLoopExecutor {
                         .await;
                 }
                 let mut sse_buffer = String::new();
-                let replacing = replacement.is_some();
+                let replacing = replacement.is_some() || continuation_attempts.is_some();
                 let mut guard = tool_json::Guard::default();
                 let mut runaway = false;
 
@@ -557,6 +562,7 @@ impl ToolLoopExecutor {
                             let remaining = replacement
                                 .as_ref()
                                 .map(|(_, limit)| *limit)
+                                .or(continuation_attempts)
                                 .or(recovery_limit)
                                 .unwrap_or_else(|| {
                                     crate::performance::AttemptBudget::configured().max()
@@ -581,6 +587,7 @@ impl ToolLoopExecutor {
                                     && matches!(transport, Some((_, "openai-responses")));
                                 can_recover
                                     && !http_attempts.websocket()
+                                    && !tool_started
                                     && request_trace.openai_recovery_content_observed()
                                     && ((!responses_committed && assistant_content.is_none())
                                         || (failure.is_stream_body_timeout()
@@ -649,7 +656,13 @@ impl ToolLoopExecutor {
                             }
                             let resume = can_continue
                                 && !self.event_tx.is_closed()
-                                && ((codex_interrupted
+                                && remaining > 0
+                                && ((can_recover
+                                    && !tool_started
+                                    && !has_tool_calls
+                                    && (codex
+                                        || http_attempts.websocket()
+                                        || matches!(transport, Some((_, "openai-responses"))))
                                     && assistant_content.is_some()
                                     && self.response_schema.is_none())
                                     || (failure.is_continuation_reset()
@@ -670,6 +683,7 @@ impl ToolLoopExecutor {
                             if resume && !self.event_tx.is_closed() {
                                 self.acknowledge_model_inputs()?;
                                 connection_interrupted = true;
+                                state.continuation_attempts = Some(remaining);
                                 break 'attempt;
                             }
                             let _ = self.event_tx.send(EngineEvent::Error(diagnostic)).await;

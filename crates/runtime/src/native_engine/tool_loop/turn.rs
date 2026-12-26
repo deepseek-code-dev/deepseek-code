@@ -15,6 +15,7 @@ pub(super) struct TurnState<M> {
     pub stop_reason: Option<String>,
     pub output_recoveries: usize,
     pub recovery_used: bool,
+    pub continuation_attempts: Option<u32>,
     pub tool_json_recovered: bool,
 }
 
@@ -27,6 +28,7 @@ impl<M> TurnState<M> {
             stop_reason: None,
             output_recoveries: 0,
             recovery_used: false,
+            continuation_attempts: None,
             tool_json_recovered: false,
         }
     }

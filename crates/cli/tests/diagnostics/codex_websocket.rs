@@ -296,7 +296,14 @@ async fn print_continues_after_incremental_connection_expiry_without_replaying_o
 
 #[tokio::test]
 async fn print_proxy_loss_recovers_like_a_disconnect_and_protects_tools() {
-    for kind in ["private", "summary", "text", "tool"] {
+    for (api, kind) in [
+        ("openai-codex-responses", "private"),
+        ("openai-codex-responses", "summary"),
+        ("openai-codex-responses", "text"),
+        ("openai-codex-responses", "tool"),
+        ("openai-responses", "text"),
+        ("openai-responses", "tool"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let mut failed = vec![
@@ -316,7 +323,7 @@ async fn print_proxy_loss_recovers_like_a_disconnect_and_protects_tools() {
         let server = mock::Server::start(None, vec![failed, mock::answer()]).await;
         deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"),json!([{
             "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
-            "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-codex-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+            "models":[{"id":"gpt-5.4","name":"Fixture","api":api,"enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
         }]).to_string()).unwrap();
         let mut cmd = cli(&data);
         cmd.env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "auto")
@@ -425,7 +432,7 @@ async fn print_retries_reasoning_continues_codex_text_and_protects_tools() {
                 .filter_map(|s| serde_json::from_str::<Value>(s).ok())
                 .filter(|v| v["type"] == "result")
                 .collect();
-            let resume = codex && kind == "text";
+            let resume = kind == "text";
             let success = kind == "reasoning" || (codex && kind == "summary") || resume;
             let log = server.log.lock().unwrap();
             assert_eq!(
@@ -755,4 +762,45 @@ async fn dcl_tool_loop_incremental_recording_and_http_equivalence() {
     assert_eq!(ws, exercise(root.path(), "proxy").await);
     assert_eq!(ws, exercise(root.path(), "http-tunnel").await);
     assert_eq!(ws, exercise(root.path(), "socks5").await);
+}
+#[tokio::test]
+async fn responses_visible_disconnect_uses_only_remaining_connection_attempts() {
+    for retries in 0..=2 {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(root.path().join("config")).unwrap();
+        fs::write(
+            root.path().join("config/orchestration.toml"),
+            include_str!("../../../../config/orchestration.toml")
+                .replace("max_retries = 7", &format!("max_retries = {retries}"))
+                .replace("retry_base_backoff_ms = 2000", "retry_base_backoff_ms = 10"),
+        )
+        .unwrap();
+        let cut = vec![
+            json!({"type":"response.output_text.delta","delta":"VISIBLE"}),
+            json!({"type":"error","status":502,"error":{"code":"websocket_error"}}),
+        ];
+        let server =
+            mock::Server::start(None, vec![cut.clone(), cut.clone(), cut, mock::answer()]).await;
+        deepseek_code_core::data_layout::write_config_file(data.join("config/providers.json"), json!([{
+            "id":"fixture","name":"Fixture","base_url":server.base,"api_key":"fixture","api_format":"openai","builtin_id":"openai","enabled":true,
+            "models":[{"id":"gpt-5.4","name":"Fixture","api":"openai-responses","enabled":true,"context_window":128000,"max_tokens":4096,"supports_web_search":false}]
+        }]).to_string()).unwrap();
+        let mut cmd = cli(&data);
+        cmd.current_dir(root.path())
+            .env("DEEPSEEK_CODE_RESPONSES_TRANSPORT", "auto")
+            .args(["--print", "--model", "fixture::gpt-5.4", "hello"]);
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.sends.len(), retries + 1, "retries={retries}");
+        assert!(!out.status.success());
+        // Auto transport may fall back to HTTP after repeated socket losses.
+        assert!(log.sends[0].socket.is_some());
+        for (index, send) in log.sends.iter().enumerate() {
+            assert_eq!(send.body["input"].to_string().matches("VISIBLE").count(), index);
+        }
+    }
 }
