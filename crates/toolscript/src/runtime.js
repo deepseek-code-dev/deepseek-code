@@ -152,8 +152,8 @@
     return out;
   }
 
-  function decodeBase64ToBytes(text) {
-    const res = parse(rawBase64Decode(StringCtor(text)));
+  function decodeBase64ToBytes(text, buffer = false) {
+    const res = parse(rawBase64Decode(StringCtor(text), buffer));
     if (!res.ok) throw new ErrorCtor(res.error || 'Invalid base64');
     return new Uint8ArrayCtor(res.value);
   }
@@ -267,7 +267,7 @@
       if (typeof input === 'string') {
         const enc = StringCtor(encoding).toLowerCase();
         if (enc === 'utf8' || enc === 'utf-8') return new Buffer(utf8Encode(input));
-        if (enc === 'base64') return new Buffer(decodeBase64ToBytes(input));
+        if (enc === 'base64') return new Buffer(decodeBase64ToBytes(input, true));
         if (enc === 'hex') return new Buffer(hexToBytes(input));
         if (enc === 'latin1' || enc === 'binary') {
           const out = new Buffer(input.length);

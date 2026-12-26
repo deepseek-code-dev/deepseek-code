@@ -327,7 +327,7 @@ fn install_raw_globals<'js>(
     globals
         .set(
             "__toolscript_base64_decode",
-            Func::from(move |text: String| match node_compat::base64_decode_bytes(&text) {
+            Func::from(move |text: String, buffer: bool| match node_compat::base64_decode_bytes(&text, buffer) {
                 Ok(bytes) => json!({ "ok": true, "value": bytes }).to_string(),
                 Err(err) => json!({ "ok": false, "error": err }).to_string(),
             }),

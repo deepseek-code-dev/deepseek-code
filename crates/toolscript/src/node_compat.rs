@@ -50,7 +50,22 @@ pub(crate) fn base64_encode_bytes(bytes: &[u8]) -> String {
     BASE64_STD.encode(bytes)
 }
 
-pub(crate) fn base64_decode_bytes(text: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode_bytes(text: &str, buffer: bool) -> Result<Vec<u8>, String> {
+    if buffer {
+        use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
+        let mut bytes: Vec<_> = text.bytes().take_while(|&b| b != b'=')
+            .filter_map(|b| match b {
+                b'-' => Some(b'+'),
+                b'_' => Some(b'/'),
+                b'+' | b'/' => Some(b),
+                _ => b.is_ascii_alphanumeric().then_some(b),
+            }).collect();
+        if bytes.len() % 4 == 1 {
+            bytes.pop();
+        }
+        return GeneralPurpose::new(&base64::alphabet::STANDARD, NO_PAD.with_decode_allow_trailing_bits(true))
+            .decode(bytes).map_err(|e| format!("invalid base64: {e}"));
+    }
     let cleaned: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     BASE64_STD
         .decode(cleaned.as_bytes())

@@ -270,6 +270,18 @@ fn bash_commands_forward_options_and_preserve_object_form() {
 }
 
 #[test]
+fn buffer_base64_is_forgiving_but_atob_rejects_junk() {
+    let (engine, _) = build_engine(Arc::new(RecordingHandler::new(Mode::Echo)), default_limits());
+    let source = r#"
+        let rejected = false;
+        try { atob('Y!Q=='); } catch (_) { rejected = true; }
+        return [rejected, ...['Y!Q', 'YWJjZ', 'YQ=abc', '-_', 'Z'].map(s => Buffer.from(s, 'base64').toString('hex'))];
+    "#;
+    let out = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(out.value, json!([true,"61","616263","61","fb",""]));
+}
+
+#[test]
 fn ssh_shortcuts_forward_options_and_decode_results() {
     let response = json!({"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":true,"stderr_truncated":false});
     let handler = Arc::new(RecordingHandler::new(Mode::Fixed(json!(response.to_string()))));
