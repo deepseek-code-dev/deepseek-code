@@ -89,25 +89,77 @@ pub(super) async fn send(
         fields["reply_markup"] = json!({"inline_keyboard": [row]});
     }
 
-    let (method, req) = match msg.attachments.as_slice() {
-        [] => {
-            fields["text"] = Value::String(msg.text);
-            let req = client
-                .post(format!("{base}sendMessage"))
-                .timeout(Duration::from_secs(15))
-                .json(&fields);
-            ("sendMessage", req)
+    let file = match msg.attachments.as_slice() {
+        [] => None,
+        [file] => Some(file),
+        _ => {
+            return Err(ImError::Protocol(
+                "telegram accepts one attachment per message".into(),
+            ))
         }
-        [file] => {
-            if msg.text.chars().count() > 1024 {
-                return Err(ImError::Protocol(
-                    "telegram attachment caption exceeds 1024 characters".into(),
-                ));
-            }
+    };
+    let mut parts = prepare(&msg).into_iter();
+    let first = parts
+        .next()
+        .ok_or_else(|| ImError::Protocol("empty telegram message".into()))?;
+    if file.is_some() && (parts.len() > 0 || first.text.encode_utf16().count() > 1024) {
+        return Err(ImError::Protocol(
+            "telegram attachment caption exceeds 1024 UTF-16 units".into(),
+        ));
+    }
+    let mut receipt = deliver(client, base, fields.clone(), first, file).await?;
+    fields.as_object_mut().unwrap().remove("reply_markup");
+    for part in parts {
+        receipt = deliver(client, base, fields.clone(), part, None).await?;
+    }
+    Ok(receipt)
+}
+
+fn prepare(msg: &OutboundMessage) -> Vec<OutboundMessage> {
+    if msg.telegram_entities.is_some() || msg.text.trim().is_empty() {
+        return vec![msg.clone()];
+    }
+    super::markdown::render(&msg.text, 4096)
+}
+
+pub(super) async fn edit(
+    client: &reqwest::Client,
+    base: &str,
+    target: &ChatTarget,
+    mid: i64,
+    msg: OutboundMessage,
+) -> ImResult<()> {
+    let fields = json!({"chat_id":target.chat_id, "message_id":mid});
+    let first = prepare(&msg)
+        .into_iter()
+        .next()
+        .ok_or_else(|| ImError::Protocol("empty telegram edit".into()))?;
+    deliver(client, base, fields, first, None).await?;
+    Ok(())
+}
+
+async fn deliver(
+    client: &reqwest::Client,
+    base: &str,
+    mut fields: Value,
+    part: OutboundMessage,
+    file: Option<&Attachment>,
+) -> ImResult<DeliveryReceipt> {
+    let (text, entities) = if file.is_some() {
+        ("caption", "caption_entities")
+    } else {
+        ("text", "entities")
+    };
+    if !part.text.is_empty() {
+        fields[text] = Value::String(part.text);
+    }
+    if let Some(styles) = part.telegram_entities.filter(|s| !s.is_empty()) {
+        fields[entities] = Value::Array(styles);
+    }
+    let edit_id = fields["message_id"].as_i64();
+    loop {
+        let (method, req) = if let Some(file) = file {
             let (method, mut form) = upload(file).await?;
-            if !msg.text.is_empty() {
-                form = form.text("caption", msg.text);
-            }
             for (key, value) in fields.as_object().unwrap() {
                 let text = match value {
                     Value::String(s) => s.clone(),
@@ -120,44 +172,70 @@ pub(super) async fn send(
                 .timeout(Duration::from_secs(120))
                 .multipart(form);
             (method, req)
-        }
-        _ => {
-            return Err(ImError::Protocol(
-                "telegram accepts one attachment per message".into(),
-            ));
-        }
-    };
+        } else {
+            let method = if edit_id.is_some() {
+                "editMessageText"
+            } else {
+                "sendMessage"
+            };
+            (
+                method,
+                client
+                    .post(format!("{base}{method}"))
+                    .timeout(Duration::from_secs(15))
+                    .json(&fields),
+            )
+        };
 
-    // The token is part of the URL. Neither reqwest errors nor an echoed
-    // response body may include it in a tool result or a log line.
-    let response = req.send().await.map_err(|e| {
-        ImError::Transport(format!("telegram {method} failed: {}", e.without_url()))
-    })?;
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| ImError::Protocol(format!("telegram {method} HTTP {status}: invalid JSON")))?;
-    if !status.is_success() || body["ok"] != true {
-        let code = body["error_code"]
-            .as_u64()
-            .unwrap_or(status.as_u16().into());
-        let retry = body["parameters"]["retry_after"]
-            .as_u64()
-            .map(|s| format!(", retry after {s}s"))
-            .unwrap_or_default();
-        return Err(ImError::Protocol(format!(
-            "telegram {method} refused (HTTP {status}, code={code}{retry})"
-        )));
+        // The token is part of the URL. Neither reqwest errors nor an echoed
+        // response body may include it in a tool result or a log line.
+        let response = req.send().await.map_err(|e| {
+            ImError::Transport(format!("telegram {method} failed: {}", e.without_url()))
+        })?;
+        let status = response.status();
+        let body: Value = response.json().await.map_err(|_| {
+            ImError::Protocol(format!("telegram {method} HTTP {status}: invalid JSON"))
+        })?;
+        if !status.is_success() || body["ok"] != true {
+            let code = body["error_code"]
+                .as_u64()
+                .unwrap_or(status.as_u16().into());
+            if status == 400 && code == 400 && body["ok"] == false {
+                let reason = body["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                // Only an explicit rejection is safe to replay. Removing the field
+                // bounds this to one retry, including on a rebuilt multipart upload.
+                if reason.contains("can't parse entities")
+                    && fields.as_object_mut().unwrap().remove(entities).is_some()
+                {
+                    continue;
+                }
+                if let Some(id) = edit_id.filter(|_| reason.contains("message is not modified")) {
+                    return Ok(DeliveryReceipt {
+                        message_id: id.to_string(),
+                        sent_at: Utc::now(),
+                    });
+                }
+            }
+            let retry = body["parameters"]["retry_after"]
+                .as_u64()
+                .map(|s| format!(", retry after {s}s"))
+                .unwrap_or_default();
+            return Err(ImError::Protocol(format!(
+                "telegram {method} refused (HTTP {status}, code={code}{retry})"
+            )));
+        }
+        let id = body["result"]["message_id"]
+            .as_i64()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| ImError::Protocol(format!("telegram {method} missing message_id")))?;
+        return Ok(DeliveryReceipt {
+            message_id: id.to_string(),
+            sent_at: Utc::now(),
+        });
     }
-    let id = body["result"]["message_id"]
-        .as_i64()
-        .filter(|&n| n > 0)
-        .ok_or_else(|| ImError::Protocol(format!("telegram {method} missing message_id")))?;
-    Ok(DeliveryReceipt {
-        message_id: id.to_string(),
-        sent_at: Utc::now(),
-    })
 }
 
 #[cfg(test)]

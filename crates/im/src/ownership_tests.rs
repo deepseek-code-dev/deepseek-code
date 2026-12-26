@@ -33,6 +33,9 @@ impl AgentPort for NoAgent {
 struct Slack {
     starts: AtomicUsize,
     running: AtomicBool,
+    /// Edits to refuse, and what happened.
+    refuse: AtomicUsize,
+    log: std::sync::Mutex<Vec<&'static str>>,
 }
 
 #[async_trait]
@@ -49,7 +52,18 @@ impl ImChannel for Slack {
         Ok(())
     }
     async fn disconnect(&self) -> ImResult<()> { unused() }
-    async fn send(&self, _: &ChatTarget, _: OutboundMessage) -> ImResult<DeliveryReceipt> { unused() }
+    async fn send(&self, _: &ChatTarget, _: OutboundMessage) -> ImResult<DeliveryReceipt> {
+        self.log.lock().unwrap().push("send");
+        Ok(DeliveryReceipt { message_id: "new".into(), sent_at: chrono::Utc::now() })
+    }
+    async fn edit(&self, _: &ChatTarget, _: &DeliveryReceipt, _: OutboundMessage) -> ImResult<()> {
+        self.log.lock().unwrap().push("edit");
+        if self.refuse.load(Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        self.refuse.fetch_sub(1, Ordering::SeqCst);
+        unused()
+    }
 }
 
 struct Program {
@@ -140,4 +154,28 @@ async fn the_owner_follows_logins_and_keeps_a_stopped_channel_stopped() {
     assert!(program.check().await);
     store.remove_account("slack", "1").await.unwrap();
     assert!(!program.check().await);
+}
+
+#[tokio::test]
+async fn an_answer_survives_a_refused_edit_of_its_preview() {
+    for (refused, expected) in [
+        (0, vec!["edit"]),
+        (1, vec!["edit", "edit"]),
+        (2, vec!["edit", "edit", "send"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let program = Program::new(dir.path(), "dcd").await;
+        program.channel.refuse.store(refused, Ordering::SeqCst);
+        let ch: Arc<dyn ImChannel> = program.channel.clone();
+        let target = ChatTarget {
+            channel_id: "slack".into(),
+            account_id: "1".into(),
+            chat_id: "D1".into(),
+            thread_id: None,
+        };
+        let preview = DeliveryReceipt { message_id: "old".into(), sent_at: chrono::Utc::now() };
+        let answer = OutboundMessage::text("the whole answer");
+        program.host.hub.replace_preview(&ch, &target, preview, answer).await.unwrap();
+        assert_eq!(*program.channel.log.lock().unwrap(), expected);
+    }
 }

@@ -716,15 +716,19 @@ impl ImHub {
                         && last_edit.elapsed() >= STREAM_EDIT_MIN_INTERVAL
                         && !accumulated.trim().is_empty()
                     {
-                        let preview = truncate_chars(&accumulated, caps.max_text_chars.min(max_reply_chars));
+                        let limit = caps.max_text_chars.min(max_reply_chars);
+                        let mut preview = ch.format_stream_reply(&accumulated, limit)
+                            .and_then(|parts| parts.into_iter().next())
+                            .unwrap_or_else(|| outbound(truncate_chars(&accumulated, limit)));
+                        preview.proactive = background;
                         match &live_receipt {
                             None => {
-                                if let Ok(r) = ch.send(&target, outbound(preview)).await {
+                                if let Ok(r) = ch.send(&target, preview).await {
                                     live_receipt = Some(r);
                                 }
                             }
                             Some(r) => {
-                                let _ = ch.edit(&target, r, outbound(preview)).await;
+                                let _ = ch.edit(&target, r, preview).await;
                             }
                         }
                         last_edit = Instant::now();
@@ -855,17 +859,23 @@ impl ImHub {
         let final_text = accumulated.trim().to_string();
         if !final_text.is_empty() {
             let effective_limit = caps.max_text_chars.min(max_reply_chars);
-            let mut handled_custom = false;
-            if completed && caps.stream_mode == StreamMode::None {
-                if let Some(messages) = ch.format_final_reply(&final_text, effective_limit) {
-                    for mut msg in messages {
-                        msg.proactive = background;
+            let custom = if caps.stream_mode != StreamMode::None {
+                ch.format_stream_reply(&final_text, effective_limit)
+            } else if completed {
+                ch.format_final_reply(&final_text, effective_limit)
+            } else {
+                None
+            };
+            if let Some(messages) = custom {
+                for mut msg in messages {
+                    msg.proactive = background;
+                    if let Some(receipt) = live_receipt.take() {
+                        self.replace_preview(&ch, &target, receipt, msg).await?;
+                    } else {
                         self.send_and_cache(&ch, &target, msg).await?;
                     }
-                    handled_custom = true;
                 }
-            }
-            if !handled_custom {
+            } else {
                 if final_text.chars().count() > effective_limit {
                     let chunks = split_by_paragraphs(&final_text, effective_limit);
                     if let Some(receipt) = live_receipt {
@@ -992,6 +1002,29 @@ impl ImHub {
                 })
                 .await;
         }
+        Ok(())
+    }
+
+    /// Puts the first part of the answer in place of the streamed preview.
+    /// Editing again is harmless. If it stays refused, a new message keeps the
+    /// answer: the preview may hold only a part of it.
+    pub(crate) async fn replace_preview(
+        &self,
+        ch: &Arc<dyn ImChannel>,
+        target: &ChatTarget,
+        receipt: crate::channel::DeliveryReceipt,
+        msg: OutboundMessage,
+    ) -> ImResult<()> {
+        let mut edited = ch.edit(target, &receipt, msg.clone()).await;
+        if edited.is_err() {
+            tokio::time::sleep(STREAM_EDIT_MIN_INTERVAL).await;
+            edited = ch.edit(target, &receipt, msg.clone()).await;
+        }
+        if edited.is_err() {
+            return self.send_and_cache(ch, target, msg).await;
+        }
+        let key = target.conversation_key();
+        let _ = self.state.record_sent(&key, receipt.message_id, msg.text).await;
         Ok(())
     }
 

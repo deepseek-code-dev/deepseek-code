@@ -8,6 +8,7 @@
 //! - Native multipart media and document uploads with optional captions
 
 mod incoming;
+mod markdown;
 mod outbound;
 
 #[cfg(test)]
@@ -224,6 +225,10 @@ impl ImChannel for TelegramChannel {
         }
     }
 
+    fn format_stream_reply(&self, text: &str, limit: usize) -> Option<Vec<OutboundMessage>> {
+        Some(markdown::render(text, limit))
+    }
+
     async fn status(&self) -> ChannelStatus {
         let accounts = self.state.list_channel_accounts("telegram").await;
         let state = self.auth_state.read().await.clone();
@@ -337,18 +342,8 @@ impl ImChannel for TelegramChannel {
         let Ok(mid) = receipt.message_id.parse::<i64>() else {
             return Ok(());
         };
-        let _ = self
-            .client
-            .post(Self::api_url(&account.bot_token, "editMessageText"))
-            .timeout(Duration::from_secs(10))
-            .json(&json!({
-                "chat_id": target.chat_id,
-                "message_id": mid,
-                "text": msg.text,
-            }))
-            .send()
-            .await;
-        Ok(())
+        let base = Self::api_url(&account.bot_token, "");
+        outbound::edit(&self.client, &base, target, mid, msg).await
     }
 
     async fn set_typing(&self, target: &ChatTarget, active: bool) -> ImResult<()> {

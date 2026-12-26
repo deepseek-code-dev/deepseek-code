@@ -53,7 +53,7 @@ async fn text_and_uploads_keep_the_topic_buttons_and_single_caption() {
         }
     }));
     let base = serve(app).await;
-    let mut message = OutboundMessage::text("进度");
+    let mut message = OutboundMessage::text("**进度**");
     message.buttons.push(ActionButton {
         label: "OK".into(),
         callback_data: "ok".into(),
@@ -69,6 +69,10 @@ async fn text_and_uploads_keep_the_topic_buttons_and_single_caption() {
     assert_eq!(body["chat_id"], "-10042");
     assert_eq!(body["message_thread_id"], 83);
     assert_eq!(body["text"], "进度");
+    assert_eq!(
+        body["entities"],
+        json!([{"type":"bold","offset":0,"length":2}])
+    );
     assert_eq!(
         body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
         "ok"
@@ -130,6 +134,10 @@ async fn text_and_uploads_keep_the_topic_buttons_and_single_caption() {
         assert!(form.contains("name=\"chat_id\"\r\n\r\n-10042\r\n"));
         assert!(form.contains("name=\"message_thread_id\"\r\n\r\n83\r\n"));
         assert!(form.contains("name=\"caption\"\r\n\r\n进度\r\n"));
+        assert!(form.contains(&format!(
+            "name=\"caption_entities\"\r\n\r\n{}\r\n",
+            body["entities"]
+        )));
         assert!(form.contains(&body["reply_markup"].to_string()));
         if field == "voice" {
             assert!(form.contains("name=\"duration\"\r\n\r\n1\r\n"));
@@ -264,4 +272,218 @@ async fn failures_never_return_token_urls_raw_errors_or_invented_receipts() {
         assert!(!err.to_string().contains("http://"));
     }
     close.await.unwrap();
+}
+
+#[test]
+fn markdown_styles_and_literals_use_visible_utf16_ranges() {
+    let input = "# 标题\n😀 **粗** *斜* ~~删~~ `a<b` [链接](https://example.org/a?b&c)\n\n> 引用\n\n- 一\n- 二\n\n3. 三\n\n|A|B|\n|---|---|\n|1|2|";
+    let parts = markdown::render(input, 4096);
+    let part = &parts[0];
+    assert_eq!(
+        part.text,
+        "标题\n😀 粗 斜 删 a<b 链接\n\n引用\n\n• 一\n• 二\n\n3. 三\n\nA | B\n1 | 2"
+    );
+    let units: Vec<_> = part.text.encode_utf16().collect();
+    let entities = part.telegram_entities.as_ref().unwrap();
+    assert_eq!(entities[5]["url"], "https://example.org/a?b&c");
+    let ranges: Vec<_> = entities
+        .iter()
+        .map(|e| {
+            let start = e["offset"].as_u64().unwrap() as usize;
+            let end = start + e["length"].as_u64().unwrap() as usize;
+            (
+                e["type"].as_str().unwrap(),
+                String::from_utf16(&units[start..end]).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ranges,
+        [
+            ("bold", "标题"),
+            ("bold", "粗"),
+            ("italic", "斜"),
+            ("strikethrough", "删"),
+            ("code", "a<b"),
+            ("text_link", "链接"),
+            ("blockquote", "引用"),
+            ("pre", "A | B\n1 | 2")
+        ]
+        .map(|(kind, text)| (kind, text.to_string()))
+    );
+    for text in [
+        "a_b < x & y > 2 * 3 <b>literal</b>",
+        "*",
+        "_",
+        "<",
+        ">",
+        "&",
+        "**pending",
+        "```rust",
+    ] {
+        assert_eq!(markdown::render(text, 4096)[0].text, text);
+    }
+    let nested = markdown::render("**a`b`c**", 4096);
+    assert_eq!(
+        nested[0].telegram_entities.as_ref().unwrap(),
+        &vec![
+            json!({"type":"bold","offset":0,"length":1}),
+            json!({"type":"code","offset":1,"length":1}),
+            json!({"type":"bold","offset":2,"length":1})
+        ]
+    );
+}
+
+#[test]
+fn stream_parts_keep_fitting_blocks_and_reopen_oversized_pre() {
+    let dir = tempfile::tempdir().unwrap();
+    let ch = channel(&dir);
+    let parts = ch
+        .format_stream_reply("abcd\n```rust\n123\n456\n```", 7)
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].text, "123\n456");
+    let code = "😀".repeat(2049);
+    let parts = ch
+        .format_stream_reply(&format!("```rust\n{code}"), 4096)
+        .unwrap();
+    assert_eq!(parts.len(), 2);
+    for (part, length) in parts.iter().zip([4096, 2]) {
+        assert_eq!(part.text.encode_utf16().count(), length);
+        assert_eq!(
+            part.telegram_entities.as_ref().unwrap(),
+            &vec![json!({"type":"pre","language":"rust","offset":0,"length":length})]
+        );
+    }
+    assert_eq!(parts[0].text.clone() + &parts[1].text, code);
+}
+
+#[tokio::test]
+async fn parse_rejection_retries_only_the_same_send_edit_or_upload_as_plain_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let ch = channel(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(post(move |uri: Uri, body: Bytes| {
+        let tx = tx.clone();
+        async move {
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let reject = body.contains("entities");
+            tx.send((uri, body)).unwrap();
+            if reject {
+                let error = json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: bad offset"});
+                (StatusCode::BAD_REQUEST, Json(error))
+            } else {
+                (StatusCode::OK, Json(json!({"ok":true,"result":{"message_id":42}})))
+            }
+        }
+    }));
+    let base = serve(app).await;
+    let text = "😀".repeat(512);
+    let file = attachment(&dir, "test.txt", b"payload");
+    for method in ["sendMessage", "editMessageText", "sendDocument"] {
+        match method {
+            "sendMessage" => {
+                let mut msg = OutboundMessage::text("**ok**");
+                msg.buttons.push(ActionButton {
+                    label: "OK".into(),
+                    callback_data: "approve".into(),
+                    primary: true,
+                    danger: false,
+                });
+                outbound::send(&ch.client, &base, &target(), msg)
+                    .await
+                    .unwrap();
+            }
+            "editMessageText" => outbound::edit(
+                &ch.client,
+                &base,
+                &target(),
+                42,
+                OutboundMessage::text("```rust\na < b && c"),
+            )
+            .await
+            .unwrap(),
+            _ => {
+                let msg = OutboundMessage::attachment(file.clone(), Some(format!("**{text}**")));
+                outbound::send(&ch.client, &base, &target(), msg)
+                    .await
+                    .unwrap();
+            }
+        }
+        for formatted in [true, false] {
+            let (uri, body) = rx.try_recv().unwrap();
+            assert_eq!(uri.path(), format!("/botfixture/{method}"));
+            assert_eq!(body.contains("entities"), formatted);
+            if method == "sendDocument" {
+                assert!(body.contains("payload") && body.contains(&text));
+                assert_eq!(body.contains("caption_entities"), formatted);
+            } else {
+                let json: Value = serde_json::from_str(&body).unwrap();
+                if method == "sendMessage" {
+                    assert_eq!(json["text"], "ok");
+                    assert_eq!(json["message_thread_id"], 83);
+                    assert_eq!(
+                        json["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+                        "approve"
+                    );
+                } else {
+                    assert_eq!(json["text"], "a < b && c");
+                    assert_eq!(json["message_id"], 42);
+                    if formatted {
+                        assert_eq!(json["entities"][0]["language"], "rust");
+                    }
+                }
+            }
+        }
+    }
+    let long = OutboundMessage::attachment(file, Some(format!("{text}a")));
+    assert!(outbound::send(&ch.client, &base, &target(), long)
+        .await
+        .is_err());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn notification_splits_after_rendering_and_unchanged_edit_never_resends() {
+    let dir = tempfile::tempdir().unwrap();
+    let ch = channel(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(post(move |uri: Uri, Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            let edit = uri.path().ends_with("editMessageText");
+            tx.send(body).unwrap();
+            if edit {
+                let error = json!({"ok":false,"error_code":400,"description":"Bad Request: message is not modified"});
+                (StatusCode::BAD_REQUEST, Json(error))
+            } else {
+                (StatusCode::OK, Json(json!({"ok":true,"result":{"message_id":42}})))
+            }
+        }
+    }));
+    let base = serve(app).await;
+    let text = "😀".repeat(2048);
+    let msg = OutboundMessage {
+        proactive: true,
+        ..OutboundMessage::text(format!("**{text}x**"))
+    };
+    outbound::send(&ch.client, &base, &target(), msg)
+        .await
+        .unwrap();
+    for (expected, length) in [(text.as_str(), 4096), ("x", 1)] {
+        let body = rx.try_recv().unwrap();
+        assert_eq!(body["text"], expected);
+        assert_eq!(
+            body["entities"],
+            json!([{"type":"bold","offset":0,"length":length}])
+        );
+    }
+    let part = markdown::render("`**literal**`", 4096).pop().unwrap();
+    outbound::edit(&ch.client, &base, &target(), 42, part)
+        .await
+        .unwrap();
+    let edit = rx.try_recv().unwrap();
+    assert_eq!(edit["text"], "**literal**");
+    assert_eq!(edit["entities"][0]["type"], "code");
+    assert!(rx.try_recv().is_err());
 }

@@ -211,6 +211,9 @@ pub struct OutboundMessage {
     /// Set by the channel's final-reply formatter, not by notification callers.
     #[serde(skip)]
     pub markdown: bool,
+    /// Already rendered text, including plain chunks that must not be parsed again.
+    #[serde(skip)]
+    pub telegram_entities: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]
@@ -282,6 +285,11 @@ pub trait ImChannel: Send + Sync {
 
     /// Optionally render a completed, non-streaming model reply instead of generic text delivery.
     fn format_final_reply(&self, _text: &str, _limit: usize) -> Option<Vec<OutboundMessage>> {
+        None
+    }
+
+    /// Render before truncation: preview only the first part, then deliver all final parts.
+    fn format_stream_reply(&self, _text: &str, _limit: usize) -> Option<Vec<OutboundMessage>> {
         None
     }
 

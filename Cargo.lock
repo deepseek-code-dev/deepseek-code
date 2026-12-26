@@ -2720,6 +2720,7 @@ dependencies = [
  "hex",
  "md-5 0.10.6",
  "prost",
+ "pulldown-cmark",
  "qrcode",
  "rand 0.8.6",
  "reqwest 0.12.28",
