@@ -54,7 +54,7 @@ fn browser_operation(input: &Value) -> Option<bool> {
     }
     let args = input["args"].as_object()?;
     let reference = browser_reference(&input["args"])?;
-    if code.trim() != "browserUse.saveToVault()" {
+    if !deepseek_code_vault::is_browser_save(code) {
         return Some(reference);
     }
     let origin = args.get("origin")?.as_str()?;
@@ -307,6 +307,16 @@ mod tests {
             "origin":"https://example.org", "selector":"#token", "name":"demo", "field":"token"
         }});
         assert_eq!(browser_operation(&save), Some(true));
+        for (code, expected) in [
+            ("await browserUse.saveToVault();", true),
+            ("return await browserUse.saveToVault()", true),
+            ("browserUse.saveToVault(); await page.goto('https://example.org')", false),
+            ("await page.click('#new'); browserUse.saveToVault()", false),
+        ] {
+            let mut other = save.clone();
+            other["code"] = json!(code);
+            assert_eq!(browser_operation(&other), Some(expected), "{code}");
+        }
         for input in [
             json!({"code":"return 1", "description":"vault://demo/token"}),
             json!({"code":"return 'vault://demo/token'", "args":{"key":"vault://demo/token"}}),

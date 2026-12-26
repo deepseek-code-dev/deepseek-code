@@ -512,7 +512,12 @@ impl Backend {
         );
         let args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
         ensure!(args.is_object(), "Browser args must be an object");
-        if code.trim() == "browserUse.saveToVault()" {
+        let save = deepseek_code_vault::is_browser_save(code);
+        ensure!(
+            save || !code.contains("browserUse.saveToVault("),
+            "browserUse.saveToVault() must be the whole script, with origin, selector, name and field in args. No script sent."
+        );
+        if save {
             ensure!(
                 obj.keys()
                     .all(|k| matches!(k.as_str(), "code" | "args" | "description"))

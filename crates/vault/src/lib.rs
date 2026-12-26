@@ -48,6 +48,15 @@ impl Default for Entry {
     }
 }
 
+/// Whether a Browser script is the fixed call that saves a credential from the page.
+/// Nothing else may stand beside it; `await` and `return` change nothing.
+pub fn is_browser_save(code: &str) -> bool {
+    let code = code.trim();
+    let code = code.strip_prefix("return ").unwrap_or(code).trim_start();
+    let code = code.strip_prefix("await ").unwrap_or(code).trim_start();
+    code.strip_suffix(';').unwrap_or(code).trim_end() == "browserUse.saveToVault()"
+}
+
 pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !matches!(name, "." | "..")

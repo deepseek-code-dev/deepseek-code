@@ -1251,7 +1251,7 @@ pub(super) fn command_prefix(name: &str, input: &Value) -> String {
                     prefix.insert_str(0, "remote,");
                 }
                 let args = &input["args"];
-                if input["code"].as_str().map(str::trim) == Some("browserUse.saveToVault()") {
+                if input["code"].as_str().is_some_and(deepseek_code_vault::is_browser_save) {
                     if let (Some(name), Some(field)) = (args["name"].as_str(), args["field"].as_str()) {
                         if deepseek_code_vault::valid_name(name) && deepseek_code_vault::valid_name(field) {
                             prefix.push_str(&format!("save vault://{name}/{field},"));

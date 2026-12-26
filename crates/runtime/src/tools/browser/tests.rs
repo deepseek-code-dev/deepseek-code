@@ -388,6 +388,9 @@ async fn vault_save_requires_bound_page_and_authenticated_ciphertext() -> Result
     let mut input = json!({"code":"browserUse.saveToVault()", "args":{
         "name":"demo", "field":"token", "origin":"https://example.org", "selector":"#new"}});
     assert!(b.execute(root, "V", &input).await.is_err());
+    let mixed = json!({"code":"await page.reload(); browserUse.saveToVault()"});
+    let err = b.execute(root, "V", &mixed).await.unwrap_err();
+    assert!(err.to_string().contains("must be the whole script"));
     crate::tools::vault::scope(Some(vault.clone()), async {
         assert!(b.execute(root, "V", &input).await.is_err());
         binding::bind(root, "V", &b, Some(72))?;
