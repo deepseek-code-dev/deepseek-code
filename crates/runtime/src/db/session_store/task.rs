@@ -6,6 +6,21 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, Transaction};
 use std::collections::BTreeMap;
 
+/// Waits out a momentary holder, such as a usage scan or a child process that
+/// inherited the descriptor and has not reached exec yet. A running member
+/// keeps its lock far longer and is still reported as busy.
+fn lock_member(lock: &std::fs::File) -> std::result::Result<(), std::fs::TryLockError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        match lock.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl SessionDb {
     pub(crate) fn router_stores(&self) -> Stores {
         let mut stores = self.scoped_stores();
@@ -141,7 +156,7 @@ impl TaskDatabase for Stores {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("Opening evidence lock for member {id}"))?;
-            lock.try_lock()
+            lock_member(&lock)
                 .with_context(|| format!("Super Agent member {id} is busy; retry the decision"))?;
             fence.locks.push(lock);
             let member = SessionDb {
@@ -165,5 +180,29 @@ impl TaskDatabase for Stores {
             );
         }
         Ok(Some(fence))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_member;
+
+    #[test]
+    fn a_member_lock_outlasts_a_momentary_holder_but_not_a_running_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let holder = std::fs::File::create(&path).unwrap();
+        holder.try_lock().unwrap();
+        let lock = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            lock_member(&lock),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(holder);
+        });
+        lock_member(&lock).unwrap();
+        release.join().unwrap();
     }
 }
