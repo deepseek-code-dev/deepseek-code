@@ -22,7 +22,7 @@ const STANDALONE: &str = "This separate process cannot reach the session's Vault
 fn diagnostic(message: &str) -> Option<&'static str> {
     Some(match message {
         LOCAL | "No Vault access" | "Vault foreground access ended" => {
-            "VAULT_CONTEXT_UNAVAILABLE: No Vault access in this call; lock state unknown. Check the foreground connection, not the /vault lock."
+            "VAULT_CONTEXT_UNAVAILABLE: No Vault access in this call; lock state unknown. Direct foreground authorization is missing or ended. Queued input and automatic continuations do not grant it. Ask the user to type a new message directly in the idle local terminal, not to unlock /vault."
         }
         STANDALONE => STANDALONE,
         "Vault locked" | "Vault locked; use /vault locally" | "Vault locked. Unlock in the local /vault panel, not in chat." => {

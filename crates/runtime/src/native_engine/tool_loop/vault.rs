@@ -431,6 +431,7 @@ mod tests {
         ex.turn_context.clear();
         let missing = ex.recovery_denial("Bash", &query, "missing").unwrap();
         assert!(missing.contains("VAULT_CONTEXT_UNAVAILABLE") && !missing.contains("worker"));
+        assert!(missing.contains("idle local terminal") && missing.contains("mid-turn"));
         Ok(())
     }
 
