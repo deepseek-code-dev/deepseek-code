@@ -48,6 +48,10 @@ class Refused(Exception):
     pass
 
 
+class NotFound(Refused):
+    pass
+
+
 def redact(text):
     """Best effort: hides common key formats, not every secret."""
     for pattern, replacement in SECRETS:
@@ -118,6 +122,16 @@ def sessions(data):
 
 
 def pick(data, wanted):
+    # dcl is not recognised for a moment while it starts or changes its lease.
+    for _ in range(3):
+        try:
+            return pick_now(data, wanted)
+        except NotFound:
+            time.sleep(1)
+    return pick_now(data, wanted)
+
+
+def pick_now(data, wanted):
     known = sessions(data)
     match = [s for s in known if s["tmux"] == wanted] or \
             [s for s in known if len(wanted) >= 4 and s["id"].startswith(wanted)]
@@ -131,7 +145,7 @@ def pick(data, wanted):
                      "deepseek_code_conversations WHERE id = ?", wanted)
         if rows:
             return {"tmux": None, "pane": None, **dict(rows[0])}
-    raise Refused(f"no dcl session in tmux matches {wanted}")
+    raise NotFound(f"no dcl session in tmux matches {wanted}")
 
 
 def database(data, session):
