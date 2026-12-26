@@ -354,6 +354,14 @@ fn automatic_unlock_shares_one_lock_state_and_ends_when_turned_off() -> Result<(
     let other = window(root)?;
     assert!(other.available_to_frontend() && other.can_manage());
     assert_eq!(other.list()?.len(), 1);
+    // A new credential is saved while unlocked and refused while locked.
+    let insert = |field| other.insert_field("issued", field, Zeroizing::new(SECRET.into()));
+    insert("token")?;
+    assert_eq!(vault.resolve_field("issued", "token")?.as_str(), SECRET);
+    other.lock_frontend()?;
+    assert!(insert("late").is_err());
+    vault.unlock(password)?;
+    vault.delete("issued")?;
     // A command outside a window still has to ask.
     assert!(Vault::open(root)?.list().is_err());
 

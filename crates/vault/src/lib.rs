@@ -17,6 +17,9 @@ pub use shared::agent::run_agent_from_args;
 pub use storage::{generate_password, State, Vault};
 pub use zeroize::Zeroizing;
 
+/// Why a new field was refused. It holds no name or value.
+pub const FIELD_TAKEN: &str = "This Vault entry already has that field, or is disabled or expired. Fields are never overwritten; change it in /vault.";
+
 pub type Fields = std::collections::BTreeMap<String, Zeroizing<String>>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

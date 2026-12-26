@@ -617,7 +617,7 @@ impl Vault {
             {
                 log(&tx, &key, name, "insert", "denied")?;
                 tx.commit()?;
-                bail!("Vault field already exists or credential unavailable");
+                bail!(crate::FIELD_TAKEN);
             }
             row.entry.clone()
         } else {
@@ -633,10 +633,13 @@ impl Vault {
         log(&tx, &key, name, "insert", "saved")?;
         // Serialize commit with local lock, even for an in-flight frontend request.
         let keys = KEYS.lock().unwrap();
-        ensure!(
-            keys.get(&self.path).and_then(Option::as_ref).is_some(),
-            "Vault locked; use /vault locally"
-        );
+        let open = if self.auto {
+            // The windows share a lock file; the key is never cached here.
+            !crate::auto::locked(&self.path)
+        } else {
+            keys.get(&self.path).and_then(Option::as_ref).is_some()
+        };
+        ensure!(open, "Vault locked; use /vault locally");
         tx.commit()?;
         Ok(())
     }

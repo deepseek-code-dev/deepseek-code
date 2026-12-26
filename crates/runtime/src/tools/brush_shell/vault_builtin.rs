@@ -7,6 +7,9 @@ pub(super) const NAME: &str = "dc-vault";
 const HELP: &str = "dc-vault status | list [NAME] | get NAME FIELD | exists NAME [FIELD] | audit [NAME]  [--json]\ndc-vault set NAME FIELD --stdin (pipe only, no overwrite)\ndc-vault generate NAME FIELD [--length N] (random password, prints only its reference)\ndc-vault run [--env-file FILE] -- PROGRAM [ARGS...]\nget prints only a vault://NAME/FIELD reference. Use /vault locally to edit credentials.";
 const SET_FAILED: &str =
     "Cannot insert Vault field. Use a pipe and a new field in an unlocked Vault.";
+const NOT_A_PIPE: &str = "dc-vault set reads the value from a pipe: PROGRAM | dc-vault set NAME FIELD --stdin";
+const EMPTY_PIPE: &str = "Nothing was saved: the pipe was empty. The command before it printed no value; check that command.";
+const BAD_VALUE: &str = "Nothing was saved: a value is one UTF-8 text of at most 64 KiB, without NUL.";
 const GENERATE_FAILED: &str =
     "Cannot save a new password. Use a new field in an unlocked Vault and a length of 12 to 128.";
 const FIELD_LIMIT: usize = 65536;
@@ -100,10 +103,13 @@ fn read_value(pipe: impl Read) -> Result<Zeroizing<String>> {
             bytes.pop();
         }
     }
-    if bytes.is_empty() || bytes.len() > FIELD_LIMIT || bytes.contains(&0) {
-        bail!(SET_FAILED);
+    if bytes.is_empty() {
+        bail!(EMPTY_PIPE);
     }
-    let value = std::str::from_utf8(&bytes).map_err(|_| anyhow!(SET_FAILED))?;
+    if bytes.len() > FIELD_LIMIT || bytes.contains(&0) {
+        bail!(BAD_VALUE);
+    }
+    let value = std::str::from_utf8(&bytes).map_err(|_| anyhow!(BAD_VALUE))?;
     Ok(Zeroizing::new(value.to_owned()))
 }
 
@@ -227,14 +233,16 @@ impl DcVault {
                 {
                     stdin.clone()
                 }
-                _ => bail!(SET_FAILED),
+                _ => bail!(NOT_A_PIPE),
             };
             let value = tokio::task::spawn_blocking(move || read_value(pipe))
                 .await
-                .map_err(|_| anyhow!(SET_FAILED))?
-                .map_err(|_| anyhow!(SET_FAILED))?;
+                .map_err(|_| anyhow!(SET_FAILED))??;
             // A pending pipe read must not keep a foreground capability alive.
-            insert(launcher, name, field, value).map_err(|_| anyhow!(SET_FAILED))?;
+            insert(launcher, name, field, value).map_err(|error| {
+                let taken = error.to_string() == deepseek_code_vault::FIELD_TAKEN;
+                anyhow!(if taken { deepseek_code_vault::FIELD_TAKEN } else { SET_FAILED })
+            })?;
             writeln!(context.stdout(), "vault://{name}/{field}")?;
             return Ok(ExecutionResult::success());
         }
@@ -329,6 +337,28 @@ mod tests {
                 assert!(out.stdout.is_empty());
                 assert!(!out.stderr.contains("fixture-"));
             }
+            // Producers that take a moment, behind other stages and conditions.
+            for (field, command) in [
+                ("slow", "/bin/sh -c 'sleep 0.3; echo fixture-slow' | dc-vault set late slow --stdin"),
+                ("stages", "set -eo pipefail; test \"$(readlink /proc/self/exe)\" != x && A=1 B=2 /bin/sh -c 'sleep 0.3; echo fixture-stages' 2>/dev/null | /bin/cat 2>/dev/null | dc-vault set late stages --stdin && dc-vault exists late stages --json"),
+                ("exact", "/bin/sh -c 'sleep 0.3; printf fixture-exact' | /bin/cat | dc-vault set late exact --stdin"),
+            ] {
+                let out = run(command).await?;
+                assert_eq!(out.exit_code, 0, "{field}: {}", out.stderr);
+                let saved = vault::current().unwrap().expand(&format!("vault://late/{field}"))?;
+                assert_eq!(saved, format!("fixture-{field}"));
+            }
+            vault.delete("late")?;
+            // Each cause says what to check.
+            for (command, reason) in [
+                (cmd, deepseek_code_vault::FIELD_TAKEN),
+                ("dc-vault set new token --stdin < input", NOT_A_PIPE),
+                ("/bin/false | dc-vault set new token --stdin", EMPTY_PIPE),
+                ("/usr/bin/printf 'a\\0b' | dc-vault set new token --stdin", BAD_VALUE),
+            ] {
+                let err = run(command).await?.stderr;
+                assert!(err.contains(reason), "{command}: {err}");
+            }
             assert_eq!(vault.list()?.len(), 1);
             assert_eq!(
                 vault::current().unwrap().expand("vault://demo/token")?,
@@ -404,7 +434,7 @@ mod tests {
             assert_ne!(u8::from(result.exit_code), 0);
             assert!(std::fs::read(dir.path().join("out"))?.is_empty());
             let err = std::fs::read_to_string(dir.path().join("err"))?;
-            assert!(err.contains(SET_FAILED) && !err.contains("fixture-"));
+            assert!(err.contains(deepseek_code_vault::FIELD_TAKEN) && !err.contains("fixture-"));
             Ok(())
         })
         .await

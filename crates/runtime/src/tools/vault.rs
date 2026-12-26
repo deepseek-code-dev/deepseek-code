@@ -52,7 +52,15 @@ impl Request {
             Self::Insert(name, field, value) => {
                 refs.vault()
                     .insert_field(&name, &field, value)
-                    .map_err(|_| anyhow::anyhow!("Cannot insert Vault field"))?;
+                    .map_err(|error| {
+                        // Only fixed text leaves the Vault.
+                        let taken = error.to_string() == deepseek_code_vault::FIELD_TAKEN;
+                        anyhow::anyhow!(if taken {
+                            deepseek_code_vault::FIELD_TAKEN
+                        } else {
+                            "Cannot insert Vault field"
+                        })
+                    })?;
                 Ok(Reply::Inserted)
             }
             Self::Prepare(program, mut args, mut env) => {
