@@ -3415,7 +3415,7 @@ async fn responses_resume_keeps_reminders_after_tool_images() {
     let root = tempfile::tempdir().unwrap();
     for name in ["one.png", "two.png"] {
         use base64::Engine;
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
         let bytes = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
         std::fs::write(root.path().join(name), bytes).unwrap();
     }
