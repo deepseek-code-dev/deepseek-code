@@ -20,6 +20,7 @@ DeepSeek Code 的命令行端（dcl）与桌面端（dcd）共用 Rust 引擎、
 > | 审计会话耗时/缓存命中、解析 `stream-json` 日志、检查发往模型的原始请求/推理块/前缀 diff | `scripts/inspect_dcl.py` | `python3 "$SKILL_DIR/scripts/inspect_dcl.py" stream run.jsonl --tail 15` / `session "$SESSION_ID"` / `requests "$SESSION_ID"` |
 > | 启动可监督的委派编码回合（带锁重试与日志分流） | `scripts/launch_round.py` | `python3 "$SKILL_DIR/scripts/launch_round.py" --dcl "$DCL" --worktree "$PROJECT" --prompt-file task.md --out records/round-01` |
 > | 双向 `stream-json` 运行与运行中插队引导 | `scripts/steer_run.py` | `python3 "$SKILL_DIR/scripts/steer_run.py" run ...` / `send PREFIX "引导指示"` |
+> | 监督 tmux 中的交互会话：看状态、发一条消息、等它停下、读完整回复（macOS/Linux） | `scripts/tmux_sessions.py` | `python3 "$SKILL_DIR/scripts/tmux_sessions.py" status` / `send SESSION "消息"` / `wait SESSION` / `report SESSION` |
 > | 探测 stdio MCP 服务器握手、工具列表与单次调用 | `scripts/probe_mcp.py` | `python3 "$SKILL_DIR/scripts/probe_mcp.py" --command "$SERVER" --arg mcp` |
 
 ## 1. 选择并安装 dcl 构建
@@ -108,6 +109,21 @@ Get-FileHash -Algorithm SHA256 -Path $ARTIFACT, $DCL
 # --mode next-turn：等当前回合全部完成后再作为下一轮执行
 "$DCL" sessions send "$SESSION_ID" --mode next-turn "补充验收清单"
 ```
+
+目标会话在 tmux 里时，用 `scripts/tmux_sessions.py`，不要手写 `tmux send-keys`、截屏或轮询数据库。`SESSION` 可填 tmux 会话名、会话 ID 或 ID 开头几位：
+
+```bash
+S="$SKILL_DIR/scripts/tmux_sessions.py"
+python3 "$S" status                                # running / idle / dialog（有弹窗等人回答）
+python3 "$S" send work --file task.md              # 走消息队列，并确认新回合已开始
+python3 "$S" wait work other --minutes 60          # 任一会话停下或出现弹窗就返回；已停下时立即返回
+python3 "$S" report work                           # 本回合的最后回复和出错的工具调用
+```
+
+- 队列消息不带用户本人的授权，不能使用 Vault。`send --as-user` 在终端里输入，等同于用户亲手发送；只有用户在当前对话中同意了这句原文，才能使用。
+- `--as-user` 只在会话空闲、输入框为空时输入一次，不接受 `/`、`!`、`#` 开头的文本。报错后先看终端，不要重发。
+- `wait` 默认在回合结束时返回，后台任务仍在运行时会注明；要等后台任务也结束，加 `--background`。
+- `report` 会隐去常见格式的密钥，但不保证全部识别，转发前仍要检查。
 
 ### 4.2 用 SDK 双向 `stream-json` 引导
 
