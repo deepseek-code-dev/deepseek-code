@@ -270,6 +270,25 @@ fn bash_commands_forward_options_and_preserve_object_form() {
 }
 
 #[test]
+fn ssh_shortcuts_forward_options_and_decode_results() {
+    let response = json!({"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":true,"stderr_truncated":false});
+    let handler = Arc::new(RecordingHandler::new(Mode::Fixed(json!(response.to_string()))));
+    let (engine, handler) = build_engine(handler, default_limits());
+    let source = r#"
+        return [await tools.ssh('fixture','cat',{stdin_file:'x'}),
+                await tools.ssh({name:'fixture',command:'cat',stdin_file:'x'})];
+    "#;
+    let out = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(out.value, json!([response, response]));
+    let records = handler.records();
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!(record.name, "SSH");
+        assert_eq!(record.args, json!({"name":"fixture","command":"cat","stdin_file":"x"}));
+    }
+}
+
+#[test]
 fn shortcuts_discover_and_forward_deferred_tools() {
     let (engine, handler) = build_engine(
         Arc::new(RecordingHandler::new(Mode::Echo)),

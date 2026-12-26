@@ -1223,6 +1223,7 @@ impl ToolLoopExecutor {
                 .map(|method| match method {
                     "bash" => "tools.bash(command or independent commands array; check each results[i].ok)".into(),
                     "read" => "tools.read(path, options)".into(),
+                    "ssh" => "tools.ssh(name, command, options) or tools.ssh({name, command, stdin_file, ...}); check exit_code, stdout_truncated and stderr_truncated before using stdout/stderr (64 KiB cap); use file transfer for large files".into(),
                     "write" => "tools.write(path, content)".into(),
                     "edit" => "tools.edit(path, oldText, newText)".into(),
                     "apply_patch" => "tools.apply_patch(patch) (alias tools.apply_path)".into(),

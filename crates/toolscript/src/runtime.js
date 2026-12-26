@@ -654,7 +654,8 @@
     postgres: shortcut('Postgres', 'sql'),
     notebook_edit: shortcut('NotebookEdit'),
     ocr_image: shortcut('OcrImage'),
-    ssh: shortcut('SSH'),
+    ssh: (input, command, options) => invoke('SSH', typeof input === 'string'
+      ? { ...options, name: input, command } : input),
     github: shortcut('GitHub'),
     browser: shortcut('Browser', 'code'),
     send_message: shortcut('SendMessage'),

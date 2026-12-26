@@ -58,6 +58,14 @@ return batch.results.map(({ok,exit_code,stdout,stderr,error}) => ({ok,exit_code,
 
 只把独立的前台命令放入数组（1–8 个，按输入顺序返回）；部分失败要逐项检查 `ok`。串行依赖用 `tools.bash('first && second')`。不要在脚本内启动托管后台命令或交互式进程。
 
+`tools.ssh(name, command, options)` 和 `tools.ssh({name, command, ...})` 都走 SSH 工具，支持 `stdin_file` 等原生参数，自动解析 JSON。先检查退出码和两个截断标记，再使用 stdout、stderr 或解码 base64。输出上限为 64 KiB；大文件用文件传输，含 `[REDACTED]` 的结果不能当原始数据用。
+
+```js
+const r = await tools.ssh('fixture', 'wc -c', {stdin_file:'sample.txt'});
+if (r.exit_code !== 0 || r.stdout_truncated || r.stderr_truncated) throw Error('Incomplete SSH result');
+return r.stdout;
+```
+
 ```js
 if (!(await tools.has('LSP'))) return 'LSP unavailable';
 return await tools.lsp({operation:'hover',filePath:args.file,line:args.line,character:args.character});
