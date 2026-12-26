@@ -21,6 +21,77 @@ fn result(db: &Arc<Stores>, id: &str, text: &str) {
 }
 
 #[tokio::test]
+async fn im_attachments_survive_history_and_only_inbox_media_are_embedded() {
+    use crate::runtime::{with_account_scope, AccountScope};
+    use deepseek_code_im::channel::Attachment;
+    let (_root, db, id) = session();
+    let data = db.data_dir().canonicalize().unwrap();
+    let inbox = data.join("cache/tool-outputs/im-inbound");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let media = |kind, filename: &str, bytes: &[u8]| {
+        let path = inbox.join(filename);
+        std::fs::write(&path, bytes).unwrap();
+        Attachment {
+            kind,
+            path,
+            filename: filename.into(),
+            mime_type: None,
+            transcript: None,
+        }
+    };
+    let input = PromptInput {
+        text: "caption".into(),
+        mode: PromptMode::Queue,
+        workspace_path: None,
+        quote_text: Some("quoted".into()),
+        origin: None,
+        attachments: vec![
+            media(
+                AttachmentKind::Image,
+                "first.jpg",
+                b"\x89PNG\r\n\x1a\nfixture",
+            ),
+            media(AttachmentKind::Image, "second.png", b"GIF89afixture"),
+            media(AttachmentKind::Audio, "clip.ogg", b"OggSfixture"),
+            media(AttachmentKind::Video, "movie.mp4", b"movie"),
+            media(AttachmentKind::File, "data.txt", b"doc"),
+            media(AttachmentKind::Image, "broken.png", b"not an image"),
+            media(AttachmentKind::Image, "../outside.png", b"GIF89aprivate"),
+        ],
+    };
+    with_account_scope(AccountScope { data_dir: data, confined: false }, async {
+        let turn = admit_input(&db, &id, &input, ApiFormat::OpenAI).await.unwrap().unwrap();
+        let saved = serde_json::to_string(&turn.messages).unwrap();
+        for expected in ["caption", "quoted", "movie.mp4", "data.txt", "broken.png"] {
+            assert!(saved.contains(expected), "{expected}: {saved}");
+        }
+        for mime in ["image/png", "image/gif"] {
+            assert_eq!(saved.matches(&format!("data:{mime};base64,")).count(), 1, "{saved}");
+        }
+        let block = turn.messages[0]["content"].as_array().unwrap().iter()
+            .find(|b| b["type"] == "attachment").unwrap();
+        assert_eq!(block["source"]["type"], "media_ref");
+        assert_eq!(block["source"]["media_type"], "audio/ogg");
+        let marker = crate::runtime::attachment_text(block).unwrap();
+        let body = json!({"messages":[{"role":"user", "content":marker}]});
+        let model = serde_json::from_value(json!({"id":"fixture", "name":"fixture", "enabled":true, "supports_web_search":false, "input":["text"]})).unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let projected = crate::media::scope(tx.clone(), Some(db.clone()),
+            crate::media::expand(body, &model, "openai-completions")).await.to_string();
+        assert!(projected.contains("voice-config") && !projected.contains("input_audio"), "{projected}");
+        tx.send(EngineEvent::MessageStop { full_text:"answer".into(), stop_reason:None }).await.unwrap();
+        let mut stream = stream(db.clone(), id.clone(), turn, rx, Default::default(), false);
+        assert!(matches!(stream.next().await, Some(AgentTurnEvent::TurnCompleted { full_text, .. })
+            if full_text.contains("answer") && full_text.contains("voice-config")));
+        drop(stream);
+        std::fs::remove_file(&input.attachments[0].path).unwrap();
+        let (messages, _) = db.open_session(&id).unwrap().read(|r| r.model_history(&ApiFormat::Anthropic)).unwrap();
+        let replay = serde_json::to_string(&messages).unwrap();
+        assert!(replay.contains("image/png") && replay.contains("image/gif") && replay.contains("caption"), "{replay}");
+    }).await;
+}
+
+#[tokio::test]
 async fn a_background_result_waits_until_the_chat_runs_it() {
     let (_root, db, id) = session();
     let format = ApiFormat::OpenAI;

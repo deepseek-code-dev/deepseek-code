@@ -13,7 +13,7 @@ use deepseek_code_core::native_engine::NativeEngine;
 use deepseek_code_core::services::{chat_commands, chat_turns};
 use deepseek_code_im::agent_port::{
     AgentPort, AgentTurnEvent, BackgroundWork, ModelCatalog, ModelInfo, ModelSelection, PermissionDecision,
-    PermissionModeView, PromptInput, PromptMode, QuestionAnswer, SessionSummary, WorkspaceInfo,
+    PermissionModeView, PromptInput, QuestionAnswer, SessionSummary, WorkspaceInfo,
 };
 use deepseek_code_im::channel::{AuthState, LoginSession};
 use deepseek_code_im::channels::dingtalk::DingTalkChannel;
@@ -289,29 +289,6 @@ impl AgentPort for NativeAgentPort {
         let model = selection.model_id;
         let effort = selection.reasoning_effort;
 
-        // Compose user text including quote & attachment paths for the agent.
-        let mut content = String::new();
-        if let Some(ref q) = input.quote_text {
-            content.push_str(&format!("> 引用：{q}\n\n"));
-        }
-        if !input.text.trim().is_empty() {
-            content.push_str(input.text.trim());
-        }
-        if !input.attachments.is_empty() {
-            if !content.is_empty() {
-                content.push_str("\n\n");
-            }
-            content.push_str("[用户发送的附件]\n");
-            for att in &input.attachments {
-                content.push_str(&format!(
-                    "- {} ({:?}): {}\n",
-                    att.filename,
-                    att.kind,
-                    att.path.display()
-                ));
-            }
-        }
-
         let api_format = {
             let guard = self.engine.lock().await;
             match guard.as_ref() {
@@ -323,26 +300,14 @@ impl AgentPort for NativeAgentPort {
                 None => deepseek_code_core::native_engine::provider_manager::ApiFormat::OpenAI,
             }
         };
-        let db_admit = self.db.clone();
-        let sid_admit = session_id.to_string();
-        let typed = (input.mode != PromptMode::Waiting).then(|| content.clone());
-        let turn = tokio::task::spawn_blocking(move || {
-            chat_turns::admit(&db_admit, &sid_admit, typed.as_deref(), &api_format)
-        })
-        .await
-        .map_err(|e| ImError::Other(e.into()))?
-        .map_err(ImError::Other)?;
+        let turn = chat_turns::admit_input(&self.db, session_id, &input, api_format)
+            .await
+            .map_err(ImError::Other)?;
         let Some(mut turn) = turn else {
             return Ok(Box::pin(futures::stream::empty()));
         };
 
-        let mut messages = std::mem::take(&mut turn.messages);
-        if messages.is_empty() {
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": content,
-            }));
-        }
+        let messages = std::mem::take(&mut turn.messages);
 
         let session_origin = Some(match input.origin {
             Some(origin) => deepseek_code_core::prompt::SessionOrigin {
@@ -570,9 +535,8 @@ impl ImRuntime {
         engine: Arc<Mutex<Option<NativeEngine>>>,
         config: Arc<Mutex<Option<ConfigManager>>>,
     ) -> Arc<Self> {
-        let im_dir = deepseek_code_core::data_layout::DataLayout::from_root(data_dir)
-            .state_root()
-            .join("im");
+        let layout = deepseek_code_core::data_layout::DataLayout::from_root(data_dir);
+        let im_dir = layout.state_root().join("im");
         let legacy_state = data_dir.join("im").join("state.json");
         let state_path = im_dir.join("state.json");
         if legacy_state.exists() && !state_path.exists() {
@@ -591,7 +555,7 @@ impl ImRuntime {
 
         let agent: Arc<dyn AgentPort> = Arc::new(NativeAgentPort::new(db, engine, config));
         deepseek_code_im::i18n::set_language_source(deepseek_code_core::config::ui_language::is_chinese);
-        let hub = ImHub::new(agent, state_store.clone(), media_dir.clone());
+        let hub = ImHub::new(agent, state_store.clone(), layout.tool_outputs());
 
         let program = std::env::current_exe().ok()
             .and_then(|path| path.file_stem().map(|name| name.to_string_lossy().into_owned()))

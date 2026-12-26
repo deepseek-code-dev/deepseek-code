@@ -7,6 +7,7 @@
 //! - Typing indicator (`sendChatAction`)
 //! - Native multipart media and document uploads with optional captions
 
+mod incoming;
 mod outbound;
 
 #[cfg(test)]
@@ -14,12 +15,11 @@ mod tests;
 
 use crate::channel::{
     AuthState, ButtonMode, CardActionEvent, ChannelCapabilities, ChannelStatus, ChatTarget,
-    DeliveryReceipt, ImChannel, InboundEvent, InboundMessage, OutboundMessage, StreamMode,
+    DeliveryReceipt, ImChannel, InboundEvent, OutboundMessage, StreamMode,
 };
 use crate::state::ImStateStore;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -87,6 +87,25 @@ impl TelegramChannel {
         tx: mpsc::Sender<InboundEvent>,
         cancel: CancellationToken,
     ) {
+        // Drain albums even during a long poll, callback acknowledgement or retry delay.
+        let window = state.read(|s| s.settings.attachment_merge_window_ms).await;
+        let window = Duration::from_millis(window.clamp(100, 30_000));
+        let (parts, rx) = mpsc::channel(32);
+        tokio::select! {
+            _ = cancel.cancelled() => (),
+            _ = tx.closed() => (),
+            _ = incoming::collect_albums(rx, &tx, window) => (),
+            _ = Self::poll_updates(client, state, account, &tx, parts) => (),
+        }
+    }
+
+    async fn poll_updates(
+        client: reqwest::Client,
+        state: Arc<ImStateStore>,
+        account: TelegramAccount,
+        tx: &mpsc::Sender<InboundEvent>,
+        parts: mpsc::Sender<incoming::Part>,
+    ) {
         let mut offset: i64 = state
             .get_cursor("telegram", &account.account_id)
             .await
@@ -94,9 +113,6 @@ impl TelegramChannel {
             .unwrap_or(0);
 
         loop {
-            if cancel.is_cancelled() {
-                break;
-            }
             let url = Self::api_url(&account.bot_token, "getUpdates");
             let req = client
                 .post(&url)
@@ -108,26 +124,17 @@ impl TelegramChannel {
                 }))
                 .send();
 
-            let resp = tokio::select! {
-                _ = cancel.cancelled() => break,
-                r = req => r,
-            };
-
-            let Ok(res) = resp else {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
-                }
+            let Ok(res) = req.await else {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
             };
 
             let Ok(body) = res.json::<Value>().await else {
                 continue;
             };
             if !body["ok"].as_bool().unwrap_or(false) {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
-                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
             }
 
             let Some(updates) = body["result"].as_array() else {
@@ -186,65 +193,7 @@ impl TelegramChannel {
                 }
 
                 if let Some(m) = upd.get("message") {
-                    let text = m["text"].as_str().unwrap_or("").trim().to_string();
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let chat_id = match m.pointer("/chat/id").and_then(|v| v.as_i64()) {
-                        Some(id) => id.to_string(),
-                        None => continue,
-                    };
-                    let chat_type = m
-                        .pointer("/chat/type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("private");
-                    let is_group = chat_type != "private";
-                    let mentioned_bot = !is_group
-                        || account
-                            .bot_username
-                            .as_deref()
-                            .is_some_and(|u| text.contains(&format!("@{u}")))
-                        || text.starts_with('/');
-
-                    let sender_id = m
-                        .pointer("/from/id")
-                        .and_then(|v| v.as_i64())
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| chat_id.clone());
-                    let sender_name = m
-                        .pointer("/from/username")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    let message_id = m["message_id"]
-                        .as_i64()
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    let thread_id = m["message_thread_id"].as_i64().map(|n| n.to_string());
-                    let quote_text = m
-                        .pointer("/reply_to_message/text")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-
-                    let _ = tx
-                        .send(InboundEvent::Message(InboundMessage {
-                            message_id,
-                            target: ChatTarget {
-                                channel_id: "telegram".into(),
-                                account_id: account.account_id.clone(),
-                                chat_id,
-                                thread_id,
-                            },
-                            sender_id,
-                            sender_name,
-                            text,
-                            attachments: vec![],
-                            quote_message_id: None,
-                            quote_text,
-                            timestamp: Utc::now(),
-                            is_group,
-                            mentioned_bot,
-                        }))
-                        .await;
+                    incoming::dispatch(&account, m, tx, &parts).await;
                 }
             }
         }

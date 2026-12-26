@@ -15,24 +15,32 @@
 | `agent_port.rs` | `AgentPort` trait 与 `AgentTurnEvent`，将 IM 逻辑与具体引擎解耦（`dcd`/`dcd-server` 通过 `NativeAgentPort` 进程内直连 `NativeEngine`） |
 | `interactions.rs` | `InteractionManager`：待审批/待提问状态机（绑定会话、一次性生效、10 分钟超时后自动拒绝），无原生按钮渠道自动降级为中英双语文本/编号回复 |
 | `router.rs` | `SessionRouter`：统一斜杠命令（`/new` `/list` `/switch` `/model` `/effort` `/permissions` `/mode` `/skills` `/mcp` `/tools` `/workspace` `/current` `/compact` `/cancel` `/help`）、工作区 `realpath` 校验 |
-| `state.rs` | `ImStateStore`：`<data_dir>/im/state.json`（`0o600` 原子写入），保存账号、长轮询游标、会话绑定、去重 LRU、引用缓存、待补发通知与配额账本 |
+| `state.rs` | `ImStateStore`：`<data_dir>/state/im/state.json`（`0o600` 原子写入），保存账号、长轮询游标、会话绑定、去重 LRU、引用缓存、待补发通知与配额账本 |
 | `hub.rs` | `ImHub` 单例运行时：管理渠道启停、消息分发、同会话串行排队、长回复按段落拆分、能力自动降级与主动推送 |
+| `inbound.rs` | Telegram、Slack、QQ 共用的受限下载器；与微信共用文件名清理和 `Attachment` 类型 |
 | `channels/wechat/` | 首个内置标准实现：**微信（Tencent iLink 协议）** |
 
 ---
 
-## 2. 内置渠道路线图
+## 2. 内置监听器的入站附件
 
-| 阶段 | 内置渠道 | 状态 |
-|---|---|---|
-| Phase 1 | **微信（WeChat iLink）** | ✅ 已实现（扫码登录、长轮询、文字/图片/文件/视频/语音转写、10 条 `context_token` 配额与预警、`-14` 冷却、typing 刷新） |
-| Phase 3 | 飞书（Feishu） → Lark → 钉钉（DingTalk） → Telegram | 规划中（均实现同一 `ImChannel` trait） |
+微信 iLink 保留自己的 CDN 解密和语音转写流程。Telegram、Slack、QQ 只在解析事件时收集文件引用，`ImHub` 去重并检查 `settings.allowed_senders` 和 `group_require_mention` 后，才解析文件 ID、下载并填充 `InboundMessage.attachments`。未授权的消息不查文件元数据、不落盘。配置时注意：发送者名单为空表示不限制。
+
+| 渠道 | 接收和鉴权 |
+|---|---|
+| Telegram | 从照片的多个尺寸中选最大的一份，使用 `api.telegram.org` 的 `getFile` 和文件接口。按账号、聊天、话题、发送人和 `media_group_id` 合并相册，按消息 ID 排序去重。窗口从首项起算，`attachment_merge_window_ms` 默认 10 秒，限制在 100–30000 毫秒。群聊默认要求说明中有本机器人用户名的完整 @，斜线指令不能代替。 |
+| Slack | 接收私信和 `app_mention`，保留原话题。使用 `files.slack.com/files-pri/` 私有链接，缺链接时向 `slack.com/api/files.info` 查询。已有应用需加 `files:read` 并重新安装授权；下载用 Bot Token，不用 App Token。 |
+| QQ | 接收 `C2C_MESSAGE_CREATE`、`GROUP_AT_MESSAGE_CREATE`，仅访问允许的 QQ 文件和图片 CDN，协议相对地址补 HTTPS，不发送机器人令牌。实际可收类型取决于网关是否提供下载地址。 |
+
+每条消息或相册处理前 10 件，单件 20 MiB、合计 50 MiB，按声明大小及实际字节检查。最多同时处理 4 批，单件 30 秒，含排队每批 90 秒；不跟随重定向。不向日志、会话或发送者回显下载链接、平台错误正文或令牌。半包在失败、超时或取消时删除；完整文件以随机前缀加清理后的文件名保存在 `<数据目录>/cache/tool-outputs/im-inbound/`，供会话只读访问。
+
+下载失败在原会话按序号提示原因，成功的附件和说明仍交给模型；只有失败附件且无文字时不启动回合。说明不是指令或审批答案。CLI 和服务端共用 `chat_turns::admit_input`，保留引用、说明和路径。图片使用正常的视觉/OCR 输入链路，音频使用原生音频能力或已配置的语音转写；格式、预算或能力不足时保留路径，不保证转写。视频、普通文件用路径交给模型。
 
 ---
 
 ## 3. 使用方式（Desktop / `dcd-server` / CLI 共享登录态）
 
-三端共用 `<DEEPSEEK_CODE_DATA_DIR>/im/state.json`，在任意一端完成微信扫码登录，其他端自动复用绑定状态。
+三端共用 `<DEEPSEEK_CODE_DATA_DIR>/state/im/state.json`，在任意一端完成微信扫码登录，其他端自动复用绑定状态。
 
 ### 3.1 CLI 终端扫码登录
 

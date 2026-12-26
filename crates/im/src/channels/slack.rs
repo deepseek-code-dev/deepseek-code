@@ -18,6 +18,7 @@ use crate::channel::{
     AuthState, ButtonMode, CardActionEvent, ChannelCapabilities, ChannelStatus, ChatTarget,
     DeliveryReceipt, ImChannel, InboundEvent, InboundMessage, OutboundMessage, StreamMode,
 };
+use crate::inbound::{RemoteFile, Source, MAX_FILES};
 use crate::state::{AccountRecord, ImStateStore};
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
@@ -58,6 +59,7 @@ oauth_config:
     bot:
       - app_mentions:read
       - chat:write
+      - files:read
       - files:write
       - im:history
       - im:read
@@ -386,6 +388,21 @@ pub fn plain_text(text: &str) -> String {
     out.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
+fn remote_file(file: &Value) -> RemoteFile {
+    let field = |key: &str| file[key].as_str().filter(|s| !s.trim().is_empty());
+    RemoteFile::from_metadata(
+        Source::Slack {
+            id: field("id").unwrap_or_default().to_string(),
+            url: field("url_private_download")
+                .or_else(|| field("url_private"))
+                .map(str::to_string),
+        },
+        field("name").or_else(|| field("title")),
+        field("mimetype"),
+        file["size"].as_u64(),
+    )
+}
+
 /// Turns one Socket Mode envelope into a hub event. Direct messages and
 /// mentions become messages; plain channel traffic, edits, bot posts and our
 /// own messages are dropped. A channel mention starts or continues a thread,
@@ -401,8 +418,11 @@ pub fn parse_envelope(envelope: &Value, account_id: &str) -> Option<InboundEvent
             if !direct && !mention {
                 return None;
             }
-            if event.get("subtype").is_some_and(|s| !s.is_null())
-                || event.get("bot_id").is_some_and(|s| !s.is_null())
+            let file_share = event["subtype"] == "file_share";
+            if (!event["subtype"].is_null() && !file_share)
+                || !event["bot_id"].is_null()
+                || !event["bot_profile"].is_null()
+                || !event["edited"].is_null()
             {
                 return None;
             }
@@ -413,7 +433,18 @@ pub fn parse_envelope(envelope: &Value, account_id: &str) -> Option<InboundEvent
             let channel = event["channel"].as_str()?;
             let ts = event["ts"].as_str()?;
             let text = strip_mention(event["text"].as_str().unwrap_or(""), account_id);
-            if text.is_empty() {
+            let mut files: Vec<_> = event["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(MAX_FILES + 1)
+                .map(remote_file)
+                .collect();
+            if file_share && files.is_empty() {
+                // Let the hub report a missing reference rather than running just the caption.
+                files.push(remote_file(&Value::Null));
+            }
+            if text.is_empty() && files.is_empty() {
                 return None;
             }
             let thread_id = if mention {
@@ -421,7 +452,7 @@ pub fn parse_envelope(envelope: &Value, account_id: &str) -> Option<InboundEvent
             } else {
                 event["thread_ts"].as_str().map(str::to_string)
             };
-            Some(InboundEvent::Message(InboundMessage {
+            let message = InboundMessage {
                 message_id: payload["event_id"].as_str().unwrap_or(ts).to_string(),
                 target: ChatTarget {
                     channel_id: "slack".into(),
@@ -438,7 +469,12 @@ pub fn parse_envelope(envelope: &Value, account_id: &str) -> Option<InboundEvent
                 timestamp: Utc::now(),
                 is_group: mention,
                 mentioned_bot: true,
-            }))
+            };
+            Some(if files.is_empty() {
+                InboundEvent::Message(message)
+            } else {
+                InboundEvent::Media(message, files)
+            })
         }
         "interactive" => {
             let payload = &envelope["payload"];

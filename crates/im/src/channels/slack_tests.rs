@@ -1,5 +1,5 @@
 use super::*;
-use crate::channel::ActionButton;
+use crate::channel::{ActionButton, AttachmentKind};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::{routing::post, Json, Router};
@@ -57,6 +57,105 @@ fn direct_messages_and_mentions_become_messages() {
         panic!()
     };
     assert_eq!(in_thread.target.thread_id.as_deref(), Some("2.2"));
+}
+
+#[test]
+fn file_only_dm_preserves_thread_and_remote_metadata() {
+    let dm = envelope(json!({
+        "type":"message", "channel_type":"im", "channel":"D1", "user":"U2",
+        "ts":"2.2", "thread_ts":"1.1", "subtype":"file_share",
+        "files":[
+            {"id":"F1", "name":"photo.png", "mimetype":"image/png", "size":42,
+             "url_private_download":"https://files.slack.com/a", "url_private":"other"},
+            {"id":"F2", "title":"report.pdf", "url_private":"https://files.slack.com/b"},
+            {"id":"F3", "file_access":"check_file_info"}
+        ]
+    }));
+    let Some(InboundEvent::Media(message, files)) = parse_envelope(&dm, "UBOT") else {
+        panic!("file-only DM dropped")
+    };
+    assert!(message.text.is_empty() && message.attachments.is_empty());
+    assert!(!message.is_group && message.mentioned_bot);
+    assert_eq!(message.target.thread_id.as_deref(), Some("1.1"));
+    assert_eq!(message.message_id, "Ev1");
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0].name, "photo.png");
+    assert_eq!(files[0].mime.as_deref(), Some("image/png"));
+    assert_eq!(files[0].size, Some(42));
+    assert!(matches!(files[0].kind, AttachmentKind::Image));
+    assert_eq!(files[1].name, "report.pdf");
+    assert!(
+        matches!(&files[0].source, Source::Slack { id, url: Some(url) }
+        if id == "F1" && url == "https://files.slack.com/a")
+    );
+    assert!(
+        matches!(&files[1].source, Source::Slack { id, url: Some(url) }
+        if id == "F2" && url == "https://files.slack.com/b")
+    );
+    assert!(matches!(&files[2].source, Source::Slack { id, url: None } if id == "F3"));
+}
+
+#[test]
+fn mentions_with_files_start_or_continue_threads() {
+    let mut event = json!({
+        "type":"app_mention", "channel":"C1", "user":"U2", "ts":"1.1",
+        "text":"<@UBOT>", "files":[{"id":"F1"}]
+    });
+    for caption in ["", "read & review"] {
+        if !caption.is_empty() {
+            event["ts"] = json!("2.2");
+            event["thread_ts"] = json!("1.1");
+            event["subtype"] = json!("file_share");
+            event["text"] = json!("<@UBOT> read &amp; review");
+        }
+        let Some(InboundEvent::Media(message, files)) =
+            parse_envelope(&envelope(event.clone()), "UBOT")
+        else {
+            panic!("mention dropped")
+        };
+        assert_eq!(message.text, caption);
+        assert!(message.is_group && message.mentioned_bot);
+        assert_eq!(message.target.thread_id.as_deref(), Some("1.1"));
+        assert_eq!(files.len(), 1);
+    }
+}
+
+#[test]
+fn empty_and_excess_file_shares_reach_the_hub_for_errors() {
+    let mut event = json!({
+        "type":"message", "channel_type":"im", "channel":"D1", "user":"U2",
+        "ts":"1.1", "subtype":"file_share", "text":"process this", "files":[]
+    });
+    let Some(InboundEvent::Media(_, files)) = parse_envelope(&envelope(event.clone()), "UBOT")
+    else {
+        panic!("missing file reference ignored")
+    };
+    assert_eq!(files.len(), 1);
+    assert!(matches!(&files[0].source, Source::Slack { id, url: None } if id.is_empty()));
+
+    event["files"] = Value::Array(vec![json!({"id":"F1"}); MAX_FILES + 5]);
+    let Some(InboundEvent::Media(_, files)) = parse_envelope(&envelope(event), "UBOT") else {
+        panic!("excess files ignored")
+    };
+    assert_eq!(files.len(), MAX_FILES + 1);
+}
+
+#[test]
+fn files_do_not_bypass_message_filters() {
+    for mut event in [
+        json!({"type":"message", "channel_type":"channel", "subtype":"file_share", "user":"U2"}),
+        json!({"type":"message", "channel_type":"im", "subtype":"message_changed", "user":"U2"}),
+        json!({"type":"app_mention", "subtype":"file_share", "edited":{}, "user":"U2"}),
+        json!({"type":"app_mention", "subtype":"file_share", "bot_id":"B1", "user":"U2"}),
+        json!({"type":"app_mention", "subtype":"file_share", "bot_profile":{}, "user":"U2"}),
+        json!({"type":"app_mention", "subtype":"file_share", "user":"UBOT"}),
+    ] {
+        event["channel"] = json!("C1");
+        event["ts"] = json!("1.1");
+        event["text"] = json!("<@UBOT> read");
+        event["files"] = json!([{"id":"F1"}]);
+        assert!(parse_envelope(&envelope(event), "UBOT").is_none());
+    }
 }
 
 #[test]
@@ -121,6 +220,7 @@ fn manifest_enables_socket_mode_and_interactivity() {
         "app_mention",
         "message.im",
         "chat:write",
+        "files:read",
         "files:write",
     ] {
         assert!(SLACK_APP_MANIFEST.contains(needle), "{needle}");

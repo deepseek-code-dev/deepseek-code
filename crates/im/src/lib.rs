@@ -16,6 +16,7 @@ pub mod channel;
 pub mod channels;
 pub mod hub;
 pub mod i18n;
+mod inbound;
 pub mod interactions;
 pub mod ownership;
 pub mod router;

@@ -98,12 +98,14 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   1. In Telegram, message @BotFather, send /newbot and follow the prompts.
   2. Copy the bot token (123456789:AA...) and the bot username.
   3. dcl im login telegram --token TOKEN --robot-code BOT_USERNAME
-  4. dcl im run, then message the bot. In groups it answers commands and @mentions.",
+  4. dcl im run, then message the bot. For group attachments, include @BOT_USERNAME
+     in the caption. Albums are grouped by sender and conversation.",
             "Telegram
   1. 在 Telegram 里给 @BotFather 发送 /newbot，按提示创建机器人。
   2. 复制 Bot Token（123456789:AA...）和机器人用户名。
   3. dcl im login telegram --token TOKEN --robot-code 机器人用户名
-  4. dcl im run，然后给机器人发消息。群聊中只响应指令和 @ 提及。",
+  4. dcl im run，然后给机器人发消息。群内发附件须在说明中提及正确的 @机器人用户名。
+     同一发送者在同一会话中的同一相册合并处理。",
         ),
         "slack" if extra == "manifest" => return Some(SLACK_APP_MANIFEST.trim_end().to_string()),
         "slack" => t(
@@ -116,11 +118,13 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   3. Under Basic Information > App-Level Tokens, Generate Token and Scopes,
      add the scope connections:write and copy the token (xapp-...).
   4. Set DCL_IM_SLACK_TOKEN and DCL_IM_SLACK_APP_TOKEN securely, then run dcl im login slack.
-     For file uploads, add files:write to the bot scopes and reinstall existing apps.
+     The manifest includes files:read for downloads and files:write for uploads.
+     Reinstall and reauthorize existing apps after adding missing bot scopes.
   5. dcl im run, then open the app under Apps in Slack and send it a message.
      Slack keeps messages that start with / for its own commands, so send
      commands as @DeepSeek Code /help. In a channel, /invite the app and
-     @mention it; each mention gets a thread.",
+     @mention it. Attach files in DMs (including file_share) or @mention the app
+     in a channel (app_mention), including when continuing a thread.",
             "Slack（Socket Mode，无需公网地址）
   1. 打开 https://api.slack.com/apps?new_app=1，点 Create an App，选 Paste a manifest。
      选择工作区，在 YAML 页粘贴 /im slack manifest 输出的清单，点 Next 再点 Create。
@@ -129,10 +133,12 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   3. 在 Basic Information > App-Level Tokens 点 Generate Token and Scopes，
      添加 connections:write 权限，复制生成的令牌（xapp-...）。
   4. 安全设置 DCL_IM_SLACK_TOKEN 和 DCL_IM_SLACK_APP_TOKEN，然后运行 dcl im login slack。
-     发送附件需要机器人权限 files:write，旧应用补权限后请重新安装到工作区。
+     清单包含机器人权限 files:read（接收附件）和 files:write（发送附件）。
+     旧应用补齐权限后请重新安装到工作区并重新授权。
   5. dcl im run，然后在 Slack 的 Apps 下打开应用给它发消息。
      Slack 会拦截以 / 开头的消息，指令请这样发：@DeepSeek Code /help。
-     在频道中先 /invite 应用再 @ 它，每次提及会开一个话题（thread）。",
+     私信可直接发附件（含 file_share）。频道先 /invite 应用，发附件时 @ 它（app_mention），
+     话题中继续 @ 它会沿用原会话。",
         ),
         "qq" => t(
             "QQ (QQ Open Platform bot)
@@ -141,6 +147,7 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
      For an existing bot from https://q.qq.com, set DCL_IM_QQ_APP_SECRET securely,
      then run dcl im login qq --app-id APPID.
   2. dcl im run, then message the bot in QQ. In a group, add the bot and @ it.
+  C2C and GROUP_AT attachments require a usable official CDN URL from the QQ gateway.
   Within 60 minutes QQ accepts 4 replies per private message or 5 per group @mention.
   ImNotify can send one file up to 200 MiB. An optional comment is a second message.
   A queued notification waits for another message in the same chat.",
@@ -150,13 +157,29 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
      使用 https://q.qq.com 上已有的机器人时，先安全设置 DCL_IM_QQ_APP_SECRET，
      再运行 dcl im login qq --app-id APPID。
   2. dcl im run，然后在 QQ 里给机器人发消息。群聊中先把机器人拉进群，再 @ 它。
+  私聊（C2C）和群 @（GROUP_AT）仅接收 QQ 网关提供可用官方 CDN 地址的附件。
   60 分钟内，每条私聊消息最多回复 4 条，每条群聊 @ 消息最多回复 5 条。
   ImNotify 每次可发一个不超过 200 MiB 的文件，说明文字另占一条消息。
   待发通知会在同一聊天收到新消息时尝试补发。",
         ),
         _ => return None,
     };
-    Some(steps.to_string())
+    let mut text = steps.to_string();
+    if matches!(channel, "telegram" | "slack" | "qq") {
+        text.push_str(t(
+            "\n  Incoming attachments: optional text, first 10 files, 20 MiB each, 50 MiB total.
+  Downloads start after allowed_senders and mention checks. Redirects are refused.
+  Limits and failures are reported. Text is kept, not run as a slash command.
+  Saved under <data-dir>/cache/tool-outputs/im-inbound. Images depend on vision/OCR
+  and input budget. Audio uses native model support or configured dcl voice-config
+  transcription, otherwise just a path. Videos and other files get paths only.",
+            "\n  接收附件：可带或不带文字，每批取前 10 个，单件最多 20 MiB，合计最多 50 MiB。
+  先检查 allowed_senders 和群聊提及，再下载，不跟随跳转。超限或失败会提示，文字保留且不执行斜线指令。
+  保存到 <数据目录>/cache/tool-outputs/im-inbound。图片按视觉/OCR 能力和输入预算处理。
+  音频用模型原生能力或已配置的 dcl voice-config 转写服务，否则只提供路径。视频和其他文件只提供路径。",
+        ));
+    }
+    Some(text)
 }
 
 fn feishu_guide(name_en: &str, name_zh: &str, console: &str, id: &str) -> String {
@@ -206,7 +229,11 @@ mod tests {
     fn slack_manifest_is_printable() {
         let manifest = guide("slack", "manifest").unwrap();
         assert!(manifest.contains("socket_mode_enabled: true"));
+        assert!(manifest.contains("- files:read"));
         assert!(manifest.contains("- files:write"));
-        assert!(guide("slack", "").unwrap().contains("/im slack manifest"));
+        let steps = guide("slack", "").unwrap();
+        assert!(steps.contains("/im slack manifest"));
+        assert!(steps.contains("files:read"));
+        assert!(steps.contains("files:write"));
     }
 }

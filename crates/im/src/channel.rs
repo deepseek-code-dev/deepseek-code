@@ -183,6 +183,8 @@ pub enum AuthState {
 #[derive(Debug, Clone)]
 pub enum InboundEvent {
     Message(InboundMessage),
+    /// Opaque platform references. Only the hub may resolve them, after admission.
+    Media(InboundMessage, Vec<crate::inbound::RemoteFile>),
     CardAction(CardActionEvent),
     AuthStateChanged {
         channel_id: String,

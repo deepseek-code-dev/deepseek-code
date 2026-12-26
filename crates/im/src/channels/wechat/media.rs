@@ -18,6 +18,7 @@ use crate::channels::wechat::crypto::{
     generate_aes_key, padded_size, parse_inbound_aes_key,
 };
 use crate::channels::wechat::http::{check_api_status, ILinkHttpClient};
+use crate::inbound::sanitize_filename;
 use crate::channels::wechat::types::{
     CdnMedia, FileItem, GetUploadUrlResponse, ImageItem, MessageItem, VideoItem, WeChatAccount,
 };
@@ -267,28 +268,6 @@ pub async fn download_inbound_media(
     let out_path = dest_dir.join(format!("{}-{safe_name}", uuid::Uuid::new_v4().simple()));
     tokio::fs::write(&out_path, &plaintext).await?;
     Ok(out_path)
-}
-
-fn sanitize_filename(name: &str) -> String {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("attachment.bin");
-    let cleaned: String = base
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "attachment.bin".to_string()
-    } else {
-        cleaned
-    }
 }
 
 fn url_encode_param(s: &str) -> String {

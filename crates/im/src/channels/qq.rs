@@ -23,6 +23,7 @@ use crate::channel::{
     ImChannel, InboundEvent, InboundMessage, LoginSession, OutboundMessage, StreamMode,
 };
 use crate::channels::wechat::render_qr_svg;
+use crate::inbound::{RemoteFile, Source, MAX_FILES};
 use crate::state::{AccountRecord, ImStateStore, PendingNotification};
 use crate::{ImError, ImResult};
 use aes_gcm::aead::{Aead, KeyInit};
@@ -540,7 +541,12 @@ pub fn parse_dispatch(event_type: &str, data: &Value, account_id: &str) -> Optio
         .unwrap_or_default()
         .trim()
         .to_string();
-    if text.is_empty() {
+    if sender_id.is_empty()
+        || (text.is_empty()
+            && !data["attachments"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()))
+    {
         return None;
     }
     Some(InboundMessage {
@@ -561,6 +567,28 @@ pub fn parse_dispatch(event_type: &str, data: &Value, account_id: &str) -> Optio
         is_group,
         mentioned_bot: true,
     })
+}
+
+fn dispatch_event(message: InboundMessage, data: &Value) -> InboundEvent {
+    let Some(files) = data["attachments"].as_array().filter(|a| !a.is_empty()) else {
+        return InboundEvent::Message(message);
+    };
+    let files = files
+        .iter()
+        .take(MAX_FILES + 1)
+        .map(|file| {
+            RemoteFile::from_metadata(
+                Source::Qq(file["url"].as_str().unwrap_or_default().into()),
+                file["filename"].as_str(),
+                file["content_type"].as_str(),
+                file["size"]
+                    .as_u64()
+                    .or_else(|| file["size"].as_str()?.parse().ok())
+                    .filter(|n| *n > 0),
+            )
+        })
+        .collect();
+    InboundEvent::Media(message, files)
 }
 
 struct Gateway {
@@ -717,7 +745,7 @@ impl Gateway {
                                 scope,
                             },
                         );
-                        let _ = self.tx.send(InboundEvent::Message(message)).await;
+                        let _ = self.tx.send(dispatch_event(message, &payload["d"])).await;
                     }
                 }
                 Some(7) => return Ok(()),

@@ -65,6 +65,35 @@ fn gateway_dispatches_become_messages() {
     assert_eq!(parse_chat_id("U1"), (Scope::User, "U1"));
 }
 
+#[test]
+fn c2c_and_group_files_are_deferred_even_without_text() {
+    use crate::channel::AttachmentKind::*;
+    let mut data = json!({"id":"mid", "group_openid":"G", "author":{"user_openid":"U", "member_openid":"M"},
+    "attachments":[
+        {"content_type":"image/jpeg", "filename":"1.jpg", "url":"//gchat.qpic.cn/a", "size":"42"},
+        {"content_type":"audio/silk", "filename":"2.silk"},
+        {"content_type":"video/mp4", "filename":"3.mp4"},
+        {"filename":"4.pdf"}
+    ]});
+    for event in ["C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"] {
+        let msg = parse_dispatch(event, &data, "bot").unwrap();
+        let InboundEvent::Media(msg, files) = dispatch_event(msg, &data) else {
+            panic!()
+        };
+        assert_eq!(msg.text, data["content"].as_str().unwrap_or_default());
+        assert!(msg.mentioned_bot && msg.attachments.is_empty());
+        assert_eq!(files[0].size, Some(42));
+        assert_eq!(
+            files.iter().map(|f| f.kind).collect::<Vec<_>>(),
+            [Image, Audio, Video, File]
+        );
+        data["content"] = json!("caption");
+    }
+    assert!(parse_dispatch("GROUP_MESSAGE_CREATE", &data, "bot").is_none());
+    data["author"] = json!({});
+    assert!(parse_dispatch("GROUP_AT_MESSAGE_CREATE", &data, "bot").is_none());
+}
+
 #[derive(Clone, Default)]
 struct Mock {
     socket: String,

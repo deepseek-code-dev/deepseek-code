@@ -9,7 +9,9 @@ use crate::native_engine::tool_loop::EngineEvent;
 use crate::services::input_queue::QueueOrigin;
 use crate::services::session_messages::ExecutionLease;
 use anyhow::Result;
-use deepseek_code_im::agent_port::{AgentTurnEvent, BackgroundWork};
+use deepseek_code_im::agent_port::{AgentTurnEvent, BackgroundWork, PromptInput, PromptMode};
+use deepseek_code_im::channel::AttachmentKind;
+use deepseek_code_im::i18n::t;
 use futures::stream::BoxStream;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -25,6 +27,127 @@ pub struct ChatTurn {
     pub messages: Vec<Value>,
     pub context_boundary: Option<String>,
     turn_id: String,
+    audio_files: Vec<String>,
+    audio_unavailable: bool,
+}
+
+/// Use the normal history and provider projection, including vision/OCR and
+/// native audio or the configured transcription fallback. Always keep paths:
+/// binary blocks can be omitted when the format or model budget requires it.
+pub async fn admit_input(
+    db: &Arc<Stores>,
+    session: &str,
+    input: &PromptInput,
+    api_format: ApiFormat,
+) -> Result<Option<ChatTurn>> {
+    let mut display = String::new();
+    if let Some(q) = &input.quote_text {
+        display.push_str(&format!("> {}{q}\n\n", t("Quote: ", "引用：")));
+    }
+    display.push_str(input.text.trim());
+    let mut blocks = Vec::new();
+    let mut audio_files = Vec::new();
+    let mut audio_unavailable = false;
+    if !input.attachments.is_empty() {
+        if !display.is_empty() {
+            display.push_str("\n\n");
+        }
+        display.push_str(t("[Attachments]\n", "[用户发送的附件]\n"));
+        // Allow for base64 and text in the 32 MiB normalized input limit.
+        let mut budget = crate::runtime::MAX_IMAGE_BYTES;
+        let inbox = db.data_dir().canonicalize().ok().map(|root| {
+            crate::data_layout::DataLayout::from_root(&root)
+                .tool_outputs()
+                .join("im-inbound")
+        });
+        for file in &input.attachments {
+            display.push_str(&format!(
+                "- {} ({:?}): {}\n",
+                file.filename,
+                file.kind,
+                file.path.display()
+            ));
+            // Do not open arbitrary paths supplied by another IM adapter.
+            let path = &file.path;
+            if inbox.is_none()
+                || path.parent() != inbox.as_deref()
+                || path.canonicalize().as_ref().ok() != Some(path)
+            {
+                continue;
+            }
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file() || !crate::runtime::account_allows(path) {
+                continue;
+            }
+            // A generic document may actually be a photo or audio file. Never
+            // send a document to the audio decoder solely on its claimed type.
+            let mime = crate::media::sniff_file(path).unwrap_or_default();
+            let audio = mime.starts_with("audio/")
+                || (file.kind == AttachmentKind::Audio
+                    && matches!(mime, "video/mp4" | "video/webm"));
+            let block = match mime {
+                m if m.starts_with("image/") && meta.len() <= budget => {
+                    let path = path.clone();
+                    let image = tokio::task::spawn_blocking(move || {
+                        crate::runtime::image_block_from_file(&path)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    if image.is_some() {
+                        budget -= meta.len();
+                    }
+                    image
+                }
+                _ if audio && file.transcript.is_none() => crate::media::from_path(path).await.ok(),
+                _ if matches!(file.kind, AttachmentKind::Image | AttachmentKind::Audio)
+                    || mime.starts_with("image/") =>
+                {
+                    None
+                }
+                _ => continue,
+            };
+            if let Some(block) = block {
+                if audio {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        audio_files.push(name.to_owned());
+                    }
+                }
+                blocks.push(block);
+            } else {
+                audio_unavailable |= file.kind == AttachmentKind::Audio || audio;
+                display.push_str(t(
+                    "  Path only; unsupported format or input limit.\n",
+                    "  仅提供路径，格式不支持或超出输入限制。\n",
+                ));
+            }
+        }
+    }
+    let waiting = input.mode == PromptMode::Waiting;
+    let (db, session) = (db.clone(), session.to_owned());
+    tokio::task::spawn_blocking(move || {
+        if waiting {
+            return admit(&db, &session, None, &api_format);
+        }
+        let content = if blocks.is_empty() {
+            None
+        } else {
+            blocks.insert(0, serde_json::json!({"type":"text", "text":display}));
+            crate::runtime::normalize_user_content(&Value::Array(blocks)).ok()
+        };
+        let mut turn = admit_content(&db, &session, Some(&display), content.as_ref(), &api_format)?;
+        if let Some(turn) = turn.as_mut() {
+            turn.audio_unavailable = audio_unavailable || (content.is_none() && !audio_files.is_empty());
+            turn.audio_files = audio_files;
+            if turn.messages.is_empty() {
+                turn.messages.push(serde_json::json!({"role":"user", "content": content.unwrap_or(Value::String(display))}));
+            }
+        }
+        Ok(turn)
+    })
+    .await?
 }
 
 /// Starts a turn for `text`, or for the background result that waits first in
@@ -35,11 +158,21 @@ pub fn admit(
     text: Option<&str>,
     api_format: &ApiFormat,
 ) -> Result<Option<ChatTurn>> {
+    admit_content(db, session, text, None, api_format)
+}
+
+fn admit_content(
+    db: &Arc<Stores>,
+    session: &str,
+    text: Option<&str>,
+    content: Option<&Value>,
+    api_format: &ApiFormat,
+) -> Result<Option<ChatTurn>> {
     let shard = db.open_session(session)?;
     let lease = Arc::new(shard.acquire_execution()?);
     let (turn_id, assistant_id) = match text {
         Some(text) => {
-            shard.admit_prompt(text, None, "typed")?;
+            shard.admit_prompt(text, content, "typed")?;
             shard.write(|w| {
                 let turn_id = w.start_turn()?;
                 let assistant_id = w.segment(&turn_id)?;
@@ -65,6 +198,8 @@ pub fn admit(
         messages,
         context_boundary,
         turn_id,
+        audio_files: Vec::new(),
+        audio_unavailable: false,
     }))
 }
 
@@ -204,6 +339,7 @@ pub fn stream(
         };
         // Reply text of the segments sealed so far.
         let mut earlier = String::new();
+        let mut audio_unavailable = turn.audio_unavailable;
         let mut separate_thinking = false;
         let elapsed = || started.elapsed().as_millis() as u64;
         while let Some(event) = events.recv().await {
@@ -299,6 +435,13 @@ pub fn stream(
                     pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
                     yield AgentTurnEvent::question_requested(request_id, tool_use_id, question, options, &tool_input);
                 }
+                EngineEvent::MediaNotice(line) => {
+                    // Ignore notices for older media replayed with this turn.
+                    // Never forward raw decoder output, paths or progress to IM.
+                    if let Some((name, _)) = line.split_once(": ") {
+                        audio_unavailable |= turn.audio_files.iter().any(|file| file == name);
+                    }
+                }
                 EngineEvent::MessageStop { full_text, stop_reason } => {
                     if !full_text.trim().is_empty() {
                         transcript.segment.text = full_text.clone();
@@ -315,6 +458,12 @@ pub fn stream(
                         }
                     }
                     keep_reply(&mut earlier, &full_text);
+                    if audio_unavailable {
+                        keep_reply(&mut earlier, t(
+                            "Audio was saved but could not be sent or transcribed. Check the format, model audio support or dcl voice-config.",
+                            "有音频已保存，但未能交给模型或转写。请检查文件格式、模型音频能力或 dcl voice-config。",
+                        ));
+                    }
                     yield AgentTurnEvent::TurnCompleted { full_text: earlier, stop_reason };
                     return;
                 }

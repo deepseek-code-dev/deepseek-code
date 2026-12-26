@@ -21,7 +21,7 @@ use deepseek_code_core::services::{chat_commands, chat_turns};
 use deepseek_code_core::cache::FileCache;
 use deepseek_code_im::agent_port::{
     AgentPort, AgentTurnEvent, BackgroundWork, ImRestartRequest, ModelCatalog, ModelInfo, ModelSelection,
-    PermissionDecision, PermissionModeView, PromptInput, PromptMode, QuestionAnswer, RestartSupport,
+    PermissionDecision, PermissionModeView, PromptInput, QuestionAnswer, RestartSupport,
     SessionSummary, WorkspaceInfo,
 };
 use deepseek_code_im::channel::{AuthState, ImChannel};
@@ -964,7 +964,7 @@ async fn run_daemon(
     });
     let agent: Arc<dyn AgentPort> = port.clone();
 
-    let hub = Arc::new(ImHub::new(agent, state.clone(), media_dir.clone()));
+    let hub = Arc::new(ImHub::new(agent, state.clone(), paths.layout().tool_outputs()));
     hub.register_channel(Arc::new(WeChatChannel::new(state.clone(), media_dir.clone())?)).await;
     hub.register_channel(Arc::new(FeishuChannel::feishu(state.clone())?.with_long_connection())).await;
     hub.register_channel(Arc::new(FeishuChannel::lark(state.clone())?.with_long_connection())).await;
@@ -1445,32 +1445,7 @@ impl AgentPort for CliAgentPort {
         let sel = self.resolve_session_selection(session_id).await;
         let (provider_id, model, effort) = (sel.provider_id, sel.model_id, sel.reasoning_effort);
 
-        let mut content = String::new();
-        if let Some(ref q) = input.quote_text {
-            content.push_str(&format!("> Quote: {q}\n\n"));
-        }
-        if !input.text.trim().is_empty() {
-            content.push_str(input.text.trim());
-        }
-        if !input.attachments.is_empty() {
-            if !content.is_empty() {
-                content.push_str("\n\n");
-            }
-            content.push_str("[Attachments]\n");
-            for att in &input.attachments {
-                content.push_str(&format!(
-                    "- {} ({:?}): {}\n",
-                    att.filename,
-                    att.kind,
-                    att.path.display()
-                ));
-            }
-        }
-
-        println!(
-            "[IM -> Agent] session={session_id} text={}",
-            content.chars().take(80).collect::<String>()
-        );
+        println!("[IM -> Agent] session={session_id} attachments={}", input.attachments.len());
 
         // Acquire execution lease + start tracked turn + persist user message so
         // `/resume` observes live tools in real time and displays real turn duration.
@@ -1480,26 +1455,14 @@ impl AgentPort for CliAgentPort {
             .await
             .map(|p| p.provider.api_format)
             .unwrap_or(deepseek_code_core::native_engine::provider_manager::ApiFormat::OpenAI);
-        let db_admit = self.db.clone();
-        let sid_admit = session_id.to_string();
-        let typed = (input.mode != PromptMode::Waiting).then(|| content.clone());
-        let turn = tokio::task::spawn_blocking(move || {
-            chat_turns::admit(&db_admit, &sid_admit, typed.as_deref(), &api_format)
-        })
-        .await
-        .map_err(|e| ImError::Other(e.into()))?
-        .map_err(ImError::Other)?;
+        let turn = chat_turns::admit_input(&self.db, session_id, &input, api_format)
+            .await
+            .map_err(ImError::Other)?;
         let Some(mut turn) = turn else {
             return Ok(Box::pin(futures::stream::empty()));
         };
 
-        let mut messages = std::mem::take(&mut turn.messages);
-        if messages.is_empty() {
-            messages.push(serde_json::json!({
-                "role": "user",
-                "content": content,
-            }));
-        }
+        let messages = std::mem::take(&mut turn.messages);
 
         let session_origin = Some(match input.origin {
             Some(origin) => deepseek_code_core::prompt::SessionOrigin {
@@ -1746,11 +1709,29 @@ mod tests {
             ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let port = fixture_port(root.path(), url);
+        let work = root.path().join("work");
+        let one = port.create_session(None, Some(&work)).await.unwrap().session_id;
+        let two = port.create_session(None, Some(&work)).await.unwrap().session_id;
+
+        // Auto without a classifier used to refuse this call unasked.
+        assert!(asks(&port, &one).await);
+        assert_eq!(port.permission_mode(&one, Some("dont-ask")).await.unwrap().mode, "dont-ask");
+        assert!(!asks(&port, &one).await);
+
+        // The other session is still in Auto.
+        assert!(asks(&port, &two).await);
+        assert_eq!(port.permission_mode(&two, Some("bypass")).await.unwrap().mode, "bypass");
+        assert!(!asks(&port, &two).await);
+        server.abort();
+    }
+
+    fn fixture_port(root: &Path, url: String) -> CliAgentPort {
         let provider = serde_json::from_value(serde_json::json!({
             "id":"fixture","name":"Fixture","base_url":url,"api_key":"fixture-only","api_format":"openai","enabled":true,
-            "models":[{"id":"fixture","name":"Fixture","enabled":true,"supports_vision":false,"supports_web_search":false}],
+            "models":[{"id":"fixture","name":"Fixture","enabled":true,"input":["text","image"],"supports_web_search":false}],
         })).unwrap();
-        let paths = RuntimePaths { data_dir: root.path().join("data") };
+        let paths = RuntimePaths { data_dir: root.join("data") };
         let db = paths.open_database().unwrap();
         let providers = Arc::new(Mutex::new(ProviderManager::in_memory(
             vec![provider],
@@ -1766,7 +1747,7 @@ mod tests {
             &[],
         ).unwrap();
         let engine = im_engine(&paths, db.clone(), providers, Arc::new(McpServerManager::new(mcp_config)));
-        let port = CliAgentPort {
+        CliAgentPort {
             paths: paths.clone(),
             db,
             engine: Arc::new(engine),
@@ -1776,20 +1757,78 @@ mod tests {
             session_models: Default::default(),
             restart_tx: Default::default(),
             mcp_ready: Default::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn im_image_only_reaches_the_model_as_pixels_and_a_readable_path() {
+        use axum::{routing::post, Json, Router};
+        use deepseek_code_im::channel::{Attachment, AttachmentKind};
+        use futures::StreamExt;
+        let root = tempfile::tempdir().unwrap();
         let work = root.path().join("work");
-        let one = port.create_session(None, Some(&work)).await.unwrap().session_id;
-        let two = port.create_session(None, Some(&work)).await.unwrap().session_id;
-
-        // Auto without a classifier used to refuse this call unasked.
-        assert!(asks(&port, &one).await);
-        assert_eq!(port.permission_mode(&one, Some("dont-ask")).await.unwrap().mode, "dont-ask");
-        assert!(!asks(&port, &one).await);
-
-        // The other session is still in Auto.
-        assert!(asks(&port, &two).await);
-        assert_eq!(port.permission_mode(&two, Some("bypass")).await.unwrap().mode, "bypass");
-        assert!(!asks(&port, &two).await);
+        std::fs::create_dir(&work).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = fixture_port(
+            root.path(),
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(post(move |Json(body): Json<serde_json::Value>| async move {
+            tx.send(body).unwrap();
+            ([("content-type", "text/event-stream")], concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = port
+            .create_session(None, Some(&work))
+            .await
+            .unwrap()
+            .session_id;
+        let dir = port.paths.layout().tool_outputs().join("im-inbound");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.canonicalize().unwrap().join("photo.png");
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";
+        use base64::Engine;
+        std::fs::write(
+            &path,
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+        )
+        .unwrap();
+        let input = PromptInput {
+            text: String::new(),
+            attachments: vec![Attachment {
+                kind: AttachmentKind::Image,
+                filename: "photo.png".into(),
+                path,
+                mime_type: None,
+                transcript: None,
+            }],
+            mode: Default::default(),
+            workspace_path: Some(work),
+            quote_text: None,
+            origin: None,
+        };
+        let mut events = port.prompt(&session, input).await.unwrap();
+        while let Some(event) = events.next().await {
+            if let AgentTurnEvent::TurnFailed { error } = event {
+                panic!("{error}");
+            }
+        }
+        let requests = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(requests
+            .iter()
+            .any(|body| body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|msg| {
+                    let content = msg["content"].to_string();
+                    msg["role"] == "user"
+                        && content.contains("photo.png")
+                        && content.contains("data:image/png;base64,")
+                }))));
         server.abort();
     }
 

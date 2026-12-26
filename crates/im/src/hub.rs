@@ -9,6 +9,7 @@
 //!   numbered text prompts, and reply overflow (> `max_reply_chars`) split by paragraph.
 
 use crate::i18n::t;
+use crate::inbound::{Inbox, RemoteFile};
 use crate::agent_port::{
     AgentPort, AgentTurnEvent, BackgroundWork, ImRestartRequest, PermissionDecision, PromptInput, PromptMode,
     PromptOrigin, RestartSupport,
@@ -86,8 +87,7 @@ pub struct ImHub {
     /// reported to the chat when they finish.
     watched: Mutex<HashMap<String, Watched>>,
     inbound_tx: mpsc::Sender<InboundEvent>,
-    #[allow(dead_code)]
-    media_dir: PathBuf,
+    inbox: Inbox,
 }
 
 impl ImHub {
@@ -95,8 +95,12 @@ impl ImHub {
     pub fn new(
         agent: Arc<dyn AgentPort>,
         state: Arc<ImStateStore>,
-        media_dir: PathBuf,
+        tool_outputs: PathBuf,
     ) -> Arc<Self> {
+        Self::with_inbox(agent, state, Inbox::new(tool_outputs))
+    }
+
+    fn with_inbox(agent: Arc<dyn AgentPort>, state: Arc<ImStateStore>, inbox: Inbox) -> Arc<Self> {
         let interactions = Arc::new(InteractionManager::new());
         let router = Arc::new(SessionRouter::new(agent.clone(), state.clone()));
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<InboundEvent>(256);
@@ -111,7 +115,7 @@ impl ImHub {
             session_locks: RwLock::new(HashMap::new()),
             watched: Mutex::default(),
             inbound_tx,
-            media_dir,
+            inbox,
         });
 
         let hub_bg = hub.clone();
@@ -348,20 +352,17 @@ impl ImHub {
     }
 
     async fn handle_event(self: Arc<Self>, event: InboundEvent) {
-        match event {
-            InboundEvent::Message(msg) => {
-                if let Err(err) = self.handle_message(msg).await {
-                    tracing::error!(module = "IM_Hub", "Failed to handle inbound message: {err}");
-                }
-            }
-            InboundEvent::CardAction(action) => {
-                if let Err(err) = self.handle_card_action(action).await {
-                    tracing::error!(module = "IM_Hub", "Failed to handle card action: {err}");
-                }
-            }
+        let result = match event {
+            InboundEvent::Message(msg) => self.handle_message(msg, Vec::new()).await,
+            InboundEvent::Media(msg, files) => self.handle_message(msg, files).await,
+            InboundEvent::CardAction(action) => self.handle_card_action(action).await,
             InboundEvent::AuthStateChanged { channel_id, state } => {
                 tracing::info!(module = "IM_Hub", channel = %channel_id, ?state, "Channel auth state changed");
+                Ok(())
             }
+        };
+        if let Err(err) = result {
+            tracing::error!(module = "IM_Hub", "Failed to handle inbound event: {err}");
         }
     }
 
@@ -429,12 +430,19 @@ impl ImHub {
         });
     }
 
-    async fn handle_message(&self, msg: InboundMessage) -> ImResult<()> {
+    async fn handle_message(&self, mut msg: InboundMessage, files: Vec<RemoteFile>) -> ImResult<()> {
         let channel_id = &msg.target.channel_id;
         let ch = self.get_channel(channel_id).await?;
 
         // 1. Deduplicate replayed messages
-        if self.state.mark_seen(channel_id, &msg.message_id).await? {
+        // Telegram IDs in particular are only unique in one chat.
+        let conv_key = msg.target.conversation_key();
+        let seen_id = if files.is_empty() {
+            msg.message_id.clone()
+        } else {
+            format!("{conv_key}:{}:{}", msg.sender_id, msg.message_id)
+        };
+        if self.state.mark_seen(channel_id, &seen_id).await? {
             tracing::debug!(module = "IM_Hub", channel = %channel_id, msg_id = %msg.message_id, "Dropping duplicate message");
             return Ok(());
         }
@@ -460,6 +468,19 @@ impl ImHub {
             return Ok(());
         }
 
+        // A failed attachment must not turn its caption into a command or approval.
+        let has_media = !files.is_empty() || !msg.attachments.is_empty();
+        if !files.is_empty() {
+            if let Some(warning) = self.inbox.receive(&self.state, &mut msg, files).await {
+                if self.send_and_cache(&ch, &msg.target, OutboundMessage::text(warning)).await.is_err() {
+                    tracing::warn!(module = "IM_Hub", "Could not send attachment failure notice");
+                }
+                if msg.text.trim().is_empty() && msg.attachments.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+
         // 3. Flush any pending proactive notifications now that reply window is open
         // A queue that cannot be saved must not cost the user this message.
         if let Err(error) =
@@ -468,10 +489,8 @@ impl ImHub {
             tracing::warn!(module = "IM_Hub", %error, "Pending notifications not saved");
         }
 
-        let conv_key = msg.target.conversation_key();
-
         // 4. If a pending approval/question exists and user sent text, settle it first
-        if msg.attachments.is_empty() && !msg.text.trim().is_empty() {
+        if !has_media && !msg.text.trim().is_empty() {
             if let Some(resolution) = self
                 .interactions
                 .try_resolve_text(&conv_key, &msg.text)
@@ -517,7 +536,7 @@ impl ImHub {
         // 5. Route slash commands vs agent prompt
         match self
             .router
-            .route(&msg.target, &msg.text, !msg.attachments.is_empty())
+            .route(&msg.target, &msg.text, has_media)
             .await?
         {
             RouteOutcome::Reply(reply) => {
@@ -1163,6 +1182,9 @@ fn approval_ack(decision: PermissionDecision) -> &'static str {
         PermissionDecision::Cancel => t("🛑 Cancelled.", "🛑 已取消。"),
     }
 }
+
+#[cfg(test)]
+mod inbound_tests;
 
 #[cfg(test)]
 mod tests {
