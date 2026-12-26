@@ -101,8 +101,13 @@ fn resolve_sandboxed_path(workspace_root: &Path, raw_path: &str) -> Result<PathB
         }
     }
     if !normalized.starts_with(&root_canon) {
+        let hint = if normalized.parent().is_some_and(|p| p.ends_with("data/memory/deploy")) {
+            "; for deployment memory use tools.read(path) and tools.apply_patch(patch) when available, not fs"
+        } else {
+            ""
+        };
         return Err(format!(
-            "access denied: '{raw_path}' escapes the workspace directory"
+            "access denied: '{raw_path}' escapes the workspace directory{hint}"
         ));
     }
 

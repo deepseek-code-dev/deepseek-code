@@ -230,6 +230,7 @@ pub(super) fn unsupported_nested_tool(name: &str, input: &Value) -> Option<Strin
 
 /// A call in admission order.
 struct Slot {
+    hosted: bool,
     occurrence: String,
     name: String,
     /// Post-hook effective input, filled by prepare.
@@ -558,6 +559,7 @@ impl ToolLoopExecutor {
             }
             let concurrent = self.is_concurrency_safe(&request.name, &request.args);
             slots.push(Slot {
+                hosted: self.host_nested(&request.name, &request.args),
                 occurrence,
                 name: request.name,
                 effective: request.args,
@@ -674,8 +676,23 @@ impl ToolLoopExecutor {
         result
     }
 
+    // The owner holds the versioned memory store and its read stamps. This is
+    // routing only; the owner independently classifies the entire request.
+    fn host_nested(&self, name: &str, input: &Value) -> bool {
+        let path = match name {
+            "Read" => input["file_path"].as_str(),
+            "ApplyPatch" => input["patch"].as_str().and_then(|patch| {
+                patch.lines().find_map(|line| line.strip_prefix("*** Add File: ")
+                    .or_else(|| line.strip_prefix("*** Update File: ")))
+            }),
+            _ => return hosted(name),
+        };
+        path.and_then(|p| std::path::Path::new(p).parent())
+            .is_some_and(|dir| dir.ends_with("data/memory/deploy"))
+    }
+
     async fn prepare_nested_call(&mut self, name: &str, input: &Value, id: &str) -> PreparedCall {
-        if !hosted(name) {
+        if !self.host_nested(name, input) {
             let prepare = self.prepare_tool_call_with(name, input, id, id);
             return if shortcut(name).is_some() {
                 HOSTED_NAME.scope(name.into(), prepare).await
@@ -922,7 +939,7 @@ impl ToolLoopExecutor {
                     if let Some(time) = slot.inline_time {
                         self.emit_tool_body_duration(&slot.occurrence, time).await;
                     }
-                    if hosted(&slot.name) {
+                    if slot.hosted {
                         self.reply_after_completion(slot, actual, output, failed)
                             .await;
                         continue;
@@ -1039,6 +1056,7 @@ mod abandoned_body_tests {
         let (alive_tx, alive_rx) = oneshot::channel();
         drop(alive_tx);
         let mut slots = vec![Slot {
+            hosted: false,
             occurrence: "occ-abandoned".into(),
             name: "Write".into(),
             effective: input.clone(),
@@ -1117,6 +1135,7 @@ mod abandoned_body_tests {
         let (reply, _reply_rx) = oneshot::channel();
         let (alive_tx, alive_rx) = oneshot::channel();
         let mut slots = vec![Slot {
+            hosted: false,
             occurrence: "occ-started".into(),
             name: "Bash".into(),
             effective: input.clone(),

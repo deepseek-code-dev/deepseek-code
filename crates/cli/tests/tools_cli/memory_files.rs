@@ -666,6 +666,33 @@ async fn gpt_deployment_record_acknowledges_only_a_successful_managed_save() {
 }
 
 #[tokio::test]
+async fn toolscript_deploy_memory_uses_owner_not_fs() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let ws = root.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let path = data.join("data/memory/deploy/fixture.md");
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(data.join("config/settings.json"),
+        json!({"permissions":{"allow":["ToolScript"]}}).to_string()).unwrap();
+    let patch = format!("*** Begin Patch\n*** Add File: {}\n+---\n+name: Fixture\n+description: Test endpoint\n+metadata:\n+  type: reference\n+---\n+saved-fixture\n*** End Patch", path.display());
+    let source = r#"
+        await tools.apply_patch(args.patch);
+        let denied = false;
+        try { fs.readFileSync(args.path); } catch (e) { denied = e.message.includes('tools.read') && e.message.includes('tools.apply_patch'); }
+        const r = await tools.read(args.path);
+        return denied && r.content.includes('saved-fixture') ? 'owner-read-ok' : 'failed';
+    "#;
+    let (mock, base, _server) = serve("openai", vec![("ToolScript", json!({"source":source,"args":{"path":path,"patch":patch}}))]).await;
+    let mut command = cli_command(&data, &ws, &base, "openai", "dontAsk", "gpt-5");
+    command.args(["--", "Save a test record"]);
+    finish(command).await;
+    let requests = mock.requests.lock().unwrap();
+    let result = tool_result(&requests, 0);
+    assert!(result.contains("owner-read-ok"), "{result}");
+}
+
+#[tokio::test]
 async fn gpt_deployment_memory_is_shared_across_projects_only_on_explicit_read() {
     use std::fs;
 

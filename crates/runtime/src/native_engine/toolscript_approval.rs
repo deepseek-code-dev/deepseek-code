@@ -125,7 +125,9 @@ impl ToolLoopExecutor {
         Box::pin(async move {
             let name = request.tool.as_str();
             anyhow::ensure!(
-                toolscript_bridge::hosted(name),
+                toolscript_bridge::hosted(name)
+                    || (matches!(name, "Read" | "ApplyPatch")
+                        && self.memory_target(name, &request.input)?.is_some()),
                 "Unsupported ToolScript host request"
             );
             let mut directories = self.allowed_directories.clone();
@@ -161,6 +163,7 @@ impl ToolLoopExecutor {
             self.reasoning_mode.clone(),
         );
         host.conv_id = self.conv_id.clone();
+        host.file_memory = self.file_memory.clone();
         host.permission_host_available = self.permission_host_available;
         host.auto_manual_interactive = self.auto_manual_interactive;
         host.mode_override = self.mode_override.clone();
@@ -322,8 +325,12 @@ impl ToolLoopExecutor {
         } else {
             tool
         };
-        if let Some(reason) = self.permission_hard_denial(permission_tool, input) {
-            anyhow::bail!("Permission denied: {reason}");
+        // Only the session host can classify managed memory. It rejects
+        // non-memory paths before dispatch and runs the normal permission check.
+        if !matches!(tool, "Read" | "ApplyPatch") {
+            if let Some(reason) = self.permission_hard_denial(permission_tool, input) {
+                anyhow::bail!("Permission denied: {reason}");
+            }
         }
         let reply = self
             .toolscript_request(bridge, tool, input, id, false, true)
