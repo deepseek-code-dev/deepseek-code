@@ -31,9 +31,14 @@ pub(super) fn run(
     let mut drag_mouse = None;
     let mut last_drag = Instant::now();
     let mut input_reader = crate::terminal::paste_input::Reader::new()?;
+    let mut held = HeldUpdates::default();
     screen.draw(state)?;
     loop {
         let mut dirty = false;
+        if selection.retained() && held.must_show(updates, selection.active(), Instant::now()) {
+            selection.clear()?;
+            dirty = true;
+        }
         if state.copy_feedback.is_some()
             && copy_feedback_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
         {
@@ -48,7 +53,7 @@ pub(super) fn run(
             selection_copy_at = None;
         }
         while !selection.retained() {
-            let update = updates.try_recv();
+            let update = held.next(updates);
             // Anything that can add a row comes after the text sent before it.
             if !matches!(&update, Err(mpsc::TryRecvError::Empty)
                 | Ok(Update::Text(_) | Update::Thinking(..) | Update::Activity(_) | Update::ContextUsage(_)))

@@ -14,7 +14,13 @@ async fn model(Json(body): Json<Value>) -> ([(&'static str, &'static str); 1], S
         .find(|m| m["role"] == "user")
         .unwrap();
     let text = prompt["content"].to_string();
-    let answer = if text.contains("next probe") && !text.contains("2;1R") {
+    if text.contains("selected probe") {
+        // Leaves time to select text while the turn runs.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let answer = if text.contains("selected probe") {
+        "SELECTED_OK".to_owned()
+    } else if text.contains("next probe") && !text.contains("2;1R") {
         "NEXT_OK".to_owned()
     } else if text.contains("first probe") {
         format!("{}FIRST_OK", "History row.\n\n".repeat(50))
@@ -61,6 +67,7 @@ enum Scenario {
     Late,
     Silent,
     Mouse,
+    Selection,
     Exit,
 }
 
@@ -123,6 +130,33 @@ async fn session(case: Scenario) {
             tty.send(b"\x1b[<0;12;38M\x1b[<0;12;38m");
         }
         Scenario::Exit => {}
+        Scenario::Selection => {
+            // Text that stays selected, then a button whose release got lost.
+            for mouse in [
+                b"\x1b[<0;4;6M\x1b[<32;12;6M\x1b[<0;12;6m".as_slice(),
+                b"\x1b[<0;8;6M",
+            ] {
+                tty.clear_output();
+                tty.send(b"selected probe");
+                wait(&mut tty, "❯ selected probe".as_bytes(), false).await;
+                // Enter right behind the text would count as part of a paste.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                tty.send(b"\r");
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                tty.send(mouse);
+                wait(&mut tty, b"SELECTED_OK", false).await;
+                // Both may arrive in the same read as the answer.
+                let answer = tty
+                    .transcript
+                    .windows(11)
+                    .position(|w| w == b"SELECTED_OK")
+                    .unwrap();
+                tty.wait_output_since(answer, b"done ", false).await;
+                // The idle editor is back once it captures the mouse again.
+                tty.wait_output_since(answer, b"\x1b[?1003h", false).await;
+            }
+            tty.clear_output();
+        }
         Scenario::Late | Scenario::Silent => {
             // Native inline reflow invalidates the known cursor row.
             tty.resize(35, 104);
@@ -172,7 +206,7 @@ async fn session(case: Scenario) {
         match case {
             Scenario::Late => 2,
             Scenario::Silent => 1,
-            Scenario::Mouse | Scenario::Exit => 0,
+            Scenario::Mouse | Scenario::Selection | Scenario::Exit => 0,
         }
     );
     tty.clear_output();
@@ -205,4 +239,9 @@ async fn page_up_and_mouse_flood_leave_no_reports_for_the_shell() {
 #[tokio::test]
 async fn exit_discards_queued_reports_before_the_next_shell() {
     session(Scenario::Exit).await;
+}
+
+#[tokio::test]
+async fn a_text_selection_does_not_keep_a_finished_turn_open() {
+    session(Scenario::Selection).await;
 }
