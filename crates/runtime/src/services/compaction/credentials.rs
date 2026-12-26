@@ -104,6 +104,24 @@ pub(crate) fn unseen(value: &mut Value) {
     mask_tokens(value);
 }
 
+// Only skip the random-token heuristic after normal credential scrubbing.
+// A magic prefix alone (or a truncated stream) is not evidence of an archive.
+fn complete_gzip(text: &str) -> bool {
+    use base64::Engine;
+    use std::io::Read;
+    if !text.starts_with("H4sI") || text.len() > 65536 {
+        return false;
+    }
+    let encoded: Vec<_> = text.bytes().filter(|b| !matches!(b, b'\r' | b'\n')).collect();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        return false;
+    };
+    let mut decoder = flate2::bufread::GzDecoder::new(bytes.as_slice());
+    const LIMIT: u64 = 1024 * 1024;
+    std::io::copy(&mut decoder.by_ref().take(LIMIT + 1), &mut std::io::sink())
+        .is_ok_and(|n| n <= LIMIT && decoder.get_ref().is_empty())
+}
+
 fn mask_tokens(value: &mut Value) {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_-]{32,}").unwrap());
     let random = |token: &str| {
@@ -130,7 +148,15 @@ fn mask_tokens(value: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(mask_tokens),
-        Value::Object(fields) => fields.values_mut().for_each(mask_tokens),
+        Value::Object(fields) => {
+            let complete = fields.get("stdout_truncated").is_none_or(|v| v == false);
+            for (key, item) in fields {
+                if key == "stdout" && complete && item.as_str().is_some_and(complete_gzip) {
+                    continue;
+                }
+                mask_tokens(item);
+            }
+        }
         _ => (),
     }
 }
@@ -173,6 +199,26 @@ fn scrub(value: &mut Value, secrets: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_gzip_requires_a_complete_stream_and_keeps_secret_filters() {
+        use base64::Engine;
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gz.write_all(&[b'X'; 512]).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
+        let wrapped = encoded.as_bytes().chunks(76).map(|line| std::str::from_utf8(line).unwrap())
+            .collect::<Vec<_>>().join("\n");
+        let mut value = json!({"stdout":wrapped,"stderr":"token=fixture-secret"});
+        unseen(&mut value);
+        assert_eq!(value["stdout"], wrapped);
+        assert_eq!(value["stderr"], "token=[REDACTED]");
+        assert!(complete_gzip(&wrapped));
+        assert!(!complete_gzip(&encoded[..encoded.len()-4]));
+        let mut fake = json!({"stdout":"H4sIqX7vPz2LmN8rTb4KcW9sYd3HfJ6gRa5EuVoB1iCtMnQ"});
+        unseen(&mut fake);
+        assert_eq!(fake["stdout"], "[REDACTED]");
+    }
 
     #[test]
     fn a_record_nobody_reads_keeps_no_random_token() {

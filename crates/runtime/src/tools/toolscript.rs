@@ -25,6 +25,7 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 - Discover shortcuts with `await tools.list()` (name, shortcut, loaded, nested); `await tools.has('SQLite')` tests nested availability, not approval. `return await tools.schema('SQLite')` gives native input JSON Schema or null. Discovery, LSP, MCP, Agent and messaging need the owning session. On-demand shortcuts need no ToolLoad, including via tools.call; they do not load tools for later model requests.\n\
 - Shortcuts parse JSON results automatically and otherwise return text. `tools.call(name, args)` keeps the raw result string. Both throw on failure. \
 `Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
+- `[REDACTED]` means data was changed; never treat it as raw bytes or decode it as base64. Nested history may mask more than the script result.\n\
 - Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
 - Each call runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
