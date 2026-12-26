@@ -8,6 +8,7 @@ use crate::db::session_store::{FileReadStamp, SessionDb};
 use crate::native_engine::tool_loop::EngineEvent;
 use tokio::sync::mpsc;
 
+mod image_validation;
 mod structured;
 
 /// Text over this size needs offset/limit or allow_large.
@@ -789,8 +790,8 @@ fn image(path: &Path, extension: &str, bytes: &[u8]) -> Result<Value> {
         bytes.len() / 1024 / 1024,
         MAX_IMAGE_BYTES / 1024 / 1024
     );
+    let display_path = super::format_path(path, super::uses_brush_shell());
     let Some(media_type) = crate::runtime::image_media_type_from_bytes(bytes) else {
-        let display_path = super::format_path(path, super::uses_brush_shell());
         return Ok(json!({
             "content": format!(
                 "{display_path} is named .{extension} but its bytes are not a supported PNG, JPEG, GIF, or WebP image; inspect it with Bash `file`."
@@ -798,12 +799,15 @@ fn image(path: &Path, extension: &str, bytes: &[u8]) -> Result<Value> {
             "is_error": true,
         }));
     };
+    // A damaged image would make the provider refuse every later request.
+    image_validation::validate(bytes, media_type).map_err(|e| {
+        anyhow!("Invalid image {display_path} ({media_type}): {e}; no image attached.")
+    })?;
     let note = if image_media_type(extension) == Some(media_type) {
         String::new()
     } else {
         format!("; the .{extension} extension does not match its bytes")
     };
-    let display_path = super::format_path(path, super::uses_brush_shell());
     use base64::Engine;
     Ok(json!({
         "content": format!("Image file {display_path} ({media_type}, {} bytes{note})", bytes.len()),
@@ -1009,6 +1013,14 @@ mod tests {
         assert_eq!(out["content"], format!("     1\t{content}"));
     }
 
+    pub(super) fn pixel(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(1, 1)
+            .write_to(&mut out, format)
+            .unwrap();
+        out.into_inner()
+    }
+
     #[test]
     fn reads_ranges_notebooks_images_and_reports_limits() {
         let dir = tempfile::tempdir().unwrap();
@@ -1052,12 +1064,28 @@ mod tests {
         ));
 
         std::fs::write(dir.path().join("p.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-        let image = execute(json!({"file_path":"p.png"}), cwd).unwrap();
-        assert_eq!(image["image"]["media_type"], "image/png");
-        assert_eq!(image["image"]["data"], "iVBORw0KGgo=");
+        assert!(execute(json!({"file_path":"p.png"}), cwd)
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid image"));
+        let mixed = execute(
+            json!({"files":[{"file_path":"p.png"},{"file_path":"a.txt"}]}),
+            cwd,
+        )
+        .unwrap();
+        assert!(mixed["files"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid image"));
+        assert!(mixed["content"].as_str().unwrap().contains("one"));
+        assert!(mixed.get("image").is_none());
 
         // The bytes, not the extension, decide the declared type.
-        std::fs::write(dir.path().join("webp.png"), b"RIFF\x00\x00\x00\x00WEBP").unwrap();
+        std::fs::write(
+            dir.path().join("webp.png"),
+            pixel(image::ImageFormat::WebP),
+        )
+        .unwrap();
         let image = execute(json!({"file_path":"webp.png"}), cwd).unwrap();
         assert_eq!(image["image"]["media_type"], "image/webp");
         assert!(image["content"]
@@ -1676,7 +1704,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().to_str().unwrap();
         std::fs::write(directory.path().join("a.txt"), "one\ntwo\n").unwrap();
-        std::fs::write(directory.path().join("p.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(
+            directory.path().join("p.png"),
+            pixel(image::ImageFormat::Png),
+        )
+        .unwrap();
         std::fs::write(
             directory.path().join("n.ipynb"),
             r#"{"cells":[{"id":"c1","cell_type":"code","source":["print(1)\n"],"outputs":[]}]}"#,
@@ -1724,7 +1756,7 @@ mod tests {
         crate::tools::screenshot_file::test_hooks::reset_verifications();
         let (path, _) = crate::tools::screenshot_file::save(
             screenshots.path(),
-            &base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xffimage"),
+            &base64::engine::general_purpose::STANDARD.encode(pixel(image::ImageFormat::Jpeg)),
         )
         .unwrap();
         let canonical = Path::new(&path).canonicalize().unwrap();

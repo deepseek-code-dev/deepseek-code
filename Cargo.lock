@@ -2874,6 +2874,7 @@ dependencies = [
  "once_cell",
  "open",
  "pdf-extract",
+ "png 0.18.1",
  "portable-pty",
  "r2d2",
  "r2d2_sqlite",
