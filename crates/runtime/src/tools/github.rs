@@ -279,7 +279,11 @@ pub(super) async fn execute(input: Value, cwd: &str) -> Result<Value> {
 
 /// The body of `execute`, with program resolution separated so the
 /// missing-binary path is reachable without mutating PATH.
-pub(super) async fn execute_with(program: Option<&Path>, input: Value, cwd: &str) -> Result<Value> {
+pub(super) async fn execute_with(
+    program: Option<&Path>,
+    mut input: Value,
+    cwd: &str,
+) -> Result<Value> {
     let operation = input["operation"]
         .as_str()
         .with_context(|| format!("operation is required; one of: {}", OPERATIONS.join(", ")))?
@@ -292,6 +296,7 @@ pub(super) async fn execute_with(program: Option<&Path>, input: Value, cwd: &str
         "Unsupported GitHub operation {operation}; one of: {}",
         OPERATIONS.join(", ")
     );
+    accept_number_aliases(&mut input)?;
     let program = match program {
         Some(program) => program.to_path_buf(),
         None => return Ok(missing_gh(&operation)),
@@ -348,6 +353,23 @@ fn repository(input: &Value) -> Result<Option<String>> {
         "repo must be owner/name using letters, digits, '.', '-' or '_', not {repo}"
     );
     Ok(Some(format!("{owner}/{name}")))
+}
+
+/// Models often write `pr` for `number`. Without this, `pr_status` would ignore
+/// it and report the current branch's PR. Two different targets are refused.
+fn accept_number_aliases(input: &mut Value) -> Result<()> {
+    for alias in ["pr", "pr_number", "issue", "issue_number"] {
+        let Some(value) = input.get(alias).filter(|v| !v.is_null()).cloned() else {
+            continue;
+        };
+        let known = input.get("number").filter(|v| !v.is_null());
+        ensure!(
+            known.is_none_or(|number| *number == value),
+            "number and {alias} name different targets; pass only number"
+        );
+        input["number"] = value;
+    }
+    Ok(())
 }
 
 fn number(input: &Value) -> Result<u64> {

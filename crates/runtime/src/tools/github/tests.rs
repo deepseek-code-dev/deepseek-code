@@ -532,6 +532,37 @@ async fn a_verified_merge_is_reported_as_merged() {
     assert!(fake.argv_at(1).contains(&"--merge".to_owned()));
 }
 
+#[test]
+fn number_aliases_name_the_target_and_never_override_it() {
+    for alias in ["pr", "pr_number", "issue", "issue_number"] {
+        let mut input = json!({"operation":"pr_status", alias:7});
+        super::accept_number_aliases(&mut input).unwrap();
+        assert_eq!(super::number(&input).unwrap(), 7, "{alias}");
+        let mut same = json!({"number":7, alias:7});
+        super::accept_number_aliases(&mut same).unwrap();
+        let mut other = json!({"number":8, alias:7});
+        let error = super::accept_number_aliases(&mut other).unwrap_err();
+        assert!(error.to_string().contains("different targets"), "{error}");
+    }
+    let mut none = json!({"operation":"pr_status","pr":null});
+    super::accept_number_aliases(&mut none).unwrap();
+    assert!(none.get("number").is_none());
+}
+
+#[tokio::test]
+async fn conflicting_targets_never_run_gh() {
+    let fake = Fake::new();
+    fake.emit("", "", 0);
+    let error = super::execute_with(
+        Some(&fake.program),
+        json!({"operation":"pr_merge","number":1,"pr":2}),
+        fake.cwd().to_str().unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("different targets"), "{error}");
+}
+
 #[tokio::test]
 async fn merge_refuses_a_body() {
     let fake = Fake::new();
