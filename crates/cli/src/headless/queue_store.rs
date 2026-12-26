@@ -9,9 +9,12 @@ pub(super) fn create_app_session(paths: &RuntimePaths, id: &str, cwd: &Path) -> 
     let (model, provider) = crate::config::select(&cli, paths, None, None)
         .map(|selection| (selection.model, selection.provider_id))
         .unwrap_or_default();
-    paths
+    let session = paths
         .open_stores()?
-        .create_code_session(cwd, &model, &provider, id)
+        .create_code_session(cwd, &model, &provider, id)?;
+    // The child resumes this session, so it does not apply the default itself.
+    crate::config::apply_default_effort(paths, &session)?;
+    Ok(session)
 }
 
 impl DclEngine {

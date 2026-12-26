@@ -16,6 +16,8 @@ pub mod method {
     pub const INITIALIZED: &str = "initialized";
     pub const ACCOUNT_READ: &str = "account/read";
     pub const MODEL_LIST: &str = "model/list";
+    /// A dcl extension: the modes `permissionMode` accepts.
+    pub const PERMISSION_MODE_LIST: &str = "permissionMode/list";
     pub const PROJECT_LIST: &str = "project/list";
     pub const PROJECT_CREATE: &str = "project/create";
     pub const THREAD_START: &str = "thread/start";

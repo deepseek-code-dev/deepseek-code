@@ -1562,3 +1562,14 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 修改 `crates/cli/src/terminal/prompt_search.rs`、`terminal/editor.rs` 或 `terminal/live.rs` 的 `Ctrl+R`，或会话库的 `sent_prompts`、`sessions_in`、`glance` 后：
 
 - 手动：在有数百个会话的数据目录按 `Ctrl+R`，面板应立即出现，标题在读完前显示 `loading…`；改变终端宽度，不足 100 列时不显示右侧预览。
+
+## app-server 的思考强度与权限模式
+
+改动范围：`crates/app-server/src/lib.rs`、`crates/headless/src/lib.rs`、`crates/cli/src/headless.rs`、`crates/cli/src/config.rs`。
+
+1. `model/list` 中每个模型只列自己支持的思考强度；关闭思考的模型为空列表。默认强度换算成该模型支持的级别。
+2. 新线程没有指定强度时使用保存的默认强度，模型请求中也是这个值；之后修改默认值，已有线程不变。只改强度、不同时改模型也要生效，服务重启后保留，传 `default` 换回默认值。
+3. `permissionMode/list` 列出六种模式。`permissionMode` 可在新建、恢复、复制线程、修改设置和开始回合时传入，响应和 `thread/settings/updated` 返回实际生效的模式。未知模式报错且不改设置。
+4. 手工：以 `plan` 模式让模型写计划并批准，`thread/resume` 返回批准后的模式，下一轮可以修改文件。
+
+自动回归：`app_server_offers_efforts_and_modes_and_applies_the_chosen_ones`、`each_model_lists_its_own_efforts`、`planning_tools_report_the_mode_they_leave_behind`、`catalog_lists_enabled_text_models_of_enabled_providers`。

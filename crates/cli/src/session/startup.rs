@@ -186,11 +186,7 @@ impl Session {
             Some(_) => None,
         };
         if resumed_id.is_none() && cli.effort.is_none() {
-            use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
-            if let Some(effort) = crate::config::default_effort(paths)? {
-                let prefs = Preferences { effort: Some(effort), ..Default::default() };
-                selected.repository().set_preference(PREFERENCES, Some(&prefs))?;
-            }
+            crate::config::apply_default_effort(paths, &selected)?;
         }
         if missing_workspace.is_none() {
             store

@@ -742,7 +742,7 @@ mod tests {
         let catalog = vec![Model {
             id: "ds::flash".to_owned(),
             name: "Flash".to_owned(),
-            input: None,
+            ..Default::default()
         }];
         let state = models_state(&catalog, Some("ds::flash")).unwrap();
         assert_eq!(state["currentModelId"], "ds::flash");

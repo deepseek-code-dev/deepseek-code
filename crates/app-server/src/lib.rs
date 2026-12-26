@@ -53,7 +53,35 @@ mod queue;
 pub use connections::SharedServer;
 
 /// Reasoning efforts a turn may pick, by Codex name; `none` turns thinking off.
+/// Listed for a model whose own efforts are unknown.
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+/// The engine's word for leaving the effort to the model.
+const DEFAULT_EFFORT: &str = "default";
+/// Permission modes a client may pick, with a name and what each one does.
+const PERMISSION_MODES: [(&str, &str, &str); 6] = [
+    ("ask", "Ask", "Asks before tools that need permission"),
+    (
+        "accept-edits",
+        "Accept edits",
+        "Changes files in the project without asking",
+    ),
+    (
+        "plan",
+        "Plan",
+        "Reads and plans, and changes nothing until the plan is approved",
+    ),
+    (
+        "auto",
+        "Auto",
+        "Runs routine work and asks about risky calls",
+    ),
+    (
+        "dont-ask",
+        "Don't ask",
+        "Refuses whatever would need permission",
+    ),
+    ("bypass", "Bypass", "Runs tools without asking"),
+];
 /// The most text a saved reasoning or tool output item replays. A long turn
 /// can store hundreds of kilobytes of thinking, which remote clients relay to
 /// a phone in one history page; the full text stays in the session.
@@ -93,6 +121,8 @@ struct Thread<S> {
     /// The model reported when the client chose none: the saved model of a
     /// resumed thread, otherwise dcl's configured default.
     default_model: Option<String>,
+    /// The effort reported when the client chose none, found the same way.
+    default_effort: Option<String>,
     state: Mutex<ThreadState>,
     worker: S,
 }
@@ -105,6 +135,9 @@ struct ThreadState {
     /// Codex `AskForApproval` and `SandboxPolicy` values, kept as sent.
     approval: Value,
     sandbox: Value,
+    /// The mode chosen by `permissionMode`, or by an approved plan. Otherwise
+    /// the approval policy decides.
+    permission_mode: Option<&'static str>,
     /// The dcl sandbox mode for `--sandbox`, only once the client chose one:
     /// the default leaves the child's own settings in charge.
     sandbox_mode: Option<&'static str>,
@@ -126,6 +159,27 @@ struct ThreadState {
     goal_announced: bool,
     /// A goal check between two turns; dropping this gives it up.
     checking: Option<oneshot::Sender<()>>,
+}
+
+impl<S> Thread<S> {
+    /// The Codex name of the effort turns use, if known.
+    fn effort(&self, state: &ThreadState) -> Option<String> {
+        let effort = state.effort.as_deref().or(self.default_effort.as_deref());
+        effort.filter(|e| *e != DEFAULT_EFFORT).map(codex_effort)
+    }
+}
+
+impl ThreadState {
+    /// The policy reported with a mode is one that is no looser, because
+    /// clients send it back with later requests.
+    fn set_permission_mode(&mut self, mode: &'static str) {
+        self.permission_mode = Some(mode);
+        self.approval = json!(match mode {
+            "auto" => "on-request",
+            "bypass" => "never",
+            _ => "untrusted",
+        });
+    }
 }
 
 struct Active {
@@ -352,6 +406,7 @@ impl<E: Engine> Server<E> {
                 Ok(json!({"account": null, "userId": null, "requiresOpenaiAuth": false}))
             }
             method::MODEL_LIST => Ok(self.model_list().await),
+            method::PERMISSION_MODE_LIST => Ok(self.permission_mode_list()),
             method::PROJECT_LIST => self.project_list().await,
             method::PROJECT_CREATE => self.project_create(&params).await,
             method::THREAD_START => self.thread_start(&params).await,
@@ -407,6 +462,47 @@ impl<E: Engine> Server<E> {
             .await
             .unwrap_or_default();
         json!({"data": model_entries(&models), "nextCursor": null})
+    }
+
+    /// The modes a thread may use: all, or the one fixed by the host.
+    fn permission_mode_list(&self) -> Value {
+        let fixed = self.options.permission_mode.as_deref();
+        let default = fixed.unwrap_or("auto");
+        let data: Vec<Value> = PERMISSION_MODES
+            .iter()
+            .filter(|(id, ..)| fixed.is_none_or(|fixed| fixed == *id))
+            .map(|(id, name, description)| {
+                json!({"id": id, "displayName": name, "description": description, "isDefault": *id == default})
+            })
+            .collect();
+        json!({"data": data, "nextCursor": null})
+    }
+
+    /// Refuses a `permissionMode` that would not take effect.
+    fn check_permission_mode(&self, params: &Value) -> Result<(), (i64, String)> {
+        let value = &params["permissionMode"];
+        if value.is_null() {
+            return Ok(());
+        }
+        let mode = value
+            .as_str()
+            .and_then(known_mode)
+            .ok_or_else(|| invalid(format!("unknown permissionMode: {value}")))?;
+        match self.options.permission_mode.as_deref() {
+            Some(fixed) if fixed != mode => Err(invalid(format!(
+                "the server was started with permission mode {fixed}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn effective_mode(&self, state: &ThreadState) -> String {
+        self.options.permission_mode.clone().unwrap_or_else(|| {
+            state
+                .permission_mode
+                .unwrap_or_else(|| permission_mode(&state.approval, &state.sandbox))
+                .to_owned()
+        })
     }
 
     /// dcl projects with folders, plus one per session directory outside them,
@@ -511,13 +607,31 @@ impl<E: Engine> Server<E> {
         }
     }
 
-    fn new_state(&self, cwd: &Path, params: &Value, name: Option<String>) -> ThreadState {
+    /// The saved default, read only for a client that goes back to it.
+    async fn default_effort(&self, params: &Value) -> Result<Option<String>, (i64, String)> {
+        match effort_param(params) {
+            Some(effort) if dcl_effort(effort).is_none() => {
+                self.blocking(|engine| Ok(engine.models().default_effort))
+                    .await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn new_state(
+        &self,
+        cwd: &Path,
+        params: &Value,
+        name: Option<String>,
+        default_effort: Option<&str>,
+    ) -> ThreadState {
         let (approval, sandbox) = self.default_permissions();
         let mut state = ThreadState {
             model: None,
             effort: None,
             approval,
             sandbox: sandbox_policy(&json!(sandbox), cwd),
+            permission_mode: None,
             sandbox_mode: None,
             name,
             name_pending: false,
@@ -530,7 +644,7 @@ impl<E: Engine> Server<E> {
             goal_announced: false,
             checking: None,
         };
-        apply_settings(&mut state, params, cwd);
+        apply_settings(&mut state, params, cwd, default_effort);
         state
     }
 
@@ -542,23 +656,22 @@ impl<E: Engine> Server<E> {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(invalid("cwd must be an existing absolute directory"));
         }
+        self.check_permission_mode(params)?;
         let id = uuid::Uuid::new_v4().to_string();
         let (target, directory) = (id.clone(), cwd.clone());
-        let (instance, default_model) = self
+        let (instance, models) = self
             .blocking(move |engine| {
-                Ok((
-                    engine.create_thread(&target, &directory)?,
-                    engine.models().default,
-                ))
+                Ok((engine.create_thread(&target, &directory)?, engine.models()))
             })
             .await?;
-        let state = self.new_state(&cwd, params, None);
+        let state = self.new_state(&cwd, params, None, models.default_effort.as_deref());
         let thread = self.register(Thread {
             id,
             instance,
             cwd,
             created_at: now_secs(),
-            default_model,
+            default_model: models.default,
+            default_effort: models.default_effort,
             state: Mutex::new(state),
             worker: Default::default(),
         });
@@ -664,10 +777,12 @@ impl<E: Engine> Server<E> {
         id: &str,
         params: &Value,
     ) -> Result<(Arc<Thread<E::Session>>, Option<Vec<Value>>), (i64, String)> {
+        self.check_permission_mode(params)?;
+        let default_effort = self.default_effort(params).await?;
         if let Some(thread) = self.loaded(id) {
             self.check_instance(&thread).await?;
             let mut state = thread.state.lock().unwrap();
-            apply_settings(&mut state, params, &thread.cwd);
+            apply_settings(&mut state, params, &thread.cwd, default_effort.as_deref());
             state.subscribed = true;
             drop(state);
             self.subscribe(id);
@@ -684,7 +799,8 @@ impl<E: Engine> Server<E> {
             .filter(|p| p.is_absolute())
             .ok_or_else(|| invalid("the thread has no working directory"))?;
         let saved_model = row.model;
-        let mut state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
+        let name = row.title.filter(|t| !t.trim().is_empty());
+        let mut state = self.new_state(&cwd, params, name, default_effort.as_deref());
         state.git_info = self.git_info(id).await?;
         // Another request may have loaded it meanwhile; keep that one.
         let mut threads = self.threads.lock().unwrap();
@@ -697,6 +813,7 @@ impl<E: Engine> Server<E> {
                     cwd,
                     created_at: secs(&row.created_at),
                     default_model: saved_model,
+                    default_effort: row.effort,
                     state: Mutex::new(state),
                     worker: Default::default(),
                 })
@@ -735,6 +852,8 @@ impl<E: Engine> Server<E> {
             return Err(invalid("only whole-thread forks are supported"));
         }
         let source = thread_id(params)?;
+        self.check_permission_mode(params)?;
+        let default_effort = self.default_effort(params).await?;
         let (row, _) = self
             .saved(&source)
             .await?
@@ -754,13 +873,15 @@ impl<E: Engine> Server<E> {
             .filter(|p| p.is_absolute())
             .ok_or_else(|| invalid("the thread has no working directory"))?;
         let saved_model = row.model;
-        let state = self.new_state(&cwd, params, row.title.filter(|t| !t.trim().is_empty()));
+        let name = row.title.filter(|t| !t.trim().is_empty());
+        let state = self.new_state(&cwd, params, name, default_effort.as_deref());
         let thread = self.register(Thread {
             id: id.clone(),
             instance,
             cwd,
             created_at: now_secs(),
             default_model: saved_model,
+            default_effort: row.effort,
             state: Mutex::new(state),
             worker: Default::default(),
         });
@@ -902,12 +1023,17 @@ impl<E: Engine> Server<E> {
                 let state = thread.state.lock().unwrap();
                 (
                     state.model.clone().or(model),
-                    state.effort.clone(),
+                    thread.effort(&state),
                     state.name.clone().or(name.map(str::to_owned)),
                     state.git_info.clone(),
                 )
             }
-            None => (model, None, name.map(str::to_owned), Value::Null),
+            None => (
+                model,
+                row.effort.as_deref().map(codex_effort),
+                name.map(str::to_owned),
+                Value::Null,
+            ),
         };
         thread_json(&ThreadView {
             id: &row.id,
@@ -915,7 +1041,7 @@ impl<E: Engine> Server<E> {
             cwd: Path::new(row.workspace_path.as_deref().unwrap_or_default()),
             name: name.as_deref(),
             model: model.as_deref(),
-            effort: effort.as_deref(),
+            effort,
             created_at: secs(&row.created_at),
             updated_at: secs(&row.updated_at),
             status: self.status(&row.id),
@@ -1062,8 +1188,9 @@ impl<E: Engine> Server<E> {
                 "approvalsReviewer": "user",
                 "sandboxPolicy": state.sandbox,
                 "model": state.model.clone().or_else(|| thread.default_model.clone()).unwrap_or_default(),
-                "effort": state.effort.as_deref().map(codex_effort),
-                "reasoningEffort": state.effort.as_deref().map(codex_effort),
+                "effort": thread.effort(&state),
+                "reasoningEffort": thread.effort(&state),
+                "permissionMode": self.effective_mode(&state),
             })
         };
         self.notify(
@@ -1087,7 +1214,7 @@ impl<E: Engine> Server<E> {
             cwd: &thread.cwd,
             name: state.name.as_deref(),
             model: model.as_deref(),
-            effort: state.effort.as_deref(),
+            effort: thread.effort(&state),
             created_at: thread.created_at,
             updated_at: now_secs(),
             status: status_value(&state),
@@ -1116,7 +1243,8 @@ impl<E: Engine> Server<E> {
             "approvalPolicy": state.approval,
             "approvalsReviewer": "user",
             "sandbox": state.sandbox,
-            "reasoningEffort": state.effort.as_deref().map(codex_effort),
+            "reasoningEffort": thread.effort(&state),
+            "permissionMode": self.effective_mode(&state),
         })
     }
 
@@ -1229,11 +1357,7 @@ impl<E: Engine> Server<E> {
     ) -> headless::TurnRequest {
         let (model, effort, mode, sandbox) = {
             let state = thread.state.lock().unwrap();
-            let mode = self
-                .options
-                .permission_mode
-                .clone()
-                .unwrap_or_else(|| permission_mode(&state.approval, &state.sandbox).to_owned());
+            let mode = self.effective_mode(&state);
             let sandbox = state.sandbox_mode.map(str::to_owned);
             (state.model.clone(), state.effort.clone(), mode, sandbox)
         };
@@ -1622,6 +1746,13 @@ impl<E: Engine> Server<E> {
             TurnEvent::Thinking(delta) => projector.text(TextKind::Reasoning, &delta),
             TurnEvent::ToolStart { id, name, input } => projector.tool_start(&id, &name, &input),
             TurnEvent::ToolResult { id, failed, output } => {
+                let tool = projector.tools.get(&id).map(|tool| tool.name.as_str());
+                if let Some(mode) = tool
+                    .filter(|_| !failed)
+                    .and_then(|tool| planned_mode(tool, &output))
+                {
+                    thread.state.lock().unwrap().set_permission_mode(mode);
+                }
                 projector.tool_result(&id, failed, &output)
             }
             TurnEvent::Permission {
@@ -1767,19 +1898,36 @@ impl<E: Engine> Server<E> {
     }
 }
 
+fn effort_param(params: &Value) -> Option<&str> {
+    params["effort"]
+        .as_str()
+        .or_else(|| params["reasoningEffort"].as_str())
+}
+
 /// Applies the settings a thread or turn request may carry.
-fn apply_settings(state: &mut ThreadState, params: &Value, cwd: &Path) {
+fn apply_settings(
+    state: &mut ThreadState,
+    params: &Value,
+    cwd: &Path,
+    default_effort: Option<&str>,
+) {
     if let Some(model) = params["model"].as_str().filter(|m| !m.is_empty()) {
         state.model = Some(model.to_owned());
     }
-    if let Some(effort) = params["effort"]
-        .as_str()
-        .or_else(|| params["reasoningEffort"].as_str())
-    {
-        state.effort = dcl_effort(effort).map(str::to_owned);
+    if let Some(effort) = effort_param(params) {
+        // Going back to the default replaces the effort of earlier turns.
+        state.effort = dcl_effort(effort)
+            .or(default_effort)
+            .or(Some(DEFAULT_EFFORT))
+            .map(str::to_owned);
     }
     if !params["approvalPolicy"].is_null() {
         state.approval = params["approvalPolicy"].clone();
+        // The latest choice counts, whichever way the client made it.
+        state.permission_mode = None;
+    }
+    if let Some(mode) = params["permissionMode"].as_str().and_then(known_mode) {
+        state.set_permission_mode(mode);
     }
     for key in ["sandboxPolicy", "sandbox"] {
         if !params[key].is_null() {
@@ -1830,10 +1978,28 @@ fn permission_mode(approval: &Value, sandbox: &Value) -> &'static str {
     }
 }
 
+/// A permission mode by its dcl name, also as written in tool results.
+fn known_mode(name: &str) -> Option<&'static str> {
+    let name = name.replace('_', "-");
+    PERMISSION_MODES
+        .iter()
+        .find_map(|(id, ..)| (*id == name).then_some(*id))
+}
+
+/// The mode a session is in after a finished planning tool.
+fn planned_mode(tool: &str, output: &str) -> Option<&'static str> {
+    if !matches!(tool, "EnterPlanMode" | "ExitPlanMode") {
+        return None;
+    }
+    let output: Value = serde_json::from_str(output).ok()?;
+    known_mode(output["mode"].as_str()?)
+}
+
 fn dcl_effort(codex: &str) -> Option<&'static str> {
     match codex {
         "none" => Some("off"),
-        "minimal" | "low" => Some("low"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
         "xhigh" => Some("xhigh"),
@@ -1910,24 +2076,33 @@ fn project_json(
 /// Codex `Model` entries for every enabled text model of every enabled provider.
 fn model_entries(models: &Models) -> Vec<Value> {
     let default = models.default.as_deref();
-    let effort = models.default_effort.as_deref().map(codex_effort);
-    let default_effort = effort.as_deref();
-    let efforts: Vec<Value> = EFFORTS
-        .iter()
-        .map(|effort| json!({"reasoningEffort": effort, "description": ""}))
-        .collect();
+    let default_effort = models.default_effort.as_deref().map(codex_effort);
+    let options = |efforts: &[String]| -> Vec<Value> {
+        efforts
+            .iter()
+            .map(|effort| json!({"reasoningEffort": effort, "description": ""}))
+            .collect()
+    };
+    let general = options(&EFFORTS.map(str::to_owned));
     let mut entries: Vec<Value> = models
         .entries
         .iter()
         .map(|model| {
             let id = &model.id;
+            let (efforts, effort) = match &model.efforts {
+                Some(efforts) => {
+                    let names: Vec<String> = efforts.iter().map(|e| codex_effort(e)).collect();
+                    (options(&names), model.default_effort.as_deref().map(codex_effort))
+                }
+                None => (general.clone(), default_effort.clone()),
+            };
             json!({
                 "id": id, "model": id, "upgrade": null, "upgradeInfo": null, "availabilityNux": null,
                 "displayName": model.name, "description": "", "modelSpecialty": null,
                 "hidden": false, "supportedReasoningEfforts": efforts,
                 // Not a listed effort when dcl has no saved default, so a
                 // client leaves the effort to dcl.
-                "defaultReasoningEffort": default_effort.unwrap_or("default"),
+                "defaultReasoningEffort": effort.as_deref().unwrap_or("default"),
                 "inputModalities": model.input, "supportsPersonality": false, "multiAgentVersion": null,
                 "additionalSpeedTiers": [], "serviceTiers": [], "defaultServiceTier": null,
                 "availableAccessPrograms": null, "isDefault": Some(id.as_str()) == default,
@@ -1940,7 +2115,7 @@ fn model_entries(models: &Models) -> Vec<Value> {
         // An alias or temporary provider is still the model turns use.
         let mut entry = entries.first().cloned().unwrap_or_else(|| {
             json!({"upgrade": null, "upgradeInfo": null, "availabilityNux": null, "description": "", "modelSpecialty": null,
-                   "hidden": false, "supportedReasoningEfforts": efforts, "inputModalities": ["text"],
+                   "hidden": false, "inputModalities": ["text"],
                    "supportsPersonality": false, "multiAgentVersion": null, "additionalSpeedTiers": [],
                    "serviceTiers": [], "defaultServiceTier": null, "availableAccessPrograms": null})
         });
@@ -1948,7 +2123,8 @@ fn model_entries(models: &Models) -> Vec<Value> {
         entry["model"] = json!(default);
         entry["displayName"] = json!(default);
         entry["inputModalities"] = json!(models.default_input);
-        entry["defaultReasoningEffort"] = json!(default_effort.unwrap_or("default"));
+        entry["supportedReasoningEfforts"] = json!(general);
+        entry["defaultReasoningEffort"] = json!(default_effort.as_deref().unwrap_or("default"));
         entry["isDefault"] = json!(true);
         entries.insert(0, entry);
     }
@@ -1961,7 +2137,7 @@ struct ThreadView<'a> {
     cwd: &'a Path,
     name: Option<&'a str>,
     model: Option<&'a str>,
-    effort: Option<&'a str>,
+    effort: Option<String>,
     created_at: i64,
     updated_at: i64,
     status: Value,
@@ -1974,7 +2150,7 @@ fn thread_json(view: &ThreadView) -> Value {
         "id": view.id, "sessionId": view.id, "forkedFromId": view.forked_from, "parentThreadId": null,
         "preview": view.name.unwrap_or(""), "ephemeral": false, "section": null, "sectionEnteredAt": null,
         "projectId": null, "historyMode": "legacy", "modelProvider": "deepseek-code", "model": view.model,
-        "reasoningEffort": view.effort.map(codex_effort), "createdAt": view.created_at, "updatedAt": view.updated_at,
+        "reasoningEffort": view.effort, "createdAt": view.created_at, "updatedAt": view.updated_at,
         "recencyAt": null, "status": view.status, "path": null, "cwd": view.cwd,
         "cliVersion": VERSION, "originator": null, "source": "appServer", "threadSource": null,
         "agentNickname": null, "agentRole": null, "gitInfo": view.git_info, "name": view.name, "turns": view.turns,
@@ -3051,7 +3227,7 @@ mod tests {
             json!(["/w"])
         );
         assert_eq!(dcl_effort("none"), Some("off"));
-        assert_eq!(dcl_effort("minimal"), Some("low"));
+        assert_eq!(dcl_effort("minimal"), Some("minimal"));
         assert_eq!(dcl_effort("ultra"), None);
         assert_eq!(codex_effort("off"), "none");
     }
@@ -3062,6 +3238,7 @@ mod tests {
             id: format!("ds::{id}"),
             name: id.to_owned(),
             input: Some(input.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
         };
         let mut models = Models {
             entries: vec![
@@ -3091,5 +3268,53 @@ mod tests {
             (Some("sonnet"), Some(true))
         );
         assert_eq!(alias[1]["defaultReasoningEffort"], "high");
+    }
+
+    #[test]
+    fn each_model_lists_its_own_efforts() {
+        let model = |id: &str, efforts: Option<&[&str]>, default: Option<&str>| headless::Model {
+            id: id.to_owned(),
+            efforts: efforts.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            default_effort: default.map(str::to_owned),
+            ..Default::default()
+        };
+        let entries = model_entries(&Models {
+            entries: vec![
+                model("plain", Some(&[]), None),
+                model("some", Some(&["off", "high"]), Some("high")),
+                model("unknown", None, None),
+            ],
+            default: Some("alias".into()),
+            default_effort: Some("medium".into()),
+            ..Default::default()
+        });
+        let listed = |at: usize| {
+            let efforts = entries[at]["supportedReasoningEfforts"].as_array().unwrap();
+            let names: Vec<_> = efforts
+                .iter()
+                .map(|e| e["reasoningEffort"].clone())
+                .collect();
+            (names, entries[at]["defaultReasoningEffort"].clone())
+        };
+        let general: Vec<Value> = EFFORTS.iter().map(|e| json!(e)).collect();
+        assert_eq!(listed(0), (general.clone(), json!("medium")), "alias");
+        assert_eq!(listed(1), (vec![], json!("default")));
+        assert_eq!(
+            listed(2),
+            (vec![json!("none"), json!("high")], json!("high"))
+        );
+        assert_eq!(listed(3), (general, json!("medium")));
+    }
+
+    #[test]
+    fn planning_tools_report_the_mode_they_leave_behind() {
+        let approved = r#"{"approved":true,"mode":"accept_edits"}"#;
+        assert_eq!(planned_mode("ExitPlanMode", approved), Some("accept-edits"));
+        assert_eq!(
+            planned_mode("EnterPlanMode", r#"{"mode":"plan"}"#),
+            Some("plan")
+        );
+        assert_eq!(planned_mode("Bash", approved), None);
+        assert_eq!(planned_mode("ExitPlanMode", "not JSON"), None);
     }
 }

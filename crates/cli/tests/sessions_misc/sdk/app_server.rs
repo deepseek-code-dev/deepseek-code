@@ -1254,3 +1254,120 @@ async fn app_server_goal_without_progress_ends_paused() {
     assert_eq!(turns, 9);
     app.close().await;
 }
+
+/// The effort of the latest model request, as sent to the provider.
+fn sent_effort(server: &Server) -> Value {
+    let requests = server.fixture.requests.lock().unwrap();
+    let body = requests.last().unwrap();
+    match &body["reasoning_effort"] {
+        Value::Null => body["reasoning"]["effort"].clone(),
+        effort => effort.clone(),
+    }
+}
+
+#[tokio::test]
+async fn app_server_offers_efforts_and_modes_and_applies_the_chosen_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::Text).await;
+    write_provider(root.path(), &server.url);
+    let file = root.path().join("data/config/config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["effort"] = json!("medium");
+    config["providers"][0]["models"][0]["thinking_level_map"] =
+        json!({"low":"low","medium":"medium","high":"high"});
+    std::fs::write(&file, config.to_string()).unwrap();
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+
+    let models = app.call("model/list", json!({})).await;
+    let model = &models["data"][0];
+    let efforts: Vec<_> = model["supportedReasoningEfforts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|effort| effort["reasoningEffort"].as_str().unwrap())
+        .collect();
+    assert_eq!(efforts, ["low", "medium", "high"]);
+    assert_eq!(model["defaultReasoningEffort"], "medium");
+    let modes = app.call("permissionMode/list", json!({})).await;
+    let modes: Vec<_> = modes["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mode| (mode["id"].as_str().unwrap(), mode["isDefault"] == true))
+        .collect();
+    assert_eq!(modes.len(), 6, "{modes:?}");
+    assert!(modes.contains(&("auto", true)) && modes.contains(&("plan", false)));
+
+    // Without a choice a new thread gets the saved default.
+    let started = app.call("thread/start", json!({"cwd":cwd})).await;
+    let thread = started["thread"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(started["reasoningEffort"], "medium");
+    assert_eq!(started["permissionMode"], "auto");
+    app.turn(&thread, "one").await;
+    assert_eq!(sent_effort(&server), "medium");
+
+    // The client's choice wins and is confirmed.
+    app.take_notes();
+    app.call(
+        "thread/settings/update",
+        json!({"threadId":thread,"effort":"high","permissionMode":"plan"}),
+    )
+    .await;
+    let settings = note(&app.take_notes(), "thread/settings/updated").clone();
+    let settings = &settings["params"]["threadSettings"];
+    assert_eq!(settings["permissionMode"], "plan", "{settings}");
+    assert_eq!(settings["effort"], "high");
+    app.turn(&thread, "two").await;
+    assert_eq!(sent_effort(&server), "high");
+    #[cfg(target_os = "linux")]
+    {
+        let argv = std::fs::read(format!("/proc/{}/cmdline", children(&app)[0])).unwrap();
+        let argv = String::from_utf8_lossy(&argv).replace('\0', " ");
+        assert!(argv.contains("--permission-mode plan"), "{argv}");
+    }
+
+    let back = json!({"threadId":thread,"effort":"default"});
+    let back = app.call("thread/resume", back).await;
+    assert_eq!(back["reasoningEffort"], "medium");
+    app.turn(&thread, "back").await;
+    assert_eq!(sent_effort(&server), "medium");
+    app.call("thread/resume", json!({"threadId":thread,"effort":"high"}))
+        .await;
+    app.turn(&thread, "high again").await;
+
+    // An unknown mode is refused and changes nothing.
+    let wrong = json!({"threadId":thread,"effort":"low","permissionMode":"example"});
+    let error = app.error("thread/resume", wrong).await;
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("permissionMode"));
+    app.error(
+        "thread/start",
+        json!({"cwd":cwd,"permissionMode":"example"}),
+    )
+    .await;
+    let kept = app.call("thread/resume", json!({"threadId":thread})).await;
+    assert_eq!(kept["permissionMode"], "plan");
+    assert_eq!(kept["reasoningEffort"], "high");
+    // The latest choice counts, also when a client only knows policies.
+    let policy = json!({"threadId":thread,"approvalPolicy":"untrusted"});
+    let policy = app.call("thread/resume", policy).await;
+    assert_eq!(policy["permissionMode"], "ask");
+    app.close().await;
+
+    // A thread keeps its effort after a restart and when the default changes.
+    config["effort"] = json!("low");
+    std::fs::write(&file, config.to_string()).unwrap();
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let resume = json!({"threadId":thread,"permissionMode":"accept-edits"});
+    let resumed = app.call("thread/resume", resume).await;
+    assert_eq!(resumed["permissionMode"], "accept-edits");
+    assert_eq!(resumed["reasoningEffort"], "high");
+    app.turn(&thread, "three").await;
+    assert_eq!(sent_effort(&server), "high");
+    app.close().await;
+}

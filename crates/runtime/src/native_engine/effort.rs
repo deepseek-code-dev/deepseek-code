@@ -90,11 +90,13 @@ impl EffortPolicy {
             .collect()
     }
 
-    /// Equal distances choose the lower level; default never opts into reasoning.
+    /// Equal distances choose the lower level, except `off`, which would turn
+    /// thinking off unasked; default never opts into reasoning.
     fn nearest(&self, requested: Option<&str>) -> Option<usize> {
         let requested = requested?;
         let index = LEVELS.iter().position(|&level| level == requested)?;
-        self.supported().min_by_key(|i| i.abs_diff(index))
+        self.supported()
+            .min_by_key(|&i| (i.abs_diff(index), i == 0))
     }
 
     pub fn resolve(&self, requested: Option<&str>) -> Option<&'static str> {
@@ -142,6 +144,7 @@ mod tests {
         for id in ["mimo-v2.6-pro", "mimo-v2.6-flash"] {
             let mut p = model(id);
             let policy = p.effort_policy();
+            assert_eq!(policy.resolve(Some("minimal")), Some("low"));
             assert_eq!(policy.levels(), ["default", "off", "low", "medium", "high"]);
             assert_eq!(policy.resolve(Some("xhigh")), Some("high"));
             assert_eq!(policy.resolve(Some("max")), Some("high"));

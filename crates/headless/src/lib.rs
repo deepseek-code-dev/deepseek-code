@@ -216,10 +216,16 @@ pub struct Models {
     pub default_input: Option<Vec<String>>,
 }
 
+#[derive(Default)]
 pub struct Model {
     pub id: String,
     pub name: String,
     pub input: Option<Vec<String>>,
+    /// Reasoning efforts by dcl name (`off` turns thinking off), empty for a
+    /// model without a choice. `None` when the engine does not know.
+    pub efforts: Option<Vec<String>>,
+    /// The effort of a new conversation, resolved to one of `efforts`.
+    pub default_effort: Option<String>,
 }
 
 #[derive(Default)]
@@ -230,6 +236,8 @@ pub struct Conversation {
     pub title: Option<String>,
     /// Qualified model ID, if known.
     pub model: Option<String>,
+    /// Effort saved with the conversation, if any.
+    pub effort: Option<String>,
     pub workspace_path: Option<String>,
     pub archived: bool,
     /// RFC 3339 timestamps.
@@ -254,6 +262,7 @@ pub struct TurnRequest {
     /// Resume the saved conversation instead of creating it.
     pub resume: bool,
     pub model: Option<String>,
+    /// `None` keeps the conversation's own effort; `default` clears it.
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub sandbox: Option<String>,

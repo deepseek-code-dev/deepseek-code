@@ -118,6 +118,19 @@ pub(crate) fn default_effort(paths: &RuntimePaths) -> Result<Option<deepseek_cod
     Ok(serde_json::from_value(json!(paths.read_config()?.effort))?)
 }
 
+/// A new session starts with the saved default and keeps it when that changes.
+pub(crate) fn apply_default_effort(
+    paths: &RuntimePaths,
+    session: &deepseek_code_core::db::session_store::SessionDb,
+) -> Result<()> {
+    use deepseek_code_core::db::session_store::settings::{Preferences, PREFERENCES};
+    if let Some(effort) = default_effort(paths)? {
+        let prefs = Preferences { effort: Some(effort), ..Default::default() };
+        session.repository().set_preference(PREFERENCES, Some(&prefs))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn save_default_effort(paths: &RuntimePaths, effort: Option<&str>) -> Result<()> {
     ConfigManager::new(paths.data_dir.clone())
         .update_config(|c| c.effort = effort.map(String::from))

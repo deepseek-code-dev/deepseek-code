@@ -13,10 +13,16 @@ use deepseek_code_core::{
         conversation_repo::ConversationRow,
         message_repo::StepThinking,
         project_repo::ProjectRow,
-        session_store::{ProjectEdit, Projects},
+        session_store::{
+            settings::{Effort, PREFERENCES},
+            ProjectEdit, Projects,
+        },
     },
     executable::{self, START_ERROR},
-    native_engine::provider_manager::{catalog_input, Provider},
+    native_engine::{
+        effort::EffortPolicy,
+        provider_manager::{catalog_input, Provider},
+    },
     runtime::RuntimePaths,
     services::session_goals,
 };
@@ -218,6 +224,9 @@ impl Engine for DclEngine {
             Ok(())
         })?;
         let mut row = conversation(row);
+        row.effort = session
+            .read(|r| r.setting(PREFERENCES))?
+            .and_then(|saved| effort_name(saved.effort));
         row.instance = Some(session.incarnation().to_owned());
         Ok(Some((row, messages)))
     }
@@ -235,9 +244,11 @@ impl Engine for DclEngine {
         let default_effort = crate::config::default_effort(&self.0)
             .ok()
             .flatten()
-            .and_then(|effort| serde_json::to_value(effort).ok())
-            .and_then(|v| v.as_str().map(str::to_owned));
-        let entries = model_catalog(&self.0.providers().unwrap_or_default());
+            .and_then(|effort| effort_name(Some(effort)));
+        let entries = model_catalog(
+            &self.0.providers().unwrap_or_default(),
+            default_effort.as_deref(),
+        );
         let default = configured_default(&self.0);
         let default_input = default
             .as_deref()
@@ -374,10 +385,35 @@ impl Engine for DclEngine {
     }
 }
 
+/// Stores the client's choice where `/effort` does.
+fn save_effort(launch: &Launch, effort: &str) -> Result<()> {
+    let effort = match effort {
+        "default" => None,
+        level => Some(serde_json::from_value(json!(level))?),
+    };
+    let paths = RuntimePaths::new(launch.data_dir.clone())?;
+    let session = paths.open_stores()?.open_session(&launch.session_id)?;
+    let session = session.repository();
+    let mut saved = session.preference(PREFERENCES)?.unwrap_or_default();
+    if saved.effort != effort {
+        saved.effort = effort;
+        session.set_preference(PREFERENCES, Some(&saved))?;
+    }
+    Ok(())
+}
+
+fn effort_name(effort: Option<Effort>) -> Option<String> {
+    serde_json::to_value(effort?)
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn conversation(row: ConversationRow) -> Conversation {
     Conversation {
         id: row.id,
         instance: None,
+        effort: None,
         title: row.title,
         workspace_path: row.workspace_path,
         model: row
@@ -453,7 +489,9 @@ impl Process {
         if let Some(model) = &launch.model {
             command.args(["-m", model]);
         }
-        if let Some(effort) = &launch.effort {
+        // A resumed session keeps to its saved effort and ignores the flag.
+        let effort = launch.effort.as_deref();
+        if let Some(effort) = effort.filter(|e| !resume && *e != "default") {
             command.args(["--effort", effort]);
         }
         command.args([
@@ -594,6 +632,9 @@ impl Worker {
         if !reusable {
             if let Some(old) = slot.take() {
                 old.close().await;
+            }
+            if let Some(effort) = launch.effort.as_deref().filter(|_| request.resume) {
+                save_effort(&launch, effort)?;
             }
             *slot = Some(Process::spawn(launch, request.resume)?);
         }
@@ -894,7 +935,7 @@ pub fn qualified(provider: Option<&str>, model: String) -> String {
 }
 
 /// Every enabled text model of every enabled provider: `provider::model` id and display name.
-fn model_catalog(providers: &[Provider]) -> Vec<Model> {
+fn model_catalog(providers: &[Provider], default_effort: Option<&str>) -> Vec<Model> {
     providers
         .iter()
         .filter(|provider| provider.enabled)
@@ -909,10 +950,20 @@ fn model_catalog(providers: &[Provider]) -> Vec<Model> {
                     } else {
                         &model.name
                     };
+                    let policy = EffortPolicy::new(provider, model);
                     Model {
                         id: format!("{}::{}", provider.id, model.id),
                         name: format!("{name} ({})", provider.name),
                         input: model.inputs(),
+                        efforts: Some(
+                            policy
+                                .levels()
+                                .into_iter()
+                                .filter(|level| *level != "default")
+                                .map(str::to_owned)
+                                .collect(),
+                        ),
+                        default_effort: policy.resolve(default_effort).map(str::to_owned),
                     }
                 })
         })
@@ -930,13 +981,23 @@ mod tests {
                 "id": id, "name": id.to_uppercase(), "base_url":"http://127.0.0.1:1", "api_key":"",
                 "api_format":"openai", "enabled":enabled, "models":[
                     {"id":"flash","name":"flash name","enabled":true,"input":["text","image"],"supports_web_search":false},
+                    {"id":"plain","name":"plain","enabled":true,"input":["text"],"reasoning":false,"supports_web_search":false},
+                    {"id":"one","name":"one","enabled":true,"input":["text"],"thinking_level_map":{"high":"high"},"supports_web_search":false},
                     {"id":"off","name":"off","enabled":false,"input":["text"],"supports_web_search":false},
                     {"id":"image","name":"image","enabled":true,"input":["image"],"supports_web_search":false}
                 ]
             })).unwrap()
         };
-        let catalog = model_catalog(&[provider("ds", true), provider("gone", false)]);
-        assert_eq!(catalog.len(), 1);
+        let catalog = model_catalog(
+            &[provider("ds", true), provider("gone", false)],
+            Some("medium"),
+        );
+        assert_eq!(catalog.len(), 3);
+        // Each model offers its own efforts, and its nearest to the default.
+        assert_eq!(catalog[1].efforts, Some(vec![]));
+        assert_eq!(catalog[1].default_effort, None);
+        assert_eq!(catalog[2].efforts, Some(vec!["high".into()]));
+        assert_eq!(catalog[2].default_effort.as_deref(), Some("high"));
         assert_eq!(catalog[0].id, "ds::flash");
         assert_eq!(catalog[0].name, "flash name (DS)");
         assert_eq!(catalog[0].input, Some(vec!["text".into(), "image".into()]));
