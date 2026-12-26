@@ -295,7 +295,7 @@ async fn print_continues_after_incremental_connection_expiry_without_replaying_o
 }
 
 #[tokio::test]
-async fn print_proxy_loss_retries_only_before_delivery() {
+async fn print_proxy_loss_recovers_like_a_disconnect_and_protects_tools() {
     for kind in ["private", "summary", "text", "tool"] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -335,9 +335,10 @@ async fn print_proxy_loss_retries_only_before_delivery() {
             .unwrap()
             .unwrap();
         let log = server.log.lock().unwrap();
+        let recovered = kind != "tool";
         assert_eq!(
             out.status.success(),
-            kind == "private",
+            recovered,
             "{kind}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -345,12 +346,13 @@ async fn print_proxy_loss_retries_only_before_delivery() {
             String::from_utf8_lossy(&out.stdout)
                 .matches("FINAL_ANSWER")
                 .count(),
-            usize::from(kind == "private")
+            usize::from(recovered)
         );
-        if kind == "private" {
-            assert_eq!(log.sends.len(), 2);
+        if recovered {
+            assert_eq!(log.sends.len(), 2, "{kind}");
             assert_eq!(log.sends[1].socket, Some(2));
-            assert_eq!(log.sends[0].body, log.sends[1].body);
+            // Delivered text is continued, not generated again.
+            assert_eq!(log.sends[0].body == log.sends[1].body, kind != "text");
         } else {
             assert_eq!(log.sends.len(), 1, "{kind}");
         }

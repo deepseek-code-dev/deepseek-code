@@ -271,7 +271,10 @@ impl RequestFailure {
             attempts,
             content_started: Some(content_started),
             stream_body_timeout: false,
-            stream_body_disconnect: false,
+            // A proxy says that its own upstream socket broke. The provider
+            // rejected nothing, so this is a transport loss like a cut body.
+            stream_body_disconnect: code.as_deref() == Some("websocket_error")
+                && class == ErrorClass::Transient,
             continuation_reset,
             terminal_marker: Some(false),
             cause: super::safe_remote_value(payload),
@@ -359,6 +362,7 @@ impl RequestFailure {
 
     /// The response body read failed with a recoverable transport disconnect
     /// (e.g. connection reset or unexpected EOF when a proxy/connection drops).
+    /// A proxy that reports the loss of its upstream socket counts too.
     pub fn is_stream_body_disconnect(&self) -> bool {
         self.stage == RequestStage::Stream && self.stream_body_disconnect
     }
@@ -1086,6 +1090,11 @@ mod tests {
             let value = serde_json::json!({"code":code});
             let failure = RequestFailure::remote_event(&value, None, status, false);
             assert_eq!(failure.class(), expected, "{code} {status:?}");
+            assert_eq!(
+                failure.is_stream_body_disconnect(),
+                code == "websocket_error" && expected == Transient,
+                "{code} {status:?}"
+            );
         }
         for (value, expected) in [
             (serde_json::json!({"error":{"type":"timeout"}}), Permanent),

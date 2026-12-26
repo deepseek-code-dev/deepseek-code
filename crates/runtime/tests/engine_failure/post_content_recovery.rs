@@ -378,6 +378,11 @@ async fn read_full_request(socket: &mut TcpStream) -> io::Result<()> {
 
 #[tokio::test]
 async fn uncommitted_tool_call_disconnect_recovers_automatically() {
+    uncommitted_tool_call_recovers(false).await;
+    uncommitted_tool_call_recovers(true).await;
+}
+
+async fn uncommitted_tool_call_recovers(proxy_error: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let posts = Arc::new(AtomicUsize::new(0));
@@ -394,11 +399,15 @@ async fn uncommitted_tool_call_disconnect_recovers_automatically() {
                 }
                 let post = counts.fetch_add(1, Ordering::SeqCst) + 1;
                 if post == 1 {
-                    let events = [
+                    let mut events = vec![
                         "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
                         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Glob\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n",
                         "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"patterns\\\":[\\\"**\"}\n\n",
                     ];
+                    if proxy_error {
+                        // The proxy stays up and reports its own upstream loss.
+                        events.push("event: error\ndata: {\"type\":\"error\",\"status\":502,\"error\":{\"type\":\"server_error\",\"code\":\"websocket_error\",\"message\":\"Upstream WebSocket closed\"}}\n\n");
+                    }
                     let _ = write_body(&mut socket, &events, false).await;
                     // Drop the socket without terminating chunked encoding to
                     // simulate a proxy switch / mid-body TCP disconnect.

@@ -551,7 +551,8 @@ impl ToolLoopExecutor {
                             );
                             let diagnostic = failure.diagnostic();
                             // Only a transport interruption before a terminal signal
-                            // is recoverable, never a provider error or invalid event.
+                            // is recoverable, including one that a proxy reports,
+                            // never a provider error or invalid event.
                             let attempts = http_attempts.attempts().unwrap_or(1);
                             let remaining = replacement
                                 .as_ref()
