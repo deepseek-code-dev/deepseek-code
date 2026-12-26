@@ -21,12 +21,8 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 `randomUUID`, `randomBytes`, `createHash` for sha256/sha512/md5), and read-only workspace-sandboxed `fs` / `fs/promises` \
 (`existsSync`, `readFileSync`, `readdirSync`, `statSync`).\n\
 - No `npm` or external `node_modules`. For interactive input use top-level Bash with interaction and TaskInput outside the script.\n\
-- Await shortcuts with the tool's native argument object, e.g. `await tools.lsp({operation:'hover', filePath:'a.ts', line:1, character:1})`. \
-Shorthands: `tools.bash(command)`, `tools.bash([{command:'pwd'},{command:'ls',cwd:'src'}])` (independent commands; check each results[i].ok), `tools.read(path, {limit:20})`, `tools.glob(pattern)`, `tools.grep(pattern, {path})`, \
-`tools.write(path, content)`, `tools.edit(path, oldText, newText)`, `tools.apply_patch(patch)` (alias `tools.apply_path`). \
-Use `tools.mcp('server','tool',args)` or `tools.mcp('mcp__server__tool',args)`, `tools.agent({description,prompt})` (foreground only, no forks).\n\
+- Await shortcuts with the tool's native argument object.\n\
 - Discover shortcuts with `await tools.list()` (name, shortcut, loaded, nested); `await tools.has('SQLite')` tests nested availability, not approval. `return await tools.schema('SQLite')` gives native input JSON Schema or null. Discovery, LSP, MCP, Agent and messaging need the owning session. On-demand shortcuts need no ToolLoad, including via tools.call; they do not load tools for later model requests.\n\
-- Example: `const [g,r] = await Promise.all([tools.bash('git status --short'),tools.read('README.md',{limit:5})]); return {status:g.stdout,preview:r.content}`. Other shortcuts include `tools.context_search`, `tools.sqlite`, `tools.task_create`, `tools.task_update`, `tools.notebook_edit`, `tools.ocr_image`, `tools.node`, `tools.python`.\n\
 - Shortcuts parse JSON results automatically and otherwise return text. `tools.call(name, args)` keeps the raw result string. Both throw on failure. \
 `Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
 - Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
@@ -68,12 +64,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcuts_are_advertised_alongside_raw_calls() {
+    fn static_description_does_not_promise_session_shortcuts() {
         let description = definition().description;
-        for method in ["call", "apply_patch", "apply_path", "mcp", "agent"] {
+        for method in ["call", "list", "has", "schema"] {
             assert!(description.contains(&format!("tools.{method}")));
         }
-        assert!(!description.contains("cannot call ToolScript, Agent"));
+        assert!(!description.contains("tools.write"));
     }
 
     #[test]

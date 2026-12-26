@@ -897,6 +897,33 @@ fn a_resident_tool_enabled_after_the_request_waits_for_the_next_one() {
 }
 
 #[test]
+fn toolscript_shortcuts_follow_settings_not_load_order() {
+    let (root, mut executor) = setup();
+    let description = |e: &ToolLoopExecutor| {
+        e.tool_definitions().unwrap().into_iter()
+            .find(|t| t.name == "ToolScript").unwrap().description
+    };
+    for patch in [true, false] {
+        write_switches(root.path(), &[
+            ("Write", false, false), ("Edit", false, false),
+            ("ApplyPatch", patch, false), ("Bash", false, false),
+        ]);
+        let text = description(&executor);
+        assert!(!text.contains("tools.write") && !text.contains("tools.edit"));
+        assert_eq!(text.contains("tools.apply_patch"), patch);
+        executor.loaded_tools.insert("SQLite".into());
+        assert_eq!(description(&executor), text);
+        let list = executor.toolscript_catalog(&json!({"operation":"list"})).unwrap();
+        assert!(!list.as_array().unwrap().iter().any(|t| t["name"] == "Write"));
+        let reason = toolscript_bridge::HOSTED_NAME.sync_scope("Write".into(), || {
+            executor.loading_violation("Write").unwrap()
+        });
+        assert_eq!(reason.contains("ApplyPatch"), patch);
+        assert!(!reason.contains("Bash"));
+    }
+}
+
+#[test]
 fn toolscript_mode_has_one_schema_and_respects_inner_policy() {
     let (root, mut executor) = setup();
     let mode = crate::modes::set_active_mode(root.path(), "toolscript").unwrap();

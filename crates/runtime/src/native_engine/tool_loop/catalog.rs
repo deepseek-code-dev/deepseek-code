@@ -577,7 +577,18 @@ impl ToolLoopExecutor {
         }
         let loading = customization.loading(canonical);
         if !loading.enabled && !loading.on_demand {
-            return Some(format!("{canonical} is turned off in the tool settings."));
+            let mut reason = format!("{canonical} is turned off in the tool settings.");
+            if nested && matches!(canonical, "Write" | "Edit" | "ApplyPatch") {
+                for other in ["ApplyPatch", "Bash"] {
+                    if other != canonical
+                        && self.toolscript_catalog(&json!({"operation":"has","name":other})).ok() == Some(Value::Bool(true))
+                    {
+                        reason.push_str(&format!(" Try {other} instead."));
+                        break;
+                    }
+                }
+            }
+            return Some(reason);
         }
         if script_only && nested && toolscript_bridge::shortcut(name).is_some() {
             return None;
@@ -626,6 +637,14 @@ impl ToolLoopExecutor {
     /// Introspection only: never publish schemas into the next model request.
     /// Permission for a particular input is still decided at execution time.
     pub(super) fn toolscript_catalog(&self, input: &Value) -> Result<Value> {
+        self.script_entries(input, self.exposed_tools.as_ref())
+    }
+
+    fn script_entries(
+        &self,
+        input: &Value,
+        request: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Value> {
         let operation = input["operation"].as_str().unwrap_or_default();
         let requested = match operation {
             "list" => None,
@@ -646,7 +665,7 @@ impl ToolLoopExecutor {
                 .cloned(),
         );
         let mut entries = Vec::new();
-        let exposed = self.exposed_tools.clone().unwrap_or_default();
+        let exposed = request.cloned().unwrap_or_default();
         for tool in settings.described(catalog) {
             let name = tool.name.as_str();
             if requested.is_some_and(|target| target != name)
@@ -663,10 +682,7 @@ impl ToolLoopExecutor {
                 continue;
             }
             let loaded = !script_only
-                && self
-                    .exposed_tools
-                    .as_ref()
-                    .is_none_or(|set| set.contains(name))
+                && request.is_none_or(|set| set.contains(name))
                 && (self.tool_is_available_to_call(name, &settings, &exposed)
                     || (self.restricted_without_discovery()
                         && self.builtin_names().contains(name)
@@ -701,6 +717,7 @@ impl ToolLoopExecutor {
                         Value::Null
                     })
                 }
+                _ if !nested => continue,
                 _ => entries
                     .push(json!({"name":name,"loaded":loaded,"nested":nested,"shortcut":shortcut})),
             }
@@ -1196,6 +1213,29 @@ impl ToolLoopExecutor {
         let mut tools = self.prepare_tool_definitions(&customization, catalog)?;
         if script_only {
             tools.retain(|tool| tool.name == "ToolScript");
+        }
+        if let Some(index) = tools.iter().position(|tool| tool.name == "ToolScript") {
+            // Use the upcoming request, never the previous response's exposure.
+            let names = tools.iter().map(|tool| tool.name.clone()).collect();
+            let entries = self.script_entries(&json!({"operation":"list"}), Some(&names))?;
+            let shortcuts: std::collections::BTreeSet<_> = entries.as_array().unwrap().iter()
+                .filter_map(|entry| entry["shortcut"].as_str())
+                .map(|method| match method {
+                    "bash" => "tools.bash(command or independent commands array; check each results[i].ok)".into(),
+                    "read" => "tools.read(path, options)".into(),
+                    "write" => "tools.write(path, content)".into(),
+                    "edit" => "tools.edit(path, oldText, newText)".into(),
+                    "apply_patch" => "tools.apply_patch(patch) (alias tools.apply_path)".into(),
+                    "glob" => "tools.glob(pattern)".into(),
+                    "grep" => "tools.grep(pattern, options)".into(),
+                    "agent" => "tools.agent({description,prompt}) (foreground only, no forks)".into(),
+                    "mcp" => "tools.mcp(server, tool, args)".into(),
+                    _ => format!("tools.{method}"),
+                }).collect();
+            if !shortcuts.is_empty() {
+                tools[index].description.push_str("\n- Shortcuts: ");
+                tools[index].description.push_str(&shortcuts.into_iter().collect::<Vec<_>>().join(", "));
+            }
         }
         Ok(tools)
     }
