@@ -49,6 +49,33 @@ async fn model_skill_respond(
 }
 
 #[tokio::test]
+async fn skills_execute_warns_once_for_missing_classifier() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let dir = temp.path().join("data/skills/fixture");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), "---\nname: fixture\ndescription: Fixture\n---\nAnswer briefly.").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(respond))
+        .with_state(Arc::new(Mutex::new(Vec::new())));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"))
+        .current_dir(&workspace)
+        .env("CLAUDE_CONFIG_DIR", temp.path().join("user-config"))
+        .env("SKILL_FIXTURE_KEY", "fixture")
+        .arg("--data-dir").arg(temp.path().join("data"))
+        .args(["--base-url", &endpoint, "--api-format", "openai", "--api-key-env", "SKILL_FIXTURE_KEY",
+            "--model", "fixture", "--permission-mode", "auto", "skills", "execute", "fixture", "hello"])
+        .kill_on_drop(true).output().await.unwrap();
+    server.abort();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("Auto classifier is unavailable").count(), 1, "{stderr}");
+}
+
+#[tokio::test]
 async fn model_skill_tool_runs_a_real_isolated_child_and_returns_its_result() {
     run_model_skill(false).await;
 }

@@ -140,7 +140,9 @@ impl Session {
             }
         }
         let mode = deepseek_code_core::services::session_permission_mode::parse(value)?;
-        if mode == PermissionMode::Auto {
+        // Startup already warned for Auto. Persisting the same mode at turn
+        // completion isn't another selection, but entering Auto again is.
+        if mode == PermissionMode::Auto && self.permissions.get_mode() != mode {
             if let Err(error) = deepseek_code_core::native_engine::auto_permissions::configured(
                 &crate::services::context(&self.paths)?,
                 &self.selected_provider().await?,
