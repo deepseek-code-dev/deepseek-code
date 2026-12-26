@@ -134,6 +134,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
     match name {
         "reframe" => SkillState::UserOnly,
         "skill-creator"
+        | "cft-docs"
         | "computer-use"
         | "dc-docs"
         | "dc-im-dingtalk-docs"
@@ -477,6 +478,7 @@ mod tests {
 
         for name in [
             "skill-creator",
+            "cft-docs",
             "dc-docs",
             "dc-im-dingtalk-docs",
             "dc-im-feishu-docs",

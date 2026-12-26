@@ -92,6 +92,7 @@ pub(crate) const FILES: &[(&str, &str, &[u8])] = &[
     ("canvas-design", "canvas-fonts/WorkSans-Regular.ttf", include_bytes!("bundled/skills/canvas-design/canvas-fonts/WorkSans-Regular.ttf")),
     ("canvas-design", "canvas-fonts/YoungSerif-OFL.txt", include_bytes!("bundled/skills/canvas-design/canvas-fonts/YoungSerif-OFL.txt")),
     ("canvas-design", "canvas-fonts/YoungSerif-Regular.ttf", include_bytes!("bundled/skills/canvas-design/canvas-fonts/YoungSerif-Regular.ttf")),
+    ("cft-docs", "SKILL.md", include_bytes!("bundled/skills/cft-docs/SKILL.md")),
     ("claude-api", "LICENSE.txt", include_bytes!("bundled/skills/claude-api/LICENSE.txt")),
     ("claude-api", "NOTICE.md", include_bytes!("bundled/skills/claude-api/NOTICE.md")),
     ("claude-api", "SKILL.md", include_bytes!("bundled/skills/claude-api/SKILL.md")),
