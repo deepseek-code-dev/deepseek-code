@@ -256,6 +256,31 @@ struct Panel {
     screen: PanelScreen,
 }
 
+enum PasswordPrompt {
+    Create,
+    Unlock,
+    Manage,
+    AutoUnlock,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Add,
+    Edit,
+    Delete,
+}
+
+impl Change {
+    fn from_key(code: KeyCode, has_entry: bool) -> Option<Self> {
+        match code {
+            KeyCode::Char('e' | 'E') | KeyCode::Enter if has_entry => Some(Self::Edit),
+            KeyCode::Char('a' | 'A') | KeyCode::Enter => Some(Self::Add),
+            KeyCode::Char('d' | 'D') if has_entry => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
 fn cancelled(event: &Event) -> bool {
     matches!(event, Event::Key(key) if key.code == KeyCode::Esc ||
         (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))))
@@ -379,30 +404,39 @@ impl Panel {
 
     fn password(
         &mut self,
-        creating: bool,
+        prompt: PasswordPrompt,
         mut error: Option<&'static str>,
     ) -> Result<Option<Zeroizing<String>>> {
+        let creating = matches!(prompt, PasswordPrompt::Create);
         let mut password = Zeroizing::new(String::new());
         let mut confirm = Zeroizing::new(String::new());
         let mut index = 0;
         loop {
-            let (title, help, actions) = if creating {
-                let actions = if index == 0 {
-                    "Enter next · ↑↓ switch · Ctrl+U clear · Esc cancel"
-                } else {
-                    "Enter create · ↑↓ switch · Ctrl+U clear · Esc cancel"
-                };
-                (
+            let (title, help, actions) = match prompt {
+                PasswordPrompt::Create => (
                     "New master password",
                     "Use at least 12 characters.",
-                    actions,
-                )
-            } else {
-                (
+                    if index == 0 {
+                        "Enter next · ↑↓ switch · Ctrl+U clear · Esc cancel"
+                    } else {
+                        "Enter create · ↑↓ switch · Ctrl+U clear · Esc cancel"
+                    },
+                ),
+                PasswordPrompt::Unlock => (
                     "Unlock",
                     "Leave blank to use the OS keyring.",
                     "Enter unlock · Ctrl+U clear · Esc cancel",
-                )
+                ),
+                PasswordPrompt::Manage => (
+                    "Verify master password",
+                    "Allow changes until you close this panel. Other terminals stay unlocked.",
+                    "Enter verify · Ctrl+U clear · Esc cancel",
+                ),
+                PasswordPrompt::AutoUnlock => (
+                    "Automatic unlock",
+                    "Enter the master password to turn on automatic unlock.",
+                    "Enter confirm · Ctrl+U clear · Esc cancel",
+                ),
             };
             let mut rows = vec![masked_input("Master password:  ", &password, index == 0)];
             if creating {
@@ -487,7 +521,7 @@ impl Panel {
                 if use_keyring {
                     vault.initialize(None).map_err(|_| anyhow::anyhow!("Cannot create vault. Check OS keyring access or use a master password."))?;
                 } else {
-                    let Some(password) = self.password(true, None)? else {
+                    let Some(password) = self.password(PasswordPrompt::Create, None)? else {
                         return Ok(false);
                     };
                     vault.initialize(Some(&password)).map_err(|_| anyhow::anyhow!("Cannot create vault. Check password requirements and file permissions."))?;
@@ -496,7 +530,7 @@ impl Panel {
             State::Locked => {
                 let mut error = None;
                 loop {
-                    let Some(password) = self.password(false, error)? else {
+                    let Some(password) = self.password(PasswordPrompt::Unlock, error)? else {
                         return Ok(false);
                     };
                     if vault.unlock(&password).is_ok() {
@@ -533,7 +567,7 @@ impl Panel {
             return Ok(Some("Automatic unlock is off."));
         }
         let mut error = None;
-        while let Some(password) = self.password(false, error)? {
+        while let Some(password) = self.password(PasswordPrompt::AutoUnlock, error)? {
             if vault.enable_auto_unlock(&password).is_ok() {
                 return Ok(Some("Automatic unlock is on."));
             }
@@ -542,61 +576,79 @@ impl Panel {
         Ok(None)
     }
 
+    fn verify_management(&mut self, vault: &mut Vault) -> Result<bool> {
+        let mut error = None;
+        while let Some(password) = self.password(PasswordPrompt::Manage, error)? {
+            if vault.authorize_management(&password).is_ok() {
+                return Ok(true);
+            }
+            ensure!(
+                vault.state()? == State::Unlocked,
+                "Vault locked. Reopen /vault."
+            );
+            error = Some("Cannot verify the master password. Try again or press Esc to cancel.");
+        }
+        Ok(false)
+    }
+
     fn list(&mut self, vault: &mut Vault) -> Result<()> {
         let mut index = 0;
         let mut notice: Option<String> = None;
         loop {
             let entries = vault.list()?;
             let mut rows: Vec<_> = entries.iter().map(summary).collect();
-            let actions = if !vault.can_manage() {
-                if rows.is_empty() {
-                    rows.push("No credentials".into());
-                }
-                "↑↓ select · C copy · H audit · T auto-unlock · L lock all · Lock and unlock here to edit · Esc close"
-            } else if rows.is_empty() {
+            let shortcuts = if rows.is_empty() {
                 rows.push("+ Add credential".into());
-                "Enter add · H audit · T auto-unlock · L lock · Esc close"
+                "Enter/A add"
             } else {
-                "↑↓ select · Enter edit · C copy · A add · D delete · H audit · T auto-unlock · L lock · Esc close"
+                "↑↓ select · Enter edit · C copy · A add · D delete"
             };
+            let (title, lock) = if vault.unlocks_automatically() {
+                ("Credentials · Unlocks at startup", "L lock all")
+            } else if !vault.can_manage() {
+                (
+                    "Credentials · Shared · Master password required for changes",
+                    "L lock all",
+                )
+            } else if vault.is_peer() {
+                ("Credentials · Shared until reboot or lock", "L lock all")
+            } else {
+                ("Credentials", "L lock")
+            };
+            let actions = format!("{shortcuts} · H audit · T auto-unlock · {lock} · Esc close");
             index = index.min(rows.len() - 1);
             loop {
-                let title = if vault.unlocks_automatically() {
-                    "Credentials · Unlocks at startup (L locks every window)"
-                } else if vault.is_peer() {
-                    "Credentials · Shared until reboot or lock (L locks all)"
-                } else {
-                    "Credentials"
-                };
                 let Some(event) = self.next(
                     title,
                     &rows,
                     (index, 0),
-                    &[notice.take().as_deref().unwrap_or(WARNING), actions],
-                )? else {
+                    &[notice.take().as_deref().unwrap_or(WARNING), &actions],
+                )?
+                else {
                     return Ok(());
                 };
                 let Event::Key(key) = event else { continue };
+                if let Some(change) = Change::from_key(key.code, !entries.is_empty()) {
+                    if !vault.can_manage() {
+                        if !self.verify_management(vault)? {
+                            break;
+                        }
+                        // Another terminal may have changed the selection during verification.
+                        if change != Change::Add && vault.list()?.get(index) != entries.get(index) {
+                            notice = Some("Credential changed. Select it again.".into());
+                            break;
+                        }
+                    }
+                    match change {
+                        Change::Add => self.add(vault, None)?,
+                        Change::Edit => self.edit(vault, Form::update(entries[index].clone()))?,
+                        Change::Delete => self.delete(vault, &entries[index])?,
+                    }
+                    break;
+                }
                 match key.code {
                     KeyCode::Up => index = index.saturating_sub(1),
                     KeyCode::Down => index = (index + 1).min(rows.len() - 1),
-                    KeyCode::Char('a' | 'A' | 'd' | 'D' | 'e' | 'E') | KeyCode::Enter
-                        if !vault.can_manage() =>
-                    {
-                        continue
-                    }
-                    KeyCode::Char('e' | 'E') | KeyCode::Enter if !entries.is_empty() => {
-                        self.edit(vault, Form::update(entries[index].clone()))?;
-                        break;
-                    }
-                    KeyCode::Char('a' | 'A') | KeyCode::Enter => {
-                        self.add(vault, None)?;
-                        break;
-                    }
-                    KeyCode::Char('d' | 'D') if !entries.is_empty() => {
-                        self.delete(vault, &entries[index])?;
-                        break;
-                    }
                     KeyCode::Char('c' | 'C') if !entries.is_empty() => {
                         notice = self.copy(vault, &entries[index])?;
                     }

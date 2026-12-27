@@ -11,6 +11,30 @@ fn ctrl(c: char) -> Event {
 }
 
 #[test]
+fn only_credential_changes_trigger_management_verification() {
+    for has_entry in [false, true] {
+        let action = |key| Change::from_key(key, has_entry);
+        assert_eq!(action(KeyCode::Char('a')), Some(Change::Add));
+        assert_eq!(action(KeyCode::Char('A')), Some(Change::Add));
+        assert_eq!(
+            action(KeyCode::Char('E')),
+            has_entry.then_some(Change::Edit)
+        );
+        assert_eq!(
+            action(KeyCode::Char('d')),
+            has_entry.then_some(Change::Delete)
+        );
+        assert_eq!(
+            action(KeyCode::Enter),
+            Some(if has_entry { Change::Edit } else { Change::Add })
+        );
+        for key in ['c', 'H', 'l', 'T'] {
+            assert_eq!(action(KeyCode::Char(key)), None);
+        }
+    }
+}
+
+#[test]
 fn vault_commands_accept_only_metadata_and_hide_parse_errors() {
     for args in [
         "vault",

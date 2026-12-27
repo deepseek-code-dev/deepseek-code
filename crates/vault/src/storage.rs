@@ -18,6 +18,8 @@ pub(super) type Key = Zeroizing<[u8; 32]>;
 // None means explicitly locked. Never hand keys to a worker or persist an unlock.
 static KEYS: LazyLock<Mutex<HashMap<PathBuf, Option<Key>>>> = LazyLock::new(Default::default);
 const CHECK: &[u8] = b"deepseek-code-vault/v1";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MANAGEMENT: &[u8] = b"vault-management/v1";
 const RECORD: &[u8] = b"credential/v1";
 // Authenticated payload prefix. Legacy records start directly with a JSON object.
 const MULTI_FIELD: u8 = 2;
@@ -266,12 +268,14 @@ impl Vault {
             && !vault.available_to_frontend()
             && crate::shared::top_level_terminal()
         {
-            return Ok(Self {
-                peer: crate::shared::Peer::discover(&vault.path),
-                ..vault
-            });
+            vault.join_shared();
         }
         Ok(vault)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn join_shared(&mut self) {
+        self.peer = crate::shared::Peer::discover(&self.path);
     }
 
     #[cfg(test)]
@@ -290,14 +294,18 @@ impl Vault {
         self.auto
     }
 
-    /// Keeps the key on this computer, readable by this user only. The master
-    /// password is asked for again: it decides, not whoever sits at the panel.
-    pub fn enable_auto_unlock(&mut self, passphrase: &str) -> Result<()> {
+    fn master_password_key(&self, passphrase: &str) -> Result<Key> {
         let db = self.db()?;
         let system: bool =
             db.query_row("SELECT system FROM header WHERE id=1", [], |r| r.get(0))?;
         ensure!(!system, "This Vault already uses the system keyring");
-        let key = self.load_key(&db, Some(passphrase))?;
+        self.load_key(&db, Some(passphrase))
+    }
+
+    /// Keeps the key on this computer, readable by this user only. The master
+    /// password is asked for again: it decides, not whoever sits at the panel.
+    pub fn enable_auto_unlock(&mut self, passphrase: &str) -> Result<()> {
+        let key = self.master_password_key(passphrase)?;
         crate::auto::enable(&self.path, &key)?;
         // One lock state for everyone: end the one that the agent shares.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -325,9 +333,38 @@ impl Vault {
     pub fn can_manage(&self) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(peer) = &self.peer {
-            return peer.can_manage;
+            return peer.can_manage();
         }
         true
+    }
+
+    /// Authorize just this panel. Never cache the derived key in the frontend
+    /// or give a later connection from the same process automatic edit rights.
+    pub fn authorize_management(&mut self, passphrase: &str) -> Result<()> {
+        if self.can_manage() {
+            return Ok(());
+        }
+        let key = self.master_password_key(passphrase)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(peer) = &mut self.peer {
+            ensure!(peer.available(), "Vault locked; reopen /vault");
+            let scope = [peer.id.as_slice(), &std::process::id().to_be_bytes()].concat();
+            peer.proof = Some(Zeroizing::new(seal(&key, MANAGEMENT, &scope)?));
+        }
+        drop(key);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn check_management_proof(
+        &self,
+        id: &[u8; 16],
+        pid: u32,
+        proof: &[u8],
+    ) -> Result<()> {
+        let scope = unseal(&self.key(&self.db()?)?, MANAGEMENT, proof)?;
+        ensure!(scope.as_slice() == [id.as_slice(), &pid.to_be_bytes()].concat());
+        Ok(())
     }
 
     /// Hand off only a passphrase-derived key. Even the original REPL must go

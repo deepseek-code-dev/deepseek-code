@@ -1,6 +1,6 @@
 //! Private dcl role. The inherited socket is used exactly once, never for
 //! normal requests. No key material goes in argv, the environment or a file.
-use super::{endpoint, identity, receive, send, serve, Peer};
+use super::{identity, receive, send, serve, Peer};
 use crate::{storage::Key, Vault};
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -90,8 +90,9 @@ pub(crate) fn start(db: &Path, key: Key) -> Result<Peer> {
         bootstrap.read_exact(&mut id)?;
         Ok(Peer {
             db: db.into(),
-            socket: endpoint(id),
-            can_manage: true,
+            id,
+            owner: true,
+            proof: None,
         })
     })();
     if result.is_err() {

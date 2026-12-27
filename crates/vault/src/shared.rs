@@ -1,5 +1,5 @@
-//! The agent owns the key. Only the original, still-live REPL can edit records.
-//! Other terminals can resolve or insert a field, never export the key.
+//! The agent owns the key. Editing requires the original live REPL or a
+//! master-password proof scoped to this agent and the connecting process.
 use crate::{Entry, Fields, State, Vault, Zeroizing};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -35,8 +35,9 @@ enum Request {
 #[derive(Clone)]
 pub(super) struct Peer {
     db: PathBuf,
-    socket: PathBuf,
-    pub(super) can_manage: bool,
+    pub(super) id: [u8; 16],
+    owner: bool,
+    pub(super) proof: Option<Zeroizing<Vec<u8>>>,
 }
 
 // Unix sun_path can be shorter than the data directory. The private locator
@@ -88,15 +89,16 @@ impl Peer {
         file.read_exact(&mut id).ok()?;
         let mut peer = Self {
             db: db.into(),
-            socket: endpoint(id),
-            can_manage: false,
+            id,
+            owner: false,
+            proof: None,
         };
-        peer.can_manage = peer.call(Request::Ping).ok()?.as_slice() == [1];
+        peer.owner = peer.call(Request::Ping).ok()?.as_slice() == [1];
         Some(peer)
     }
 
     fn start(&self, operation: Request) -> Result<UnixStream> {
-        let mut stream = UnixStream::connect(&self.socket)
+        let mut stream = UnixStream::connect(endpoint(self.id))
             .context("Vault owner unavailable; unlock locally with /vault")?;
         authenticate(&stream)?;
         send(&mut stream, self.db.as_os_str().as_encoded_bytes())?;
@@ -129,14 +131,27 @@ impl Peer {
         self.call(Request::Ping).is_ok()
     }
 
+    pub(super) fn can_manage(&self) -> bool {
+        self.owner || self.proof.is_some()
+    }
+
+    fn management_request(&self, request: Request) -> Result<UnixStream> {
+        ensure!(self.can_manage());
+        let mut stream = self.start(request)?;
+        // Keep the proof out of JSON, like credential values.
+        let proof = self.proof.as_ref().map_or(&[][..], |p| p.as_slice());
+        send(&mut stream, proof)?;
+        Ok(stream)
+    }
+
     pub(super) fn save(
         &self,
         original: Option<&str>,
         entry: &Entry,
         values: &Fields,
     ) -> Result<()> {
-        ensure!(self.can_manage && values.keys().all(|name| entry.fields.contains(name)));
-        let mut stream = self.start(Request::Save(original.map(str::to_owned)))?;
+        ensure!(values.keys().all(|name| entry.fields.contains(name)));
+        let mut stream = self.management_request(Request::Save(original.map(str::to_owned)))?;
         receive(&mut stream, 0)?;
         send(&mut stream, &serde_json::to_vec(entry)?)?;
         // An empty frame keeps an existing field. Never serialize values into JSON.
@@ -154,8 +169,8 @@ impl Peer {
     }
 
     pub(super) fn delete(&self, name: &str) -> Result<()> {
-        ensure!(self.can_manage);
-        self.call(Request::Delete(name.into())).map(drop)
+        let mut stream = self.management_request(Request::Delete(name.into()))?;
+        receive(&mut stream, 0).map(drop)
     }
 
     pub(super) fn lock(&self) -> Result<()> {
@@ -183,19 +198,31 @@ fn authenticate(stream: &UnixStream) -> Result<i32> {
     identity::verify(stream)
 }
 
-fn respond(stream: &mut UnixStream, db: &Path, vault: &Vault, owner: i32) -> Result<bool> {
+fn respond(
+    stream: &mut UnixStream,
+    db: &Path,
+    vault: &Vault,
+    owner: i32,
+    id: &[u8; 16],
+) -> Result<bool> {
     let pid = authenticate(stream)?;
     // Reparenting on exit prevents a reused PID from inheriting edit rights.
     // SAFETY: getppid takes no arguments and has no failure case.
-    let can_manage = pid == owner && unsafe { libc::getppid() } == owner;
+    let is_owner = pid == owner && unsafe { libc::getppid() } == owner;
     ensure!(receive(stream, 8192)?.as_slice() == db.as_os_str().as_encoded_bytes());
     let request = serde_json::from_slice(&receive(stream, 1024)?)?;
     // A database error must never prevent an authenticated lock request.
     if !matches!(request, Request::Lock) {
         ensure!(vault.state()? == State::Unlocked);
     }
+    if matches!(request, Request::Save(_) | Request::Delete(_)) {
+        let proof = receive(stream, 64)?;
+        if !is_owner {
+            vault.check_management_proof(id, pid as u32, &proof)?;
+        }
+    }
     match request {
-        Request::Ping => send(stream, &[u8::from(can_manage)])?,
+        Request::Ping => send(stream, &[u8::from(is_owner)])?,
         Request::List => send(stream, &serde_json::to_vec(&vault.list()?)?)?,
         Request::Audit => send(stream, &serde_json::to_vec(&vault.audit()?)?)?,
         Request::Resolve(name, field) => {
@@ -210,7 +237,6 @@ fn respond(stream: &mut UnixStream, db: &Path, vault: &Vault, owner: i32) -> Res
             send(stream, &[])?;
         }
         Request::Save(original) => {
-            ensure!(can_manage);
             send(stream, &[])?;
             let entry: Entry = serde_json::from_slice(&receive(stream, 1 << 20)?)?;
             let mut values = Fields::new();
@@ -225,7 +251,6 @@ fn respond(stream: &mut UnixStream, db: &Path, vault: &Vault, owner: i32) -> Res
             send(stream, &[])?;
         }
         Request::Delete(name) => {
-            ensure!(can_manage);
             vault.delete(&name)?;
             send(stream, &[])?;
         }
@@ -255,7 +280,7 @@ fn serve(db: &Path, vault: Vault, parent: i32, mut bootstrap: UnixStream) -> Res
             // installation must not inherit the old image's unlocked key.
             let current = fs::metadata(&executable)?;
             ensure!(current.dev() == image.dev() && current.ino() == image.ino());
-            if matches!(respond(&mut stream, db, &vault, parent), Ok(true)) {
+            if matches!(respond(&mut stream, db, &vault, parent, &id), Ok(true)) {
                 return Ok(stream);
             }
         }
