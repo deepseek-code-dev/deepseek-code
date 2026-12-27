@@ -522,119 +522,46 @@ async fn providers_models_list(State(state): State<AppState>) -> ApiResult {
         .collect();
     Ok(Json(json!({"models":models})))
 }
-fn discovery_token(value: &Value) -> Option<u32> {
-    if let Some(n) = value.as_u64() {
-        return u32::try_from(n).ok().filter(|n| *n > 0);
+fn discovered_model(model: crate::native_engine::model_listing::ListedModel) -> Value {
+    let mut result = json!({
+        "id": model.id,
+        "name": model.name.as_deref().unwrap_or(&model.id),
+        "enabled": true,
+    });
+    if let Some(context) = model.context_window {
+        result["contextWindow"] = json!(context);
     }
-    let text = value.as_str()?.trim().to_ascii_lowercase();
-    let (number, multiplier) = if let Some(n) = text.strip_suffix('k') {
-        (n, 1000.0)
-    } else if let Some(n) = text.strip_suffix('m') {
-        (n, 1000000.0)
-    } else {
-        (text.as_str(), 1.0)
-    };
-    let n = number.trim().parse::<f64>().ok()? * multiplier;
-    (n.is_finite() && n >= 1.0 && n <= u32::MAX as f64 && n.fract() == 0.0).then_some(n as u32)
-}
-
-fn discovered_model(model: &Value) -> Option<Value> {
-    let id = model["id"].as_str()?;
-    let mut result = json!({"id":id,"name":model["name"].as_str().or(model["display_name"].as_str()).unwrap_or(id),"enabled":true});
-    for (target, paths) in [
-        (
-            "contextWindow",
-            &[
-                "/contextWindow",
-                "/context_window",
-                "/context_length",
-                "/max_context_length",
-                "/max_input_tokens",
-                "/input_token_limit",
-                "/inputTokenLimit",
-                "/limits/context",
-                "/limits/context_length",
-                "/top_provider/context_length",
-            ] as &[&str],
-        ),
-        (
-            "maxTokens",
-            &[
-                "/maxTokens",
-                "/max_tokens",
-                "/max_output_tokens",
-                "/output_token_limit",
-                "/outputTokenLimit",
-                "/limits/output",
-                "/top_provider/max_completion_tokens",
-            ] as &[&str],
-        ),
-    ] {
-        if let Some(value) = paths
-            .iter()
-            .filter_map(|path| model.pointer(path).and_then(discovery_token))
-            .next()
-        {
-            result[target] = json!(value);
-        }
+    if let Some(output) = model.max_tokens {
+        result["maxTokens"] = json!(output.min(model.context_window.unwrap_or(output)));
     }
-    let (reasoning, levels) = crate::native_engine::model_listing::parse_reasoning(model);
-    if let Some(enabled) = reasoning {
+    if let Some(enabled) = model.reasoning {
         result["reasoning"] = json!(enabled);
     }
-    if let Some(levels) = levels {
+    if let Some(levels) = model.thinking_level_map {
         result["thinkingLevelMap"] = json!(levels);
     }
-    if let Some(input) = crate::native_engine::model_listing::parse_input(model) {
+    if let Some(input) = model.input {
         result["inputTypes"] = json!(input);
-    } else if let Some(modality) = model
-        .pointer("/architecture/modality")
-        .and_then(Value::as_str)
-    {
-        let input: Vec<&str> = modality
-            .split("->")
-            .next()
-            .unwrap_or("")
-            .split('+')
-            .filter(|s| crate::native_engine::provider_manager::INPUT_TYPES.contains(s))
-            .collect();
-        if !input.is_empty() {
-            result["inputTypes"] = json!(input);
-        }
     }
-    if result.get("inputTypes").is_none() {
-        if let Some(vision) = [
-            "/supports_vision",
-            "/supportsVision",
-            "/vision",
-            "/capabilities/vision",
-        ]
-        .iter()
-        .find_map(|path| model.pointer(path).and_then(Value::as_bool))
-        {
-            let text = ["/supports_text", "/supportsText", "/capabilities/text"]
-                .iter()
-                .find_map(|path| model.pointer(path).and_then(Value::as_bool))
-                .unwrap_or(true);
-            let mut input = Vec::new();
-            if text {
-                input.push("text");
-            }
-            if vision {
-                input.push("image");
-            }
-            if !input.is_empty() {
-                result["inputTypes"] = json!(input);
-            }
-        }
-    }
-    if let (Some(context), Some(output)) = (
-        result["contextWindow"].as_u64(),
-        result["maxTokens"].as_u64(),
-    ) {
-        result["maxTokens"] = json!(output.min(context));
-    }
-    Some(result)
+    result
+}
+
+async fn discover_models(provider: &ProviderConfig) -> ApiResult {
+    use crate::native_engine::model_listing::{self, ConnectionRejected};
+    let models = model_listing::list_models_detailed(
+        &provider.provider_type,
+        &provider.base_url,
+        provider.api_key.as_deref().unwrap_or_default(),
+    )
+    .await
+    // Never forward an upstream body or endpoint credentials over the bridge.
+    .map_err(|error| match model_listing::connection_rejected(&error) {
+        Some(ConnectionRejected::Unreachable(_)) => io_error("Could not reach model endpoint"),
+        Some(ConnectionRejected::Credential(_)) => bad("Model discovery rejected the request"),
+        None => bad("Invalid models response"),
+    })?;
+    let models = models.into_iter().map(discovered_model).collect::<Vec<_>>();
+    Ok(Json(json!({"models":models})))
 }
 
 async fn fetch_models(Path(id): Path<String>, State(state): State<AppState>) -> ApiResult {
@@ -646,44 +573,9 @@ async fn fetch_models(Path(id): Path<String>, State(state): State<AppState>) -> 
             .cloned()
             .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Provider not found"))?
     };
-    let base = provider.base_url.trim_end_matches('/');
-    let base = base
-        .strip_suffix("/chat/completions")
-        .or_else(|| base.strip_suffix("/messages"))
-        .unwrap_or(base);
-    let endpoint = if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    };
-    let mut request = reqwest::Client::new()
-        .get(endpoint)
-        .timeout(std::time::Duration::from_secs(30));
-    if let Some(key) = provider.api_key.filter(|k| !k.is_empty()) {
-        request = if provider.provider_type == "anthropic" {
-            request
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-        } else {
-            request.bearer_auth(key)
-        };
-    }
-    let response = request.send().await.map_err(io_error)?;
-    if !response.status().is_success() {
-        return Err(bad(format!(
-            "Model discovery returned HTTP {}",
-            response.status()
-        )));
-    }
-    let data: Value = response.json().await.map_err(io_error)?;
-    let models: Vec<Value> = data["data"]
-        .as_array()
-        .ok_or_else(|| bad("Invalid models response"))?
-        .iter()
-        .filter_map(discovered_model)
-        .collect();
-    Ok(Json(json!({"models":models})))
+    discover_models(&provider).await
 }
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/providers", get(providers_list).post(providers_create))
@@ -763,12 +655,29 @@ mod provider_configuration_tests {
         assert!(!saved.contains("test-only-transient") && !saved.contains("temporary.invalid"));
     }
 
-    #[test]
-    fn reasoning_levels_survive_discovery_patch_and_explicit_reset() {
-        let discovered = discovered_model(&json!({
+    async fn discover(body: Value) -> ApiResult {
+        let app = Router::new().route("/api/v1/models", get(move || async move { Json(body) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = discover_models(&ProviderConfig {
+            base_url: format!("http://{address}/api/v1"),
+            provider_type: "openai".into(),
+            ..Default::default()
+        })
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn reasoning_levels_survive_discovery_patch_and_explicit_reset() {
+        let Json(response) = discover(json!({"data":[{
             "id":"m", "capabilities":{"reasoning":{"supported":true, "effort":["none", "high"]}}
-        }))
+        }]}))
+        .await
         .unwrap();
+        let discovered = &response["models"][0];
         let saved = parse_models(&json!([discovered]), &[]).unwrap();
         let patched = parse_models(&json!([{"id":"m", "name":"renamed"}]), &saved).unwrap();
         let value = model_json(&patched[0]);
@@ -857,37 +766,65 @@ mod provider_configuration_tests {
         );
     }
 
-    #[test]
-    fn provider_discovery_keeps_metadata_and_missing_fields_distinct() {
-        let bare = discovered_model(&json!({"id":"gpt-4o"})).unwrap();
+    #[tokio::test]
+    async fn provider_discovery_keeps_metadata_and_missing_fields_distinct() {
+        let Json(response) = discover(json!({"data":[
+            {"id":"gpt-4o"},
+            {"id":"gateway-model","display_name":"Gateway Model","context_length":256000,
+             "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+             "top_provider":{"max_completion_tokens":32000}}
+        ]}))
+        .await
+        .unwrap();
+        let bare = &response["models"][1];
+        assert_eq!(bare["id"], "gpt-4o");
         assert!(bare.get("inputTypes").is_none());
         assert!(bare.get("contextWindow").is_none());
-        let metadata = discovered_model(&json!({"id":"gateway-model","display_name":"Gateway Model","context_length":256000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"top_provider":{"max_completion_tokens":32000}})).unwrap();
+        let metadata = &response["models"][0];
         assert_eq!(metadata["name"], "Gateway Model");
         assert_eq!(metadata["contextWindow"], 256000);
         assert_eq!(metadata["maxTokens"], 32000);
         assert_eq!(metadata["inputTypes"], json!(["text", "image"]));
-        assert!(discovered_model(&json!({"name":"missing id"})).is_none());
+        assert!(discover(json!({"data":[{"name":"missing id"}]}))
+            .await
+            .is_err());
     }
-    #[test]
-    fn provider_discovery_parses_limits_and_only_input_modalities() {
-        let model = discovered_model(&json!({"id":"image-generator","context_window":"1.5M","max_output_tokens":"32K","architecture":{"modality":"text->image"}})).unwrap();
+
+    #[tokio::test]
+    async fn provider_discovery_parses_limits_and_only_input_modalities() {
+        let Json(response) = discover(json!({"data":[
+            {"id":"image-generator","context_window":"1.5M","max_output_tokens":"32K",
+             "architecture":{"modality":"text->image"}},
+            {"id":"vision-name","supports_vision":false,"limits":{"context":1000,"output":2000}}
+        ]}))
+        .await
+        .unwrap();
+        let model = &response["models"][0];
         assert_eq!(model["contextWindow"], 1500000);
         assert_eq!(model["maxTokens"], 32000);
         assert_eq!(model["inputTypes"], json!(["text"]));
-        let text_only = discovered_model(&json!({"id":"vision-name","supports_vision":false,"limits":{"context":1000,"output":2000}})).unwrap();
+        let text_only = &response["models"][1];
         assert_eq!(text_only["inputTypes"], json!(["text"]));
         assert_eq!(text_only["maxTokens"], 1000);
-        for invalid in [
-            json!(0),
-            json!(-1),
-            json!("NaN"),
-            json!(4294967296_u64),
-            json!("1.1"),
-        ] {
-            assert!(discovery_token(&invalid).is_none());
-        }
     }
+
+    #[tokio::test]
+    async fn provider_discovery_accepts_codex_slugs_and_rejects_partial_lists() {
+        let Json(response) = discover(json!({"models":[{
+            "slug":"glm-5.4", "display_name":"GLM 5.4", "input_modalities":["text"],
+            "supported_reasoning_levels":[{"effort":"high"}]
+        }]}))
+        .await
+        .unwrap();
+        assert_eq!(response["models"][0]["id"], "glm-5.4");
+        assert_eq!(response["models"][0]["thinkingLevelMap"]["high"], "high");
+        let (status, Json(error)) = discover(json!({"models":[{"slug":"ok"},{"slug":"bad id"}]}))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"], "Invalid models response");
+    }
+
     #[test]
     fn web_search_strategy_is_validated_and_preserved() {
         let mut provider = parse_provider(json!({"id":"search","name":"Search","baseUrl":"https://gateway.example/v1","webSearchStrategy":"deepseek_native"}), None).unwrap();

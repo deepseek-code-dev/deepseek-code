@@ -129,7 +129,7 @@ fn is_known_text_only_fallback(id: &str) -> bool {
     EXACT.contains(&id) || PREFIXES.iter().any(|prefix| id.starts_with(prefix))
 }
 
-pub const INPUT_TYPES: [&str; 5] = ["text", "image", "pdf", "audio", "video"];
+pub use deepseek_code_provider_config::INPUT_TYPES;
 
 pub fn catalog_input(id: &str) -> Option<Vec<String>> {
     catalog_input_for(id, None)
@@ -304,12 +304,7 @@ impl ModelConfig {
     }
 }
 
-/// Whether the URL is the OpenAI-compatible endpoint of DeepSeek's own platform.
-pub(crate) fn deepseek_platform(base_url: &str) -> bool {
-    reqwest::Url::parse(base_url.trim()).is_ok_and(|url| {
-        url.host_str() == Some("api.deepseek.com") && !url.path().starts_with("/anthropic")
-    })
-}
+pub(crate) use deepseek_code_provider_client::request::deepseek_platform;
 
 /// The protocol of a saved model that names none. Other servers may only have
 /// Chat Completions, which `None` stands for.
@@ -706,14 +701,7 @@ impl ProviderManager {
     }
 
     pub fn normalize_base_url(url: &str) -> String {
-        let clean = url.trim_end_matches('/');
-        let clean = clean
-            .strip_suffix("/chat/completions")
-            .or_else(|| clean.strip_suffix("/messages"))
-            .or_else(|| clean.strip_suffix("/anthropic"))
-            .or_else(|| clean.strip_suffix("/v1"))
-            .unwrap_or(clean);
-        clean.trim_end_matches('/').strip_suffix("/v1").unwrap_or(clean.trim_end_matches('/')).to_string()
+        deepseek_code_provider_client::normalize_base_url(url)
     }
 
     pub fn list_providers(&self) -> std::borrow::Cow<'_, [Provider]> {

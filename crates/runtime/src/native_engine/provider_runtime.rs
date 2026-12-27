@@ -5,14 +5,15 @@ use crate::{
     tools::ToolDefinition,
 };
 use anyhow::{bail, Context, Result};
-use deepseek_code_provider_client::{codex_account, codex_url, endpoint, messages_url};
+pub(super) use deepseek_code_provider_client::events::{chat_error, responses_metadata};
+use deepseek_code_provider_client::events::{next_sse, SseEvent};
+use deepseek_code_provider_client::request::{self, catalog_headers, resolved_base};
 pub use deepseek_code_provider_config::credential_env;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use std::{collections::HashMap, pin::Pin, sync::LazyLock};
 
 mod bedrock;
-mod cloud_auth;
 mod events;
 pub(super) mod messages;
 mod loaded_tools;
@@ -203,22 +204,6 @@ pub(super) fn metadata(provider: &ResolvedProvider) -> Result<(&'static Value, &
     Ok((entry, model))
 }
 
-/// A provider without its own base URL uses the model's catalog URL, so one
-/// built-in entry can serve several protocol endpoints (OpenCode Go).
-fn resolved_base<'a>(configured: &'a str, entry: &'a Value, model: &'a Value) -> &'a str {
-    let base = if configured.is_empty()
-        || Some(configured) == entry["baseUrl"].as_str().map(|s| s.trim_end_matches('/'))
-    {
-        model["baseUrl"]
-            .as_str()
-            .or_else(|| entry["baseUrl"].as_str())
-            .unwrap_or(configured)
-    } else {
-        configured
-    };
-    base.trim_end_matches('/')
-}
-
 /// The catalog protocol and the API the shared transport dials for it. The
 /// Chat alias (`mistral-conversations`) is the same normalized protocol.
 pub(crate) fn resolved_transport(
@@ -231,18 +216,7 @@ pub(crate) fn resolved_transport(
         .as_deref()
         .or_else(|| model["api"].as_str())
         .context("Select a catalog model or specify its protocol")?;
-    match protocol {
-        "mistral-conversations" => Ok(("mistral-conversations", "openai-completions")),
-        "azure-openai-responses" => Ok(("azure-openai-responses", "openai-responses")),
-        "openai-codex-responses" => Ok(("openai-codex-responses", "openai-responses")),
-        "google-vertex" => Ok(("google-vertex", "google-generative-ai")),
-        "bedrock-converse-stream" => Ok(("bedrock-converse-stream", "bedrock-converse-stream")),
-        "openai-completions" => Ok(("openai-completions", "openai-completions")),
-        "anthropic-messages" => Ok(("anthropic-messages", "anthropic-messages")),
-        "openai-responses" => Ok(("openai-responses", "openai-responses")),
-        "google-generative-ai" => Ok(("google-generative-ai", "google-generative-ai")),
-        _ => bail!("Built-in protocol '{protocol}' is not implemented by the native Rust transport; no fallback protocol or Node process was used"),
-    }
+    request::transport(protocol)
 }
 
 /// The endpoint base for the selected catalog model, including per-model overrides.
@@ -655,198 +629,13 @@ fn resolve_endpoint(
     let account_state = provider.binding_snapshot();
     let env = |name: &str| super::session_binding::account_var(account_state.as_deref(), name);
     let (entry, model) = metadata(provider)?;
-    let configured = provider.provider.base_url.trim_end_matches('/');
-    let region = if protocol == "bedrock-converse-stream" {
-        provider
-            .model
-            .id
-            .strip_prefix("arn:aws:bedrock:")
-            .and_then(|s| s.split(':').next())
-            .map(str::to_string)
-            .or_else(|| env("AWS_REGION").ok())
-            .or_else(|| env("AWS_DEFAULT_REGION").ok())
-            .or_else(|| {
-                reqwest::Url::parse(if configured.is_empty() {
-                    model["baseUrl"].as_str().unwrap_or_default()
-                } else {
-                    configured
-                })
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .and_then(|h| h.strip_prefix("bedrock-runtime."))
-                        .and_then(|h| h.split('.').next())
-                        .map(str::to_string)
-                })
-            })
-            .unwrap_or_else(|| "us-east-1".into())
-    } else {
-        String::new()
-    };
-    let base = catalog_base(provider)?;
-    let base = if protocol == "bedrock-converse-stream"
-        && (configured.is_empty() || configured.contains(".amazonaws.com"))
-    {
-        format!(
-            "https://bedrock-runtime.{region}.amazonaws.com{}",
-            if region.starts_with("cn-") { ".cn" } else { "" }
-        )
-    } else if protocol == "google-vertex" && (base.is_empty() || base.contains("{location}")) {
-        if !key.is_empty() && key != "gcp-vertex-credentials" {
-            "https://aiplatform.googleapis.com/v1/publishers/google".to_string()
-        } else {
-            let project = env("GOOGLE_CLOUD_PROJECT")
-                .or_else(|_| env("GCLOUD_PROJECT"))
-                .context("Vertex ADC requires GOOGLE_CLOUD_PROJECT")?;
-            let location = env("GOOGLE_CLOUD_LOCATION")
-                .context("Vertex ADC requires GOOGLE_CLOUD_LOCATION")?;
-            let host = if location == "global" {
-                "aiplatform.googleapis.com".to_string()
-            } else {
-                format!("{location}-aiplatform.googleapis.com")
-            };
-            format!(
-                "https://{host}/v1/projects/{}/locations/{}/publishers/google",
-                urlencoding::encode(&project),
-                urlencoding::encode(&location)
-            )
-        }
-    } else if protocol == "azure-openai-responses" && base.is_empty() {
-        env("AZURE_OPENAI_BASE_URL")
-            .or_else(|_| {
-                env("AZURE_OPENAI_RESOURCE_NAME")
-                    .map(|r| format!("https://{r}.openai.azure.com/openai/v1"))
-            })
-            .unwrap_or_default()
-    } else {
-        base.to_string()
-    };
-    if base.is_empty() {
-        bail!("Provider {} requires an explicit base URL", entry["id"]);
+    request::Endpoint {
+        entry,
+        model,
+        model_id: &provider.model.id,
+        configured: &provider.provider.base_url,
     }
-    let mut base = base;
-    for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
-        let placeholder = format!("{{{name}}}");
-        if base.contains(&placeholder) {
-            base = base.replace(
-                &placeholder,
-                &urlencoding::encode(
-                    &env(name)
-                        .with_context(|| format!("Provider endpoint requires {name}"))?,
-                ),
-            );
-        }
-    }
-    let base = base.trim_end_matches('/');
-    let url = match api {
-        "openai-completions" => {
-            if protocol == "mistral-conversations" && !base.ends_with("/v1") {
-                endpoint(base, "/v1/chat/completions")
-            } else {
-                endpoint(base, "/chat/completions")
-            }
-        }
-        // DeepSeek serves this API under its own path, also to one model of a provider.
-        "anthropic-messages" if super::provider_manager::deepseek_platform(base) => {
-            messages_url(&format!("{}/anthropic", base.trim_end_matches("/v1")))
-        }
-        "anthropic-messages" => messages_url(base),
-        "openai-responses" if protocol == "openai-codex-responses" => {
-            codex_url(base, entry["id"] == "openai-codex")
-        }
-        "openai-responses" if protocol == "azure-openai-responses" => {
-            let parsed = reqwest::Url::parse(base).context("Invalid Azure base URL")?;
-            let base = if parsed.path().trim_matches('/').is_empty() {
-                format!("{base}/openai/v1")
-            } else if parsed.path() == "/openai" {
-                format!("{base}/v1")
-            } else {
-                base.to_string()
-            };
-            format!(
-                "{}?api-version={}",
-                endpoint(&base, "/responses"),
-                urlencoding::encode(
-                    &env("AZURE_OPENAI_API_VERSION").unwrap_or_else(|_| "v1".into())
-                )
-            )
-        }
-        "openai-responses" => endpoint(base, "/responses"),
-        "bedrock-converse-stream" => format!(
-            "{base}/model/{}/converse-stream",
-            urlencoding::encode(&provider.model.id)
-        ),
-        _ => {
-            let parsed = reqwest::Url::parse(base).context("Invalid Gemini base URL")?;
-            let base = if protocol == "google-generative-ai"
-                && parsed.path().trim_matches('/').is_empty()
-            {
-                format!("{base}/v1beta")
-            } else {
-                base.to_string()
-            };
-            format!(
-                "{base}/models/{}:streamGenerateContent?alt=sse",
-                urlencoding::encode(&provider.model.id)
-            )
-        }
-    };
-    Ok((url, region))
-}
-
-fn catalog_headers(
-    entry: &Value,
-    protocol: &str,
-    api: &str,
-    key: &str,
-    initiator: &str,
-    vision: bool,
-) -> Result<reqwest::header::HeaderMap> {
-    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
-    let sensitive = |value: &str| -> Result<HeaderValue> {
-        let mut header = HeaderValue::from_str(value)?;
-        header.set_sensitive(true);
-        Ok(header)
-    };
-    let mut headers = HeaderMap::new();
-    if entry["id"] == "github-copilot" {
-        headers.insert("x-initiator", HeaderValue::from_str(initiator)?);
-        headers.insert(
-            "openai-intent",
-            HeaderValue::from_static("conversation-edits"),
-        );
-        if vision {
-            headers.insert("copilot-vision-request", HeaderValue::from_static("true"));
-        }
-    }
-    if protocol == "openai-codex-responses" {
-        if entry["id"] == "openai-codex" {
-            headers.insert(
-                "chatgpt-account-id",
-                HeaderValue::from_str(&codex_account(key)?)?,
-            );
-        } else if let Ok(account) = codex_account(key) {
-            headers.insert("chatgpt-account-id", HeaderValue::from_str(&account)?);
-        }
-        headers.insert(
-            "openai-beta",
-            HeaderValue::from_static("responses=experimental"),
-        );
-    }
-    if entry["id"] == "cloudflare-ai-gateway" {
-        headers.insert(
-            "cf-aig-authorization",
-            sensitive(&format!("Bearer {key}"))?,
-        );
-    } else if protocol == "azure-openai-responses" {
-        headers.insert("api-key", sensitive(key)?);
-    } else if !key.is_empty() && matches!(api, "openai-completions" | "openai-responses") {
-        headers.insert(
-            AUTHORIZATION,
-            sensitive(&format!("Bearer {key}"))?,
-        );
-    }
-    Ok(headers)
+    .resolve(protocol, api, key, env)
 }
 
 pub(crate) fn compact_endpoint(
@@ -861,18 +650,7 @@ pub(crate) fn compact_endpoint(
         _ => "openai-responses",
     };
     let (url, _) = resolve_endpoint(provider, protocol, "openai-responses", &key)?;
-    let mut url = reqwest::Url::parse(&url).context("Native compaction requires a gateway URL")?;
-    anyhow::ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none()
-            && (url.query().is_none() || protocol == "azure-openai-responses"),
-        "Invalid native compaction gateway URL"
-    );
-    url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid native compaction path"))?
-        .push("compact");
+    let url = request::compact_url(&url, protocol)?;
     Ok((
         url,
         catalog_headers(entry, protocol, "openai-responses", &key, "user", false)?,
@@ -900,13 +678,16 @@ pub(super) async fn stream_body(
     let transport_headers = catalog_headers(entry, protocol, api, &key, initiator, vision)?;
     let google_token =
         if protocol == "google-vertex" && (key.is_empty() || key == "gcp-vertex-credentials") {
-            // A credential exchange is a buffered request, so it keeps the
-            // total-deadline policy even though the model body is idle-bounded.
-            let buffered = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(300))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
-            Some(cloud_auth::google_token(&buffered, provider).await?)
+            let account = provider.binding_snapshot();
+            let token = request::google_token(
+                |name| super::session_binding::account_var_os(account.as_deref(), name),
+                |request| async move {
+                    provider.ensure_current()?;
+                    crate::foreground::send(request).await
+                },
+            )
+            .await?;
+            Some(token)
         } else {
             None
         };
@@ -945,44 +726,33 @@ pub(super) async fn stream_body(
             let options = options.clone();
             let capture = capture.clone();
             let google_token = google_token.clone();
-        let account_state = account_state.clone();
+            let account_state = account_state.clone();
             let api = api_owned.clone();
             let region = region.clone();
             Box::pin(async move {
-                let mut request = client
-                    .post(&url)
-                    .headers(transport_headers)
-                    .headers(identity_headers)
-                    .headers(harness_headers)
-                    .header("content-type", "application/json")
-                    .body(encoded_body.clone());
-                match api.as_str() {
-                    "anthropic-messages" => {
-                        request = request.header("anthropic-version", "2023-06-01");
-                        if crate::services::anthropic_auth::is_oauth_marker(&key) || provider.model.fast {
-                            request = crate::services::anthropic_auth::authorize(request, &key, &provider.provider.base_url, provider.model.fast).await?;
-                        } else if entry["id"] == "github-copilot" || key.starts_with("sk-ant-oat") {
-                            request = request.bearer_auth(&key);
-                        } else if entry["id"] != "cloudflare-ai-gateway" {
-                            request = request.header("x-api-key", &key);
-                        }
-                    }
-                    "google-generative-ai" => {
-                        if let Some(token) = &google_token {
-                            request = request.bearer_auth(token);
-                        } else {
-                            request = request.header("x-goog-api-key", &key);
-                        }
-                    }
-                    "bedrock-converse-stream" => {
-                        if key.is_empty() {
-                            request =
-                                request.headers(cloud_auth::aws_headers(&url, &region, &encoded_body, account_state.as_deref())?);
-                        } else {
-                            request = request.bearer_auth(&key);
-                        }
-                    }
-                    _ => {}
+                let external_auth = api == "anthropic-messages"
+                    && (crate::services::anthropic_auth::is_oauth_marker(&key) || provider.model.fast);
+                let mut request = request::StreamRequest {
+                    api: &api,
+                    entry,
+                    url: &url,
+                    region: &region,
+                    key: &key,
+                    google_token: google_token.as_deref(),
+                    encoded_body,
+                    transport_headers,
+                }
+                .build(&client, identity_headers, harness_headers, external_auth, |name| {
+                    super::session_binding::account_var_os(account_state.as_deref(), name)
+                })?;
+                if external_auth {
+                    request = crate::services::anthropic_auth::authorize(
+                        request,
+                        &key,
+                        &provider.provider.base_url,
+                        provider.model.fast,
+                    )
+                    .await?;
                 }
                 if let Some(capture) = &capture {
                     capture
@@ -1018,27 +788,6 @@ pub(super) fn chat_decoder(
     idle: super::stream_retry::BodyIdle,
 ) -> super::stream_retry::DecodedStream {
     provider_decoder("openai-completions".to_owned(), response, idle)
-}
-
-/// Responses keeps encrypted reasoning private until the final output array.
-/// Losing it before completion discards only this attempt's decoder state.
-/// Do not relax the raw-stream guard for consumers that expose these events.
-pub(super) fn responses_metadata(event: &Value) -> bool {
-    if !event["error"].is_null() || event["response_content_started"] == true {
-        return false;
-    }
-    match event["type"].as_str() {
-        Some("codex.rate_limits" | "codex.response.metadata") => true,
-        Some("response.output_item.added" | "response.output_item.done") => {
-            let item = &event["item"];
-            item["type"] == "reasoning"
-                && ["summary", "content"].iter().all(|key| {
-                    item[*key].is_null() || item[*key].as_array().is_some_and(Vec::is_empty)
-                })
-                && (item["encrypted_content"].is_null() || item["encrypted_content"].is_string())
-        }
-        _ => false,
-    }
 }
 
 /// Decode one built-in provider response stream. Parser state is rebuilt for
@@ -1092,23 +841,18 @@ fn provider_decoder(
                     for chunk in state.convert(&api, value)? {
                         yield format!("data: {}\n\n", chunk);
                     }
-                    if state.finished { barrier = true; }
+                    if state.is_finished() { barrier = true; }
                 }
                 continue;
             }
-            while let Some((end, separator)) = frame_end(&pending) {
-                let frame = String::from_utf8(pending[..end].to_vec()).context("Provider returned invalid UTF-8")?;
-                pending.drain(..end + separator);
-                let data = frame.lines().filter_map(|line| line.strip_prefix("data:").map(|v| v.strip_prefix(' ').unwrap_or(v))).collect::<Vec<_>>().join("\n");
-                if data.is_empty() { continue; }
-                if data == "[DONE]" {
+            while let Some(event) = next_sse(&mut pending)? {
+                let SseEvent::Data(value) = event else {
                     // Latch the terminal marker before the next body read.
-                    state.finished = true;
+                    state.mark_finished();
                     barrier = true;
                     terminal = true;
                     continue;
-                }
-                let value: Value = serde_json::from_str(&data).context("Invalid provider SSE JSON")?;
+                };
                 if chat_error(&value).is_some() || (api == "openai-responses"
                     && (value["type"] == "response.failed" || value["response"]["status"] == "failed")) {
                     // The error itself isn't content. Only the decoder knows
@@ -1132,11 +876,11 @@ fn provider_decoder(
                     yield format!("data: {}\n\n", chunk);
                 }
                 // A finish_reason or response.completed is as terminal as [DONE].
-                if state.finished { barrier = true; }
+                if state.is_finished() { barrier = true; }
             }
         }
         if !pending.iter().all(u8::is_ascii_whitespace) { Err(anyhow::Error::new(crate::performance::IncompleteStream("Provider stream ended inside an SSE frame")))?; }
-        if !state.finished {
+        if !state.is_finished() {
             if barrier {
                 Err(anyhow::Error::new(crate::performance::IncompleteStream("Provider stream ended before completion")))?;
             }
@@ -1145,18 +889,6 @@ fn provider_decoder(
             yield "data: [DONE]\n\n".to_string();
         }
     })
-}
-
-/// The Chat provider error forms `events::State::convert` rejects. The nested
-/// payload is used when present; a top-level error event is its own payload.
-/// The provider's error payload, whichever shape the event uses: a non-null
-/// nested `error` member, or a top-level `{"type":"error"}` event. Shared with
-/// the trace so a direct Chat error vetoes recovery like a built-in one.
-pub(super) fn chat_error(value: &Value) -> Option<&Value> {
-    if !value["error"].is_null() {
-        return Some(&value["error"]);
-    }
-    (value["type"] == "error").then_some(value)
 }
 
 /// Observe binary completion without exposing the decoded/normalized stream to
@@ -1174,18 +906,6 @@ pub(crate) fn recorded_binary_completion(pending: &mut Vec<u8>) -> bool {
         }
     }
     completed
-}
-
-fn frame_end(bytes: &[u8]) -> Option<(usize, usize)> {
-    (0..bytes.len()).find_map(|i| {
-        if bytes[i..].starts_with(b"\r\n\r\n") {
-            Some((i, 4))
-        } else if bytes[i..].starts_with(b"\n\n") {
-            Some((i, 2))
-        } else {
-            None
-        }
-    })
 }
 
 pub(crate) fn credential(provider: &ResolvedProvider, id: &str) -> String {

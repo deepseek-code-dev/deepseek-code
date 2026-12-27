@@ -1,10 +1,10 @@
 //! Cloud credentials are resolved in memory and never passed to child processes.
-use super::super::session_binding::{account_var, account_var_os, BindingSnapshot};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderValue};
 use ring::{digest, hmac, rand::SystemRandom, signature::RsaKeyPair};
 use serde_json::{json, Value};
+use std::ffi::OsString;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -15,8 +15,13 @@ fn sign(key: &[u8], text: &str) -> Vec<u8> {
         .to_vec()
 }
 
-pub(super) fn aws_headers(url: &str, region: &str, body: &str, state: Option<&BindingSnapshot>) -> Result<HeaderMap> {
-    let (access, secret, token) = aws_credentials(state)?;
+pub(super) fn aws_headers(
+    url: &str,
+    region: &str,
+    body: &str,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<HeaderMap> {
+    let (access, secret, token) = aws_credentials(env)?;
     let now = chrono::Utc::now();
     aws_sign(
         url,
@@ -97,16 +102,22 @@ fn aws_sign(
     Ok(headers)
 }
 
-fn aws_credentials(state: Option<&BindingSnapshot>) -> Result<(String, String, Option<String>)> {
-    let env = |name| account_var(state, name).ok().filter(|s| !s.is_empty());
-    if account_var_os(state, "AWS_PROFILE").is_none() {
+fn aws_credentials(
+    var_os: impl Fn(&str) -> Option<OsString>,
+) -> Result<(String, String, Option<String>)> {
+    let env = |name: &str| {
+        var_os(name)
+            .and_then(|v| v.into_string().ok())
+            .filter(|s| !s.is_empty())
+    };
+    if var_os("AWS_PROFILE").is_none() {
         if let (Some(access), Some(secret)) =
             (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY"))
         {
             return Ok((access, secret, env("AWS_SESSION_TOKEN")));
         }
     }
-    let path = account_var_os(state, "AWS_SHARED_CREDENTIALS_FILE")
+    let path = var_os("AWS_SHARED_CREDENTIALS_FILE")
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|p| p.join(".aws/credentials")))
         .context("AWS credentials path unavailable")?;
@@ -132,15 +143,26 @@ fn aws_credentials(state: Option<&BindingSnapshot>) -> Result<(String, String, O
     }
 }
 
-pub(super) async fn google_token(client: &reqwest::Client, provider: &super::ResolvedProvider) -> Result<String> {
-    let account = provider.binding_snapshot();
-    let state = account.as_deref();
-    if let Ok(token) = account_var(state, "GOOGLE_OAUTH_ACCESS_TOKEN") {
+/// The caller supplies the bound account environment and guards the actual send.
+pub async fn google_token<F>(
+    var_os: impl Fn(&str) -> Option<OsString>,
+    send: impl FnOnce(reqwest::RequestBuilder) -> F,
+) -> Result<String>
+where
+    F: std::future::Future<Output = Result<reqwest::Response>>,
+{
+    // A credential exchange is a buffered request, so it keeps the
+    // total-deadline policy even though the model body is idle-bounded.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    if let Some(token) = var_os("GOOGLE_OAUTH_ACCESS_TOKEN").and_then(|v| v.into_string().ok()) {
         if !token.is_empty() {
             return Ok(token);
         }
     }
-    let path = account_var_os(state, "GOOGLE_APPLICATION_CREDENTIALS")
+    let path = var_os("GOOGLE_APPLICATION_CREDENTIALS")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             dirs::config_dir().map(|p| p.join("gcloud/application_default_credentials.json"))
@@ -173,8 +195,7 @@ pub(super) async fn google_token(client: &reqwest::Client, provider: &super::Res
         }
         _=>bail!("Unsupported ADC credential type; native Vertex currently supports service_account and authorized_user credentials"),
     };
-    provider.ensure_current()?;
-    let response = crate::foreground::send(request).await?;
+    let response = send(request).await?;
     if !response.status().is_success() {
         bail!(
             "Google credential refresh failed with HTTP {}",

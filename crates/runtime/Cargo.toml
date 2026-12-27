@@ -20,7 +20,7 @@ devices = ["deepseek-code-computer-control/devices"]
 [dependencies]
 deepseek-code-core = { path = "../core" }
 deepseek-code-provider-config = { path = "../provider-config" }
-deepseek-code-provider-client = { path = "../provider-client" }
+deepseek-code-provider-client = { path = "../provider-client", features = ["native"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 png = "0.18" # Validate through IEND, not just the pixels of the first frame.
 deepseek-code-foundation = { path = "../foundation" }
@@ -103,6 +103,7 @@ winnow-args = { version = "0.6", features = ["derive", "help-text"] }
 uucore = { version = "0.12", default-features = false, features = ["i18n-collator"] }
 
 [dev-dependencies]
+deepseek-code-provider-client = { path = "../provider-client", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 deepseek-code-ocr-protocol = { path = "../ocr-protocol" }
 

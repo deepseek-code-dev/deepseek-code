@@ -462,6 +462,7 @@ fn base64_model_boundary_consumers_use_model_rows() {
         "native_engine/model_tool_output.rs",
         "native_engine/provider_runtime.rs",
         "native_engine/provider_runtime",
+        "../../provider-client/src/events.rs",
         "native_engine/context_compressor.rs",
         "services/compaction.rs",
         "services/compaction",
@@ -488,7 +489,7 @@ fn base64_model_boundary_consumers_use_model_rows() {
             // function_call_output item in the request body, not a display row.
             let production = if file.ends_with("compaction/native.rs") {
                 production.replace(r#"result["output"]"#, "gateway_items")
-            } else if file.ends_with("provider_runtime/events.rs") {
+            } else if file.ends_with("provider-client/src/events.rs") {
                 production.replace(r#"response["output"]"#, "gateway_items")
             } else if file.ends_with("provider_runtime/loaded_tools.rs") {
                 production.replace(r#"item["output"]"#, "gateway_items")

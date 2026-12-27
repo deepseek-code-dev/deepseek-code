@@ -50,7 +50,8 @@ jobs:
             # processes against a local model.
             tests: >-
               -p deepseek-code-core -p deepseek-code-tui -p deepseek-code-cli-lite
-              -p deepseek-code-provider-config -p deepseek-code-app-server-protocol
+              -p deepseek-code-provider-config -p deepseek-code-provider-client
+              -p deepseek-code-app-server-protocol
               -p deepseek-code-cli --lib --bins
               --test chat --test tui --test tools_cli --test worker_sessions
             filters: ''

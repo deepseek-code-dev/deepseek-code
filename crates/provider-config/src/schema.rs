@@ -44,6 +44,7 @@ impl ReasoningReplay {
 pub type ThinkingLevelMap = std::collections::BTreeMap<String, Option<String>>;
 
 pub const EFFORT_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const INPUT_TYPES: [&str; 5] = ["text", "image", "pdf", "audio", "video"];
 
 pub fn declared_effort(map: &ThinkingLevelMap, level: &str) -> Option<String> {
     let value = map.get(level)?.as_deref()?.trim();

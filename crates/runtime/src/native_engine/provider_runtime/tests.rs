@@ -761,7 +761,7 @@ fn anthropic_stream_keeps_signatures_tools_and_cache_usage() {
     assert_eq!(last["usage"]["prompt_tokens"], 9);
     assert_eq!(last["usage"]["total_tokens"], 14);
     assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
-    assert!(s.finished);
+    assert!(s.is_finished());
 }
 
 #[test]
@@ -968,7 +968,8 @@ fn responses_preserves_output_and_reports_failure() {
             "openai-responses",
             json!({"type":"response.failed","response":{"error":{"message":"fixture failure"}}})
         )
-        .is_err());
+        .unwrap_err()
+        .is::<crate::performance::RequestFailure>());
 }
 
 #[tokio::test]

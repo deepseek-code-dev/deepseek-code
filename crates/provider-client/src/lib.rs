@@ -10,6 +10,28 @@ mod wire;
 #[cfg(feature = "curl")]
 pub use http::Client;
 
+#[cfg(feature = "native")]
+pub mod bedrock;
+#[cfg(feature = "native")]
+pub mod events;
+#[cfg(feature = "discovery")]
+pub mod model_listing;
+#[cfg(feature = "native")]
+pub mod request;
+
+/// Strip API suffixes before appending an OpenAI-compatible `/v1` path.
+pub fn normalize_base_url(url: &str) -> String {
+    let clean = url.trim_end_matches('/');
+    let clean = clean
+        .strip_suffix("/chat/completions")
+        .or_else(|| clean.strip_suffix("/messages"))
+        .or_else(|| clean.strip_suffix("/anthropic"))
+        .or_else(|| clean.strip_suffix("/v1"))
+        .unwrap_or(clean)
+        .trim_end_matches('/');
+    clean.strip_suffix("/v1").unwrap_or(clean).to_owned()
+}
+
 pub fn endpoint(base: &str, suffix: &str) -> String {
     if base.ends_with(suffix) {
         base.to_owned()
