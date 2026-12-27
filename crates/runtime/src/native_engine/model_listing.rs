@@ -84,8 +84,9 @@ fn web_page_error(status: reqwest::StatusCode) -> anyhow::Error {
 /// What one list entry's model ID means for the protocol that returned it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IdField {
-    /// `id` (or the `name` some compatible servers return), kept verbatim.
-    Exact,
+    /// OpenAI-compatible endpoints may return Codex catalogs with `slug` IDs.
+    OpenAi,
+    Anthropic,
     /// Gemini resource names carry a `models/` prefix that is not part of the ID.
     GeminiResource,
 }
@@ -93,7 +94,11 @@ enum IdField {
 fn model_id(entry: &Value, field: IdField, index: usize) -> Result<String> {
     let raw = match field {
         IdField::GeminiResource => entry.get("name"),
-        IdField::Exact => entry.get("id").or_else(|| entry.get("name")),
+        IdField::Anthropic => entry.get("id").or_else(|| entry.get("name")),
+        IdField::OpenAi => entry
+            .get("id")
+            .or_else(|| entry.get("name"))
+            .or_else(|| entry.get("slug")),
     };
     let raw = match raw {
         Some(Value::String(raw)) => raw.as_str(),
@@ -108,7 +113,7 @@ fn model_id(entry: &Value, field: IdField, index: usize) -> Result<String> {
     };
     let id = match field {
         IdField::GeminiResource => raw.strip_prefix("models/").unwrap_or(raw),
-        IdField::Exact => raw,
+        IdField::OpenAi | IdField::Anthropic => raw,
     };
     // The CLI stores `provider::model`, so whitespace, control characters and
     // `::` cannot round-trip; rewriting or dropping an ID would delete models.
@@ -212,8 +217,21 @@ fn parse_vision_hint(entry: &Value) -> Option<bool> {
     None
 }
 
-/// Preserve wire spellings (including `none` for logical `off`). A missing or
-/// empty list is not evidence that the endpoint does not support reasoning.
+/// Preserve wire spellings (including `none` for logical `off`).
+fn effort_map<'a>(efforts: impl Iterator<Item = &'a str>) -> Option<ThinkingLevelMap> {
+    let mut levels = ThinkingLevelMap::new();
+    for wire in efforts {
+        let wire = wire.trim();
+        let logical = wire.to_ascii_lowercase();
+        let level = if logical == "none" { "off" } else { &logical };
+        if super::effort::LEVELS.contains(&level) {
+            levels.insert(level.to_owned(), Some(wire.to_owned()));
+        }
+    }
+    (!levels.is_empty()).then_some(levels)
+}
+
+/// A missing or empty list is not evidence that reasoning is unsupported.
 pub fn parse_reasoning(entry: &Value) -> (Option<bool>, Option<ThinkingLevelMap>) {
     let reasoning = [
         "/reasoning",
@@ -239,16 +257,28 @@ pub fn parse_reasoning(entry: &Value) -> (Option<bool>, Option<ThinkingLevelMap>
         if value.is_object() {
             return serde_json::from_value::<ThinkingLevelMap>(value.clone()).ok();
         }
-        let mut levels = ThinkingLevelMap::new();
-        for wire in value.as_array()?.iter().filter_map(Value::as_str) {
-            let wire = wire.trim();
-            let logical = wire.to_ascii_lowercase();
-            let level = if logical == "none" { "off" } else { &logical };
-            if super::effort::LEVELS.contains(&level) {
-                levels.insert(level.to_owned(), Some(wire.to_owned()));
-            }
-        }
-        (!levels.is_empty()).then_some(levels)
+        effort_map(value.as_array()?.iter().filter_map(Value::as_str))
+    });
+    if levels.is_some() {
+        return (reasoning, levels);
+    }
+
+    // Codex catalogs advertise effort/description pairs, often without a flag.
+    let levels = entry["supported_reasoning_levels"]
+        .as_array()
+        .and_then(|items| {
+            effort_map(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().or_else(|| item["effort"].as_str())),
+            )
+        });
+    let reasoning = reasoning.or_else(|| {
+        levels
+            .as_ref()?
+            .keys()
+            .any(|level| level != "off")
+            .then_some(true)
     });
     (reasoning, levels)
 }
@@ -297,7 +327,8 @@ fn listed_model(entry: &Value, field: IdField, index: usize) -> Result<ListedMod
         .or_else(|| positive_u32(entry.get("contextWindow")))
         .or_else(|| positive_u32(entry.get("context_length")))
         .or_else(|| positive_u32(entry.get("max_input_tokens")))
-        .or_else(|| positive_u32(entry.get("inputTokenLimit")));
+        .or_else(|| positive_u32(entry.get("inputTokenLimit")))
+        .or_else(|| positive_u32(entry.get("max_context_window")));
     let max_tokens = positive_u32(entry.get("limit").and_then(|l| l.get("output")))
         .or_else(|| positive_u32(entry.get("max_output_tokens")))
         .or_else(|| positive_u32(entry.get("maxOutputTokens")))
@@ -614,7 +645,10 @@ async fn list_anthropic(client: &Client, url: &str, api_key: &str) -> Result<Vec
             None => page_url(url, &[("limit", PAGE_SIZE)], api_key)?,
         };
         let value = get_page(client, page, Auth::Anthropic, api_key).await?;
-        models.extend(listed_models(model_entries(&value, &["data"])?, IdField::Exact)?);
+        models.extend(listed_models(
+            model_entries(&value, &["data"])?,
+            IdField::Anthropic,
+        )?);
         // `has_more` is the only completeness signal: a missing or non-boolean
         // value cannot be treated as the last page.
         match value.get("has_more") {
@@ -729,7 +763,7 @@ pub async fn list_models_detailed(
             let value = get_page(&client, page_url(&url, &[], api_key)?, auth, api_key).await?;
             ensure_single_page(&value)?;
             let entries = model_entries(&value, &["data", "models"])?;
-            finish(listed_models(entries, IdField::Exact)?)
+            finish(listed_models(entries, IdField::OpenAi)?)
         }
         Auth::Anthropic => list_anthropic(&client, &url, api_key).await,
         Auth::Gemini => list_gemini(&client, &url, api_key).await,
@@ -1202,6 +1236,11 @@ mod tests {
             serde_json::json!({"id": "with space"}),
             serde_json::json!({"id": "provider::model"}),
             serde_json::json!({"display_name": "no id at all"}),
+            serde_json::json!({"id": null, "slug": "not-a-replacement"}),
+            serde_json::json!({"slug": 42}),
+            serde_json::json!({"slug": ""}),
+            serde_json::json!({"slug": "with space"}),
+            serde_json::json!({"slug": "provider::model"}),
         ] {
             let body = serde_json::json!({"data": [{"id": "keep"}, entry]});
             let error = query_error("openai", body).await;
@@ -1487,7 +1526,7 @@ mod tests {
         config = serde_json::from_value(raw).unwrap();
         let listing = listed_model(
             &json!({"id":"custom", "reasoning":false, "supported_reasoning_efforts":["low"]}),
-            IdField::Exact,
+            IdField::OpenAi,
             0,
         )
         .unwrap();
@@ -1537,6 +1576,54 @@ mod tests {
             &json!({"thinkingLevelMap":{"high":"strong", "max":null}, "supported_reasoning_efforts":["max"]}),
         );
         assert_eq!(json!(levels), json!({"high":"strong", "max":null}));
+    }
+
+    #[tokio::test]
+    async fn responses_lists_codex_slugs_without_replacing_existing_ids() {
+        use serde_json::json;
+        let body = json!({"models": [
+            {"slug": "glm-5.4", "display_name": "GLM 5.4",
+             "context_window": 128000, "max_context_window": 256000,
+             "input_modalities": ["text", "image"],
+             "supported_reasoning_levels": [
+                 {"effort": "none"}, {"effort": "high", "description": "High"},
+                 "LOW", {"effort": "unknown"}, {"effort": 1}
+             ]},
+            {"id": "a", "name": "A", "slug": "alias"},
+            {"name": "b", "slug": "alias", "max_context_window": 64000},
+            {"slug": "a"}
+        ]});
+        let base = serve_listing("responses", body).await;
+        let models = list_models_detailed("responses", &base, "fixture-key")
+            .await
+            .unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "a");
+        assert_eq!(models[1].id, "b");
+        assert_eq!(models[1].context_window, Some(64000));
+        let glm = &models[2];
+        assert_eq!(glm.id, "glm-5.4");
+        assert_eq!(glm.name.as_deref(), Some("GLM 5.4"));
+        assert_eq!(glm.context_window, Some(128000));
+        assert_eq!(glm.input.as_deref().unwrap(), ["text", "image"]);
+        assert_eq!(glm.reasoning, Some(true));
+        assert_eq!(glm.capabilities, ["reasoning"]);
+        assert_eq!(
+            json!(glm.thinking_level_map),
+            json!({"off":"none", "low":"LOW", "high":"high"})
+        );
+    }
+
+    #[test]
+    fn codex_levels_respect_explicit_declarations_and_ignore_unknowns() {
+        use serde_json::json;
+        let mut entry = json!({"supported_reasoning_levels": [{"effort":"future"}, null]});
+        assert_eq!(parse_reasoning(&entry), (None, None));
+        entry["supported_reasoning_levels"] = json!([{"effort":"high"}]);
+        entry["reasoning"] = json!(false);
+        assert_eq!(parse_reasoning(&entry).0, Some(false));
+        entry["thinkingLevelMap"] = json!({"low":"small"});
+        assert_eq!(json!(parse_reasoning(&entry).1), json!({"low":"small"}));
     }
 
     #[tokio::test]

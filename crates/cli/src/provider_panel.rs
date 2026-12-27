@@ -2379,17 +2379,18 @@ fn save_provider_and_models(
         return Ok((id, primary_id.to_owned()));
     }
     let wire_protocol = confirm.draft.effective_wire_protocol();
+    let primary = (confirm.primary.id == primary_id).then_some(&confirm.primary);
     let mut new_models = vec![build_model_config(
         primary_id,
-        None,
+        primary.and_then(|model| model.name.as_deref()),
         wire_protocol,
         context_window,
         max_tokens,
         confirm.catalog_input.clone(),
     )];
     new_models[0].input = confirm.input.clone();
-    if confirm.primary.id == primary_id {
-        confirm.primary.merge_reasoning_into(&mut new_models[0]);
+    if let Some(primary) = primary {
+        primary.merge_reasoning_into(&mut new_models[0]);
     }
     new_models[0].pdf_text_only = confirm.pdf_text_only.unwrap_or(false);
     for extra in &confirm.extra_models {
@@ -3800,6 +3801,47 @@ mod tests {
             ConnectionDraft::from_provider(provider).protocol,
             Protocol::OpenAIResponses
         );
+    }
+
+    #[tokio::test]
+    async fn codex_responses_fetches_and_saves_models_by_slug() {
+        use axum::{routing::get, Json, Router};
+
+        let router = Router::new().route(
+            "/api/v1/models",
+            get(|| async {
+                Json(json!({"models": [{
+                    "slug": "glm-5.4", "display_name": "GLM 5.4",
+                    "context_window": 128000, "input_modalities": ["text", "image"],
+                    "supported_reasoning_levels": [{"effort": "high"}]
+                }]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut draft = ConnectionDraft::blank(false);
+        draft.name = "bigmodel".into();
+        draft.protocol = Protocol::OpenAIResponses;
+        draft.wire_protocol = "openai-codex-responses".into();
+        draft.address = format!("http://{address}/api/v1");
+        draft.key_input = "fixture-key".into();
+        let models = fetch_models_for_draft(&draft).await.unwrap();
+        let confirm = ModelConfirmState::from_selected(draft, models, None, false);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().to_path_buf()).unwrap();
+        let (_, id) = save_provider_and_models(&paths, &confirm).unwrap();
+        assert_eq!(id, "glm-5.4");
+        let saved = paths.read_config().unwrap();
+        let model = &saved.providers[0].models[0];
+        assert_eq!(model.id, "glm-5.4");
+        assert_eq!(model.name, "GLM 5.4");
+        assert_eq!(model.api.as_deref(), Some("openai-codex-responses"));
+        assert_eq!(model.context_window, Some(128000));
+        assert_eq!(model.catalog_input.as_deref().unwrap(), ["text", "image"]);
+        assert_eq!(model.reasoning, Some(true));
+        assert_eq!(json!(model.thinking_level_map), json!({"high":"high"}));
     }
 
     #[tokio::test]
