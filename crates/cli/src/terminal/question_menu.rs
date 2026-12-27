@@ -6,6 +6,8 @@ use serde_json::Value;
 
 /// The free-text entry after the options.
 pub const OTHER: &str = "Type something else";
+const DISMISSED: &str = "The user dismissed the question without answering.";
+const NO_CHOICES: &str = "The user submitted no choices.";
 
 pub struct Menu {
     pub question: String,
@@ -62,14 +64,25 @@ impl Menu {
     /// the typed text after the last entry.
     pub fn answer(&self, reply: &str) -> String {
         if reply == "esc" {
-            return "The user dismissed the question without answering.".into();
+            return DISMISSED.into();
         }
         let (number, typed) = reply.split_once('\n').unwrap_or((reply, ""));
         if let Some(numbers) = number.strip_prefix("m:") {
             // The checked labels, then any typed answer.
-            let mut picks: Vec<String> = numbers.split(',').filter_map(|n| n.trim().parse::<usize>().ok()).filter_map(|n| n.checked_sub(1)).filter_map(|i| self.labels.get(i).cloned()).collect();
-            if !typed.trim().is_empty() { picks.push(typed.trim().to_owned()); }
-            return if picks.is_empty() { "The user submitted no choices.".into() } else { picks.join(", ") };
+            let mut picks: Vec<String> = numbers
+                .split(',')
+                .filter_map(|n| n.trim().parse::<usize>().ok())
+                .filter_map(|n| n.checked_sub(1))
+                .filter_map(|i| self.labels.get(i).cloned())
+                .collect();
+            if !typed.trim().is_empty() {
+                picks.push(typed.trim().to_owned());
+            }
+            return if picks.is_empty() {
+                NO_CHOICES.into()
+            } else {
+                picks.join(", ")
+            };
         }
         match number.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
             Some(index) if index < self.labels.len() => self.labels[index].clone(),
@@ -77,6 +90,39 @@ impl Menu {
             _ => reply.trim().to_owned(),
         }
     }
+}
+
+/// Keep the menu order, not the order of keys in the result. A multi-select
+/// answer can include typed text and commas, so show it verbatim.
+pub(super) fn transcript(input: &Value, output: &str, expanded: bool) -> Option<String> {
+    let result: Value = serde_json::from_str(output).ok()?;
+    let answers = result["answers"].as_object()?;
+    let questions = deepseek_code_core::native_engine::tool_loop::ask_user_questions(input).ok()?;
+    let mut rows = Vec::new();
+    for question in questions {
+        let text = question["question"].as_str()?;
+        let menu = menu(text, &question)?;
+        rows.push(format!("Question: {}", menu.question));
+        if expanded {
+            for (index, option) in menu.options.iter().take(menu.labels.len()).enumerate() {
+                rows.push(format!("  {}. {option}", index + 1));
+            }
+        }
+        let answer = match answers.get(text).and_then(Value::as_str) {
+            Some(DISMISSED) => "(dismissed)",
+            Some(NO_CHOICES) => "(no choices)",
+            None | Some("") => "(not answered)",
+            Some(answer) => answer,
+        };
+        rows.push(format!("Answer: {answer}"));
+        if let Some(note) = input["annotations"][text]
+            .as_str()
+            .filter(|s| expanded && !s.is_empty())
+        {
+            rows.push(format!("Note: {note}"));
+        }
+    }
+    Some(rows.join("\n"))
 }
 
 #[cfg(test)]

@@ -313,13 +313,14 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "command": { "description": "Supply the script in the syntax of the selected shell.", "type": "string" },
                     "commands": {
-                        "description": "Independent foreground commands in parallel. Entries use an optional one-off cwd. Results stay in input order. Use command instead for sequential work.",
+                        "description": "Independent foreground commands in parallel. Entries can set their own cwd and override the top-level timeout. Results stay in input order. Use command instead for sequential work.",
                         "type": "array", "minItems": 1, "maxItems": 8,
                         "items": {
                             "type": "object", "required": ["command"], "additionalProperties": false,
                             "properties": {
                                 "command": {"type":"string", "minLength":1},
-                                "cwd": {"type":"string", "minLength":1}
+                                "cwd": {"type":"string", "minLength":1},
+                                "timeout": {"type":"number", "minimum":1, "maximum":600000, "description":"Timeout in milliseconds for this command only."}
                             }
                         }
                     },
@@ -3602,6 +3603,23 @@ mod directory_edit_regressions {
                 .iter()
                 .any(|entry| entry["name"] == "sentinel.txt"));
         }
+    }
+
+    #[test]
+    fn bash_schema_accepts_entry_timeouts_but_not_background_options() {
+        let definition = get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "Bash")
+            .unwrap();
+        let validator = jsonschema::validator_for(&definition.input_schema).unwrap();
+        let mut args = json!({"commands":[{"command":"pwd"},{"command":"ls","timeout":180000}]});
+        assert!(validator.is_valid(&args));
+        args["timeout"] = json!(30000);
+        assert!(validator.is_valid(&args));
+        args["commands"][1]["timeout"] = json!(600001);
+        assert!(!validator.is_valid(&args));
+        args["commands"][1] = json!({"command":"ls","run_in_background":true});
+        assert!(!validator.is_valid(&args));
     }
 
     #[test]

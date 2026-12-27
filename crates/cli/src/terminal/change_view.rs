@@ -992,10 +992,11 @@ pub(super) fn disclosure_hint(line: &Line) -> Option<&str> {
     if !disclosure || !matches!(last.style, Style::Muted) {
         return None;
     }
-    // Running commands and installations also reserve the hint in the default layout.
+    // These blocks also toggle as a whole in the default layout.
     (super::presentation::current().compact
         || line.0.first().is_some_and(|s| s.text == RUNNING_MARKER)
-        || line.0.iter().any(|s| matches!(s.style, Style::ToolName) && s.text == "McpInstall"))
+        || line.0.iter().any(|s| matches!(s.style, Style::ToolName)
+            && matches!(s.text.as_str(), "McpInstall" | "AskUserQuestion")))
         .then_some(last.text.as_str())
 }
 

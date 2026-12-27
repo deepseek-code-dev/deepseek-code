@@ -1352,8 +1352,21 @@ fn timeout_label(ms: u64) -> String {
     }
 }
 
-fn sent_message(name: &str, input: &Value, output: &str, failed: bool) -> Option<Vec<Line>> {
-    if name != "SendMessage" || failed {
+fn transcript_message(
+    name: &str, input: &Value, output: &str, failed: bool, expanded: bool,
+) -> Option<Vec<Line>> {
+    if failed {
+        return None;
+    }
+    if name == "AskUserQuestion" {
+        let body = super::question_menu::transcript(input, output, expanded)?;
+        let mut lines = message_lines(name, &body);
+        if !expanded {
+            lines[0] = change_view::disclosure_header(lines[0].clone(), change_view::EXPAND_HINT);
+        }
+        return Some(lines);
+    }
+    if name != "SendMessage" {
         return None;
     }
     let receipt: Value = serde_json::from_str(output).ok()?;
@@ -1530,7 +1543,7 @@ pub fn finished(
     elapsed: Option<Duration>,
     workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
-    if let Some(lines) = sent_message(name, input, output, failed) {
+    if let Some(lines) = transcript_message(name, input, output, failed, false) {
         return with_elapsed(lines, elapsed);
     }
     if failed && name == "ApplyPatch" {
@@ -1576,12 +1589,14 @@ pub(crate) fn change_block(mut full: Vec<Line>, elapsed: Option<Duration>) -> (V
 }
 
 pub(super) fn is_message_block(lines: &[Line]) -> bool {
-    lines.len() > 1
-        && lines[0]
-            .0
-            .windows(2)
-            .any(|pair| pair[0].text == "SendMessage" && pair[1].text.contains(','))
-        && change_view::disclosure_hint(&lines[0]).is_none()
+    if lines.len() < 2 {
+        return false;
+    }
+    let header = &lines[0];
+    if change_view::disclosure_hint(header).is_some() {
+        return header.0.iter().any(|span| span.text == "AskUserQuestion");
+    }
+    header.0.windows(2).any(|pair| pair[0].text == "SendMessage" && pair[1].text.contains(','))
 }
 
 /// The full call for the details view: complete command or input and output.
@@ -1592,7 +1607,7 @@ pub fn expanded(
     failed: bool,
     workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
-    if let Some(lines) = sent_message(name, input, output, failed) {
+    if let Some(lines) = transcript_message(name, input, output, failed, true) {
         return lines;
     }
     if super::presentation::current().compact {
@@ -1673,7 +1688,11 @@ pub fn expanded_block(
     name: &str, input: &Value, output: &str, failed: bool,
     elapsed: Option<Duration>, workspace: Option<&std::path::Path>,
 ) -> Vec<Line> {
-    if let Some(lines) = sent_message(name, input, output, failed) {
+    if let Some(mut lines) = transcript_message(name, input, output, failed, true) {
+        if name == "AskUserQuestion" {
+            lines.push(elapsed_collapse_line(elapsed));
+            return lines;
+        }
         return with_elapsed(lines, elapsed);
     }
     if super::presentation::current().compact {

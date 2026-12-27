@@ -1096,6 +1096,7 @@ impl PromptEditor {
                             out.push_str("\r\n");
                             above.push_logged(line);
                         }
+                        out.push_str("\x1b[?25h");
                         let mut stderr = crate::terminal_output::stderr_locked();
                         stderr.write_all(out.as_bytes())?;
                         stderr.flush()?;

@@ -1134,7 +1134,13 @@ pub(super) fn run(
                     screen.history_view.close()?;
                     // A dragged or pasted image file shows as `[Image #N]`, as at the prompt.
                     if state.answer.is_some() {
-                        state.draft.insert(&text);
+                        if !state
+                            .choice
+                            .as_mut()
+                            .is_some_and(|choice| choice.paste_answer(&text))
+                        {
+                            state.draft.insert(&text);
+                        }
                     } else {
                         if let Some(path) = crate::images::pasted_path(&text) {
                             state

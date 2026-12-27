@@ -237,6 +237,13 @@ impl TurnProgress {
             ));
         }
         self.notice(&format!("{summary_prefix}{number}{}", summary.trim_start()));
+        if name == "AskUserQuestion" && !failed {
+            if let Some(body) = super::question_menu::transcript(&effective_input, output, false) {
+                for line in super::tool_view::plain_terminal_text(&body).lines() {
+                    self.notice_with_wrap(&format!("     {line}"), true);
+                }
+            }
+        }
         self.set_activity("Working");
     }
     pub fn agent_progress(&mut self, id: &str, agent_type: &str, status: &str, tool: Option<&str>) {

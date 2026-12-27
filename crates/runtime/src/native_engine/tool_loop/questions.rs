@@ -51,7 +51,7 @@ fn strip_option_numbers(options: &mut [Value]) {
 
 /// AskUserQuestion takes 1-4 questions; the older single `question` shape is
 /// still accepted. Each returned item has the single-question shape frontends render.
-fn ask_user_questions(input: &Value) -> Result<Vec<Value>> {
+pub fn ask_user_questions(input: &Value) -> Result<Vec<Value>> {
     let questions = match input["questions"].as_array() {
         Some(questions) => questions.clone(),
         None if input["question"].is_string() => vec![

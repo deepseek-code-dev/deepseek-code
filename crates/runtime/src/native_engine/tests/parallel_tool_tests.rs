@@ -387,6 +387,70 @@ async fn bash_commands_overlap_in_separate_directories_and_keep_failed_rows() {
     assert_eq!(engine.shell_result_cwd(), root.path().to_string_lossy());
 }
 
+#[tokio::test(start_paused = true)]
+async fn unanswered_question_blocks_the_next_batch_until_reply_or_host_timeout() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    for durable in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut engine = executor(root.path());
+        let (tx, mut events) = mpsc::channel(16);
+        engine.event_tx = tx;
+        engine.durable_user_input = durable;
+        let waiters = engine.get_answer_waiters();
+        let task = tokio::spawn(async move {
+            let question =
+                json!({"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]});
+            let concurrent = engine.is_concurrency_safe("AskUserQuestion", &question);
+            let calls = [
+                call("ask", "AskUserQuestion", question, concurrent),
+                call("read", "Read", json!({"file_path":"next"}), true),
+            ];
+            let batches = tool_batches(&calls);
+            assert_eq!(batches.len(), 2);
+            engine.execute_tool_batch(batches[0]).await.remove(0)
+        });
+        let EngineEvent::AskUser { request_id, .. } = events.recv().await.unwrap() else {
+            panic!("Missing question");
+        };
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::task::yield_now().await;
+        if durable {
+            assert!(!task.is_finished());
+            let sender = waiters.lock().await.remove(&request_id).unwrap();
+            sender.send("Yes".into()).unwrap();
+        }
+        let (_, output, failed) = task.await.unwrap();
+        assert_eq!(failed, !durable, "{output}");
+        let result: Value = serde_json::from_str(&output).unwrap();
+        if durable {
+            assert_eq!(result["answers"]["Proceed?"], "Yes");
+        } else {
+            assert_eq!(result["content"], "User response timed out (300s)");
+        }
+        assert!(waiters.lock().await.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_commands_timeout_is_per_entry_with_a_shared_default() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut engine = executor(root.path());
+    let args = json!({"shell":"bash", "timeout":100, "commands":[
+        {"command":"sleep 2; echo too-late"},
+        {"command":"sleep .3; echo finished", "timeout":5000}
+    ]});
+    let (actual, out, failed) = engine.execute_tool_call("Bash", &args, "timeouts").await;
+    assert!(!failed, "{out}");
+    assert_eq!(actual, args);
+    let value: Value = serde_json::from_str(&out).unwrap();
+    let rows = &value["results"];
+    assert_eq!(value["failed"], 1, "{value}");
+    assert_eq!(rows[0]["timed_out"], true, "{value}");
+    assert_eq!(rows[1]["stdout"], "finished\n", "{value}");
+}
+
 #[tokio::test]
 async fn bash_commands_check_all_shapes_first_and_enforce_per_item_policy() {
     crate::config::OrchestrationConfig::init_global().unwrap();
@@ -396,6 +460,9 @@ async fn bash_commands_check_all_shapes_first_and_enforce_per_item_policy() {
         json!({"commands":[]}),
         json!({"command":"touch never","commands":[{"command":"pwd"}]}),
         json!({"commands":[{"command":"touch never"},{"command":"ls","detach":true}]}),
+        json!({"commands":[{"command":"touch never"},{"command":"ls","timeout":0}]}),
+        json!({"commands":[{"command":"touch never"},{"command":"ls","timeout":600001}]}),
+        json!({"commands":[{"command":"touch never"},{"command":"ls","timeout":"100"}]}),
         json!({"commands":[{"command":"touch never"}],"run_in_background":true}),
     ] {
         let (_, _, failed) = engine.execute_tool_call("Bash", &input, "invalid").await;

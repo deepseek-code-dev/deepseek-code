@@ -4,10 +4,19 @@ use crate::tools::background_shell::BATCH_ENTRY;
 
 const OPTIONS: &[&str] = &["description", "shell", "timeout", "force"];
 
+fn valid_timeout(input: &Value) -> bool {
+    input.get("timeout").is_none_or(|value| {
+        value
+            .as_f64()
+            .is_some_and(|ms| (1.0..=600_000.0).contains(&ms))
+    })
+}
+
 pub(super) fn valid_entry(input: &Value) -> bool {
     input.as_object().is_some_and(|map| {
         map.keys()
             .all(|key| matches!(key.as_str(), "command" | "cwd") || OPTIONS.contains(&key.as_str()))
+            && valid_timeout(input)
             && ["command", "cwd"]
                 .iter()
                 .all(|key| input[*key].as_str().is_some_and(|s| !s.trim().is_empty()))
@@ -21,6 +30,10 @@ fn entries(input: &Value, cwd: &str, id: &str) -> Result<Vec<PendingToolCall>> {
             "Cannot combine commands with {key}; put cwd on each entry"
         );
     }
+    anyhow::ensure!(
+        valid_timeout(input),
+        "Bash batch timeout must be 1–600000 ms"
+    );
     let items = input["commands"]
         .as_array()
         .filter(|v| (1..=8).contains(&v.len()))
@@ -32,23 +45,23 @@ fn entries(input: &Value, cwd: &str, id: &str) -> Result<Vec<PendingToolCall>> {
             let mut entry = item.clone();
             let fields = entry
                 .as_object_mut()
-                .context("Expected {command, cwd?} entries")?;
+                .context("Expected {command, cwd?, timeout?} entries")?;
             anyhow::ensure!(
                 fields
                     .keys()
-                    .all(|k| matches!(k.as_str(), "command" | "cwd")),
-                "commands[{}] only accepts command and cwd",
+                    .all(|k| matches!(k.as_str(), "command" | "cwd" | "timeout")),
+                "commands[{}] only accepts command, cwd and timeout",
                 i
             );
             fields.entry("cwd").or_insert_with(|| json!(cwd));
             for &key in OPTIONS {
                 if let Some(option) = input.get(key) {
-                    fields.insert(key.into(), option.clone());
+                    fields.entry(key).or_insert_with(|| option.clone());
                 }
             }
             anyhow::ensure!(
                 valid_entry(&entry),
-                "Invalid command or cwd at commands[{}]",
+                "Invalid command, cwd or timeout (1–600000 ms) at commands[{}]",
                 i
             );
             Ok(PendingToolCall {

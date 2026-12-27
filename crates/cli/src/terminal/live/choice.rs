@@ -21,6 +21,15 @@ pub(super) struct Choice {
     pub(super) checked: Option<Vec<bool>>,
 }
 impl Choice {
+    /// A paste into the free-text option is data, never a sequence of menu keys.
+    pub(super) fn paste_answer(&mut self, text: &str) -> bool {
+        if self.option_previews.is_none() || self.selected + 1 != self.options.len() {
+            return false;
+        }
+        self.amend.get_or_insert_with(String::new).push_str(text);
+        true
+    }
+
     pub(super) fn command_preview(&self) -> bool {
         self.preview.first().is_some_and(|line| matches!(change_view::plain(std::slice::from_ref(line)).trim(), "Bash command" | "PowerShell command" | "Python code" | "Node code"))
     }
@@ -300,7 +309,6 @@ pub(super) fn choice_lines(choice: &Choice, kept: &str, typeahead: &str, status:
         if color { format!("{}{text}{}", SetForegroundColor(fg), ResetColor) } else { text }
     };
     let rule = paint("\u{2500}".repeat(width), crate::terminal::style::border());
-    let question = clip(&format!(" {}", terminal_text(&choice.question)), width);
     let mut rows = vec![
         String::new(),
         status.to_owned(),
@@ -309,7 +317,41 @@ pub(super) fn choice_lines(choice: &Choice, kept: &str, typeahead: &str, status:
     // The preview fits above the question; an edit's full diff is printed when
     // the call finishes.
     let typed = !kept.is_empty() || !typeahead.is_empty();
-    let room = height.saturating_sub(rows.len() + choice.options.len() + 3 + usize::from(choice.plan_footer.is_some()) + usize::from(typed)).max(1);
+    let mut room = height.saturating_sub(
+        rows.len()
+            + choice.options.len()
+            + 3
+            + usize::from(choice.plan_footer.is_some())
+            + usize::from(typed),
+    );
+    // Spend spare preview rows on long questions and options first, keeping
+    // at least one row per option and the end of the edited answer visible.
+    let mut fit = |text: String, editing: bool| {
+        if choice.option_previews.is_none() {
+            return vec![clip(&text, width)];
+        }
+        let mut lines: Vec<_> = text
+            .split("\r\n")
+            .flat_map(|line| crate::terminal::tool_view::wrap_call(line, width))
+            .collect();
+        let count = lines.len().min(room + 1);
+        room -= count - 1;
+        if editing {
+            lines.drain(..lines.len() - count);
+        } else {
+            lines.truncate(count);
+        }
+        lines
+    };
+    let question = fit(format!(" {}", terminal_text(&choice.question)), false);
+    let options: Vec<_> = (0..choice.options.len())
+        .map(|index| {
+            let selected = index == choice.selected;
+            let mark = if selected { "❯" } else { " " };
+            let text = format!(" {mark} {}. {}", index + 1, choice.label(index));
+            fit(text, selected && choice.amend.is_some())
+        })
+        .collect();
     // A question shows the selected option's preview, as in the reference CLI.
     let preview = match &choice.option_previews {
         Some(previews) => previews.get(choice.selected).map(Vec::as_slice).unwrap_or_default(),
@@ -327,14 +369,37 @@ pub(super) fn choice_lines(choice: &Choice, kept: &str, typeahead: &str, status:
     for line in &preview[..shown] {
         rows.push(change_view::render(line, width, color));
     }
-    if shown < preview.len() {
+    if room > 0 && shown < preview.len() {
         rows.push(paint(clip(&format!(" \u{2026} {} more lines", preview.len() - shown), width), crate::terminal::style::muted()));
     }
     }
-    rows.push(if color { format!("{}{question}{}", SetAttribute(Attribute::Bold), SetAttribute(Attribute::Reset)) } else { question });
-    for index in 0..choice.options.len() {
-        let text = clip(&format!(" {} {}. {}", if index == choice.selected { "\u{276f}" } else { " " }, index + 1, choice.label(index)), width);
-        rows.push(if index == choice.selected { paint(text, crate::terminal::style::accent()) } else { text });
+    for line in question {
+        rows.push(if color {
+            format!(
+                "{}{line}{}",
+                SetAttribute(Attribute::Bold),
+                SetAttribute(Attribute::Reset)
+            )
+        } else {
+            line
+        });
+    }
+    let (mut cursor_row, mut column) = (rows.len(), 1);
+    for (index, lines) in options.into_iter().enumerate() {
+        if index == choice.selected {
+            cursor_row = rows.len();
+            if choice.amend.as_ref().is_some_and(|text| !text.is_empty()) {
+                cursor_row += lines.len() - 1;
+                column = lines.last().unwrap().width().min(width);
+            }
+        }
+        for text in lines {
+            rows.push(if index == choice.selected {
+                paint(text, crate::terminal::style::accent())
+            } else {
+                text
+            });
+        }
     }
     if !typeahead.is_empty() {
         let text = format!(" Typed ahead: {} \u{b7} Esc keeps it and returns to the choices", terminal_text(&format!("{kept}{typeahead}")));
@@ -361,14 +426,6 @@ pub(super) fn choice_lines(choice: &Choice, kept: &str, typeahead: &str, status:
         mode.replace("esc to interrupt", "\u{2191}\u{2193} select \u{b7} enter confirm \u{b7} esc to cancel")
     };
     rows.push(paint(clip(&format!(" {hint}"), width), crate::terminal::style::muted()));
-    let selected = 1 + usize::from(choice.plan_footer.is_some()) + usize::from(typed) + choice.options.len() - choice.selected;
-    // The cursor follows typed text while amending.
-    let column = match &choice.amend {
-        Some(text) if !text.is_empty() => {
-            let label = format!(" \u{276f} {}. {}", choice.selected + 1, choice.label(choice.selected));
-            UnicodeWidthStr::width(label.as_str()).min(width)
-        }
-        _ => 1,
-    };
+    let selected = rows.len() - cursor_row;
     (rows, selected, column)
 }

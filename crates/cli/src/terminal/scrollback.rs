@@ -97,7 +97,7 @@ impl Block {
     }
 
     fn rows_at_width(&self, width: usize) -> Vec<String> {
-        if super::tool_view::is_message_block(&self.short) {
+        if !self.body_open && super::tool_view::is_message_block(&self.short) {
             return rendered_at_width(&self.short, width);
         }
         let header = self.full_header();
@@ -1302,7 +1302,8 @@ impl Scrollback {
         let start = (bottom as usize).saturating_sub(above) as u16;
         if !self.blocks[block].body_open { self.refresh_background(block); }
         let entry = &mut self.blocks[block];
-        if entry.review.is_some() || super::tool_view::is_message_block(&entry.short) {
+        let disclosure = entry.short.first().and_then(change_view::disclosure_hint).is_some();
+        if entry.review.is_some() || (!disclosure && super::tool_view::is_message_block(&entry.short)) {
             return None;
         }
         let header_rows = if entry.header_open {
@@ -1311,11 +1312,6 @@ impl Scrollback {
             collapsed(&entry.short[..1]).len()
         };
         let header_clicked = index - first < header_rows;
-        let disclosure = entry
-            .short
-            .first()
-            .and_then(change_view::disclosure_hint)
-            .is_some();
         if entry.whole || disclosure {
             entry.header_open = !entry.header_open;
             entry.body_open = entry.header_open;

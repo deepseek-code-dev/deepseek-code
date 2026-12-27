@@ -349,6 +349,96 @@ fn history_for(name: &str, short: Vec<Line>, full: Vec<Line>) -> Scrollback {
 }
 
 #[test]
+fn question_transcript_shows_options_only_when_expanded_in_both_layouts() {
+    let input = json!({"questions":[
+        {"header":"发布","question":"是否同步文档？","options":[
+            {"label":"1. 同步","description":"发布到文档站"},{"label":"2. 暂不"}]},
+        {"question":"Which targets?","multiSelect":true,"options":[
+            {"label":"CLI"},{"label":"Desktop"}]}
+    ],"annotations":{"是否同步文档？":"检查首页"}});
+    let answer =
+        "CLI, Desktop, also check the handwritten release notes\n\u{1b}[31m最后一行\u{1b}[0m";
+    let output = json!({"type":"ask_user_question", "answers":{
+        "Which targets?":answer, "是否同步文档？":"同步"
+    },"content":"User has answered your questions: ..."})
+    .to_string();
+    for compact in [false, true] {
+        let _presentation = crate::terminal::presentation::scoped(true, compact);
+        let (short, full) = numbered_tool("AskUserQuestion", &input, &output, 39);
+        let summary = "● #39 AskUserQuestion (click to expand)\n  ⎿  Question: [发布] 是否同步文档？\n     Answer: 同步\n     Question: Which targets?\n     Answer: CLI, Desktop, also check the handwritten release notes\n     最后一行";
+        let detail = "● #39 AskUserQuestion\n  ⎿  Question: [发布] 是否同步文档？\n       1. 同步 — 发布到文档站\n       2. 暂不\n     Answer: 同步\n     Note: 检查首页\n     Question: Which targets?\n       1. CLI\n       2. Desktop\n     Answer: CLI, Desktop, also check the handwritten release notes\n     最后一行";
+        assert_eq!(change_view::plain(&short), summary);
+        assert_eq!(change_view::plain(&full), format!("{detail}\n     (click to collapse)"));
+        let mut history = history_for("AskUserQuestion", short, full);
+        assert_eq!(history.detailed_rows(120, false).join("\n"), detail);
+        history.reflow(32);
+        let rows = history.all();
+        let text = tool_view::plain_terminal_text(&rows.join("\n"));
+        assert!(text.contains("最后一行") && !text.contains('…'), "{text}");
+        assert!(!text.contains("暂不"));
+        assert_eq!(history.compact_layout(31, 0).len(), rows.len());
+        let click = |history: &mut Scrollback, row| if compact {
+            history.click_compact_row(row, 32, 0)
+        } else {
+            history.toggle_history(row)
+        };
+        assert!(click(&mut history, 0));
+        history.reflow(32);
+        let expanded = history.all();
+        let text = tool_view::plain_terminal_text(&expanded.join("\n"));
+        for part in ["发布到文档站", "2. 暂不", "2. Desktop", "最后一行", "(click to collapse)"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(click(&mut history, expanded.len() - 1));
+        history.reflow(32);
+        assert_eq!(history.all(), rows);
+    }
+}
+
+#[test]
+fn question_transcript_distinguishes_legacy_skipped_and_unanswered_questions() {
+    let input = json!({"question":"Q?","options":[{"label":"A"},{"label":"B"}]});
+    for (answers, expected) in [
+        (json!({"Q?":"typed answer"}), "typed answer"),
+        (
+            json!({"Q?":"The user dismissed the question without answering."}),
+            "(dismissed)",
+        ),
+        (
+            json!({"Q?":"The user submitted no choices."}),
+            "(no choices)",
+        ),
+        (json!({}), "(not answered)"),
+    ] {
+        let output = json!({"type":"ask_user_question","answers":answers}).to_string();
+        let lines = tool_view::finished(
+            "AskUserQuestion",
+            &input,
+            &output,
+            false,
+            Some(std::time::Duration::from_millis(20460)),
+            None,
+        );
+        assert!(change_view::plain(&lines).ends_with(&format!("Answer: {expected}\n  • 20.46s")));
+        let full = tool_view::expanded_block(
+            "AskUserQuestion", &input, &output, false, Some(std::time::Duration::from_millis(20460)), None,
+        );
+        assert!(change_view::plain(&full).ends_with(&format!(
+            "1. A\n       2. B\n     Answer: {expected}\n  • 20.46s (click to collapse)"
+        )));
+    }
+    let failed = tool_view::finished(
+        "AskUserQuestion",
+        &input,
+        "question failed",
+        true,
+        None,
+        None,
+    );
+    assert!(!tool_view::is_message_block(&failed));
+}
+
+#[test]
 fn send_message_keeps_full_content_visible_in_normal_and_compact_history() {
     for compact in [false, true] {
         let _presentation = crate::terminal::presentation::scoped(true, compact);

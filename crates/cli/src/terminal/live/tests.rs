@@ -1581,6 +1581,40 @@ fn menu_questions_answer_with_arrows_numbers_and_esc_as_no() {
     assert!(plain.iter().position(|row| row.contains("Proceed?")) > plain.iter().position(|row| row.contains("more lines")));
 }
 #[test]
+fn question_menu_wraps_the_prompt_choices_and_pasted_answer() {
+    let mut choice = Choice {
+        expanded: false,
+        preview_offset: 0,
+        preview: Vec::new(),
+        question: "Which documentation should we publish?".into(),
+        options: vec![
+            "Publish all the documentation".into(),
+            "Type something else".into(),
+        ],
+        selected: 0,
+        amend: None,
+        plan_footer: None,
+        option_previews: Some(vec![Vec::new(); 2]),
+        checked: None,
+    };
+    assert!(!choice.paste_answer("do not submit"));
+    choice.selected = 1;
+    assert!(choice.paste_answer("只发布英文版\n"));
+    assert!(choice.paste_answer("keep the draft"));
+    let (rows, selected, column) = choice_lines(&choice, "", "", "status", "mode", 21, 24);
+    let plain = |line: &String| crate::terminal::tool_view::plain_terminal_text(line);
+    let text = rows.iter().map(plain).collect::<String>();
+    assert!(text.contains(&choice.question), "{text}");
+    assert!(text.contains(&choice.options[0]), "{text}");
+    assert!(text.contains("只发布英文版"), "{text}");
+    assert_eq!(plain(&rows[rows.len() - selected]), "keep the draft");
+    assert_eq!(column, "keep the draft".len());
+    let (small, selected, _) = choice_lines(&choice, "", "", "status", "mode", 21, 8);
+    assert_eq!(plain(&small[small.len() - selected]), "keep the draft");
+    assert!(small.len() < 8);
+}
+
+#[test]
 fn typing_during_a_permission_prompt_does_not_answer_it() {
     use crossterm::event::KeyEvent;
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);

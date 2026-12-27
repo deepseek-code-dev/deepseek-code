@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 const BASH_DESCRIPTION: &str = "Run a command in a new process; exports do not persist. Foreground calls normally keep their directory; do not repeat a leading `cd`. Explicit background tasks default to the workspace root, not the foreground cwd. For nested projects, set `cwd` per call without changing the saved directory.
 
-Use `command` with `&&` (stop on failure) or `;` (continue) for sequential steps. For independent work use `commands:[{command:'git status'},{command:'npm test',cwd:'ui'}]` instead. Up to 8 entries, checked individually, bounded parallel execution, ordered results with ok, exit_code and duration_ms. Only description, shell, timeout and force may accompany commands. Each entry starts in its own cwd or the same saved directory and cannot change the next call's directory. Timeouts stop the command, no background or interactive runs.
+Use `command` with `&&` (stop on failure) or `;` (continue) for sequential steps. For independent work use `commands:[{command:'git status'},{command:'npm test',cwd:'ui',timeout:180000}]` instead. Up to 8 entries, checked individually, bounded parallel execution, ordered results with ok, exit_code and duration_ms. Only description, shell, timeout and force may accompany commands. Each entry starts in its own cwd or the same saved directory and cannot change the next call's directory. An entry's timeout (1–600000 ms) overrides the top-level timeout. Timeouts stop only that command; no background or interactive runs.
 
 For local files use `Read`, `Grep`, and `Glob` in parallel; for chained file searches use `rg` if available, never recursive `grep`; fix all errors before re-running.
 
