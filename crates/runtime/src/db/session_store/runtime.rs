@@ -40,6 +40,32 @@ impl Stores {
         self.create_code(workspace, model, provider, id, Launch::Interactive)
     }
 
+    /// Only the foreground terminal can authorize a move onto a reused path.
+    /// Ask after releasing the failed create's transaction and session locks.
+    pub fn create_interactive_code_session_with_recovery(
+        &self,
+        workspace: &Path,
+        model: &str,
+        provider: &str,
+        id: &str,
+        confirm: impl FnOnce(&project_repo::WorkspaceRecovery) -> Result<()>,
+    ) -> Result<SessionDb> {
+        let error = match self.create_interactive_code_session(workspace, model, provider, id) {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        let Some(conflict) = error.downcast_ref::<project_repo::WorkspaceConflict>() else {
+            return Err(error);
+        };
+        let preview = self.global().read(|c| {
+            project_repo::WorkspaceRecovery::preview(c, conflict, workspace)
+        })?;
+        let Some(plan) = preview else { return Err(error) };
+        confirm(&plan)?;
+        let _admission = self.admit_workspace_path(plan.moved_path())?;
+        self.create_code(workspace, model, provider, id, Launch::Recover(&plan))
+    }
+
     fn create_code(
         &self,
         workspace: &Path,

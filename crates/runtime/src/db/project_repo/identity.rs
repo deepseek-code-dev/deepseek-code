@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::{io::ErrorKind, path::Path};
 use uuid::Uuid;
 
+mod recovery;
+pub use recovery::WorkspaceRecovery;
+pub(crate) use recovery::WorkspaceConflict;
+
 const MARKER: &str = "deepseek-code.local.json";
 /// The marker's path in a project. dcl writes it, so it is no user content.
 pub(crate) const MARKER_PATH: &str = ".agents/deepseek-code.local.json";
@@ -276,7 +280,7 @@ pub(crate) fn verify_primary(conn: &Connection, project: &ProjectRow) -> Result<
     let expected = saved.strip_suffix(":readonly").unwrap_or(&saved);
     ensure!(
         fingerprint(&root)? == expected,
-        "Project directory was replaced; select and trust the new project"
+        WorkspaceConflict::Replaced(project.id.clone())
     );
     let marker = read(&root)?;
     ensure!(
@@ -457,7 +461,7 @@ pub(crate) fn prepare_workspace(
         ensure!(Path::new(old).try_exists()?, "Cannot verify the move; update and trust the new primary directory in project settings");
         ensure!(
             stored(conn, &id)?.as_deref() != Some(&fingerprint(&root)?),
-            "Project is already registered at another path"
+            WorkspaceConflict::Moved(id.clone())
         );
         id = Uuid::new_v4().to_string();
     }

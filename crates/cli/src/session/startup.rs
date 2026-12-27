@@ -160,15 +160,23 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             if allow_missing_workspace {
-                store
-                    .db
-                    .create_interactive_code_session(
+                let session = if crate::terminal::picker::available() {
+                    store.db.create_interactive_code_session_with_recovery(
+                        &workspace,
+                        &selection.model,
+                        &selection.provider_id,
+                        &id,
+                        crate::startup_prompts::confirm_workspace_recovery,
+                    )
+                } else {
+                    store.db.create_interactive_code_session(
                         &workspace,
                         &selection.model,
                         &selection.provider_id,
                         &id,
                     )
-                    .map(|session| session.id().to_owned())
+                };
+                session.map(|session| session.id().to_owned())
             } else {
                 store.create_with_id(&workspace, &selection.model, &selection.provider_id, &id)
             }

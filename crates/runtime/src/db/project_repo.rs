@@ -3,6 +3,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 mod identity;
+pub use identity::WorkspaceRecovery;
+pub(crate) use identity::WorkspaceConflict;
 pub(crate) use identity::MARKER_PATH;
 pub(crate) use identity::{
     moved_primary, open_workspace, prepare_workspace, rebind_moved, reconnect,

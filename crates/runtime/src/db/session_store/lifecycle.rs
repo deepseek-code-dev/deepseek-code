@@ -137,7 +137,11 @@ impl Project {
     }
 
     fn open(tx: &Connection, path: &Path, interactive: bool) -> Result<Self> {
-        match project_repo::prepare_workspace(tx, path, interactive)? {
+        Self::from_workspace(project_repo::prepare_workspace(tx, path, interactive)?)
+    }
+
+    fn from_workspace(workspace: project_repo::Workspace) -> Result<Self> {
+        match workspace {
             project_repo::Workspace::Existing(project, excluded) => Self::selected(project, excluded),
             project_repo::Workspace::New(reservation) => Ok(Self::Reserved(reservation)),
         }
@@ -248,6 +252,7 @@ impl Intent {
 pub(super) enum Launch<'a> {
     Strict,
     Interactive,
+    Recover(&'a project_repo::WorkspaceRecovery),
     Child(&'a str),
 }
 
@@ -449,6 +454,8 @@ impl Stores {
                 if let Some((project, excluded)) = inherited {
                     project_repo::validate_selection(tx, &project, &excluded)?;
                     Some(Project::selected(project, excluded)?)
+                } else if let Seed::New(Launch::Recover(plan)) = seed {
+                    Some(Project::from_workspace(plan.apply(tx, path)?)?)
                 } else {
                     Some(Project::open(
                         tx,

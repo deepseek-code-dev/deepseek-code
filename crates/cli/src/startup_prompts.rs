@@ -47,6 +47,28 @@ fn choose(heading: &str, body: &str, yes: &str) -> Result<bool> {
     Ok(picker.run()? == Some(1))
 }
 
+/// A path-based startup answer (including Full Access) cannot authorize a
+/// change of project identity. Show both directories and default to exit.
+pub(crate) fn confirm_workspace_recovery(
+    plan: &deepseek_code_core::db::project_repo::WorkspaceRecovery,
+) -> Result<()> {
+    let mut body = format!(
+        "Previous path: {:?}\nVerified original: {:?}\n\nKeep the project's sessions and memory with the verified original.",
+        plan.old_path(), plan.moved_path(),
+    );
+    let yes = if plan.creates_separate_project() {
+        body.push_str("\nTrust the replacement at the previous path as a separate project with no inherited history.");
+        "Reconnect original and trust this folder as a new project"
+    } else {
+        body.push_str("\nThe replacement at the previous path will not be trusted.");
+        "Reconnect the original project here"
+    };
+    if !choose("Project directory was replaced", &body, yes)? {
+        bail!("Project recovery cancelled; project bindings were not changed.");
+    }
+    Ok(())
+}
+
 /// Asks before an interactive session starts in a folder not trusted yet,
 /// and before the first start in bypass mode. Declining exits.
 pub fn confirm(data_dir: &Path, folder: &Path, bypass: bool, full_access: bool) -> Result<()> {

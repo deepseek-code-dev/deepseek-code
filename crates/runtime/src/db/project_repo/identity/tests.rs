@@ -49,6 +49,148 @@ fn rename_keeps_identity_and_session_subdirectory_but_copy_is_separate() -> Resu
 }
 
 #[test]
+fn reused_parent_keeps_sessions_with_verified_child_and_gets_fresh_memory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Stores::open(&root.path().join("data"))?;
+    let parent = root.path().join("work");
+    let old = parent.join("repo");
+    let moved = old.join("repo");
+    fs::create_dir_all(old.join("src"))?;
+    let original = db.open_workspace(&old)?;
+    let ancestor = db.open_workspace(&parent)?;
+    let id = Uuid::new_v4().to_string();
+    let session = db.create_code_session(&old.join("src"), "model", "provider", &id)?;
+    let memory = db
+        .data_dir()
+        .join("data/memory/projects")
+        .join(&original.id);
+    fs::create_dir_all(&memory)?;
+    fs::write(memory.join("MEMORY.md"), "original notes")?;
+    fs::rename(&old, parent.join("tmp"))?;
+    fs::create_dir(&old)?;
+    fs::rename(parent.join("tmp"), &moved)?;
+    let fresh = Uuid::new_v4().to_string();
+    assert!(db.create_code_session(&old, "m", "p", &fresh).is_err());
+    assert!(db.resume_code(&id).is_err());
+    let new = db.create_interactive_code_session_with_recovery(&old, "m", "p", &fresh, |plan| {
+        assert_eq!(plan.old_path(), dunce::canonicalize(&old)?);
+        assert_eq!(plan.moved_path(), dunce::canonicalize(&moved)?);
+        assert!(plan.creates_separate_project());
+        assert!(!marker(&old).exists());
+        Ok(())
+    })?;
+    let separate = db.trusted_workspace(&old)?.unwrap();
+    assert_ne!(separate.id, original.id);
+    assert_ne!(separate.id, ancestor.id);
+    assert_eq!(
+        new.code_selection()?.0.project_id,
+        Some(separate.id.clone())
+    );
+    assert_eq!(db.resume_code(&id)?.1.project_id, Some(original.id.clone()));
+    assert_eq!(
+        session.workspace()?.canonicalize()?,
+        moved.join("src").canonicalize()?
+    );
+    assert_eq!(db.trusted_workspace(&moved)?.unwrap().id, original.id);
+    assert_eq!(
+        fs::read_to_string(memory.join("MEMORY.md"))?,
+        "original notes"
+    );
+    assert_eq!(db.open_workspace(&old)?.id, separate.id);
+    assert_eq!(db.projects()?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn reused_path_direct_move_requires_confirmation_and_leaves_replacement_alone() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Stores::open(&root.path().join("data"))?;
+    let old = root.path().join("repo");
+    let moved = root.path().join("renamed 项目");
+    fs::create_dir(&old)?;
+    let original = db.open_workspace(&old)?;
+    fs::rename(&old, &moved)?;
+    fs::create_dir(&old)?;
+    let id = Uuid::new_v4().to_string();
+    assert!(db.create_code_session(&moved, "m", "p", &id).is_err());
+    let cancelled = db.create_interactive_code_session_with_recovery(&moved, "m", "p", &id, |_| {
+        anyhow::bail!("declined")
+    });
+    assert_eq!(cancelled.err().unwrap().to_string(), "declined");
+    assert_eq!(db.projects()?[0].workspace_path, original.workspace_path);
+    let session =
+        db.create_interactive_code_session_with_recovery(&moved, "m", "p", &id, |plan| {
+            assert!(!plan.creates_separate_project());
+            Ok(())
+        })?;
+    assert_eq!(session.code_selection()?.0.project_id, Some(original.id));
+    assert!(!marker(&old).exists());
+    assert!(db.trusted_workspace(&old)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn reused_path_rejects_copies_links_and_swaps_during_confirmation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Stores::open(&root.path().join("data"))?;
+    let old = root.path().join("repo");
+    let backup = root.path().join("backup");
+    let moved = old.join("moved");
+    fs::create_dir(&old)?;
+    let project = db.open_workspace(&old)?;
+    fs::rename(&old, &backup)?;
+    fs::create_dir_all(old.join("copy").join(DIR))?;
+    fs::copy(marker(&backup), marker(&old.join("copy")))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&backup, old.join("link"))?;
+    let id = Uuid::new_v4().to_string();
+    assert!(db
+        .create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| {
+            panic!("a copied marker or a symlink is not the original directory")
+        })
+        .is_err());
+    fs::rename(&backup, &moved)?;
+    let changed = db.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| {
+        fs::rename(&moved, &backup)?;
+        fs::rename(old.join("copy"), &moved)?;
+        Ok(())
+    });
+    assert!(format!("{:#}", changed.err().unwrap()).contains("Cannot verify the project move"));
+    assert_eq!(db.projects()?[0].workspace_path, project.workspace_path);
+    assert!(!marker(&old).exists());
+    Ok(())
+}
+
+#[test]
+fn reused_path_retries_after_the_create_intent_rolls_back() -> Result<()> {
+    use crate::db::session_store::Phase;
+    let root = tempfile::tempdir()?;
+    let db = Stores::open(&root.path().join("data"))?;
+    let old = root.path().join("repo");
+    let moved = old.join("child");
+    let backup = root.path().join("backup");
+    fs::create_dir(&old)?;
+    let project = db.open_workspace(&old)?;
+    fs::rename(&old, &backup)?;
+    fs::create_dir(&old)?;
+    fs::rename(&backup, &moved)?;
+    let id = Uuid::new_v4().to_string();
+    let interrupted = db.with_fault_hook(|phase| {
+        ensure!(phase != Phase::BeforeCreateIntentCommit, "stop before commit");
+        Ok(())
+    });
+    let result = interrupted.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| Ok(()));
+    assert!(format!("{:#}", result.err().unwrap()).contains("stop before commit"));
+    assert_eq!(db.projects()?[0].workspace_path, project.workspace_path);
+    let orphan = fs::read(marker(&old))?;
+    db.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| Ok(()))?;
+    assert_eq!(fs::read(marker(&old))?, orphan);
+    assert_eq!(db.trusted_workspace(&moved)?.unwrap().id, project.id);
+    assert_ne!(db.trusted_workspace(&old)?.unwrap().id, project.id);
+    Ok(())
+}
+
+#[test]
 fn forged_moved_or_deleted_project_cannot_expose_notes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = Stores::open(&root.path().join("data"))?;
