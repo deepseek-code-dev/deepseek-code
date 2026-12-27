@@ -1,0 +1,74 @@
+deepseek-code-browser-use-rs v1.0.0 (/work/deepseek-code/crates/browser-use-rs)
+├── chromiumoxide v0.9.1
+│   ├── reqwest v0.13.4
+│   ├── base64 feature "default"
+│   ├── async-tungstenite feature "default"
+│   ├── async-tungstenite feature "tokio-runtime"
+│   ├── pin-project-lite feature "default"
+│   ├── tokio feature "default"
+│   ├── tokio feature "fs"
+│   ├── tokio feature "macros"
+│   ├── tokio feature "process"
+│   ├── tokio feature "rt"
+│   ├── tokio feature "rt-multi-thread"
+│   ├── tokio feature "time"
+│   ├── thiserror feature "default"
+│   ├── chromiumoxide_cdp feature "default"
+│   ├── chromiumoxide_types feature "default"
+│   ├── serde feature "default"
+│   ├── serde feature "derive"
+│   ├── serde_json feature "default"
+│   ├── dunce feature "default"
+│   ├── fnv feature "default"
+│   ├── futures feature "default"
+│   ├── futures-timer feature "default"
+│   ├── tracing feature "default"
+│   ├── url feature "default"
+│   └── which feature "default"
+├── anyhow feature "default"
+│   ├── anyhow v1.0.102
+│   └── anyhow feature "std"
+├── base64 feature "default" (*)
+├── tokio feature "default" (*)
+├── tokio feature "full"
+│   ├── tokio v1.52.3
+│   ├── tokio feature "fs" (*)
+│   ├── tokio feature "io-std"
+│   ├── tokio feature "io-util"
+│   ├── tokio feature "macros" (*)
+│   ├── tokio feature "net"
+│   ├── tokio feature "parking_lot"
+│   ├── tokio feature "process" (*)
+│   ├── tokio feature "rt" (*)
+│   ├── tokio feature "rt-multi-thread" (*)
+│   ├── tokio feature "signal"
+│   ├── tokio feature "sync"
+│   └── tokio feature "time" (*)
+├── libc feature "default"
+│   ├── libc v0.2.186
+│   └── libc feature "std"
+├── chromiumoxide_types feature "default" (*)
+├── serde feature "default" (*)
+├── serde feature "derive" (*)
+├── serde_json feature "default" (*)
+├── futures feature "default" (*)
+├── tracing feature "default" (*)
+├── url feature "default" (*)
+├── deepseek-code-toolscript feature "default"
+│   └── deepseek-code-toolscript v1.0.0 (/work/deepseek-code/crates/toolscript)
+├── sha2 feature "default"
+│   ├── sha2 v0.10.9
+│   └── sha2 feature "std"
+├── thiserror feature "default"
+│   └── thiserror v1.0.69
+└── tempfile feature "default"
+    ├── tempfile v3.27.0
+    └── tempfile feature "getrandom"
+[dev-dependencies]
+├── tokio feature "default" (*)
+├── tokio feature "full" (*)
+└── tokio feature "test-util"
+    ├── tokio v1.52.3 (*)
+    ├── tokio feature "rt" (*)
+    ├── tokio feature "sync" (*)
+    └── tokio feature "time" (*)
