@@ -110,6 +110,39 @@ pub(crate) fn header(line: &Line) -> Option<&str> {
     })
 }
 
+// Ordinary LSP errors show just their first line. Keep the known fix on its
+// own row so a long path or a narrow terminal cannot push it off the screen.
+pub(super) fn install_preview(
+    input: &Value,
+    output: &str,
+    workspace: Option<&Path>,
+) -> Option<Vec<Line>> {
+    use deepseek_code_core::tools::lsp_servers::RUST_ANALYZER_MISSING;
+
+    let body = output.strip_prefix("Error: ").unwrap_or(output);
+    let rest = body.strip_prefix(RUST_ANALYZER_MISSING)?;
+    let (cause, fix) = RUST_ANALYZER_MISSING.split_once('\n')?;
+    let mut lines = vec![
+        change_view::disclosure_header(
+            change_view::tool_call(&label(input, workspace), "", true),
+            change_view::EXPAND_HINT,
+        ),
+        change_view::tool_output(&format!("Error: {cause}"), true, true),
+        change_view::tool_output(fix, false, true),
+    ];
+    if let Some(name) = rest
+        .strip_prefix("\nToolchain: ")
+        .and_then(|s| s.lines().next())
+    {
+        lines.push(change_view::tool_output(
+            &format!("Toolchain: {}", clean(name)),
+            false,
+            true,
+        ));
+    }
+    Some(lines)
+}
+
 // Prefer the file and position over directory components, then the operation.
 pub(crate) fn fit(args: &str, width: usize) -> String {
     if args.width() <= width {
@@ -357,6 +390,29 @@ mod tests {
         let error =
             json!({"error":{"message":"\u{1b}[31mserver failed\u{1b}[0m\nstack"}}).to_string();
         assert_eq!(summary(&Value::Null, &error, true, None), "server failed");
+    }
+
+    #[test]
+    fn lsp_install_fix_stays_visible_in_both_collapsed_layouts() {
+        let input = json!({"operation":"findReferences", "filePath":"crates/runtime/src/native_engine/tool_loop/bash_batch.rs", "line":7, "character":17});
+        let output = "Error: rust-analyzer is not installed in the active Rust toolchain.\nFix: dcl lsp install rust --yes\nToolchain: stable-x86_64-unknown-linux-gnu\nRetry instructions";
+        for compact in [false, true] {
+            let _layout = presentation::scoped(false, compact);
+            let short = tool_view::finished("LSP", &input, output, true, None, None);
+            assert!(tool_view::is_message_block(&short));
+            assert!(change_view::render(&short[1], 80, false)
+                .contains("Error: rust-analyzer is not installed"));
+            assert_eq!(
+                change_view::render(&short[2], 40, false).trim(),
+                "Fix: dcl lsp install rust --yes"
+            );
+            assert!(
+                change_view::plain(&short).contains("Toolchain: stable-x86_64-unknown-linux-gnu")
+            );
+            assert!(!change_view::plain(&short).contains("Retry instructions"));
+            let full = tool_view::expanded_block("LSP", &input, output, true, None, None);
+            assert!(change_view::plain(&full).contains("Retry instructions"));
+        }
     }
 
     #[test]

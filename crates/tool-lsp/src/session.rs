@@ -592,6 +592,9 @@ async fn start_server(
         Ok(value) => value,
         Err(err) => {
             if let Some(detail) = stderr.detail().await {
+                if matches!(detail, stderr::Diagnostic::MissingRustAnalyzer(_)) {
+                    bail!("{detail}\nIf permitted, run the fix in the same workspace. After installation succeeds, retry the original LSP call once with the same arguments.");
+                }
                 let context = format!("{err}; stderr: {detail}");
                 return Err(err.context(context));
             }

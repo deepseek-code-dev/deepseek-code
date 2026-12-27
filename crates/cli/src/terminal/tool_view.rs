@@ -1551,6 +1551,11 @@ pub fn finished(
             return with_elapsed(lines, elapsed);
         }
     }
+    if failed && lsp::matches(name) {
+        if let Some(lines) = lsp::install_preview(input, output, workspace) {
+            return with_elapsed(lines, elapsed);
+        }
+    }
     if name == "McpInstall" || super::presentation::current().compact {
         with_elapsed(compact::finished(name, input, output, failed, workspace), elapsed)
     } else {
@@ -1594,7 +1599,8 @@ pub(super) fn is_message_block(lines: &[Line]) -> bool {
     }
     let header = &lines[0];
     if change_view::disclosure_hint(header).is_some() {
-        return header.0.iter().any(|span| span.text == "AskUserQuestion");
+        // Multi-line LSP install hints must not collapse into a tool count.
+        return lsp::header(header).is_some() || header.0.iter().any(|span| span.text == "AskUserQuestion");
     }
     header.0.windows(2).any(|pair| pair[0].text == "SendMessage" && pair[1].text.contains(','))
 }

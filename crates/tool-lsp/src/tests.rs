@@ -314,13 +314,41 @@ async fn retry_does_not_reset_deadline_and_init_stderr_is_sanitized() {
     assert!(err.to_string().contains("total timeout_secs"), "{err}");
     input["args"] = json!([
         "-e",
-        "console.error('unknown binary rust-analyzer hidden-marker');process.exit(1)"
+        "console.error('permission denied hidden-marker');process.exit(1)"
     ]);
     let err = execute(input, cwd).await.unwrap_err().to_string();
     assert!(
-        err.contains("rustup shim") && !err.contains("hidden-marker"),
+        err.contains("Permission denied.")
+            && !err.contains("hidden-marker")
+            && !err.contains("lsp install"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn missing_rust_analyzer_reports_fix_and_original_request_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    std::fs::write(dir.path().join("sample.rs"), "fn foo() {}\n").unwrap();
+    let launcher = dir.path().join("launcher.js");
+    std::fs::write(&launcher, r#"console.error("error: Unknown binary 'rust-analyzer' in official toolchain 'stable-x86_64-unknown-linux-gnu'.\nhidden-marker"); process.exit(1)"#).unwrap();
+    let input = json!({"filePath":"sample.rs","server":"node","args":[launcher],"operation":"findReferences","line":1,"character":4,"reuse":false});
+    let err = execute(input.clone(), cwd).await.unwrap_err().to_string();
+    assert!(err.starts_with("rust-analyzer is not installed in the active Rust toolchain.\nFix: dcl lsp install rust --yes\nToolchain: stable-x86_64-unknown-linux-gnu\n"), "{err}");
+    assert!(
+        err.contains("retry the original LSP call once with the same arguments"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("closed stdout") && !err.contains("hidden-marker"),
+        "{err}"
+    );
+
+    // Replace the missing component without changing the session or its input.
+    std::fs::write(launcher, SERVER).unwrap();
+    let reply = execute(input, cwd).await.unwrap();
+    assert_eq!(reply["operation"], "findReferences");
+    assert_eq!(reply["complete"], true);
 }
 
 #[test]

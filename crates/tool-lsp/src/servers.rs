@@ -380,6 +380,9 @@ pub fn can_install(language: &Language) -> bool {
     language.id != "cpp"
 }
 
+/// Keep the actionable part visible even in a collapsed LSP transcript.
+pub const RUST_ANALYZER_MISSING: &str = "rust-analyzer is not installed in the active Rust toolchain.\nFix: dcl lsp install rust --yes";
+
 /// Explains a missing server with the commands that fix it.
 pub fn missing_message(language: &Language) -> String {
     let missing = format!(
@@ -581,7 +584,7 @@ async fn run(
             .detail()
             .await
             .or(stdout.detail().await)
-            .unwrap_or("No diagnostic output.");
+            .unwrap_or(crate::stderr::Diagnostic::Other("No diagnostic output."));
         bail!("{} failed ({status}): {detail}", program.display());
     }
     Ok(())

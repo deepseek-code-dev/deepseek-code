@@ -1,6 +1,9 @@
 //! Explicit probes only. Loading a tool and inspecting PATH never execute a
 //! workspace's configured server.
-use crate::{process::ProcessTree, stderr::Stderr};
+use crate::{
+    process::ProcessTree,
+    stderr::{Diagnostic, Stderr},
+};
 use anyhow::{bail, Context, Result};
 use std::{path::Path, process::Stdio, time::Duration};
 
@@ -21,7 +24,14 @@ async fn rust_health(path: &Path, workspace: &Path, rustup: Option<&Path>) -> Re
                 .await
                 .is_ok() =>
         {
-            "rustup found rust-analyzer; check which executable comes first on PATH."
+            bail!("rustup found rust-analyzer; check which executable comes first on PATH.");
+        }
+        _ if matches!(
+            error.downcast_ref::<Diagnostic>(),
+            Some(Diagnostic::MissingRustAnalyzer(_))
+        ) =>
+        {
+            return Err(error)
         }
         Some(_) => "`rustup which rust-analyzer` failed; check the active toolchain.",
         None => "rustup was not found on PATH.",
@@ -53,7 +63,13 @@ async fn probe(path: &Path, workspace: &Path, args: &[&str]) -> Result<()> {
         .await
         .context("Probe timed out")??;
     if !status.success() {
-        let detail = stderr.detail().await.unwrap_or("No diagnostic output");
+        let detail = stderr
+            .detail()
+            .await
+            .unwrap_or(Diagnostic::Other("No diagnostic output"));
+        if matches!(detail, Diagnostic::MissingRustAnalyzer(_)) {
+            return Err(detail.into());
+        }
         bail!("{status}: {detail}");
     }
     Ok(())
@@ -69,7 +85,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let analyzer = dir.path().join("rust-analyzer");
         let rustup = dir.path().join("rustup");
-        fs::write(&analyzer, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(
+            &analyzer,
+            "#!/bin/sh\necho 'unknown binary rust-analyzer' >&2\nexit 1\n",
+        )
+        .unwrap();
         fs::write(
             &rustup,
             "#!/bin/sh\ntest \"$*\" = 'which rust-analyzer' && test \"$RUSTUP_AUTO_INSTALL\" = 0\n",
@@ -82,6 +102,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first on PATH"));
+        assert!(!error.to_string().contains("lsp install"));
         fs::write(&rustup, "#!/bin/sh\nexit 1\n").unwrap();
         fs::write(&analyzer, "#!/bin/sh\ntest \"$1\" = --version\n").unwrap();
         rust_health(&analyzer, dir.path(), Some(&rustup))
@@ -99,7 +120,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("rustup component add rust-analyzer"), "{err}");
+        assert_eq!(err, crate::servers::RUST_ANALYZER_MISSING);
         assert!(!err.contains("private-marker") && err.len() < 300);
         fs::write(&path, "#!/bin/sh\ntest \"$1\" = --version\n").unwrap();
         rust_version(&path, dir.path()).await.unwrap();

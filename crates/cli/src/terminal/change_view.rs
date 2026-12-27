@@ -996,7 +996,7 @@ pub(super) fn disclosure_hint(line: &Line) -> Option<&str> {
     (super::presentation::current().compact
         || line.0.first().is_some_and(|s| s.text == RUNNING_MARKER)
         || line.0.iter().any(|s| matches!(s.style, Style::ToolName)
-            && matches!(s.text.as_str(), "McpInstall" | "AskUserQuestion")))
+            && matches!(s.text.as_str(), "McpInstall" | "AskUserQuestion" | "LSP")))
         .then_some(last.text.as_str())
 }
 

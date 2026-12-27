@@ -5,7 +5,7 @@ description: Install and check language servers for DeepSeek Code's built-in LSP
 
 # LSP in DeepSeek Code
 
-The `LSP` tool picks a language server by file extension and starts it on demand. Servers are separate programs. A missing one is installed once per machine, not per project.
+The `LSP` tool picks a language server by file extension and starts it on demand. Servers are separate programs. Rust's `rust-analyzer` component is installed per toolchain.
 
 ## Install a server
 
@@ -66,6 +66,7 @@ If several fit, the result has a `note` with their paths. Repeat the call with t
 
 | Result | What to do |
 | --- | --- |
+| `rust-analyzer is not installed in the active Rust toolchain` | If permitted, run `dcl lsp install rust --yes` in the same workspace and toolchain. On success retry the original `LSP` call once with exactly the same arguments before falling back to `Grep` and `Read`. If installation is denied or fails, report that and use the fallback instead of repeating the install. |
 | `is not installed` | Run the install command in the message, then repeat the call. |
 | Definition is empty for a package, but works for project code | Check the `note`, pass `pythonEnv`, and check that the package is installed in that environment. |
 | `complete:false` or `indexing:true` | Results may be partial. Retry after indexing before concluding no matches. |
