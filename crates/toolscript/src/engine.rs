@@ -102,6 +102,7 @@ pub(super) async fn run_script(
             args_json,
             limits.clone(),
             engine.workspace_root.clone(),
+            engine.prelude.clone(),
         );
         tokio::select! {
             biased;
@@ -145,6 +146,7 @@ async fn execute(
     args_json: String,
     limits: ToolScriptLimits,
     workspace_root: Option<PathBuf>,
+    prelude: Option<super::CustomPrelude>,
 ) -> Result<Value, ToolScriptError> {
     context
         .async_with(async move |ctx| {
@@ -152,10 +154,17 @@ async fn execute(
             // engine have this prototype; anything else is rejected by the
             // Rust boundary walker.
             let trusted_prototype = trusted_object_prototype(&ctx)?;
-            install_raw_globals(&ctx, state.clone(), args_json, &limits, workspace_root)?;
+            install_core_globals(&ctx, state.clone(), args_json, &limits)?;
+            let (prelude_source, prelude_name) = match &prelude {
+                Some(custom) => (custom.source.as_str(), custom.name.as_str()),
+                None => {
+                    install_node_globals(&ctx, workspace_root)?;
+                    (PRELUDE_JS, "toolscript-prelude.js")
+                }
+            };
 
             if let Err(error) =
-                ctx.eval_with_options::<(), _>(PRELUDE_JS, eval_options("toolscript-prelude.js"))
+                ctx.eval_with_options::<(), _>(prelude_source, eval_options(prelude_name))
             {
                 let (name, message, _) = exception_details(&ctx);
                 return Err(ToolScriptError::Engine {
@@ -164,6 +173,18 @@ async fn execute(
                         limits.max_diagnostic_bytes,
                     ),
                 });
+            }
+
+            if prelude.is_some() {
+                let globals = ctx.globals();
+                let leftover = ["__toolscript_host_call", "__toolscript_log", "__toolscript_sleep", "__toolscript_args", "__toolscript_config"]
+                    .into_iter()
+                    .find(|name| globals.contains_key(*name).unwrap_or(true));
+                if let Some(name) = leftover {
+                    return Err(ToolScriptError::Engine {
+                        message: format!("the custom prelude left the raw bridge {name} reachable"),
+                    });
+                }
             }
 
             let user_source = assemble_user_source(&source);
@@ -205,12 +226,12 @@ fn plain_object_prototype<'js>(ctx: &Ctx<'js>) -> Result<JsValue<'js>, rquickjs:
     })
 }
 
-fn install_raw_globals<'js>(
+/// The bridges every prelude needs: host calls, logs, sleep, arguments, config.
+fn install_core_globals<'js>(
     ctx: &Ctx<'js>,
     state: Arc<HostState>,
     args_json: String,
     limits: &ToolScriptLimits,
-    workspace_root: Option<PathBuf>,
 ) -> Result<(), ToolScriptError> {
     let globals = ctx.globals();
 
@@ -291,6 +312,30 @@ fn install_raw_globals<'js>(
         .set("__toolscript_config", config.to_string())
         .map_err(engine_error)?;
 
+    let sleep_cancel = state.cancellation.clone();
+    let max_sleep_ms = limits.execution_timeout.as_millis().min(u64::MAX as u128) as u64;
+    globals
+        .set(
+            "__toolscript_sleep",
+            Func::from(Async(move |ms: u64| {
+                let cancel = sleep_cancel.clone();
+                async move {
+                    let clamped = ms.min(max_sleep_ms);
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(clamped)) => {}
+                    }
+                    Ok::<(), rquickjs::Error>(())
+                }
+            })),
+        )
+        .map_err(engine_error)?;
+    Ok(())
+}
+
+/// Node-compatible primitives that only the ToolScript prelude exposes.
+fn install_node_globals(ctx: &Ctx<'_>, workspace_root: Option<PathBuf>) -> Result<(), ToolScriptError> {
+    let globals = ctx.globals();
     // Lightweight Node-compatible native primitives (deleted from globalThis by runtime.js).
     globals
         .set(
@@ -331,24 +376,6 @@ fn install_raw_globals<'js>(
                 Ok(bytes) => json!({ "ok": true, "value": bytes }).to_string(),
                 Err(err) => json!({ "ok": false, "error": err }).to_string(),
             }),
-        )
-        .map_err(engine_error)?;
-    let sleep_cancel = state.cancellation.clone();
-    let max_sleep_ms = limits.execution_timeout.as_millis().min(u64::MAX as u128) as u64;
-    globals
-        .set(
-            "__toolscript_sleep",
-            Func::from(Async(move |ms: u64| {
-                let cancel = sleep_cancel.clone();
-                async move {
-                    let clamped = ms.min(max_sleep_ms);
-                    tokio::select! {
-                        _ = cancel.cancelled() => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(clamped)) => {}
-                    }
-                    Ok::<(), rquickjs::Error>(())
-                }
-            })),
         )
         .map_err(engine_error)?;
     globals

@@ -356,11 +356,29 @@ pub enum ToolScriptError {
     Engine { message: String },
 }
 
+/// A trusted prelude that replaces the ToolScript prelude for another host,
+/// such as the native Browser.
+///
+/// With a custom prelude the engine installs only `__toolscript_host_call`,
+/// `__toolscript_log`, `__toolscript_sleep`, `__toolscript_args` and
+/// `__toolscript_config`. It loads neither `runtime.js` nor the Node
+/// compatibility primitives (crypto, base64, read-only `fs`), so `tools`,
+/// `require` and file access do not exist. The prelude must delete every
+/// `__toolscript_*` global before user code runs; the engine verifies that and
+/// refuses to run the user body otherwise.
+#[derive(Clone, Debug)]
+pub struct CustomPrelude {
+    /// File name shown in prelude diagnostics.
+    pub name: String,
+    pub source: String,
+}
+
 /// Runs scripts against one host callback and one set of limits.
 pub struct ToolScriptEngine {
     handler: Arc<dyn ToolCallHandler>,
     limits: ToolScriptLimits,
     workspace_root: Option<std::path::PathBuf>,
+    prelude: Option<CustomPrelude>,
 }
 
 impl ToolScriptEngine {
@@ -370,6 +388,7 @@ impl ToolScriptEngine {
             handler,
             limits: ToolScriptLimits::default(),
             workspace_root: None,
+            prelude: None,
         }
     }
 
@@ -383,12 +402,19 @@ impl ToolScriptEngine {
             handler,
             limits,
             workspace_root: None,
+            prelude: None,
         })
     }
 
     /// Scopes the built-in read-only `fs` compatibility module to `workspace_root`.
     pub fn with_workspace_root(mut self, workspace_root: impl Into<std::path::PathBuf>) -> Self {
         self.workspace_root = Some(workspace_root.into());
+        self
+    }
+
+    /// Replaces the ToolScript prelude; see [`CustomPrelude`].
+    pub fn with_prelude(mut self, prelude: CustomPrelude) -> Self {
+        self.prelude = Some(prelude);
         self
     }
 
