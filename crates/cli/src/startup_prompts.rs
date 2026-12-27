@@ -3,6 +3,7 @@
 //! trusts the folder as well).
 use crate::terminal::picker::{Entry, Picker};
 use anyhow::{bail, Result};
+use deepseek_code_core::db::project_repo::{RecoveryTarget, WorkspaceRecovery};
 use std::path::{Path, PathBuf};
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -38,35 +39,57 @@ fn trusted(answers: &Answers, folder: &Path) -> bool {
     answers.trusted_folders.iter().any(|trusted| folder.starts_with(trusted))
 }
 
-fn choose(heading: &str, body: &str, yes: &str) -> Result<bool> {
-    let entries = [
-        Entry { title: "No, exit".into(), detail: String::new() },
-        Entry { title: yes.into(), detail: String::new() },
-    ];
-    let picker = Picker { heading, subtitle: Some(body), entries: &entries, search: false, hint: "Enter to confirm \u{b7} Esc to cancel", selected: 0 };
-    Ok(picker.run()? == Some(1))
+fn pick(heading: &str, body: &str, choices: &[&str]) -> Result<Option<usize>> {
+    let entries: Vec<_> = std::iter::once("No, exit")
+        .chain(choices.iter().copied())
+        .map(|title| Entry {
+            title: title.into(),
+            detail: String::new(),
+        })
+        .collect();
+    let picker = Picker {
+        heading,
+        subtitle: Some(body),
+        entries: &entries,
+        search: false,
+        hint: "Enter to confirm · Esc to cancel",
+        selected: 0,
+    };
+    Ok(picker.run()?)
 }
+
+fn choose(heading: &str, body: &str, yes: &str) -> Result<bool> {
+    Ok(pick(heading, body, &[yes])? == Some(1))
+}
+
+pub(crate) const RECOVERY_HEADING: &str = "Project directory was replaced";
 
 /// A path-based startup answer (including Full Access) cannot authorize a
 /// change of project identity. Show both directories and default to exit.
-pub(crate) fn confirm_workspace_recovery(
-    plan: &deepseek_code_core::db::project_repo::WorkspaceRecovery,
-) -> Result<()> {
+pub(crate) fn confirm_workspace_recovery(plan: &WorkspaceRecovery) -> Result<RecoveryTarget> {
     let mut body = format!(
-        "Previous path: {:?}\nVerified original: {:?}\n\nKeep the project's sessions and memory with the verified original.",
-        plan.old_path(), plan.moved_path(),
+        "Previous path: {:?}\nVerified original: {:?}\n\nSessions and memory stay with the original project at its new path.",
+        plan.old_path(),
+        plan.moved_path(),
     );
-    let yes = if plan.creates_separate_project() {
-        body.push_str("\nTrust the replacement at the previous path as a separate project with no inherited history.");
-        "Reconnect original and trust this folder as a new project"
+    if plan.can_create_new_project() {
+        body.push_str("\nOnly the new project option trusts this folder. It starts with no history.");
+        let choices = [
+            "Reconnect original and trust this folder as a new project",
+            "Update the original project's path and open it there",
+        ];
+        match pick(RECOVERY_HEADING, &body, &choices)? {
+            Some(1) => return Ok(RecoveryTarget::NewProject),
+            Some(2) => return Ok(RecoveryTarget::Original),
+            _ => {}
+        }
     } else {
         body.push_str("\nThe replacement at the previous path will not be trusted.");
-        "Reconnect the original project here"
-    };
-    if !choose("Project directory was replaced", &body, yes)? {
-        bail!("Project recovery cancelled; project bindings were not changed.");
+        if choose(RECOVERY_HEADING, &body, "Reconnect the original project here")? {
+            return Ok(RecoveryTarget::Original);
+        }
     }
-    Ok(())
+    bail!("Project recovery cancelled; project bindings were not changed.")
 }
 
 /// Asks before an interactive session starts in a folder not trusted yet,

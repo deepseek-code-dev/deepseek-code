@@ -48,7 +48,7 @@ impl Stores {
         model: &str,
         provider: &str,
         id: &str,
-        confirm: impl FnOnce(&project_repo::WorkspaceRecovery) -> Result<()>,
+        confirm: impl FnOnce(&project_repo::WorkspaceRecovery) -> Result<project_repo::RecoveryTarget>,
     ) -> Result<SessionDb> {
         let error = match self.create_interactive_code_session(workspace, model, provider, id) {
             Ok(session) => return Ok(session),
@@ -61,9 +61,20 @@ impl Stores {
             project_repo::WorkspaceRecovery::preview(c, conflict, workspace)
         })?;
         let Some(plan) = preview else { return Err(error) };
-        confirm(&plan)?;
-        let _admission = self.admit_workspace_path(plan.moved_path())?;
-        self.create_code(workspace, model, provider, id, Launch::Recover(&plan))
+        let target = confirm(&plan)?;
+        let destination = plan.target_path(target)?;
+        // create_code admits the destination and its ancestors. A separate
+        // project also needs the child locked while we reconnect the original.
+        let _admission = (target == project_repo::RecoveryTarget::NewProject)
+            .then(|| self.admit_workspace_path(plan.moved_path()))
+            .transpose()?;
+        self.create_code(
+            destination,
+            model,
+            provider,
+            id,
+            Launch::Recover(&plan, target),
+        )
     }
 
     fn create_code(

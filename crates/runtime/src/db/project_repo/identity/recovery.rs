@@ -11,6 +11,13 @@ pub(crate) enum WorkspaceConflict {
     Moved(String),
 }
 
+/// Both choices reconnect the verified original. Only NewProject claims the replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryTarget {
+    Original,
+    NewProject,
+}
+
 /// A preview, not a grant. Never hold a database writer across the prompt.
 #[derive(Debug)]
 pub struct WorkspaceRecovery {
@@ -20,7 +27,7 @@ pub struct WorkspaceRecovery {
     original_identity: String,
     replacement_identity: String,
     replacement_marker: Option<String>,
-    separate_project: bool,
+    from_replacement: bool,
 }
 
 impl WorkspaceRecovery {
@@ -32,8 +39,21 @@ impl WorkspaceRecovery {
         &self.moved
     }
 
-    pub fn creates_separate_project(&self) -> bool {
-        self.separate_project
+    pub fn can_create_new_project(&self) -> bool {
+        self.from_replacement
+    }
+
+    pub(crate) fn target_path(&self, target: RecoveryTarget) -> Result<&Path> {
+        match target {
+            RecoveryTarget::Original => Ok(&self.moved),
+            RecoveryTarget::NewProject => {
+                ensure!(
+                    self.from_replacement,
+                    "Cannot trust a folder outside the launch directory"
+                );
+                Ok(&self.old)
+            }
+        }
     }
 
     pub(crate) fn preview(
@@ -42,7 +62,7 @@ impl WorkspaceRecovery {
         launch: &Path,
     ) -> Result<Option<Self>> {
         let launch = dunce::canonicalize(launch)?;
-        let (id, separate_project) = match conflict {
+        let (id, from_replacement) = match conflict {
             WorkspaceConflict::Replaced(id) => (id, true),
             WorkspaceConflict::Moved(id) => (id, false),
         };
@@ -56,7 +76,7 @@ impl WorkspaceRecovery {
         if project.is_archived
             || !primary.trusted
             || project.workspace_path.as_ref() != Some(&primary.path)
-            || (launch == old) != separate_project
+            || (launch == old) != from_replacement
             || dunce::canonicalize(&old)? != old
         {
             return Ok(None);
@@ -70,7 +90,7 @@ impl WorkspaceRecovery {
             return Ok(None);
         }
         let mut replacement_marker = None;
-        let moved = if separate_project {
+        let moved = if from_replacement {
             // A common layout change is repo -> repo/repo. Never follow links,
             // search recursively, or read markers from unrelated directories.
             replacement_marker = read(&replacement)?;
@@ -95,7 +115,7 @@ impl WorkspaceRecovery {
             original_identity,
             replacement_identity,
             replacement_marker,
-            separate_project,
+            from_replacement,
         };
         plan.verify(conn)?;
         Ok(Some(plan))
@@ -119,7 +139,7 @@ impl WorkspaceRecovery {
                 && fingerprint(&original)? == self.original_identity
                 && read(&original)?.as_ref() == Some(&self.id)
                 && fingerprint(&replacement)? == self.replacement_identity
-                && (!self.separate_project || read(&replacement)? == self.replacement_marker)
+                && (!self.from_replacement || read(&replacement)? == self.replacement_marker)
                 && stored(conn, &self.id)?.as_ref() == Some(&self.original_identity)
                 && registered_workspace(conn, &self.old)?.is_some_and(|p| {
                     p.id == self.id
@@ -134,14 +154,14 @@ impl WorkspaceRecovery {
     }
 
     /// Run in the new session's create-intent transaction, after confirmation.
-    pub(crate) fn apply(&self, conn: &Connection, launch: &Path) -> Result<Workspace> {
-        let expected = if self.separate_project {
-            &self.old
-        } else {
-            &self.moved
-        };
+    pub(crate) fn apply(
+        &self,
+        conn: &Connection,
+        launch: &Path,
+        target: RecoveryTarget,
+    ) -> Result<Workspace> {
         ensure!(
-            dunce::simplified(launch) == expected,
+            dunce::simplified(launch) == self.target_path(target)?,
             "Launch directory changed"
         );
         self.verify(conn)?;
@@ -152,7 +172,7 @@ impl WorkspaceRecovery {
             &self.moved,
             &chrono::Utc::now().to_rfc3339(),
         )?;
-        if !self.separate_project {
+        if target == RecoveryTarget::Original {
             return Ok(Workspace::Existing(project, Vec::new()));
         }
 

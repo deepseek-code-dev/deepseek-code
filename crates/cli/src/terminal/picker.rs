@@ -871,10 +871,20 @@ impl Picker<'_> {
         // Model rows share one line with their short name. Reserve the actual
         // wrapped hint and drop spacing before hiding the selected model.
         let room = height.saturating_sub(lines.len());
+        // Keep the recovery choices together. Drop both gaps before hiding a choice.
+        let recovery = self.heading == crate::startup_prompts::RECOVERY_HEADING;
+        let recovery_gap = recovery && room >= shown.len() + hints.len() + 2;
+        if recovery_gap {
+            lines.push((String::new(), TextStyle::Plain));
+        }
         let hint_gap = (model_picker || messages)
             && !self.hint.is_empty()
             && room > hints.len() + 1 + usize::from(detail_row);
-        let page = if messages {
+        let page = if recovery {
+            hints.truncate(room.saturating_sub(1));
+            room.saturating_sub(hints.len() + 2 * usize::from(recovery_gap))
+                .max(1)
+        } else if messages {
             // Each message uses its trailing blank line as the next separator or footer gap.
             hints.truncate(room.saturating_sub(1 + usize::from(detail_row)));
             (room.saturating_sub(hints.len()) / per_entry).clamp(1, 8)
@@ -929,7 +939,7 @@ impl Picker<'_> {
                 ));
             }
         }
-        if hint_gap {
+        if hint_gap || recovery_gap {
             lines.push((String::new(), TextStyle::Plain));
         }
         for row in hints {

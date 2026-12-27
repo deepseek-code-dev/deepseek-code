@@ -252,7 +252,7 @@ impl Intent {
 pub(super) enum Launch<'a> {
     Strict,
     Interactive,
-    Recover(&'a project_repo::WorkspaceRecovery),
+    Recover(&'a project_repo::WorkspaceRecovery, project_repo::RecoveryTarget),
     Child(&'a str),
 }
 
@@ -454,8 +454,8 @@ impl Stores {
                 if let Some((project, excluded)) = inherited {
                     project_repo::validate_selection(tx, &project, &excluded)?;
                     Some(Project::selected(project, excluded)?)
-                } else if let Seed::New(Launch::Recover(plan)) = seed {
-                    Some(Project::from_workspace(plan.apply(tx, path)?)?)
+                } else if let Seed::New(Launch::Recover(plan, target)) = seed {
+                    Some(Project::from_workspace(plan.apply(tx, path, *target)?)?)
                 } else {
                     Some(Project::open(
                         tx,

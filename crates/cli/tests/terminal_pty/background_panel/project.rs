@@ -3,6 +3,15 @@ use deepseek_code_core::db::session_store::{ProjectEdit, Projects, Stores};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reused_path_yolo_defaults_to_exit_then_recovers_separate_projects() {
+    recover_reused_path(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reused_path_yolo_can_update_only_the_original_project_path() {
+    recover_reused_path(true).await;
+}
+
+async fn recover_reused_path(original_only: bool) {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let old = temp.path().join("repo");
@@ -21,10 +30,10 @@ async fn reused_path_yolo_defaults_to_exit_then_recovers_separate_projects() {
             .to_string(),
     )
     .unwrap();
-    let start = || {
+    let start = |dir: &Path| {
         let mut command = Terminal::command_with_permission(
             CommandBuilder::new(env!("CARGO_BIN_EXE_dcl")),
-            &old,
+            dir,
             &data,
             &temp.path().join("coord"),
             true,
@@ -34,16 +43,24 @@ async fn reused_path_yolo_defaults_to_exit_then_recovers_separate_projects() {
         command.arg("--yolo");
         Terminal::spawn(command)
     };
-    let mut cancel = start();
-    screen(&mut cancel, "recovery prompt", |rows| {
-        let text = rows.join("\n");
-        text.contains("Project directory was replaced")
-            && text.contains(moved.to_str().unwrap())
-            && text.contains("No, exit")
-            && text.contains("as a new project")
-    })
-    .await;
-    cancel.send(b"\r");
+    let mut cancel = start(if original_only { &moved } else { &old });
+    if original_only {
+        let rows = screen(&mut cancel, "reconnect from the original", |rows| {
+            rows.windows(5).any(|s| {
+                s[0].trim().is_empty()
+                    && s[1].trim() == "❯ No, exit"
+                    && s[2].contains("Reconnect the original project here")
+                    && s[3].trim().is_empty()
+                    && s[4].contains("Enter to confirm")
+            })
+        })
+        .await;
+        assert!(!rows.join("\n").contains("as a new project"));
+        cancel.send(b"\x1b");
+    } else {
+        cancel.wait_output(b"No, exit", true).await;
+        cancel.send(b"\r");
+    }
     assert!(!cancel.wait_exit_for(READY_TIMEOUT).await.success());
     assert_eq!(
         stores.projects().unwrap()[0].workspace_path,
@@ -51,22 +68,50 @@ async fn reused_path_yolo_defaults_to_exit_then_recovers_separate_projects() {
     );
     assert!(!old.join(".agents/deepseek-code.local.json").exists());
 
-    let mut tty = start();
-    tty.wait_output(b"Reconnect original", true).await;
+    let mut tty = start(&old);
+    screen(&mut tty, "recovery choices with blank lines", |rows| {
+        let text = rows.join("\n");
+        text.contains("Project directory was replaced")
+            && text.contains(moved.to_str().unwrap())
+            && rows.windows(7).any(|s| {
+                s[0].contains("no history")
+                    && s[1].trim().is_empty()
+                    && s[2].trim() == "❯ No, exit"
+                    && s[3].contains("as a new project")
+                    && s[4].contains("Update the original project's path")
+                    && s[5].trim().is_empty()
+                    && s[6].trim() == "Enter to confirm · Esc to cancel"
+            })
+    })
+    .await;
+    if original_only {
+        tty.send(b"\x1b[B");
+    }
     tty.send(b"\x1b[B\r");
     screen(&mut tty, "ready after recovery", |rows| {
         rows.iter().any(|s| s.trim() == "❯")
     })
     .await;
-    let separate = stores.trusted_workspace(&old).unwrap().unwrap();
-    assert_ne!(separate.id, original.id);
     assert_eq!(
         stores.trusted_workspace(&moved).unwrap().unwrap().id,
         original.id
     );
+    let (expected_id, expected_path) = if original_only {
+        assert_eq!(stores.projects().unwrap().len(), 1);
+        assert!(!old.join(".agents/deepseek-code.local.json").exists());
+        (original.id, moved)
+    } else {
+        let separate = stores.trusted_workspace(&old).unwrap().unwrap();
+        assert_ne!(separate.id, original.id);
+        (separate.id, old)
+    };
     submit_idle(&mut tty, "/project").await;
-    screen(&mut tty, "new project selected", |rows| {
-        rows.join("\n").contains(&separate.id)
+    screen(&mut tty, "selected project and path", |rows| {
+        rows.join("\n").contains(&expected_id)
+            && rows.iter().any(|row| {
+                row.trim().starts_with("Workspace")
+                    && row.trim().ends_with(expected_path.to_str().unwrap())
+            })
     })
     .await;
 }

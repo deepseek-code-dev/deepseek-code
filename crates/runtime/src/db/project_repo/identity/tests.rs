@@ -75,9 +75,9 @@ fn reused_parent_keeps_sessions_with_verified_child_and_gets_fresh_memory() -> R
     let new = db.create_interactive_code_session_with_recovery(&old, "m", "p", &fresh, |plan| {
         assert_eq!(plan.old_path(), dunce::canonicalize(&old)?);
         assert_eq!(plan.moved_path(), dunce::canonicalize(&moved)?);
-        assert!(plan.creates_separate_project());
+        assert!(plan.can_create_new_project());
         assert!(!marker(&old).exists());
-        Ok(())
+        Ok(RecoveryTarget::NewProject)
     })?;
     let separate = db.trusted_workspace(&old)?.unwrap();
     assert_ne!(separate.id, original.id);
@@ -102,6 +102,43 @@ fn reused_parent_keeps_sessions_with_verified_child_and_gets_fresh_memory() -> R
 }
 
 #[test]
+fn reused_parent_can_open_only_the_original_without_registering_the_parent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Stores::open(&root.path().join("data"))?;
+    let old = root.path().join("repo");
+    let moved = old.join("child");
+    fs::create_dir_all(old.join("src"))?;
+    let original = db.open_workspace(&old)?;
+    let prior = Uuid::new_v4().to_string();
+    db.create_code_session(&old.join("src"), "m", "p", &prior)?;
+    fs::rename(&old, root.path().join("tmp"))?;
+    fs::create_dir(&old)?;
+    fs::rename(root.path().join("tmp"), &moved)?;
+
+    let id = Uuid::new_v4().to_string();
+    let session =
+        db.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |plan| {
+            assert!(plan.can_create_new_project());
+            Ok(RecoveryTarget::Original)
+        })?;
+    assert_eq!(
+        session.code_selection()?.0.project_id,
+        Some(original.id.clone())
+    );
+    assert_eq!(session.workspace()?.canonicalize()?, moved.canonicalize()?);
+    let (prior, row) = db.resume_code(&prior)?;
+    assert_eq!(row.project_id, Some(original.id));
+    assert_eq!(
+        prior.workspace()?.canonicalize()?,
+        moved.join("src").canonicalize()?
+    );
+    assert_eq!(db.projects()?.len(), 1);
+    assert!(db.trusted_workspace(&old)?.is_none());
+    assert!(!marker(&old).exists());
+    Ok(())
+}
+
+#[test]
 fn reused_path_direct_move_requires_confirmation_and_leaves_replacement_alone() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = Stores::open(&root.path().join("data"))?;
@@ -117,11 +154,15 @@ fn reused_path_direct_move_requires_confirmation_and_leaves_replacement_alone() 
         anyhow::bail!("declined")
     });
     assert_eq!(cancelled.err().unwrap().to_string(), "declined");
+    let invalid = db.create_interactive_code_session_with_recovery(&moved, "m", "p", &id, |_| {
+        Ok(RecoveryTarget::NewProject)
+    });
+    assert!(invalid.is_err());
     assert_eq!(db.projects()?[0].workspace_path, original.workspace_path);
     let session =
         db.create_interactive_code_session_with_recovery(&moved, "m", "p", &id, |plan| {
-            assert!(!plan.creates_separate_project());
-            Ok(())
+            assert!(!plan.can_create_new_project());
+            Ok(RecoveryTarget::Original)
         })?;
     assert_eq!(session.code_selection()?.0.project_id, Some(original.id));
     assert!(!marker(&old).exists());
@@ -153,7 +194,7 @@ fn reused_path_rejects_copies_links_and_swaps_during_confirmation() -> Result<()
     let changed = db.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| {
         fs::rename(&moved, &backup)?;
         fs::rename(old.join("copy"), &moved)?;
-        Ok(())
+        Ok(RecoveryTarget::Original)
     });
     assert!(format!("{:#}", changed.err().unwrap()).contains("Cannot verify the project move"));
     assert_eq!(db.projects()?[0].workspace_path, project.workspace_path);
@@ -179,11 +220,16 @@ fn reused_path_retries_after_the_create_intent_rolls_back() -> Result<()> {
         ensure!(phase != Phase::BeforeCreateIntentCommit, "stop before commit");
         Ok(())
     });
-    let result = interrupted.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| Ok(()));
+    let result =
+        interrupted.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| {
+            Ok(RecoveryTarget::NewProject)
+        });
     assert!(format!("{:#}", result.err().unwrap()).contains("stop before commit"));
     assert_eq!(db.projects()?[0].workspace_path, project.workspace_path);
     let orphan = fs::read(marker(&old))?;
-    db.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| Ok(()))?;
+    db.create_interactive_code_session_with_recovery(&old, "m", "p", &id, |_| {
+        Ok(RecoveryTarget::NewProject)
+    })?;
     assert_eq!(fs::read(marker(&old))?, orphan);
     assert_eq!(db.trusted_workspace(&moved)?.unwrap().id, project.id);
     assert_ne!(db.trusted_workspace(&old)?.unwrap().id, project.id);

@@ -1,4 +1,5 @@
 use super::*;
+use deepseek_code_core::db::project_repo::RecoveryTarget;
 
 impl Session {
     pub async fn open(
@@ -124,6 +125,7 @@ impl Session {
         let store = SessionStore::new(db.clone());
         let mut missing_workspace = None;
         let mut resumed_row = None;
+        let mut enter_original = false;
         let id = if let Some(id) = resumed_id {
             if allow_missing_workspace {
                 let (_, row, workspace) = store
@@ -166,7 +168,12 @@ impl Session {
                         &selection.model,
                         &selection.provider_id,
                         &id,
-                        crate::startup_prompts::confirm_workspace_recovery,
+                        |plan| {
+                            let target = crate::startup_prompts::confirm_workspace_recovery(plan)?;
+                            enter_original = plan.can_create_new_project()
+                                && target == RecoveryTarget::Original;
+                            Ok(target)
+                        },
                     )
                 } else {
                     store.db.create_interactive_code_session(
@@ -236,6 +243,10 @@ impl Session {
                 .workspace(&id, &paths.data_dir.join("data/workspaces"))
                 .map_err(|error| crate::session_trust::diagnose(&store.db, paths, &id, error))?,
         };
+        // Switch only after publishing and resolving the verified workspace.
+        if enter_original {
+            std::env::set_current_dir(&workspace).context("Cannot enter the original project")?;
+        }
         let permissions = runtime::default_permissions();
         permissions
             .set_plan_launch_permissions(cli.allow_dangerously_skip_permissions, cli.full_access);

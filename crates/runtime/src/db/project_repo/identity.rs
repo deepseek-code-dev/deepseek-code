@@ -9,7 +9,7 @@ use std::{io::ErrorKind, path::Path};
 use uuid::Uuid;
 
 mod recovery;
-pub use recovery::WorkspaceRecovery;
+pub use recovery::{RecoveryTarget, WorkspaceRecovery};
 pub(crate) use recovery::WorkspaceConflict;
 
 const MARKER: &str = "deepseek-code.local.json";
