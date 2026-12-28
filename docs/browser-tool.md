@@ -281,6 +281,7 @@ Other agents can use the same native Browser through the standalone
 cargo test --locked -p deepseek-code-browser-cdp -- --include-ignored
 cargo test --locked -p deepseek-code-browser-use-rs -- --include-ignored
 cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_native_owned_page -- --ignored --exact --nocapture
+cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_native_vault_args_are_withheld -- --ignored --exact --nocapture
 cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::native_browser::live_native_browser_without_dsb -- --ignored --exact --nocapture
 ```
 

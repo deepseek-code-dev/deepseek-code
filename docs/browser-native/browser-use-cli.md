@@ -130,8 +130,8 @@ no input, until the check is gone (default 120 s) and returns
 - **Actions:** `fill`, `clear`, `click`, `dblclick`, `hover`, `press(key)`,
   `type(text)` (key by key), `check`, `uncheck`, `setChecked`,
   `selectOption(valueOrLabel)`, `scrollIntoViewIfNeeded`,
-  `page.keyboard.press/type` (to the focused element). One key at a time: no
-  key combinations.
+  `page.keyboard.press/type` (to the focused element), `setInputFiles`,
+  `dragTo`. `press` takes one key or a combination such as `Control+A`.
 - **Reads:** `textContent`, `innerText`, `innerHTML`, `getAttribute`,
   `inputValue`, `isVisible`, `isHidden`, `isEnabled`, `isDisabled`,
   `isChecked`, `boundingBox`, `count`, `locator.evaluate(fn(el, arg))` (in an
