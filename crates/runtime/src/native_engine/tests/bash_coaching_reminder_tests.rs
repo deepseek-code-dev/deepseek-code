@@ -411,7 +411,9 @@ async fn vault_status_without_access_reminds_once_after_the_real_brush_failure()
                 "{format}: {reminders:?}"
             );
             if let Some(hint) = notices.first() {
-                assert!(hint.contains("/vault") && hint.contains("wait for the user"));
+                assert!(hint.contains("new message directly in the idle local terminal"));
+                assert!(hint.contains("Do not request a /vault unlock"));
+                assert!(hint.contains("Continue independent work"));
                 assert!(!hint.contains("Vault is locked"));
             }
         }
