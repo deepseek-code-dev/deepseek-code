@@ -1676,6 +1676,15 @@ pub fn already_presented(error: &anyhow::Error) -> bool {
 // Only render fixed labels and parsed HTTP codes from the worker diagnostic.
 fn compaction_failure_reason(diagnostic: &str) -> String {
     let lower = diagnostic.to_ascii_lowercase();
+    if lower.contains("emergency compaction already used") {
+        return "The context is full and this turn already used its emergency compaction".into();
+    }
+    if lower.contains("automatic compaction is in cooldown") {
+        return "Automatic compaction is temporarily paused".into();
+    }
+    if lower.contains("automatic compaction is deferred after a skipped attempt") {
+        return "Automatic compaction is paused after a skipped attempt".into();
+    }
     let describe = |label: &str, cause: &str| match parsed_http_status(cause) {
         Some(status) => format!("{label} (HTTP {status})"),
         None => label.to_owned(),
@@ -2638,6 +2647,37 @@ mod failure_tests {
         .await
         .is_err());
         assert_eq!(session.permission_mode(), "plan");
+    }
+
+    #[test]
+    fn compaction_limits_have_distinct_safe_recovery_messages() {
+        for (cause, expected) in [
+            (
+                "Emergency compaction already used this turn",
+                "already used its emergency compaction",
+            ),
+            (
+                "Automatic compaction is in cooldown after a successful compaction",
+                "temporarily paused",
+            ),
+            (
+                "Automatic compaction is deferred after a skipped attempt",
+                "paused after a skipped attempt",
+            ),
+            (
+                "Native compaction failed (HTTP 503)",
+                "native compaction failed (HTTP 503)",
+            ),
+        ] {
+            let diagnostic =
+                format!("Automatic compaction failed. Cause: {cause}; private details");
+            let message = failure_message("task", "failed", &diagnostic);
+            assert!(
+                message.contains(expected) && message.contains("/compact"),
+                "{message}"
+            );
+            assert!(!message.contains("private details"));
+        }
     }
 
     #[test]

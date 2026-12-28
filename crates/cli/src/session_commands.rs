@@ -1381,7 +1381,9 @@ async fn compact_automatic(
     format: OutputFormat,
 ) -> Result<()> {
     use deepseek_code_core::services::compaction::compact_on_host;
-    anyhow::ensure!(gate.may_start(), "Automatic compaction is in cooldown");
+    if let Some(reason) = gate.pause_reason() {
+        anyhow::bail!("{reason}");
+    }
     let context = crate::services::context(&session.paths)?;
     let state = session.binding_state();
     // The SDK frame reader owns stdin; terminal progress must not inspect it.

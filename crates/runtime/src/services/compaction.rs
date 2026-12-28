@@ -24,7 +24,7 @@ pub(crate) mod window_summary;
 #[error("Compaction failed")]
 pub struct GenerationFailure(#[source] anyhow::Error);
 
-/// Per-turn failure cooldown shared by CLI admission and both provider loops.
+/// Per-turn compaction policy shared by CLI admission and both provider loops.
 #[derive(Clone, Default)]
 pub struct AutoCompactionGate(std::sync::Arc<std::sync::Mutex<GateState>>);
 
@@ -32,8 +32,9 @@ pub struct AutoCompactionGate(std::sync::Arc<std::sync::Mutex<GateState>>);
 struct GateState {
     iteration: usize,
     threshold_retry_at: usize,
+    continuation_retry_at: usize,
     local_retry_at: usize,
-    completed_mid_turn: usize,
+    emergency_used: bool,
     low_yield_cuts: u8,
     advisory_sent: bool,
     failure: Option<FailedGeneration>,
@@ -60,11 +61,18 @@ impl GateState {
             .or_else(|| (self.iteration < self.local_retry_at).then_some(LOCAL_EVIDENCE_LIMIT))
     }
 
-    fn may_start(&self) -> bool {
-        const MAX_MID_TURN_COMPACTIONS: usize = 6;
-        self.iteration >= self.threshold_retry_at
-            && self.completed_mid_turn < MAX_MID_TURN_COMPACTIONS
-            && self.blocking_failure().is_none()
+    fn pause_reason(&self) -> Option<&'static str> {
+        if self.blocking_failure().is_some() {
+            Some("Automatic compaction is in cooldown after a failed attempt")
+        } else if self.iteration < self.threshold_retry_at {
+            Some("Automatic compaction is deferred after a skipped attempt")
+        } else if self.low_yield_cuts >= 2 {
+            Some("Repeated low-yield compaction: two compactions freed too little space")
+        } else if self.iteration < self.continuation_retry_at {
+            Some("Automatic compaction is in cooldown after a successful compaction")
+        } else {
+            None
+        }
     }
 }
 
@@ -82,7 +90,32 @@ impl AutoCompactionGate {
     }
 
     pub fn may_start(&self) -> bool {
-        self.state().may_start()
+        self.pause_reason().is_none()
+    }
+
+    pub fn pause_reason(&self) -> Option<&'static str> {
+        self.state().pause_reason()
+    }
+
+    /// Only a pause following a successful cut can be waived. Never replay a
+    /// failed generation, a refused hook or a stale snapshot under pressure.
+    pub(crate) fn admit_mid_turn(&self, over_capacity: bool) -> Result<bool> {
+        let mut state = self.state();
+        if state.pause_reason().is_none() {
+            return Ok(true);
+        }
+        if !over_capacity
+            || state.blocking_failure().is_some()
+            || state.iteration < state.threshold_retry_at
+        {
+            return Ok(false);
+        }
+        ensure!(
+            !state.emergency_used,
+            "Automatic compaction failed. The next request cannot fit. Resume and run /compact or select a model with a larger context window. Cause: Emergency compaction already used this turn"
+        );
+        state.emergency_used = true;
+        Ok(true)
     }
 
     /// One advisory per live prefix. The immediate reminder can still repeat.
@@ -93,6 +126,11 @@ impl AutoCompactionGate {
     pub(crate) fn defer_threshold(&self) {
         let mut state = self.state();
         state.threshold_retry_at = state.iteration.saturating_add(3);
+    }
+
+    pub(crate) fn defer_after_cut(&self) {
+        let mut state = self.state();
+        state.continuation_retry_at = state.iteration.saturating_add(3);
     }
 
     pub(crate) fn defer_local_summary(&self) -> &'static str {
@@ -114,11 +152,11 @@ impl AutoCompactionGate {
         state.advisory_sent = false;
         state.failure = None;
         state.local_retry_at = 0;
-        state.completed_mid_turn += 1;
+        state.continuation_retry_at = 0;
     }
 
     /// Compare main-request estimates, never compact endpoint input against
-    /// continuation size. An explicit cut starts a fresh series.
+    /// continuation size. Model-requested cuts count just like threshold cuts.
     pub(crate) fn record_savings(&self, sizes: Option<(u64, u64)>, window: u64) {
         let mut state = self.state();
         state.low_yield_cuts = match sizes {
@@ -131,10 +169,6 @@ impl AutoCompactionGate {
             }
             _ => 0,
         };
-    }
-
-    pub(crate) fn low_yield(&self) -> bool {
-        self.state().low_yield_cuts >= 2
     }
 
     pub fn blocking_failure(&self) -> Option<String> {
@@ -153,32 +187,58 @@ impl AutoCompactionGate {
     /// last exhausted budget until a successful compaction ends the failure streak.
     pub fn provider_rejection(&self) -> Option<anyhow::Error> {
         let state = self.state();
-        let cause = match &state.failure {
-            Some(failure) => &failure.cause,
-            None if state.iteration < state.local_retry_at => LOCAL_EVIDENCE_LIMIT,
-            None if !state.may_start() => "Further automatic compaction is deferred for this turn",
-            None => return None,
-        };
+        let cause = state
+            .failure
+            .as_ref()
+            .map(|failure| failure.cause.as_str())
+            .or_else(|| state.blocking_failure())
+            .or_else(|| state.pause_reason())?;
         Some(anyhow::anyhow!("Automatic compaction failed. The provider rejected the uncompressed request as too large. Resume and run /compact or select a model with a larger context window. Cause: {cause}"))
     }
 }
 
 #[cfg(test)]
 #[test]
-fn repeated_low_yield_cuts_pause_only_until_a_useful_or_explicit_cut() {
+fn repeated_low_yield_cuts_allow_one_emergency_then_require_real_savings() {
     let gate = AutoCompactionGate::default();
     gate.record_savings(Some((250_000, 249_543)), 258_000);
-    assert!(!gate.low_yield());
-    gate.record_savings(Some((249_543, 249_595)), 258_000);
-    assert!(gate.low_yield());
     assert!(gate.may_start());
+    gate.record_savings(Some((249_543, 249_595)), 258_000);
+    assert!(!gate.may_start());
+    assert!(!gate.admit_mid_turn(false).unwrap());
+    assert!(gate.admit_mid_turn(true).unwrap());
+    gate.committed_mid_turn();
+    gate.record_savings(Some((249_595, 249_580)), 258_000);
+    assert!(gate.admit_mid_turn(true).is_err());
     gate.record_savings(Some((250_000, 237_500)), 258_000);
-    assert!(!gate.low_yield());
+    assert!(gate.may_start());
     gate.record_savings(Some((200_000, 200_000)), 258_000);
     gate.record_savings(Some((249_500, 249_500)), 258_000);
-    assert!(!gate.low_yield());
+    assert!(gate.may_start());
     gate.record_savings(None, 258_000);
-    assert!(!gate.low_yield());
+    assert!(gate.may_start());
+}
+
+#[cfg(test)]
+#[test]
+fn emergency_compaction_never_bypasses_failed_or_skipped_attempts() {
+    let gate = AutoCompactionGate::default();
+    gate.defer_threshold();
+    assert!(!gate.admit_mid_turn(true).unwrap());
+    gate.begin_iteration(3);
+    gate.record_failure("HTTP 503".into());
+    assert!(!gate.admit_mid_turn(true).unwrap());
+    gate.begin_iteration(7);
+    gate.defer_local_summary();
+    assert!(!gate.admit_mid_turn(true).unwrap());
+    gate.begin_iteration(11);
+    assert!(gate.admit_mid_turn(false).unwrap());
+    gate.committed_mid_turn();
+    gate.defer_after_cut();
+    assert!(!gate.admit_mid_turn(false).unwrap());
+    assert!(gate.admit_mid_turn(true).unwrap());
+    gate.begin_iteration(14);
+    assert!(gate.admit_mid_turn(true).unwrap());
 }
 
 #[cfg(test)]

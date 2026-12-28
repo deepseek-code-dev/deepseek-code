@@ -94,6 +94,9 @@ enum Failure {
     Requested,
     RequestedFailure,
     RequestedCancel,
+    LongTurn,
+    PressureAfterCut,
+    EmergencyExhausted,
     ReminderAccepted,
     ReminderAfterSteer,
     ReminderIgnored,
@@ -136,7 +139,11 @@ async fn run_with_failure(
     );
     let requested = matches!(
         failure,
-        Failure::Requested | Failure::RequestedFailure | Failure::RequestedCancel
+        Failure::Requested
+            | Failure::RequestedFailure
+            | Failure::RequestedCancel
+            | Failure::PressureAfterCut
+            | Failure::EmergencyExhausted
     );
     let cancel = matches!(failure, Failure::Cancel | Failure::RequestedCancel);
     if boundary_test {
@@ -220,7 +227,9 @@ async fn run_with_failure(
 
                 if path.ends_with("/responses/compact") {
                     let status = match failure {
-                        Failure::None | Failure::Requested | Failure::GitBoundary | Failure::PlainBoundary
+                        Failure::None | Failure::Requested | Failure::LongTurn | Failure::PressureAfterCut
+                        | Failure::EmergencyExhausted
+                        | Failure::GitBoundary | Failure::PlainBoundary
                         | Failure::ReminderAccepted | Failure::ReminderAfterSteer | Failure::ReminderIgnored => None,
                         Failure::SoftLimit if main_step.load(Ordering::SeqCst) >= 9 => None,
                         Failure::BadRequest => Some(StatusCode::BAD_REQUEST),
@@ -306,6 +315,30 @@ async fn run_with_failure(
                 }
 
                 let step = main_step.fetch_add(1, Ordering::SeqCst);
+                if (failure == Failure::LongTurn && step < 32)
+                    || (failure == Failure::PressureAfterCut && step == 1)
+                    || (failure == Failure::EmergencyExhausted && (1..=5).contains(&step))
+                {
+                    // Leave three steps between requested cuts. Ignore the last
+                    // reminder so the automatic threshold has to do the eighth.
+                    let (name, args, tokens) = if (failure == Failure::LongTurn && step % 4 == 3 && step < 31)
+                        || (failure == Failure::EmergencyExhausted && step == 4)
+                    {
+                        ("CompactContext", json!({"keep": KEEP}), 37_500)
+                    } else {
+                        let tokens = if failure == Failure::LongTurn {
+                            [12_000, 24_000, 36_500, 39_000][step % 4]
+                        } else {
+                            [47_000, 12_000, 36_500, 37_500][(step - 1) % 4]
+                        };
+                        ("Read", json!({"file_path":format!("missing-{step}.txt")}), tokens)
+                    };
+                    let output = json!([{
+                        "type":"function_call", "id":format!("fc-{step}"), "call_id":format!("call-{step}"),
+                        "name":name, "arguments":args.to_string()
+                    }]);
+                    return ([("content-type", "text/event-stream")], responses_sse(output, None, tokens)).into_response();
+                }
                 if reminder && step < 5 {
                     if let (0, Some((db, session))) = (step, steer) {
                         use deepseek_code_core::services::input_queue::{enqueue, QueueMode, QueueOrigin};
@@ -501,7 +534,7 @@ async fn run_with_failure(
 
     if requested {
         engine.set_context_usage(Some((36_000, 48_000)));
-    } else if reminder {
+    } else if reminder || failure == Failure::LongTurn {
         engine.set_context_usage(Some((0, 48_000)));
     }
     let format = match protocol {
@@ -531,7 +564,10 @@ async fn run_with_failure(
                 events.push(event);
                 break;
             }
-            if !matches!(failure, Failure::HardLimit | Failure::HardDuringCooldown) {
+            if !matches!(
+                failure,
+                Failure::HardLimit | Failure::HardDuringCooldown | Failure::EmergencyExhausted
+            ) {
                 assert!(!matches!(event, EngineEvent::Error(_)), "unexpected error: {event:?}");
             }
             events.push(event);
@@ -741,6 +777,76 @@ fn assert_summary_only(body: &Value) {
 
 const KEEP: &str = "Preserve the verification step for evidence.txt";
 const STEER: &str = "Check the evidence a second time before reporting";
+
+#[tokio::test]
+async fn useful_compactions_continue_past_six_in_one_turn() {
+    let (_dir, store, id, calls, events) = run_with_failure(
+        Protocol::OpenAIResponses,
+        Preferences::default(),
+        true,
+        Failure::LongTurn,
+    )
+    .await;
+    assert_eq!(calls.len(), 32 + 8 + 1);
+    for (i, batch) in calls.chunks_exact(5).enumerate() {
+        assert!(batch[3].2["input"]
+            .to_string()
+            .contains("Call `CompactContext` once now"));
+        assert!(batch[4].0.ends_with("/responses/compact"));
+        assert_eq!(batch[4].2["instructions"].to_string().contains(KEEP), i < 7);
+    }
+    let shard = store.db.open_session(&id).unwrap();
+    assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 8);
+    assert!(calls.last().unwrap().2["input"]
+        .to_string()
+        .contains("opaque-mid-turn-summary"));
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::MessageStop { full_text, .. } if full_text.contains("FINAL_ANSWER"))));
+}
+
+#[tokio::test]
+async fn hard_pressure_after_requested_cut_continues_without_replaying_tools() {
+    let (_dir, store, id, calls, events) = run_with_failure(
+        Protocol::OpenAIResponses,
+        Preferences::default(),
+        true,
+        Failure::PressureAfterCut,
+    )
+    .await;
+    assert_eq!(
+        calls.len(),
+        5,
+        "requested cut, one Read, emergency cut, continuation"
+    );
+    assert!(calls[1].0.ends_with("/responses/compact"));
+    assert!(calls[3].0.ends_with("/responses/compact"));
+    assert!(calls[3].2["input"].to_string().contains("missing-1.txt"));
+    assert!(calls[4].2["input"]
+        .to_string()
+        .contains("opaque-mid-turn-summary"));
+    let shard = store.db.open_session(&id).unwrap();
+    assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 2);
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::MessageStop { full_text, .. } if full_text.contains("FINAL_ANSWER"))));
+}
+
+#[tokio::test]
+async fn second_emergency_stops_before_sending_an_oversized_request() {
+    let (_dir, store, id, calls, events) = run_with_failure(
+        Protocol::OpenAIResponses,
+        Preferences::default(),
+        true,
+        Failure::EmergencyExhausted,
+    )
+    .await;
+    assert_eq!(calls.len(), 6 + 3);
+    let shard = store.db.open_session(&id).unwrap();
+    assert_eq!(shard.read(|r| r.compaction_count()).unwrap(), 3);
+    assert!(
+        events.iter().any(|e| matches!(
+            e, EngineEvent::Error(text) if text.contains("Emergency compaction already used")
+        )),
+        "expected emergency limit"
+    );
+}
 
 #[tokio::test]
 async fn compact_context_repeats_at_the_live_tail_until_requested_or_automatic_cut() {

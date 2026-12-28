@@ -554,10 +554,9 @@ impl ToolLoopExecutor {
                     .unwrap_or_default()
                     .compact_min_percent();
                 crate::services::compaction_requests::validate(keep, used, window, minimum)?;
-                anyhow::ensure!(
-                    self.compaction_gate.may_start(),
-                    "Compaction is in cooldown"
-                );
+                if let Some(reason) = self.compaction_gate.pause_reason() {
+                    anyhow::bail!("{reason}");
+                }
                 self.requested_compaction = Some(keep.to_owned());
                 Ok("Compacting after this tool batch, before the next model request. Continue the current task without repeating the call.".into())
             })();

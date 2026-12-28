@@ -689,6 +689,9 @@ impl ToolLoopExecutor {
                 .map(serde_json::to_value)
                 .collect::<serde_json::Result<Vec<_>>>()
         };
+        let context_window = u64::from(self.provider.model.context_window.unwrap_or_default());
+        let capacity = context_window.saturating_sub(u64::from(self.output_reserve()));
+        let mut over_capacity = false;
         let (threshold, notice) = if self.requested_compaction.is_some() {
             // The tool already checked the independent compact-min setting.
             (
@@ -699,23 +702,15 @@ impl ToolLoopExecutor {
             let prefs = shard
                 .read(|r| r.setting(crate::db::session_store::settings::PREFERENCES))?
                 .unwrap_or_default();
-            let context_window = u64::from(self.provider.model.context_window.unwrap_or_default());
             let Some(threshold) = prefs.autocompact_tokens(context_window) else {
                 return Ok(MidTurnCompact::Unmanaged);
             };
             // The previous request's output allowance is not a reservation for this one.
-            let capacity = context_window.saturating_sub(u64::from(self.output_reserve()));
             let threshold = threshold.min(capacity + 1);
             let rows = values(window)?;
             let estimated = self.estimated_input_tokens(TokenCounter::estimate(&rows) as u64);
-            if gate.low_yield() && self.pending_inputs.is_empty() {
-                anyhow::ensure!(
-                    estimated <= capacity,
-                    "Repeated low-yield compaction: input {estimated} exceeds capacity {capacity}; shorten the input or use a larger window"
-                );
-                return Ok(MidTurnCompact::Managed);
-            }
-            if estimated < threshold {
+            over_capacity = estimated > capacity;
+            if estimated < threshold || (!over_capacity && !gate.may_start()) {
                 return Ok(MidTurnCompact::Managed);
             }
             let notice = format!(
@@ -746,6 +741,7 @@ impl ToolLoopExecutor {
             self.last_reported_input_tokens = None;
             self.last_request_message_tokens = None;
             let post_micro = self.estimated_input_tokens(TokenCounter::estimate(&post_micro_rows) as u64);
+            over_capacity = post_micro > capacity;
             if post_micro < threshold {
                 let _ = self
                     .event_tx
@@ -757,7 +753,7 @@ impl ToolLoopExecutor {
             }
         }
 
-        if !gate.may_start() || self.messages.is_empty() {
+        if self.messages.is_empty() || !gate.admit_mid_turn(over_capacity)? {
             return Ok(if microcompact_changed {
                 MidTurnCompact::Synced
             } else {
@@ -765,7 +761,7 @@ impl ToolLoopExecutor {
             });
         }
 
-        let before = threshold.and_then(|_| self.window_input_tokens(window));
+        let before = self.window_input_tokens(window);
         let started = std::time::Instant::now();
         let _compaction_activity = crate::services::compaction::CompactionActivityGuard::start(
             shard.scoped_stores().data_dir(),
@@ -965,10 +961,7 @@ impl ToolLoopExecutor {
         window.extend(additions);
 
         let after = self.window_input_tokens(window);
-        gate.record_savings(
-            before.zip(after),
-            u64::from(self.provider.model.context_window.unwrap_or_default()),
-        );
+        gate.record_savings(before.zip(after), context_window);
         self.publish_compaction_completion(&shard, report, &generated, after, started)
             .await;
         let post_compact_rows = values(window)?;
@@ -978,7 +971,7 @@ impl ToolLoopExecutor {
         // A requested cut runs just before the next automatic threshold check.
         // Give the continuation a chance to run before another full summary.
         if threshold.is_none_or(|threshold| post_compact >= threshold * 90 / 100) {
-            gate.defer_threshold();
+            gate.defer_after_cut();
         }
         Ok(MidTurnCompact::Compacted)
     }
@@ -1345,7 +1338,6 @@ impl ToolLoopExecutor {
         crate::services::compaction::GeneratedSummary,
         Option<super::super::request_recording::CompactionRecord>,
     )> {
-        anyhow::ensure!(gate.may_start(), "Automatic compaction is in cooldown");
         let generation = async {
             let mut options = match self.provider.provider.api_format {
                 ApiFormat::Anthropic => self.anthropic_client.request_options.clone(),
@@ -1872,6 +1864,16 @@ impl ToolLoopExecutor {
             let Some(ExecutorHistory::Session(shard)) = self.executor_history.clone() else {
                 anyhow::bail!("Native Responses compression requires durable session history");
             };
+            // A replay must not start a second generation after the mid-turn
+            // decision. An empty prefix can still be fitted locally below.
+            if explicit_history.is_some()
+                || physical_cut.as_ref().is_some_and(|cut| cut.prefix_len > 0)
+            {
+                if let Some(reason) = gate.pause_reason() {
+                    self.check_uncompressed_request(reason, window).await?;
+                    return Ok(microcompact_changed);
+                }
+            }
             if let Some(explicit) = explicit_history {
                 let result = self
                     .generate_auto_compaction(
