@@ -245,6 +245,9 @@ pages.
 earlier action is replayed; the native files can be deleted when no `dcl`
 uses them.
 
+Other agents can use the same native Browser through the standalone
+`browser-use` command: see [browser-native/browser-use-cli.md](browser-native/browser-use-cli.md).
+
 **Live verification** (needs Chrome as a non-root user and a display):
 
 ```sh

@@ -298,6 +298,21 @@ impl ControlledPage {
         }
     }
 
+    /// The CDP target id of the controlled page, while connected.
+    pub fn target_id(&self) -> Option<String> {
+        self.driver.as_ref().map(cdp::Driver::target_id)
+    }
+
+    /// Disconnects and leaves a tab this host opened in an attached browser
+    /// open, so a later process can attach to it by its target id. A Chrome
+    /// this host launched still ends here.
+    pub async fn detach(mut self) {
+        if let Some(driver) = self.driver.as_mut() {
+            driver.keep_tab();
+        }
+        self.close().await;
+    }
+
     /// Closes what this host owns: its Chrome and private profile, or the tab
     /// it opened. An attached page is only detached.
     pub async fn close(mut self) {

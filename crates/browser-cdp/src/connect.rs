@@ -157,6 +157,28 @@ impl Endpoint {
         self.accept_websocket(named)
     }
 
+    /// The browser's pages and webviews from `/json/list`, without attaching
+    /// to any of them or opening a tab. URLs are redacted.
+    pub async fn pages(&self, timeout: Duration) -> Result<serde_json::Value> {
+        let body = tokio::time::timeout(timeout, self.get("/json/list"))
+            .await
+            .context("The CDP endpoint did not answer in time")??;
+        let list: Vec<serde_json::Value> =
+            serde_json::from_slice(&body).context("The CDP endpoint did not return a JSON list")?;
+        Ok(list
+            .into_iter()
+            .filter(|t| matches!(t["type"].as_str(), Some("page" | "webview")))
+            .map(|t| {
+                serde_json::json!({
+                    "targetId": t["id"],
+                    "type": t["type"],
+                    "title": t["title"],
+                    "url": crate::page::redact_url(t["url"].as_str().unwrap_or_default()),
+                })
+            })
+            .collect())
+    }
+
     /// The discovered address must point back at this endpoint. Browsers name
     /// themselves `localhost` or `127.0.0.1`, which means the endpoint's own host.
     fn accept_websocket(&self, named: &str) -> Result<String> {

@@ -12,3 +12,4 @@ pub mod script;
 pub mod session;
 
 pub use browser_cdp::*;
+pub use deepseek_code_toolscript::Cancellation;

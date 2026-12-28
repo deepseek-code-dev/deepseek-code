@@ -224,6 +224,19 @@ impl Driver {
         self.watch().await
     }
 
+    /// The CDP target id of the controlled page.
+    pub(crate) fn target_id(&self) -> String {
+        self.page.target_id().inner().clone()
+    }
+
+    /// Leaves a tab this host opened open when it closes: closing then only
+    /// detaches. A browser this host launched still ends with it.
+    pub(crate) fn keep_tab(&mut self) {
+        if self.ownership == Ownership::Tab {
+            self.ownership = Ownership::Attached;
+        }
+    }
+
     pub(crate) fn take_notices(&self) -> Vec<Notice> {
         std::mem::take(&mut *self.notices.lock().unwrap())
     }

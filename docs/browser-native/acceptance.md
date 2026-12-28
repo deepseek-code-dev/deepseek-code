@@ -205,3 +205,17 @@ Not measured: dsb (no baseline), headless mode, Windows/macOS, a remote endpoint
 | N6 权限与凭据 | `native.rs` `validate`、`builtins.rs` 原有审批/Hook/Vault 路径 | 单元测试（数据目录保持为空）、CLI e2e（批准、`--disallowed-tools` 拒绝、假 Vault 引用） | Vault 引用、saveToVault、openLoginLink、profile、attach_images、sensitive、嵌套 ToolScript 进程均在加锁、绑定或启动 Chrome 前拒绝；拒绝的 dcl 不建任何原生状态 | 本文件 Phase C | 原生凭据能力属 E，未实现；未逐项检查历史与缓存文件中无原值（预拒绝在读取原值之前） |
 | N7 兼容与回退 | `browser/mod.rs`、`engine_core.rs`、`toolscript_job.rs`（未设或 `dsb` 时走原路径） | runtime Browser 测试 49 过 4 忽略；CLI 3；`stable_prefix` 9；`dcl` bin 1；`cargo check --all-targets`；skills 82 | 默认 dsb 行为与工具定义不变，前缀稳定；dsb 绑定不读不改不迁移；切回只需新会话不设开关 | 本文件 Phase C；`docs/browser-tool.md` | dsb 真机用例需独立 dsb 服务，本环境未跑；显式切回只做了配置层测试 |
 | N8 内存与延迟 | `bench_native_latency_and_memory` | Release，三轮：冷启动 7×3、热调用 4 种各 40×3 | 成功率 100%；冷启动 p50 ≈ 410 ms；空调用 1.2 ms、标题 ≈ 2 ms、表单 ≈ 160 ms、截图 ≈ 38 ms（p50）；控制端进程增量 ≈ 11 MiB PSS，无外部控制进程；Chrome 进程组空闲 ≈ 490 MiB | `evidence/phase-d-native-bench-headful*.json` | **没有 dsb 基线**（用户选择不构建），不声称提速或省内存；未测完整 release dcl 的增量、无头模式、远程延迟、Windows/macOS |
+
+## After D — standalone `browser-use` command
+
+Requested on Dec 28 after phase D. `crates/browser-use-rs/src/bin/browser-use.rs`, usage in [browser-use-cli.md](browser-use-cli.md). `serve` keeps one page across JSON-line requests (own Chrome, or own tab at an endpoint); `run` executes one script at an endpoint and leaves its tab for the next call (`--target`); `targets` reads `/json/list` without attaching. New in `browser-cdp`: `ControlledPage::target_id`, `ControlledPage::detach` (keep a tab this host opened), `Endpoint::pages`.
+
+| Test | Result |
+|---|---|
+| `cargo test -p deepseek-code-browser-use-rs --bins` | 3 passed: arguments are strings or a JSON object only and no Chrome flag can be passed; timeout range; non-loopback endpoint needs `--allow-remote`, `https` refused |
+| live `live_cli_serve_keeps_one_page_and_blocks_replay` (headful on Xvfb) | passed: form submit with Chinese, quotes, backtick, `${}` and newline: receipt correct, server count **1**; second request same `targetId`, logs and a screenshot file; unsupported call `failed`, bad args and a non-object line `not_run`; a click then a hanging `evaluate` → `outcome_unknown` (count 2); the exact same request → `replay_blocked`, count still **2**; read-only origin check ok; EOF → exit 0 and no `browser-use` Chrome left |
+| live `live_cli_run_attaches_and_leaves_its_tab` (headless Chrome started by the test) | passed: `targets` lists 1 page; `run` opens a tab (title correct) and leaves it (2 pages); `--target` reuses it and submits (count 1); hanging `evaluate` exits **3**; page still there; `--target` with `--close-tab` refused (exit 2); `--close-tab` on a new tab leaves 2 pages; failed click exit 1; unknown target exit 1; non-loopback endpoint without `--allow-remote` exit 2; the browser keeps running |
+| manual `serve --endpoint` against a running headless Chrome | its own tab opened (2 targets), reused by the next request, closed at EOF (1 target left) |
+| after the change: live_driver 3, live_remote 2, live_script 3, live_session 2; runtime browser set 49 (5 ignored), CLI 3, stable_prefix 9, dcl bin 1, toolscript 51, skills 82, `browser-cdp --lib` 6, `browser-use-rs --lib` 10 | all passed |
+
+Not verified: Windows and macOS builds of the command, Tauri/WebView2 through `run`.
