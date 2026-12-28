@@ -1089,7 +1089,10 @@ impl PermissionManager {
             || (context.tool_name == "team" && context.tool_input["operation"] == "run");
         let read_only = Self::is_read_only_tool(&context.tool_name)
             || (context.tool_name == "ListSessions"
-                && context.tool_input["scope"].as_str().unwrap_or("project") == "project")
+                && matches!(
+                    context.tool_input["scope"].as_str().unwrap_or("project"),
+                    "project" | "current"
+                ))
             || (context.tool_name == "Config"
                 && matches!(
                     context.tool_input["operation"].as_str(),
@@ -2234,6 +2237,11 @@ mod policy_tests {
     fn only_local_session_discovery_is_read_only() {
         let permissions = manager(PermissionMode::AskPermissions);
         let mut call = context("ListSessions");
+        assert_eq!(
+            permissions.check_permission(&call),
+            PermissionResult::Granted
+        );
+        call.tool_input = serde_json::json!({"scope":"current"});
         assert_eq!(
             permissions.check_permission(&call),
             PermissionResult::Granted

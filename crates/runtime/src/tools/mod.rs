@@ -3002,6 +3002,7 @@ pub(crate) async fn tool_bash_async(
         }
         cmd.envs(paths);
     });
+    background_shell::export_session_id(&mut cmd, resolved.wsl.is_some());
     #[cfg(windows)]
     if resolved.wsl.is_some() {
         // The WSL launcher already contains the command and explicit distribution.

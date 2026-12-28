@@ -9,7 +9,7 @@ use super::background_shell;
 use crate::services::shell_settings::{self, ResolvedShell, ShellSettings};
 use std::sync::Mutex;
 
-const BASH_DESCRIPTION: &str = "Run a new process; exports do not persist. Foreground calls normally keep their directory; do not repeat a leading `cd`. Background tasks default to the workspace root, not the foreground cwd. Set `cwd` for one call without changing the saved directory.
+const BASH_DESCRIPTION: &str = "Run a new process; exports do not persist. `DC_SESSION_ID` holds the current session ID. Foreground calls normally keep their directory; do not repeat a leading `cd`. Background tasks default to the workspace root, not the foreground cwd. Set `cwd` for one call without changing the saved directory.
 
 Use `command` with `&&` (stop on failure) or `;` (continue) for sequential steps. For independent work use `commands:[{command:'git status'},{command:'npm test',cwd:'ui',timeout:180000}]`. Up to 8 individually checked entries run in parallel with limited concurrency; results keep input order with ok, exit_code and duration_ms. Only description, shell, timeout and force may accompany commands. Entries inherit but never change the saved cwd. Per-entry timeout (1–600000 ms) overrides the top-level timeout and stops only that command. No background or interactive runs.
 

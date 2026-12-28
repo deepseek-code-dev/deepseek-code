@@ -485,6 +485,40 @@ pub(super) fn owner() -> Option<(PathBuf, String)> {
     CONTEXT.try_with(Clone::clone).ok().flatten()
 }
 
+pub(super) const SESSION_ID_ENV: &str = "DC_SESSION_ID";
+
+/// Bind only the child, never the host process shared by concurrent sessions.
+pub fn export_session_id(command: &mut Command, wsl: bool) {
+    let Some((_, id)) = owner().filter(|(_, id)| !id.is_empty()) else {
+        command.env_remove(SESSION_ID_ENV);
+        return;
+    };
+    command.env(SESSION_ID_ENV, id);
+    if wsl {
+        // Keep path translations already supplied by the pinned shell runner.
+        let inherited = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "WSLENV")
+            .and_then(|(_, value)| value?.to_str().map(str::to_owned))
+            .or_else(|| std::env::var("WSLENV").ok())
+            .unwrap_or_default();
+        let mut entries: Vec<_> = inherited
+            .split(':')
+            .filter(|entry| {
+                !entry.is_empty()
+                    && !entry
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case(SESSION_ID_ENV)
+            })
+            .collect();
+        entries.push(SESSION_ID_ENV);
+        command.env("WSLENV", entries.join(":"));
+    }
+}
+
 pub(super) fn session_environment() -> Result<Option<String>> {
     match owner() {
         Some((root, session)) => crate::services::session_environment::script(&root, &session),

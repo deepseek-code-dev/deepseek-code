@@ -38,6 +38,7 @@ pub(crate) struct SessionSummary {
 }
 
 impl SessionDb {
+    /// A listing excludes the caller. An exact lookup can also resolve the caller itself.
     pub(crate) fn session_summaries(
         &self,
         all: bool,
@@ -48,9 +49,10 @@ impl SessionDb {
                 "SELECT s.id,s.incarnation,s.title,p.name,s.project_id
                  FROM deepseek_code_conversations src JOIN deepseek_code_conversations s
                  LEFT JOIN deepseek_code_projects p ON p.id=s.project_id
-                 WHERE src.id=?1 AND src.incarnation=?2 AND src.archived=0 AND s.id<>src.id
+                 WHERE src.id=?1 AND src.incarnation=?2 AND src.archived=0
                    AND s.archived=0 AND s.workspace_mode='code' AND coalesce(p.is_archived,0)=0
-                   AND (?3 OR s.project_id=src.project_id) AND (?4 IS NULL OR s.id=?4)
+                   AND (?3 OR s.project_id=src.project_id)
+                   AND ((?4 IS NULL AND s.id<>src.id) OR s.id=?4)
                  ORDER BY s.updated_at DESC,s.id",
             )?;
             let rows = q.query_map(

@@ -100,7 +100,9 @@ Get-FileHash -Algorithm SHA256 -Path $ARTIFACT, $DCL
 
 ### 4.1 向任意已保存/交互会话投递排队或引导消息（`sessions send`）
 
-在 DCL 内优先用原生工具，按需加载 `ListSessions` 和 `SessionSend`。`ListAgents` 只列自己拥有的后台 Agent 和同项目关联会话，空列表不代表没有其他会话。
+当前会话：`ListSessions({"scope":"current"})` 返回的 `sessions[0].id` 是自身 ID；Bash、`!` 命令和技能 shell 可读环境变量 `DC_SESSION_ID`。用户可用 `/copy-session-id` 或 `/status` 查看。不能用 `SessionSend` 给自身发消息。
+
+其他会话：在 DCL 内优先用原生工具，按需加载 `ListSessions` 和 `SessionSend`。`ListAgents` 只列自己拥有的后台 Agent 和同项目关联会话，空列表不代表没有其他会话。
 
 1. `ListSessions({"query":"会话 ID 前缀"})` 默认查当前项目；已获跨项目授权时可加 `"scope":"all"`。核对项目、标题和状态，不按模糊匹配直接发送。
 2. `SessionSend({"session_id":"完整 UUID","message":"任务内容","notify_when_idle":true,"request_id":"稳定的请求标识"})` 通过输入队列唤醒空闲终端，运行中默认在安全边界引导。设 `"mode":"next-turn"` 可排到下一轮。相同请求重试必须保留请求标识、正文、模式和通知选项。回执表示已排队，不代表已执行，不要重复发送。

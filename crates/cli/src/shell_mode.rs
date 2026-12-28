@@ -3,6 +3,7 @@
 //! them on the next turn; no approval is asked because the user typed it.
 use crate::session::Session;
 use anyhow::{Context, Result};
+use deepseek_code_core::tools::background_shell;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -206,6 +207,7 @@ pub async fn run(session: &Session, command: &str) -> Result<()> {
             return Ok(Some(out.exit_code));
         }
         let (mut child, _guard) = shell.command(command, &session.workspace).await?;
+        background_shell::export_session_id(&mut child, shell.wsl.is_some());
         child
             .current_dir(&session.workspace)
             .stdin(std::process::Stdio::null())
@@ -215,6 +217,10 @@ pub async fn run(session: &Session, command: &str) -> Result<()> {
         let mut child = child.spawn().with_context(|| format!("Cannot start {}", shell.program))?;
         Ok(child.wait().await?.code())
     };
+    let work = background_shell::scope(
+        Some((session.paths.data_dir.clone(), session.id.clone())),
+        work,
+    );
     let mut view = View::new(std::io::stderr(), color, std::io::stderr().is_terminal());
     let ended = {
         tokio::pin!(work);

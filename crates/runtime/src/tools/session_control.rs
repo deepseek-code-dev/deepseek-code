@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 pub(super) fn list_definition() -> ToolDefinition {
     ToolDefinition {
         name: "ListSessions".into(),
-        summary: Some("Find saved DCL sessions by ID prefix, title, project or status".into()),
-        description: "Find other DCL code sessions, newest first. Defaults to this project; scope=all searches across projects. Metadata only, no messages. Use the full returned ID with SessionSend. A match is not permission to run tasks in another project.".into(),
+        summary: Some("Get the current session ID or find other DCL sessions".into()),
+        description: "Use scope=current for your own session (sessions[0].id). Otherwise find other DCL code sessions, newest first, in this project (default) or across projects (scope=all). Metadata only, no messages. Use another session's full ID with SessionSend. A match is not permission to run tasks in another project.".into(),
         input_schema: json!({"type":"object","additionalProperties":false,"properties":{
-            "scope":{"type":"string","enum":["project","all"],"default":"project"},
+            "scope":{"type":"string","enum":["project","all","current"],"default":"project"},
             "query":{"type":"string","description":"ID prefix or text in the title"},
             "project":{"type":"string","description":"Project name or ID"},
             "status":{"type":"string","enum":["running","idle","closed"]},
@@ -107,10 +107,11 @@ pub(super) fn authorized_workspace(db: &Stores, id: &str, cwd: &str) -> Result<P
 }
 
 fn search(sender: &SessionDb, search: Search) -> Result<Value> {
-    let all = match search.scope.as_deref().unwrap_or("project") {
-        "project" => false,
-        "all" => true,
-        _ => bail!("scope must be project or all"),
+    let (all, id) = match search.scope.as_deref().unwrap_or("project") {
+        "project" => (false, None),
+        "all" => (true, None),
+        "current" => (true, Some(sender.id())),
+        _ => bail!("scope must be project, all or current"),
     };
     let limit = search.limit.unwrap_or(20);
     ensure!((1..=100).contains(&limit), "limit must be 1–100");
@@ -125,7 +126,7 @@ fn search(sender: &SessionDb, search: Search) -> Result<Value> {
     let db = sender.scoped_stores();
     let workers = background_sessions::active_session_ids(db.data_dir())?;
     let mut rows = Vec::new();
-    for s in sender.session_summaries(all, None)? {
+    for s in sender.session_summaries(all, id)? {
         if search.project.as_ref().is_some_and(|project| {
             s.project.as_ref() != Some(project) && s.project_id.as_ref() != Some(project)
         }) {
@@ -240,6 +241,40 @@ mod tests {
             "fixture",
             &uuid::Uuid::new_v4().to_string(),
         )
+    }
+
+    #[test]
+    fn current_scope_returns_only_the_caller_and_keeps_peer_search_separate() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let db = Stores::open(data.path())?;
+        let sender = session(&db, project.path())?;
+        let peer = session(&db, project.path())?;
+        let _lease = sender.acquire_execution()?;
+        let list = |input| execute(&sender, "", "ListSessions", input, "call");
+        let found = list(json!({"scope":"current","limit":1}))?;
+        assert_eq!(found["truncated"], false);
+        assert_eq!(found["sessions"].as_array().unwrap().len(), 1);
+        let own = &found["sessions"][0];
+        assert_eq!(own["id"], sender.id());
+        assert_eq!(own["status"], "running");
+        assert!(own.get("first_prompt").is_none());
+        assert_eq!(
+            list(json!({"scope":"current","query":peer.id()}))?["sessions"],
+            json!([])
+        );
+        assert_eq!(
+            list(json!({"scope":"current","status":"idle"}))?["sessions"],
+            json!([])
+        );
+        for scope in ["project", "all"] {
+            let others = list(json!({"scope":scope}))?;
+            assert_eq!(others["sessions"].as_array().unwrap().len(), 1);
+            assert_eq!(others["sessions"][0]["id"], peer.id());
+            assert_eq!(others["sessions"][0]["project_id"], own["project_id"]);
+        }
+        assert!(list(json!({"scope":"invalid"})).is_err());
+        Ok(())
     }
 
     #[test]

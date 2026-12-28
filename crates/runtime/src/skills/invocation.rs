@@ -109,6 +109,7 @@ pub async fn execute(permit: ShellPermit, workspace: &Path) -> Result<String> {
     } else {
         command.args(["-c", script]);
     }
+    crate::tools::background_shell::export_session_id(&mut command, false);
     command
         .current_dir(workspace)
         .stdin(Stdio::null())
@@ -205,6 +206,28 @@ mod tests {
             "中文😀 $literal"
         );
     }
+    #[tokio::test]
+    async fn approved_skill_shell_receives_the_invoking_session_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (shell, script) = if cfg!(windows) {
+            ("powershell", "[Console]::Write($env:DC_SESSION_ID)")
+        } else {
+            ("sh", "printf %s \"$DC_SESSION_ID\"")
+        };
+        let permit = authorize(
+            shell_input(script, Some(shell))?,
+            PermissionResult::Granted,
+            false,
+        )?;
+        let out = crate::tools::background_shell::scope(
+            Some((temp.path().into(), "skill-session".into())),
+            execute(permit, temp.path()),
+        )
+        .await?;
+        assert_eq!(out, "skill-session");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn oversized_shell_output_is_rejected() {
         let temp = tempfile::tempdir().unwrap();

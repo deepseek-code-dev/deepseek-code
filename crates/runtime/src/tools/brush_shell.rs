@@ -1636,7 +1636,8 @@ async fn build_brush_shell(
     pipefail: bool,
 ) -> Result<Shell<BrushExtensions>> {
     let standalone = matches!(mode, LaunchMode::Standalone);
-    if matches!(mode, LaunchMode::Embedded(_)) {
+    let embedded = matches!(mode, LaunchMode::Embedded(_));
+    if embedded {
         // The other modes are processes of their own, without databases to protect.
         brush_core::set_open_guard(|path| {
             super::live_sqlite::in_use(path).then_some(super::live_sqlite::REASON)
@@ -1755,8 +1756,17 @@ async fn build_brush_shell(
             }
         }
     }
+    if embedded {
+        // A nested dcl must not inherit its parent's ID. A separate Brush
+        // process, on the other hand, receives its ID from the command builder.
+        shell.env_mut().unset(super::background_shell::SESSION_ID_ENV)?;
+    }
     if let Some((root, session)) = super::background_shell::owner() {
-        for (name, value) in super::browser::shell_env(&root, &session) {
+        let mut exports = super::browser::shell_env(&root, &session);
+        if !session.is_empty() {
+            exports.push((super::background_shell::SESSION_ID_ENV, session));
+        }
+        for (name, value) in exports {
             let mut variable = brush_core::ShellVariable::new(value);
             variable.export();
             shell.env_mut().set_global(name, variable)?;

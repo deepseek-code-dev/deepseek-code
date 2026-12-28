@@ -902,6 +902,54 @@ async fn model_pty_runs_unwrapped_under_the_default_sandbox() {
     h.shutdown().await;
 }
 
+#[tokio::test]
+async fn current_session_matches_the_worker_shell_and_pty_after_resume() {
+    let mut h = Harness::new().await;
+    h.turn(
+        "bypass",
+        vec![
+            (
+                "load",
+                "ToolLoad",
+                json!({"names":["ListSessions","TaskGet"]}),
+            ),
+            ("current", "ListSessions", json!({"scope":"current"})),
+            (
+                "shell",
+                "Bash",
+                json!({"command":"printf %s \"$DC_SESSION_ID\" > id.txt"}),
+            ),
+        ],
+    )
+    .await;
+    let found = h.result("current");
+    assert_eq!(found["sessions"][0]["id"], h.host.session_id, "{found}");
+    assert_eq!(found["sessions"][0]["status"], "running");
+    assert_eq!(
+        std::fs::read_to_string(h.workspace.join("id.txt")).unwrap(),
+        h.host.session_id
+    );
+    h.turn(
+        "bypass",
+        vec![
+            bash("start", "printenv DC_SESSION_ID"),
+            (
+                "done",
+                "TaskGet",
+                json!({"task_id":"$start","block":true,"timeout":60000}),
+            ),
+        ],
+    )
+    .await;
+    let done = h.result("done");
+    assert_eq!(
+        done["stdout"].as_str().unwrap().trim(),
+        h.host.session_id,
+        "{done}"
+    );
+    h.shutdown().await;
+}
+
 /// A plain Bash call runs in the built-in brush shell, which the default
 /// sandbox starts as a role of the dcl binary inside bwrap: it works in the
 /// workspace, carries the seccomp filter, and cannot write elsewhere.

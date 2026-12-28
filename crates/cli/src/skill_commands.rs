@@ -247,7 +247,11 @@ pub async fn prepare_invocation(
                 };
                 let permit = invocation::authorize(input.clone(), decision, confirmed)?;
                 command_eprintln!("Running skill /{name} shell expansion...");
-                let result = invocation::execute(permit, &session.workspace).await;
+                let result = deepseek_code_core::tools::background_shell::scope(
+                    Some((session.paths.data_dir.clone(), session.id.clone())),
+                    invocation::execute(permit, &session.workspace),
+                )
+                .await;
                 if result.is_ok() { session.permissions.record_tool_success(&session.id); }
                 let (event, payload) = match &result {
                     Ok(output) => (HookEvent::PostToolUse, serde_json::json!({"tool_name":"Bash","tool_input":input,"tool_use_id":request_id,"tool_response":output})),
