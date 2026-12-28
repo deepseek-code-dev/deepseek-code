@@ -17,16 +17,32 @@ description: Browser 工具和 browser-use 命令使用指南。写一次完成�
 
 | 对象 | 方法 |
 |---|---|
-| `page` | `goto(url)`（只限 http、https、about:blank，以及宿主开启的扩展页面）、`goBack()`、`goForward()`、`reload()`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`waitForURL(网址、通配符或正则)`、`waitForLoadState()`、`waitForTimeout(ms)`、`keyboard.press/type`、`screenshot({fullPage})`，以及按 CSS 直接操作的 `fill`、`click`、`press`、`selectOption` 等 |
+| `page` | `goto(url)`（只限 http、https、about:blank，以及宿主开启的扩展页面）、`frameLocator(css)`、`waitForResponse`、`waitForRequest`、`waitForDownload`、`waitForPopup()`、`handleDialogs()`、`dialogs()`、`pdf()`、`dragAndDrop(a, b)`、`goBack()`、`goForward()`、`reload()`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`waitForURL(网址、通配符或正则)`、`waitForLoadState()`、`waitForTimeout(ms)`、`keyboard.press/type`、`screenshot({fullPage})`，以及按 CSS 直接操作的 `fill`、`click`、`press`、`selectOption` 等 |
 | 定位 | `page.locator(css)`、`getByRole(role, {name})`、`getByText`、`getByLabel`、`getByPlaceholder`、`getByTestId`、`getByAltText`、`getByTitle`，可以链式缩小范围，可用 `nth(i)`、`first()`、`last()` |
-| locator 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(key)`、`type(text)`、`check`、`uncheck`、`selectOption(value)`、`setInputFiles(文件名或文件名数组)`（仅限宿主开启的上传目录）、`scrollIntoViewIfNeeded`、`screenshot()` |
+| locator 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(key 或组合键)`、`type(text)`、`check`、`uncheck`、`selectOption(value)`、`setInputFiles(路径或路径数组)`、`dragTo(locator)`、`scrollIntoViewIfNeeded`、`screenshot()` |
 | locator 读取 | `textContent`、`innerText`、`innerHTML`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`boundingBox`、`count`、`waitFor({state})`、`evaluate(fn(el, arg))` |
 | 断言 | `expect(locator)` 的 `toBeVisible`、`toBeHidden`、`toBeEnabled`、`toBeDisabled`、`toBeChecked`、`toHaveText`、`toContainText`、`toHaveValue`、`toHaveCount`、`toHaveAttribute`、`toHaveClass` 等，`expect(page)` 的 `toHaveURL`、`toHaveTitle`，都支持 `.not`，默认重试 5 秒，只观察不操作 |
 | `browserUse` | `args`、`help()`、`getBrowserState({includeElements:true})`、`close({})`、`targets()`、`attach({targetId})`、`resumeAfterVerification({timeout})` |
 
-`press` 一次按一个键：Enter、Tab、Escape、Backspace、Delete、方向键、Home、End、PageUp、PageDown、Space 或单个字符，不支持组合键。`<select>` 用 `selectOption`，按 value 或可见文字选择，`fill` 对它会立即报 `not_editable`。
+`press` 按一个键或组合键：Enter、Tab、Escape、Backspace、Delete、Insert、方向键、Home、End、PageUp、PageDown、Space、F1 到 F12 或单个字符，前面可以加 `Control+`、`Shift+`、`Alt+`、`Meta+`、`ControlOrMeta+`，例如 `Control+A`、`Shift+Tab`。`<select>` 用 `selectOption`，按 value 或可见文字选择，`fill` 对它会立即报 `not_editable`。
 
-调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有组合键、按索引点击、`waitForResponse`、路由拦截、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、宿主未开启时的上传、命名 profile、`attach_images`、Vault 引用、`saveToVault` 和 `openLoginLink`，也不会替人完成人机验证。dsb 后端支持其中大部分，写法见 dsb 的文档。
+调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端没有按索引点击、`page.on`、`waitForEvent`、跨进程的跨域 iframe、命名 profile 和 `attach_images`，也不会替人完成人机验证。`page.route` 和 `context` 的 cookie 接口要宿主开启才能用。
+
+## 等待、弹窗、iframe、下载
+
+- **等网络：** 先创建等待，再做触发它的操作，最后 await：`const r = page.waitForResponse('**/api/items*'); await page.click('#load'); const res = await r; return await res.json();`。也有 `res.status()`、`res.ok()`、`res.text()` 和 `page.waitForRequest`。
+- **下载：** 同样先 `const d = page.waitForDownload()`，点击后 `await d`，得到保存路径和网站给的文件名。只在 browser-use 自己启动的 Chrome（或宿主给了下载目录）里可用。
+- **新标签：** 页面打开新标签后，`await page.waitForPopup()` 会切过去，之后的 `page` 就是新标签。
+- **对话框：** alert 总是确认；confirm、prompt、beforeunload 默认取消。要确认就先 `await page.handleDialogs({confirm: 'accept', prompt: 'accept', promptText: '内容'})`，`page.dialogs()` 能看到最近的对话框。
+- **iframe：** `page.frameLocator('#frame').getByLabel('姓名').fill('…')`。跨域且在独立进程里的 iframe 会报 `cross_origin_frame`，这时直接打开它的地址，或用 `targets()`、`attach()`。
+- **拖拽：** `await page.locator('#a').dragTo(page.locator('#b'))`。
+- **PDF：** `await page.pdf()` 返回保存路径。
+- **请求拦截和 cookie：** 宿主开启后才能用。`page.route('**/api/*', {fulfill: {json: {...}}})`、`{abort: true}`、`{continue: {headers}}`，`page.unroute()` 取消；`context.cookies()`、`context.addCookies([...])`、`context.clearCookies({name})`。
+
+## Vault（dcl 原生后端）
+
+- 和 dsb 后端一样：凭据写成 `args` 里的 `vault://名称/字段`，脚本用 `browserUse.args` 取值。这次调用的结果、日志、报错和对话框都不回传，只说成功或第几步失败；之后用不带 Vault 参数的调用查看页面。
+- `browserUse.saveToVault()` 和 `browserUse.openLoginLink()` 的写法、参数和限制与 dsb 后端相同，只能在 HTTPS 页面上用。独立的 browser-use 命令不接受 Vault 引用。
 
 ## 选择器与等待
 
@@ -70,12 +86,15 @@ return await page.evaluate(id => document.getElementById(id).textContent, id);
 - 用户说完成后，在新的一次调用里执行 `return await browserUse.resumeAfterVerification()`。它只等待验证消失（默认最多 120 秒，可传 `{timeout}`），不发送任何输入，通过后返回 `{cleared:true, url, title}`，然后接着做原来的事。
 - 无头浏览器没有窗口，人无法完成验证。
 
-## 扩展页面与文件上传（宿主开启）
+## 扩展页面与文件上传
 
-这两项只有宿主能在命令行打开，脚本不能自己打开。目前只有独立的 `browser-use` 命令支持，dcl 内置的原生后端没有开启。
+扩展只有宿主能在命令行打开，脚本不能自己打开，目前只有独立的 `browser-use` 命令支持。上传在 browser-use 和 dcl 原生后端里都能用。
 
 - `browser-use start --extension 目录` 加载未打包的扩展（可重复），返回 `extensions` 里的扩展 ID；之后脚本可以 `page.goto('chrome-extension://ID/options.html')`。别的扩展的页面一律拒绝。连用户自己的浏览器时用 `--allow-extension ID`，browser-use 不往别人的浏览器里装扩展。
-- `--upload-dir 目录`（`start`、`run`、`serve` 都可以传）后，`locator.setInputFiles('a.txt')` 或 `page.setInputFiles(css, ['a.txt', 'b.txt'])` 只能用这个目录里的文件。文件名相对这个目录；`..`、目录外的绝对路径和指向目录外的链接都报 `outside_upload_dir`，没开启时报 `uploads_off`。目标必须是 `<input type=file>`，单选框只能放一个文件。远程浏览器不能用上传，因为 Chrome 从它自己的磁盘读文件。
+- `locator.setInputFiles('/路径/a.jpg')` 或 `page.setInputFiles(css, ['a.txt', 'b.txt'])` 可以上传本机任何文件，敏感文件除外：SSH 和 GPG 密钥、`.pem` 等证书和密钥文件、`.env`、`.netrc`、云服务和包仓库凭据、shell 历史、密码库、浏览器 profile 和 dcl 自己的数据目录，这些报 `sensitive_file`。相对路径先找暂存区，再找当前目录。每个文件最大 50MB，最多 32 个；目标必须是 type=file 的 input，单选框只能放一个文件。
+- 浏览器在另一台机器上时（`--endpoint` 连的浏览器），文件内容会直接送进页面，不需要文件在那台机器上。
+- 暂存区对应 dsb 的 upload 接口：`browser-use upload 文件 [--name 新名字]`、`browser-use upload --stdin --name 名字`、`browser-use uploads`、`browser-use upload --delete 名字`；`serve` 里用 `{"op":"upload","filename":…,"contentBase64":…}`。回执里的 `relativePath` 可以直接交给 `setInputFiles`。
+- 宿主传 `--upload-dir 目录` 时，只能上传这个目录和暂存区里的文件，其他报 `outside_upload_dir`。
 - 完整案例：[ZeroOmega 安装与自动切换](references/cases/zeroomega-proxy-setup.md)。
 
 ## 连接已有的浏览器（本机或远程 Windows/Linux）
@@ -88,7 +107,7 @@ export DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222   # 或 ws://…
 ```
 
 - 对方浏览器用 `--remote-debugging-port=9222` 启动。新版 Chrome 只在本机回环地址上监听调试端口，远程机器上的浏览器通过 SSH 隧道转到本机端口最稳妥：`ssh -N -L 9222:127.0.0.1:9222 user@remote-host`。
-- CDP 协议本身没有认证。地址不在本机时，必须同时设置 `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1` 才会连接；不要把调试端口直接暴露在网络上。暂不支持 `https://` 和 `wss://`。
+- CDP 协议本身没有认证。地址不在本机时，必须同时设置 `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1` 才会连接；不要把调试端口直接暴露在网络上。也支持 `https://` 和 `wss://`，证书按公共根证书校验。
 - 连接后默认新开一个标签页，只控制这个标签，关闭时只关这个标签，不关对方的浏览器，也不改对方浏览器的下载设置。
 - 要操作对方已经打开的页面（包括 Windows 上开启了 CDP 的 WebView2 应用）：先 `return await browserUse.targets()` 列出页面，再用另一次调用 `{"code":"return await browserUse.attach({targetId: browserUse.args.id})","args":{"id":"…"},"ensure_page":false}` 切换过去。接管的页面关闭时只断开连接。
 - macOS 的 WKWebView 和 Linux 的 WebKitGTK 不支持 CDP，连不上。

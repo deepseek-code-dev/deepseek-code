@@ -195,8 +195,9 @@ DEEPSEEK_CODE_BROWSER_BACKEND=native dcl
 
 A non-loopback endpoint also needs `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1`;
 CDP has no authentication, so prefer an SSH tunnel
-(`ssh -N -L 9222:127.0.0.1:9222 user@host`). `https`/`wss` endpoints are not
-supported yet. Each session then opens and closes its own tab; the browser
+(`ssh -N -L 9222:127.0.0.1:9222 user@host`). `https://` and `wss://`
+endpoints are accepted; the server's certificate is checked against the
+public web roots. Each session then opens and closes its own tab; the browser
 keeps running.
 
 **Example** (one call):
@@ -212,24 +213,37 @@ return {title: await page.title(), receipt: await page.locator('#receipt').textC
 **Supported:** navigation (`goto` to http, https or about:blank, `goBack`,
 `goForward`, `reload`, `waitForURL`, `waitForLoadState`), locators
 (`locator(css)`, `getByRole/Text/Label/Placeholder/TestId/AltText/Title`,
-chained, `nth/first/last`), actions (`fill`, `clear`, `click`,
-`dblclick`, `hover`, `press`, `type`, `check`, `uncheck`, `selectOption`,
-`page.keyboard`), reads (`textContent`, `innerText`, `innerHTML`,
-`getAttribute`, `inputValue`, `is*`, `boundingBox`, `count`,
-`locator.evaluate`, `page.content`), `expect` assertions with `.not`,
-screenshots of the viewport, the full page or one element, `evaluate`,
+chained, `nth/first/last`, `page.frameLocator(css)` for iframes of the same
+site), actions (`fill`, `clear`, `click`, `dblclick`, `hover`, `press` and
+`page.keyboard.press` with combinations such as `Control+A` or `Shift+Tab`,
+`type`, `check`, `uncheck`, `selectOption`, `setInputFiles`, `dragTo`),
+reads (`textContent`, `innerText`, `innerHTML`, `getAttribute`,
+`inputValue`, `is*`, `boundingBox`, `count`, `locator.evaluate`,
+`page.content`), `expect` assertions with `.not`, screenshots of the
+viewport, the full page or one element, `page.pdf()`, `evaluate`, waits
+started before the action (`waitForResponse` with `json()`/`text()`,
+`waitForRequest`, `waitForDownload` into the session's folder),
+`waitForPopup()` (switches to the new tab), `handleDialogs`/`dialogs`,
 `browserUse.args`, `help()`, `getBrowserState`, `close`,
 `resumeAfterVerification`, and with an endpoint `targets()` and
-`attach({targetId})`. The full list: [browser-use-cli.md](browser-native/browser-use-cli.md#script-api).
+`attach({targetId})`. Uploads take any local file except keys, credentials,
+shell history, browser profiles and DeepSeek Code's own data directory; a
+browser on another machine gets the bytes through the page. Vault
+references in `args` work as with dsb: the value reaches the page, and the
+result, logs, messages and dialogs of that call are withheld.
+`browserUse.saveToVault()` and `browserUse.openLoginLink()` use the same
+fixed scripts and checks as dsb (HTTPS only). The full list: [browser-use-cli.md](browser-native/browser-use-cli.md#script-api).
 `console.log` output is returned. Limits: 1 MiB source, 200 page steps,
 64 MiB VM memory, 6.5 s per action, `timeout_ms` 1..900000.
 
-**Not supported (fail with a clear error):** `expect`, role/label/text
-locators, index clicks, `context`, `page.on`, popups and `waitForEvent`,
-iframes, uploads, profiles, `attach_images`, `sensitive:true`, Vault
-references, `saveToVault`, `openLoginLink`, key combinations, and
-Browser calls from a ToolScript worker process. Vault references are
-refused before any page opens.
+**Not supported (fail with a clear error):** index clicks, `page.on` and
+`waitForEvent` (use the waits above), cross-origin iframes that run in
+their own process, uploading sensitive files, profiles, `attach_images`,
+`sensitive:true`, and Browser calls from a ToolScript worker process.
+`page.route` and `context.cookies/addCookies/clearCookies` work only when
+the host sets `DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES=1` or
+`DEEPSEEK_CODE_BROWSER_ALLOW_COOKIES=1`. Vault references are checked
+before any page opens: without the turn's Vault access nothing is read.
 
 **Human verification:** the native Browser never clicks or solves a human
 check. `goto` fails with reason `human_verification` when a page asks a

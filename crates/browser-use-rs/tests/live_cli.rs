@@ -420,7 +420,7 @@ fn live_cli_managed_session_controls_and_human_check() {
         json!({"byLabel": "m", "title": "size m", "disabled": "disabled", "missing": "no_option", "typed": "not_editable",
                "searched": "searched 查询", "first": "one", "second": "two", "last": "three", "none": 0})
     );
-    let (code, bad_key) = bu(&["-e", "await page.press('#q', 'Control+A')"], None);
+    let (code, bad_key) = bu(&["-e", "await page.press('#q', 'Hyper+A')"], None);
     assert_eq!(code, 1);
     assert!(bad_key["error"]
         .as_str()
@@ -611,7 +611,7 @@ fn live_cli_locators_expect_keyboard_and_history() {
                "waitFail": "timeout"})
     );
     assert_eq!(site.count(), 0);
-    let unsupported = send("await page.keyboard.press('Control+A')");
+    let unsupported = send("await page.keyboard.press('Hyper+A')");
     assert_eq!(unsupported["kind"], "failed");
     drop(stdin);
     assert!(child.wait().unwrap().success());

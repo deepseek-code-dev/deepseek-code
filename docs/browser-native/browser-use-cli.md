@@ -145,8 +145,36 @@ no input, until the check is gone (default 120 s) and returns
   `toContainText`, `toHaveValue`, `toHaveCount`, `toHaveAttribute`,
   `toHaveClass`; `expect(page)` with `toHaveURL`, `toHaveTitle`; all with
   `.not`. They retry observations for up to 5 s (`{timeout}`) and never act.
-- **Screenshots:** `page.screenshot()`, `page.screenshot({fullPage: true})`,
-  `locator.screenshot()`; the host picks the file.
+- **Screenshots and PDF:** `page.screenshot()`, `page.screenshot({fullPage: true})`,
+  `locator.screenshot()`, `page.pdf()`; the host picks the file.
+- **Keys:** `press` and `keyboard.press` take one key or a combination:
+  `Control+A`, `Shift+Tab`, `Alt+F4`, `Meta+K`, `ControlOrMeta+C`; F1-F12
+  and Insert too.
+- **Frames:** `page.frameLocator('#child')` (and `locator.contentFrame()`,
+  chained `frameLocator`) gives locators inside an iframe of the same
+  process. A cross-origin iframe that Chrome runs in its own process fails
+  with `cross_origin_frame`; open its address or use `targets()/attach`.
+- **Waits that start before the action:** `const r =
+  page.waitForResponse('**/api/*'); await page.click('#load'); const res =
+  await r;` then `res.status()`, `ok()`, `json()`, `text()`;
+  `waitForRequest` likewise; `page.waitForDownload()` returns `{path,
+  suggestedFilename, bytes}`.
+- **Popups and dialogs:** `page.waitForPopup()` takes the next tab the page
+  opened and switches to it (`{attach: false}` only reports it).
+  `page.handleDialogs({confirm: 'accept', prompt: 'accept', promptText,
+  beforeunload})` decides how later dialogs are answered (alerts are
+  always accepted; the rest are dismissed by default); `page.dialogs()`
+  lists the recent ones.
+- **Drag and drop:** `locator.dragTo(other)`, `page.dragAndDrop(a, b)`
+  (HTML5 drag and drop and mouse-driven dragging).
+- **Uploads:** `locator.setInputFiles(name | [names])`,
+  `page.setInputFiles(css, …)`; see below.
+- **Routes and cookies (host only):** with `--allow-routes`,
+  `page.route(pattern, {abort: true} | {fulfill: {status, body, json,
+  contentType, headers}} | {continue: {headers}})` and `page.unroute()`;
+  with `--allow-cookies`, `context.cookies(urls?)`,
+  `context.addCookies([...])`, `context.clearCookies({name, domain,
+  path})`. Route handlers are objects, not functions.
 
 ## Extensions and uploads (host only)
 
@@ -160,19 +188,35 @@ Both are off unless the host turns them on; a script cannot.
   someone else runs, pass `--allow-extension ID` to `run` or `serve`;
   browser-use does not install extensions there. The grant lasts until
   `stop`; a running session refuses new extensions or a new upload folder.
-- `--upload-dir DIR` (`start`, `run`, `serve`) lets
-  `locator.setInputFiles(name | [names])` and `page.setInputFiles(css, …)`
-  put files from that folder into an `<input type=file>`. Names are relative
-  to the folder; `..`, absolute paths outside it and links that lead out of
-  it fail with `outside_upload_dir`, and without a folder the reason is
-  `uploads_off`. At most 32 files; a single-file input takes one. Uploads
-  need a browser on this machine, so a remote endpoint refuses the flag.
+- Uploads: `setInputFiles` takes any local file (absolute, or relative to
+  the staging area, then to the current directory) except sensitive ones:
+  SSH and GPG keys, `.pem/.key/.p12/...`, `.env`, `.netrc`, cloud and
+  registry credentials, shell history, password stores and browser
+  profiles, including the managed sessions' own; those fail with
+  `sensitive_file`. `--upload-dir DIR` (`start`, `run`, `serve`) narrows
+  uploads to that folder and the staging area (`outside_upload_dir`
+  otherwise). At most 32 files of 50 MB each; a single-file input takes
+  one. A browser `start` launched gets the paths; any other browser (an
+  endpoint, possibly on another machine) gets the bytes through the page,
+  as a person's file chooser would.
+- Staging, like dsb's upload endpoint: `browser-use upload FILE... [--name
+  NAME]`, `browser-use upload --stdin --name NAME`, `browser-use uploads`,
+  `browser-use upload --delete NAME`; `serve` takes
+  `{"op":"upload","filename":…,"contentBase64":…}` (or `"content"`),
+  `{"op":"uploads"}` and `{"op":"deleteUpload","name":…}`. Each receipt has
+  `path`, `relativePath`, `bytes` and `sha256`; `setInputFiles('relativePath')`
+  finds the file. The files live in `<home>/<session>-uploads`.
+- Downloads: a browser `start` launched (and `serve`'s own Chrome) saves
+  downloads in `<home>/<session>-downloads` under the name the site gave;
+  `--download-dir DIR` chooses another folder, and is the only way to allow
+  downloads in a browser reached through `--endpoint`.
 - The dc-browser-use-docs skill has a worked case (ZeroOmega proxy setup).
 
 ## Endpoints and safety
 
-- `http://host:port` or `ws://host:port/devtools/browser/<id>`; no `https` or
-  `wss` yet. A non-loopback host needs `--allow-remote` (or
+- `http://host:port`, `ws://host:port/devtools/browser/<id>`, and their TLS
+  forms `https://host[:port]` and `wss://…` (certificate checked against the
+  public web roots). A non-loopback host needs `--allow-remote` (or
   `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1`): CDP has no authentication.
   Prefer an SSH tunnel to a remote machine.
 - The discovered WebSocket must point back to the endpoint's host. No proxy
@@ -182,9 +226,9 @@ Both are off unless the host turns them on; a script cannot.
 - Screenshots go to `--screenshots DIR` (default
   `$TMPDIR/browser-use-<pid>`), which is kept after exit so the caller can
   read them.
-- Vault references, popups, iframes and key combinations are not
-  supported, and uploads only come from the host's `--upload-dir` (see
-  `browser-use api`).
+- Vault references are a dcl feature and are not taken by this command.
+  Index clicks, `page.on`/`waitForEvent` and cross-origin iframes in
+  their own process are not supported (see `browser-use api`).
 
 ## Live tests
 
@@ -198,5 +242,9 @@ Chrome started by the test) and `live_cli_managed_session_controls_and_human_che
 (`start`, heredoc calls on one tab, `press`, `selectOption`, `nth`, the
 human-verification handoff, `busy`, `stop`) and
 `live_cli_extension_pages_and_uploads` (`start --extension --upload-dir`, an
-extension's own page, `setInputFiles` and the refused escapes). Run as a non-root user with
+extension's own page, `setInputFiles` and the refused escapes) and
+`live_cli_frames_popups_network_downloads_and_more` (key combinations,
+dialogs, `waitForRequest/Response`, routes, cookies, an iframe, HTML5 drag
+and drop, uploads by path, through the page and from the staging area, a
+refused `.env`, a download, a PDF and a popup). Run as a non-root user with
 `DEEPSEEK_CODE_BROWSER_CHROME` set.
