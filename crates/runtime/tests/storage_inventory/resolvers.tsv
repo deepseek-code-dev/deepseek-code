@@ -361,6 +361,7 @@
 1	crates/runtime/src/services/subagents.rs	status_with_progress	owned_jobs(root,&invocation.parent_session_id)
 1	crates/runtime/src/services/usage.rs	session_cost	select_session(session)
 1	crates/runtime/src/services/watch.rs	create	open_session(&config.session)
+1	crates/runtime/src/services/watch.rs	limits_merge_across_restart_and_reset_at_utc_midnight	open_session(&id)
 1	crates/runtime/src/super_agent/cleanup.rs	descendants_stopped	recorded_child_jobs(&parent,&incarnation)
 1	crates/runtime/src/super_agent/crp.rs	require_router	open_session(&runtime.session_id)
 1	crates/runtime/src/super_agent/crp.rs	require_router	role::load(&router,router.id())

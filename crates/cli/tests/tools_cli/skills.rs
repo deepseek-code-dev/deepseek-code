@@ -58,9 +58,9 @@ async fn project_skill_uses_the_same_winner_for_management_and_execution() {
         (workspace.join(".claude/skills"), "CLAUDE_BODY"),
         (workspace.join(".agents/skills"), "PROJECT_BODY $ARGUMENTS"),
     ] {
-        let dir = root.join("upwork");
+        let dir = root.join("check-inbox");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("SKILL.md"), format!("---\nname: upwork\ndescription: Check replies\n---\n{body}")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: check-inbox\ndescription: Check replies\n---\n{body}")).unwrap();
     }
     let command = || {
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
@@ -72,13 +72,13 @@ async fn project_skill_uses_the_same_winner_for_management_and_execution() {
         let out = command().arg("skills").args(args).output().await.unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-        let hits: Vec<_> = rows.iter().filter(|row| row["name"] == "upwork").collect();
+        let hits: Vec<_> = rows.iter().filter(|row| row["name"] == "check-inbox").collect();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["source"], "project");
         assert_eq!(hits[0]["modeEnabled"], true);
         assert_eq!(hits[0]["modelInvocable"], true);
     }
-    let help = command().args(["skills", "help", "upwork"]).output().await.unwrap();
+    let help = command().args(["skills", "help", "check-inbox"]).output().await.unwrap();
     assert!(String::from_utf8_lossy(&help.stdout).contains("PROJECT_BODY"));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -87,15 +87,15 @@ async fn project_skill_uses_the_same_winner_for_management_and_execution() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let out = command().env("SKILL_FIXTURE_KEY", "fixture")
         .args(["--base-url", &endpoint, "--api-format", "openai", "--api-key-env", "SKILL_FIXTURE_KEY",
-            "--model", "fixture", "skills", "execute", "upwork", "inbox"]).output().await.unwrap();
+            "--model", "fixture", "skills", "execute", "check-inbox", "inbox"]).output().await.unwrap();
     server.abort();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let sent = serde_json::to_string(&*requests.lock().unwrap()).unwrap();
     assert!(sent.contains("PROJECT_BODY inbox"));
     assert!(!sent.contains("GLOBAL_BODY") && !sent.contains("CLAUDE_BODY"));
-    let off = command().args(["skills", "state", "upwork", "off"]).output().await.unwrap();
+    let off = command().args(["skills", "state", "check-inbox", "off"]).output().await.unwrap();
     assert!(off.status.success());
-    let denied = command().args(["skills", "execute", "upwork"]).output().await.unwrap();
+    let denied = command().args(["skills", "execute", "check-inbox"]).output().await.unwrap();
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("disabled"));
 }

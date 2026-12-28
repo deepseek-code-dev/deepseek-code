@@ -1,8 +1,13 @@
 //! Durable external triggers. Only the locally configured prompt reaches the input queue.
+mod activity;
 mod sources;
 
 use super::input_queue::{self, QueueItem, QueueMode, QueueOrigin, QueueState};
-use crate::{db::session_store::Stores, runtime::RuntimePaths};
+use crate::{
+    db::session_store::{Stores, WatchReceipt},
+    runtime::RuntimePaths,
+};
+use activity::Activity;
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,8 @@ pub enum Source {
     Email {
         domain: String,
         maildir: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     Webhook,
     Github {
@@ -32,10 +39,19 @@ pub enum Source {
     },
     Command {
         executable: PathBuf,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     Schedule {
         cron: String,
     },
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Limits {
+    pub max_per_day: Option<u32>,
+    pub min_interval: u32,
+    pub pause_after_failures: Option<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,6 +64,8 @@ pub struct Config {
     pub resume_closed: bool,
     pub merge_seconds: u32,
     pub interval: u32,
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,6 +73,10 @@ struct Batch {
     request: String,
     count: u64,
     due: i64,
+    #[serde(default)]
+    triggered_at: Option<i64>,
+    #[serde(default)]
+    queued_at: Option<i64>,
     queue_id: Option<i64>,
 }
 
@@ -62,12 +84,15 @@ struct Batch {
 struct Retry {
     failures: u32,
     next: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 impl Retry {
-    fn fail(&mut self, now: i64) {
+    fn fail(&mut self, now: i64, reason: &str) {
         self.failures = self.failures.saturating_add(1);
         self.next = now + (1i64 << self.failures.min(9)).min(300);
+        self.reason = Some(reason.into());
     }
 }
 
@@ -84,6 +109,8 @@ struct Watch {
     pending: Option<Batch>,
     active: Option<Batch>,
     last_result: Option<Value>,
+    #[serde(default)]
+    activity: Activity,
 }
 
 impl Watch {
@@ -105,26 +132,22 @@ impl Watch {
             request: format!("watch:{}", Uuid::new_v4()),
             count: 0,
             due: now + i64::from(self.config.merge_seconds),
+            triggered_at: Some(now),
+            queued_at: None,
             queue_id: None,
         });
         batch.count += 1;
         Ok(true)
-    }
-
-    fn status(&self) -> Value {
-        let c = &self.config;
-        json!({"name":c.name,"source":json!(c.source)["kind"],"session":c.session,
-            "mode":c.mode,"paused":self.paused,"resume_closed":c.resume_closed,
-            "initialized":!self.cursor.is_null(),"poll":self.poll,"delivery":self.delivery,
-            "pending":self.pending.as_ref().map_or(0, |b| b.count),
-            "queue_id":self.active.as_ref().and_then(|b| b.queue_id),"last_result":self.last_result})
     }
 }
 
 type Registry = BTreeMap<String, Watch>;
 
 #[derive(Clone)]
-pub struct Watches(PathBuf);
+pub struct Watches {
+    dir: PathBuf,
+    data_dir: PathBuf,
+}
 
 pub struct Wake {
     pub session: String,
@@ -133,17 +156,20 @@ pub struct Wake {
 
 impl Watches {
     pub fn new(paths: &RuntimePaths) -> Self {
-        Self(paths.layout().state_dir("watch"))
+        Self {
+            dir: paths.layout().state_dir("watch"),
+            data_dir: paths.data_dir.clone(),
+        }
     }
 
     fn lock(&self, filename: &str) -> Result<File> {
-        fs::create_dir_all(&self.0)?;
+        fs::create_dir_all(&self.dir)?;
         Ok(File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.0.join(filename))?)
+            .open(self.dir.join(filename))?)
     }
 
     pub fn host_lock(&self) -> Result<File> {
@@ -155,7 +181,7 @@ impl Watches {
 
     // Readers see either complete snapshot. Serialize writers across CLI processes, never over I/O to a source.
     fn load(&self) -> Result<Registry> {
-        match fs::read(self.0.join("registry.json")) {
+        match fs::read(self.dir.join("registry.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::new()),
             Err(e) => Err(e.into()),
@@ -172,10 +198,10 @@ impl Watches {
         if previous == bytes {
             return Ok(result);
         }
-        let tmp = tempfile::NamedTempFile::new_in(&self.0)?;
+        let tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         std::io::Write::write_all(&mut tmp.as_file(), &bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(self.0.join("registry.json"))?;
+        tmp.persist(self.dir.join("registry.json"))?;
         Ok(result)
     }
 
@@ -193,6 +219,10 @@ impl Watches {
             "Provide a prompt of 1–65536 bytes"
         );
         ensure!(config.interval > 0, "Interval must be positive");
+        ensure!(
+            config.limits.max_per_day != Some(0) && config.limits.pause_after_failures != Some(0),
+            "Limits must be positive"
+        );
         let cursor = config.source.initial()?;
         let incarnation = stores
             .open_session(&config.session)?
@@ -216,15 +246,12 @@ impl Watches {
                 pending: None,
                 active: None,
                 last_result: None,
+                activity: Activity::default(),
             };
-            let status = watch.status();
+            let status = watch.status(None);
             all.insert(watch.config.name.clone(), watch);
             Ok(status)
         })
-    }
-
-    pub fn list(&self) -> Result<Vec<Value>> {
-        Ok(self.load()?.values().map(Watch::status).collect())
     }
 
     pub fn pause(&self, name: &str, paused: bool) -> Result<Value> {
@@ -232,11 +259,13 @@ impl Watches {
             let w = all.get_mut(name).context("Unknown watch")?;
             w.paused = paused;
             w.generation = Uuid::new_v4();
+            w.activity.pause_reason = None;
             if !paused {
-                w.poll.next = 0;
-                w.delivery.next = 0;
+                w.poll = Retry::default();
+                w.delivery = Retry::default();
+                w.activity.turn_failures = 0;
             }
-            Ok(w.status())
+            Ok(w.status(None))
         })
     }
 
@@ -276,7 +305,13 @@ impl Watches {
             {
                 continue;
             }
-            let result = snapshot.config.source.poll(&snapshot.cursor).await;
+            let result = snapshot
+                .config
+                .source
+                .poll(&snapshot.cursor, &self.data_dir)
+                .await;
+            // Slow or timed-out sources still need a full interval/backoff after returning.
+            let now = Utc::now().timestamp();
             self.update(|all| {
                 let Some(w) = all
                     .get_mut(&name)
@@ -291,13 +326,19 @@ impl Watches {
                         }
                         w.cursor = cursor;
                         w.poll = Retry {
-                            failures: 0,
                             next: now + i64::from(w.config.interval),
+                            ..Retry::default()
                         };
                     }
                     Err(error) => {
-                        w.poll.fail(now);
-                        eprintln!("watch {name}: source unavailable ({error}); retry scheduled");
+                        let reason = match error.to_string().as_str() {
+                            "Vault locked" => "vault_locked",
+                            "Vault field unavailable" | "Vault unavailable" => "vault_unavailable",
+                            "Source timed out" => "source_timeout",
+                            _ => "source_unavailable",
+                        };
+                        w.poll.fail(now, reason);
+                        w.failure(reason, w.poll.failures, now);
                     }
                 }
                 Ok(())
@@ -313,8 +354,7 @@ impl Watches {
         for (name, snapshot) in self.load()? {
             if snapshot.paused
                 || snapshot.delivery.next > now
-                || (snapshot.active.is_none()
-                    && !snapshot.pending.as_ref().is_some_and(|b| b.due <= now))
+                || (snapshot.active.is_none() && !snapshot.due(now))
             {
                 continue;
             }
@@ -325,9 +365,9 @@ impl Watches {
                 else {
                     return Ok(());
                 };
-                if let Err(error) = w.deliver(stores, now, &mut events, &mut wakes) {
-                    w.delivery.fail(now);
-                    eprintln!("watch {name}: delivery failed ({error}); retry scheduled");
+                if w.deliver(stores, now, &mut events, &mut wakes).is_err() {
+                    w.delivery.fail(now, "delivery_failed");
+                    w.failure("delivery_failed", w.delivery.failures, now);
                 }
                 Ok(())
             })?;
@@ -335,8 +375,8 @@ impl Watches {
         Ok((events, wakes))
     }
 
-    /// Pick up a terminal receipt after a one-shot host waited for a child, without launching more work.
-    pub fn finish(&self, stores: &Stores, request: &str) -> Result<Option<Value>> {
+    /// A failed child may have finished a turn. Only retry if it never claimed the item.
+    pub fn finish(&self, stores: &Stores, request: &str, success: bool) -> Result<Option<Value>> {
         self.update(|all| {
             let Some(w) = all
                 .values_mut()
@@ -344,11 +384,21 @@ impl Watches {
             else {
                 return Ok(None);
             };
-            let target = stores.open_recorded(&w.config.session, &w.incarnation)?;
-            let batch = w.active.as_ref().unwrap();
-            let (_, outcome) =
-                target.watch_receipt(batch.queue_id.context("Missing queue receipt")?, request)?;
-            Ok(outcome.map(|status| w.record(status, Utc::now().timestamp())))
+            let now = Utc::now().timestamp();
+            let Ok(receipt) = w.active_receipt(stores) else {
+                // The target may have disappeared while the child was running. Keep other rules alive.
+                w.delivery.fail(now, "receipt_unavailable");
+                w.failure("receipt_unavailable", w.delivery.failures, now);
+                return Ok(None);
+            };
+            if receipt.terminal() {
+                return Ok(Some(w.record(&receipt, now)));
+            }
+            if !success && !w.paused && receipt.status == "queued" {
+                w.delivery.fail(now, "resume_failed");
+                w.failure("resume_failed", w.delivery.failures, now);
+            }
+            Ok(None)
         })
     }
 
@@ -370,14 +420,6 @@ impl Watches {
 }
 
 impl Watch {
-    fn record(&mut self, status: String, now: i64) -> Value {
-        let batch = self.active.take().unwrap();
-        let result = json!({"name":self.config.name,"queue_id":batch.queue_id,"status":status,"count":batch.count,"time":now});
-        self.last_result = Some(result.clone());
-        self.delivery = Retry::default();
-        result
-    }
-
     fn matches(&self, incarnation: &str, item: &QueueItem) -> bool {
         !self.paused
             && self.incarnation == incarnation
@@ -401,16 +443,19 @@ impl Watch {
         let target = stores.open_recorded(&self.config.session, &self.incarnation)?;
         if let Some(batch) = &self.active {
             let id = batch.queue_id.context("Missing queue receipt")?;
-            let (state, outcome) = target.watch_receipt(id, &batch.request)?;
-            if let Some(status) = outcome {
-                events.push(self.record(status, now));
-            } else if state != "queued" {
+            let receipt = target.watch_receipt(id, &batch.request)?;
+            if receipt.terminal() {
+                events.push(self.record(&receipt, now));
+                if self.paused {
+                    return Ok(());
+                }
+            } else if receipt.status != "queued" {
                 self.delivery = Retry::default();
                 return Ok(());
             }
         }
         let c = &self.config;
-        if self.active.is_none() && self.pending.as_ref().is_some_and(|b| b.due <= now) {
+        if self.active.is_none() && self.due(now) {
             let batch = self.pending.as_mut().unwrap();
             let item = target.enqueue(
                 &batch.request,
@@ -419,6 +464,8 @@ impl Watch {
                 QueueOrigin::Scheduled,
             )?;
             batch.queue_id = Some(item.id);
+            batch.queued_at = Some(now);
+            self.activity.admitted(now);
             events.push(
                 json!({"name":c.name,"queue_id":item.id,"status":item.state,"count":batch.count}),
             );
@@ -437,8 +484,6 @@ impl Watch {
                         session: c.session.clone(),
                         request: item.request_id,
                     });
-                    // Back off if the process exits before claiming the input. Never replay a claimed turn.
-                    self.delivery.fail(now);
                     return Ok(());
                 }
             }
@@ -452,6 +497,140 @@ impl Watch {
 mod tests {
     use super::*;
     use crate::runtime::SessionStore;
+
+    fn config(session: String) -> Config {
+        Config {
+            name: "demo".into(),
+            source: Source::Webhook,
+            session,
+            mode: QueueMode::NextTurn,
+            prompt: "fixed".into(),
+            resume_closed: false,
+            merge_seconds: 0,
+            interval: 60,
+            limits: Limits::default(),
+        }
+    }
+
+    #[test]
+    fn legacy_rules_and_resume_failures_keep_the_original_queue_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().join("data"))?;
+        let db = paths.open_database()?;
+        let session = SessionStore::new(db.clone()).create(dir.path(), "mock", "mock")?;
+        let host = Watches::new(&paths);
+        let mut cfg = config(session);
+        cfg.resume_closed = true;
+        cfg.limits.pause_after_failures = Some(2);
+        host.create(&db, cfg)?;
+        host.emit("demo", "one")?;
+        let now = Utc::now().timestamp();
+        let request = host.dispatch(&db, now)?.1.remove(0).request;
+        for paused in [false, true] {
+            host.finish(&db, &request, false)?;
+            let row = host.status(&db, "demo")?;
+            assert_eq!(row["paused"], paused);
+            assert_eq!(row["reason"], "resume_failed");
+        }
+        assert!(host.dispatch(&db, now + 600)?.1.is_empty());
+        host.pause("demo", false)?;
+        assert_eq!(host.dispatch(&db, now + 601)?.1[0].request, request);
+        let mut old = serde_json::to_value(host.load()?.remove("demo").unwrap())?;
+        old.as_object_mut().unwrap().remove("activity");
+        old["config"].as_object_mut().unwrap().remove("limits");
+        for key in ["triggered_at", "queued_at"] {
+            old["active"].as_object_mut().unwrap().remove(key);
+        }
+        let restored: Watch = serde_json::from_value(old)?;
+        assert_eq!(restored.config.limits.max_per_day, None);
+        assert_eq!(restored.active.unwrap().request, request);
+        Ok(())
+    }
+
+    #[test]
+    fn limits_merge_across_restart_and_reset_at_utc_midnight() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().join("data"))?;
+        let store = SessionStore::new(paths.open_database()?);
+        let id = store.create(dir.path(), "mock", "mock")?;
+        let db = paths.open_stores()?;
+        let host = Watches::new(&paths);
+        let mut cfg = config(id.clone());
+        cfg.limits.max_per_day = Some(2);
+        cfg.limits.min_interval = 30;
+        host.create(&db, cfg)?;
+        let emit = |key, now| host.update(|all| all.get_mut("demo").unwrap().add(key, now));
+        let settle = |now| -> Result<()> {
+            let item = db.next_desktop_input(&id)?.unwrap();
+            db.open_session(&id)?.edit_queue(
+                item.id,
+                item.revision,
+                crate::db::session_store::QueueEdit::Cancel,
+            )?;
+            assert_eq!(host.status(&db, "demo")?["status"], "cancelled");
+            assert_eq!(host.dispatch(&db, now)?.0[0]["status"], "cancelled");
+            Ok(())
+        };
+        assert!(emit("a", 100)?);
+        assert_eq!(host.dispatch(&db, 100)?.0.len(), 1);
+        settle(101)?;
+        assert!(emit("b", 102)?);
+        assert!(Watches::new(&paths).dispatch(&db, 129)?.0.is_empty());
+        assert_eq!(host.dispatch(&db, 130)?.0.len(), 1);
+        settle(131)?;
+        assert!(emit("c", 200)?);
+        assert!(emit("d", 201)?);
+        assert!(!emit("d", 202)?);
+        host.pause("demo", true)?;
+        host.pause("demo", false)?;
+        assert!(host.dispatch(&db, 86_399)?.0.is_empty());
+        let events = Watches::new(&paths).dispatch(&db, 86_400)?.0;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["count"], 2);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_values_are_scoped_to_the_command_and_lock_stops_launch() -> Result<()> {
+        use deepseek_code_vault::{Vault, Zeroizing};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let paths = RuntimePaths::new(dir.path().join("data"))?;
+        let store = SessionStore::new(paths.open_database()?);
+        let session = store.create(dir.path(), "mock", "mock")?;
+        let db = paths.open_stores()?;
+        let vault = Vault::open(&paths.data_dir)?;
+        vault.initialize(Some("test-fixture-only"))?;
+        vault.insert_field("fixture", "token", Zeroizing::new("isolated-marker".into()))?;
+        let script = dir.path().join("check");
+        crate::test_executable::write(&script, "#!/bin/sh\ntest \"$WATCH_FIXTURE_KEY\" = isolated-marker && test -z \"$HOME\" || exit 1\necho \"$WATCH_FIXTURE_KEY\"\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let host = Watches::new(&paths);
+        let mut cfg = config(session.clone());
+        cfg.source = Source::Command {
+            executable: script,
+            env: BTreeMap::from([("WATCH_FIXTURE_KEY".into(), "vault://fixture/token".into())]),
+        };
+        host.create(&db, cfg)?;
+        host.poll(true).await?;
+        assert_eq!(host.status(&db, "demo")?["status"], "pending");
+        assert_eq!(host.dispatch(&db, Utc::now().timestamp())?.0.len(), 1);
+        assert_eq!(db.next_desktop_input(&session)?.unwrap().content, "fixed");
+        assert!(std::env::var_os("WATCH_FIXTURE_KEY").is_none());
+        vault.lock();
+        host.poll(true).await?;
+        let history = host.history(&db, "demo", 10)?;
+        assert!(history.iter().any(|r| r["reason"] == "vault_locked"));
+        for text in [
+            fs::read_to_string(host.dir.join("registry.json"))?,
+            history.iter().map(Value::to_string).collect(),
+            host.status(&db, "demo")?.to_string(),
+        ] {
+            assert!(!text.contains("isolated-marker"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn durable_batch_retries_without_duplicates_and_never_follows_a_replaced_session() -> Result<()>
@@ -474,6 +653,7 @@ mod tests {
                 resume_closed: true,
                 merge_seconds: 10,
                 interval: 30,
+                limits: Limits::default(),
             },
         )?;
         host.emit("demo", "first")?;
@@ -486,7 +666,7 @@ mod tests {
         })?;
         assert!(host.dispatch(&db, due)?.0.is_empty());
         assert!(db.next_desktop_input(&session)?.is_none());
-        assert_eq!(host.list()?[0]["delivery"]["failures"], 1);
+        assert_eq!(host.list(&db)?[0]["delivery"]["failures"], 1);
         host.update(|all| {
             all.get_mut("demo").unwrap().incarnation = snapshot.incarnation.clone();
             Ok(())

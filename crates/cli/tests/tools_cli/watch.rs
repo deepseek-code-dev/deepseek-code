@@ -111,13 +111,13 @@ async fn maildir_filters_deduplicates_batches_and_never_forwards_mail() {
     let write = |name: &str, domain: &str, id: &str| {
         fs::write(mail.join("new").join(name),format!("From: Sender <client@{domain}>\nMessage-ID: <{id}>\nSubject: external\n\nUNTRUSTED BODY")).unwrap();
     };
-    write("old", "upwork.com", "old");
+    write("old", "example.com", "old");
     f.create(
-        "upwork",
+        "inbox-rule",
         "email",
         &[
             "--filter",
-            "upwork",
+            "example.com",
             "--maildir",
             "inbox",
             "--mode",
@@ -128,14 +128,14 @@ async fn maildir_filters_deduplicates_batches_and_never_forwards_mail() {
     f.run(&["run", "--once"]).await;
     assert!(f.queue().is_empty());
     fs::rename(mail.join("new/old"), mail.join("cur/old")).unwrap();
-    write("wrong", "notupwork.com", "a");
-    write("first", "mail.upwork.com", "b");
-    write("dup", "upwork.com", "b");
-    write("second", "upwork.com", "c");
-    f.run(&["pause", "upwork"]).await;
+    write("wrong", "notexample.com", "a");
+    write("first", "mail.example.com", "b");
+    write("dup", "example.com", "b");
+    write("second", "example.com", "c");
+    f.run(&["pause", "inbox-rule"]).await;
     assert!(!f
         .cmd()
-        .args(["emit", "upwork", "--id", "ignored"])
+        .args(["emit", "inbox-rule", "--id", "ignored"])
         .output()
         .await
         .unwrap()
@@ -143,7 +143,7 @@ async fn maildir_filters_deduplicates_batches_and_never_forwards_mail() {
         .success());
     f.run(&["run", "--once"]).await;
     assert!(f.queue().is_empty());
-    f.run(&["resume", "upwork"]).await;
+    f.run(&["resume", "inbox-rule"]).await;
     let events = f.run(&["run", "--once"]).await;
     assert_eq!(events[0]["count"], 2, "{events}");
     let items = f.queue();
@@ -151,10 +151,10 @@ async fn maildir_filters_deduplicates_batches_and_never_forwards_mail() {
     assert_eq!(items[0].mode, QueueMode::NextTurn);
     assert_eq!(items[0].prompt_origin, "scheduled");
     assert_eq!(items[0].content, "FIXED_WATCH_TASK");
-    write("again", "upwork.com", "b");
+    write("again", "example.com", "b");
     f.run(&["run", "--once"]).await;
     assert_eq!(f.run(&["list"]).await[0]["pending"], 0);
-    f.run(&["delete", "upwork"]).await;
+    f.run(&["delete", "inbox-rule"]).await;
     assert_eq!(f.run(&["list"]).await, json!([]));
     assert_eq!(f.queue().len(), 1);
 }
@@ -188,6 +188,23 @@ async fn closed_session_resumes_only_its_watch_and_reports_the_completed_turn() 
     f.run(&["run", "--once"]).await;
     let rows = f.run(&["list"]).await;
     assert_eq!(rows[0]["last_result"]["status"], "completed", "{rows}");
+    let status = f.run(&["status", "probe"]).await;
+    assert_eq!(status["status"], "completed");
+    let history = f.run(&["history", "probe", "--limit", "1"]).await;
+    assert_eq!(history, json!([status["last_result"]]));
+    assert_eq!(history[0]["session"], f.session);
+    for key in [
+        "triggered_at",
+        "queued_at",
+        "started_at",
+        "ended_at",
+        "elapsed_ms",
+        "turn_id",
+    ] {
+        assert!(!history[0][key].is_null(), "{key}: {history}");
+    }
+    assert!(!history.to_string().contains("not-a-prompt"));
+    assert_eq!(f.run(&["status", "second"]).await["status"], "queued");
     let items = f.queue();
     assert_eq!(items.len(), 2);
     assert_eq!(
@@ -199,6 +216,99 @@ async fn closed_session_resumes_only_its_watch_and_reports_the_completed_turn() 
     let messages = requests[0]["messages"].to_string();
     assert!(messages.contains("FIXED_WATCH_TASK") && !messages.contains("not-a-prompt"));
     server.abort();
+}
+
+#[tokio::test]
+async fn watch_rejects_aliases_unsafe_env_and_zero_limits() {
+    let f = Fixture::new();
+    for options in [
+        vec!["--source", "email", "--filter", "example"],
+        vec![
+            "--source",
+            "command",
+            "--target",
+            "prompt.md",
+            "--env",
+            "TOKEN=not-a-reference",
+        ],
+        vec![
+            "--source",
+            "command",
+            "--target",
+            "prompt.md",
+            "--env",
+            "PATH=vault://demo/key",
+        ],
+        vec![
+            "--source",
+            "email",
+            "--filter",
+            "example.com",
+            "--env",
+            "HOST=vault://demo/key",
+        ],
+        vec!["--source", "webhook", "--env", "TOKEN=vault://demo/key"],
+        vec!["--source", "webhook", "--max-per-day", "0"],
+        vec!["--source", "webhook", "--pause-after-failures", "0"],
+    ] {
+        let output = f
+            .cmd()
+            .args([
+                "create",
+                "--session",
+                &f.session,
+                "--prompt-file",
+                "prompt.md",
+                "--name",
+                "invalid",
+            ])
+            .args(options)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("not-a-reference"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_pauses_after_source_failures_and_recovers_without_replaying_events() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let exe = f.root.path().join("check");
+    super::test_executable::write(&exe, "#!/bin/sh\necho private >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    f.create(
+        "probe",
+        "command",
+        &["--target", "check", "--pause-after-failures", "2"],
+    )
+    .await;
+    for paused in [false, true] {
+        let out = f.cmd().args(["run", "--once"]).output().await.unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.contains("watch_paused"), paused, "{stderr}");
+        assert!(!stderr.contains("private"));
+        let row = f.run(&["status", "probe"]).await;
+        assert_eq!(row["paused"], paused);
+        assert_eq!(row["status"], "blocked");
+    }
+    assert_eq!(
+        f.run(&["history", "probe"]).await.as_array().unwrap().len(),
+        2
+    );
+    super::test_executable::write(&exe, "#!/bin/sh\necho opaque-event\n").unwrap();
+    f.run(&["resume", "probe"]).await;
+    for _ in 0..2 {
+        f.run(&["run", "--once"]).await;
+    }
+    assert_eq!(f.queue().len(), 1);
+    let history = f.run(&["history", "probe", "--limit", "2"]).await;
+    assert_eq!(history[0]["status"], "queued");
+    assert_eq!(history[1]["reason"], "source_unavailable");
+    assert!(!history.to_string().contains("opaque-event"));
 }
 
 #[tokio::test]

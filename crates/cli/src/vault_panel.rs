@@ -126,6 +126,25 @@ pub fn run(paths: &RuntimePaths, command: Option<&Command>) -> Result<i32> {
     run_inner(paths, command, false)
 }
 
+/// A foreground listener can unlock its own Vault, never borrow a REPL's unlock.
+pub fn unlock_for_watch(paths: &RuntimePaths) -> Result<()> {
+    ensure!(
+        std::env::var_os(crate::remote_host::HOST_ENV).is_none()
+            && std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV).is_none()
+            && crate::terminal::picker::available()
+            && io::stdout().is_terminal()
+            && std::env::var("TERM").as_deref() != Ok("dumb"),
+        "--unlock-vault requires a local interactive terminal"
+    );
+    let vault = Vault::open(&paths.data_dir)?;
+    let state = vault.state()?;
+    ensure!(state != State::New, "No Vault configured");
+    if state == State::Locked {
+        ensure!(Panel::open()?.unlock(&vault, state)?, "Vault unlock cancelled");
+    }
+    Ok(())
+}
+
 /// `/vault` typed while a turn runs. Returns what to tell the user. The turn
 /// keeps the access it started with: unlocking lends it nothing.
 pub fn run_during_turn(paths: &RuntimePaths) -> Option<String> {

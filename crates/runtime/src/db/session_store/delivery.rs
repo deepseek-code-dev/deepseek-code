@@ -77,6 +77,14 @@ fn authorize_queue(c: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct WatchReceipt {
+    pub status: String,
+    pub turn_id: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub elapsed_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Admission {
     pub id: i64,
