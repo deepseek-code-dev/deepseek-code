@@ -1667,6 +1667,9 @@ mod tests {
         let (found, invalid) = discover_runtime_from(&data, &workspace);
         assert!(invalid.is_empty(), "{invalid:?}");
         assert!(found.contains_key("skill-creator"));
+        let mail = &found["agent-mail"];
+        assert!(is_bundled_path(&mail.path, &data));
+        assert!(mail.user_invocable && mail.model_invocable() && !mail.always_inline);
         for name in ["codegraph", "task-template", "docx", "pdf", "commit"] {
             assert!(!found.contains_key(name), "{name} must be off by default");
         }
