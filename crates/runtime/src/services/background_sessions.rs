@@ -2296,7 +2296,10 @@ pub fn collect_completed(
 ) -> Result<Vec<String>> {
     let shard = store.db.open_session(parent)?;
     let owner = shard.select_session(parent)?;
-    let mut notices = Vec::new();
+    let mut notices = shard.collect_session_notices().unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not collect session notifications; will retry");
+        Vec::new()
+    });
     for job in list(root, Some(parent))? {
         if job.session_id == parent
             && (!directory(root, &job.id)?.join("detached").exists()

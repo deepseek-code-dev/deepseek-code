@@ -66,6 +66,8 @@ const UNAVAILABLE: &[&str] = &[
     "Codex",
     "ClaudeCode",
     "DeepSeekCode",
+    "ListSessions",
+    "SessionSend",
 ];
 
 /// Values of the `host` parameter of the tools below.

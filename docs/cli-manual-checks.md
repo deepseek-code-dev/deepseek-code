@@ -356,6 +356,14 @@ python3 dev-support/deepseek-code/super-agent-20261110/harness-fix/h1_pty_accept
 
 7. 在空闲列表刷新时保持任务库的排他事务，确认方向键移动选中项、Esc 清除面板后再回滚。让托管 shell 的 stdout 和 stderr 都超过 64 KiB，在 1 MiB 以内检查 `/tasks show ID` 和 `/tasks logs ID` 均保留两个流的首尾标记。在 28×40、15×40 的真实终端检查长命令详情的完整标题、相邻两页脚本和底部按键；在紧凑视图也检查首末物理行。对已完成的 shell 和 monitor 用 `TaskUpdate` 改名，重新打开详情后耗时须保持一致。
 
+#### 已有会话的唤醒与独立 dcl 委派
+
+在同一个隔离数据目录、同一临时项目中启动两个真实终端，使用本地模拟模型，不操作实际会话。
+
+1. 保持接收端空闲。发送端通过 `ToolLoad` 加载 `ListSessions`，核对 `SessionSend` 一并出现。按 ID 前缀定位接收端，发送有稳定 `request_id` 和 `notify_when_idle:true` 的文本。接收端不按键就开始一轮，发送端只收一条对应回合的状态通知。再次用同一请求发送不应触发第二轮。
+2. 让接收端停在审批提示，向它投递 `next-turn`。确认弹窗未被回答、当前调用未获授权。人工处理原审批后，确认新任务在下一轮执行。关闭接收端后检查普通投递被拒绝；显式排队不会自行启动进程。
+3. 在另一轮加载 `Agent` 和 `DeepSeekCode`。在线会话的 `session_id` 应被拒绝，`backend:dcl` 的独立后台任务应显示在 `/tasks` 中。正常完成时通知发送方；用 `TaskStop` 终止后确认任务状态变为 `cancelled`，没有活动目标时不应因此再请求模型。使用 `use_session_provider:true` 时在本地模拟端确认模型一致；不使用真实凭据。
+
 #### 后台面板中的 Cron
 
 1. 用 `CronCreate` 创建一次性会话任务和持久项目任务，检查空闲与运行中的状态栏按类型显示计数，如 `1 shell, 2 monitors, 1 cron · ↓ to manage`。只有 Cron 时空草稿按 `↓` 也能打开 `/tasks`。另一会话只计入共享的项目任务。

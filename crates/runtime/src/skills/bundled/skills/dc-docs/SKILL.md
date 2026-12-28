@@ -100,7 +100,14 @@ Get-FileHash -Algorithm SHA256 -Path $ARTIFACT, $DCL
 
 ### 4.1 向任意已保存/交互会话投递排队或引导消息（`sessions send`）
 
-若目标会话正在交互式终端或持久 Worker 中运行（或处于空闲等待态），可直接通过 `dcl sessions send` 将消息写入该会话的输入队列，无需事先开启 `stream-json` 或 `/remote-control`：
+在 DCL 内优先用原生工具，按需加载 `ListSessions` 和 `SessionSend`。`ListAgents` 只列自己拥有的后台 Agent 和同项目关联会话，空列表不代表没有其他会话。
+
+1. `ListSessions({"query":"会话 ID 前缀"})` 默认查当前项目；已获跨项目授权时可加 `"scope":"all"`。核对项目、标题和状态，不按模糊匹配直接发送。
+2. `SessionSend({"session_id":"完整 UUID","message":"任务内容","notify_when_idle":true,"request_id":"稳定的请求标识"})` 通过输入队列唤醒空闲终端，运行中默认在安全边界引导。设 `"mode":"next-turn"` 可排到下一轮。相同请求重试必须保留请求标识、正文、模式和通知选项。回执表示已排队，不代表已执行，不要重复发送。
+3. `notify_when_idle` 只通知实际接收该消息的回合状态，不等待该回合启动的后台任务，也不转发正文。普通 `SendMessage` 是信箱消息；向 `ListAgents` 中的单个在线会话 UUID 发送文本并指定 `notify_when_idle:true` 时改走 `SessionSend`，仍须加载并获准使用后者。
+4. `closed` 默认拒绝投递；`queue_if_closed:true` 只排队，等待获准恢复，不会另起进程。不要用 `DeepSeekCode` 唤醒在线会话。独立任务才用 `DeepSeekCode` 或 `Agent(backend:"dcl")`，可用 `cwd` 指定授权目录、`use_session_provider:true` 复用当前 provider 和模型、`run_in_background:true` 取得可用 `TaskStop` 取消的任务。可用 `session_id` 续接同一工作区已关闭的会话。`Agent` 默认 `native`；`dcl`、`claude`、`codex` 分别要求已加载并允许 `DeepSeekCode`、`ClaudeCode`、`Codex`，默认前台只读。
+
+原生工具不可用时，交互式终端或持久 Worker 可通过 `dcl sessions send` 写入输入队列，无需事先开启 `stream-json` 或 `/remote-control`：
 
 ```bash
 # 默认 --mode steer：运行中在当前工具步结束后插队引导；空闲时唤醒交互宿主立即执行
@@ -110,12 +117,13 @@ Get-FileHash -Algorithm SHA256 -Path $ARTIFACT, $DCL
 "$DCL" sessions send "$SESSION_ID" --mode next-turn "补充验收清单"
 ```
 
-目标会话在 tmux 里时，用 `scripts/tmux_sessions.py`，不要手写 `tmux send-keys`、截屏或轮询数据库。`SESSION` 可填 tmux 会话名、会话 ID 或 ID 开头几位：
+需要检查 tmux 弹窗、回复，或通过 tmux 辅助投递时，用 `scripts/tmux_sessions.py`，不要手写 `tmux send-keys`、截屏或轮询数据库。`SESSION` 可填 tmux 会话名、会话 ID 或 ID 开头几位。长消息优先用 `--file`：
 
 ```bash
 S="$SKILL_DIR/scripts/tmux_sessions.py"
 python3 "$S" status                                # running / idle / dialog（有弹窗等人回答）
 python3 "$S" send work --file task.md              # 走消息队列，并确认新回合已开始
+python3 "$S" send work --dcl "$DCL" -- "补充说明"  # -- 后按正文处理，即使以 - 开头
 python3 "$S" wait work other --minutes 60          # 任一会话停下或出现弹窗就返回；已停下时立即返回
 python3 "$S" report work                           # 本回合的最后回复和出错的工具调用
 ```

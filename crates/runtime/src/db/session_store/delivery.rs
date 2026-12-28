@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod watches;
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -236,7 +238,8 @@ impl SessionDb {
         if request.starts_with("internal-cli:") {
             return Err(QueueError::InvalidContent.into());
         }
-        self.enqueue_content(request, content, mode, origin).map(|(item, _)| item)
+        self.enqueue_content(request, content, mode, origin.tag(), None)
+            .map(|(item, _)| item)
     }
 
     pub fn enqueue_cli_input(&self, origin: input_queue::QueueOrigin, text: &str) -> Result<()> {
@@ -253,7 +256,7 @@ impl SessionDb {
             }
         };
         let request = format!("internal-cli:{kind}:{}", uuid::Uuid::new_v4());
-        self.enqueue_content(&request, &content, QueueMode::Steer, origin)?;
+        self.enqueue_content(&request, &content, QueueMode::Steer, origin.tag(), None)?;
         Ok(())
     }
 
@@ -290,8 +293,14 @@ impl SessionDb {
     }
 
     pub(crate) fn enqueue_worker_notice(&self, task: &str, text: String) -> Result<bool> {
-        self.enqueue_content(&format!("internal-cli:notice:worker:{task}"), &Value::String(text),
-            QueueMode::Steer, input_queue::QueueOrigin::TaskNotification).map(|(_, inserted)| inserted)
+        self.enqueue_content(
+            &format!("internal-cli:notice:worker:{task}"),
+            &Value::String(text),
+            QueueMode::Steer,
+            input_queue::QueueOrigin::TaskNotification.tag(),
+            None,
+        )
+        .map(|(_, inserted)| inserted)
     }
 
     fn enqueue_content(
@@ -299,7 +308,8 @@ impl SessionDb {
         request: &str,
         content: &Value,
         mode: QueueMode,
-        origin: input_queue::QueueOrigin,
+        origin: &str,
+        watcher: Option<&SessionDb>,
     ) -> Result<(Admission, bool)> {
         if request.trim().is_empty() {
             return Err(QueueError::InvalidContent.into());
@@ -321,7 +331,8 @@ impl SessionDb {
         self.check_directory()?;
         let hash = self.stores.put_payload(&content)?;
         let mode = mode_name(mode);
-        let original = digest(format!("{mode}/{hash}").as_bytes());
+        let suffix = if watcher.is_some() { "/notify" } else { "" };
+        let original = digest(format!("{mode}/{hash}{suffix}").as_bytes());
         self.stores.global().write("enqueue", &self.id, false, |c| {
             authorize_queue(c, &self.id)?;
             if let Some((id, prior, prior_origin)) = c
@@ -330,7 +341,7 @@ impl SessionDb {
                 })
                 .optional()?
             {
-                if prior != original || (prior_origin != "legacy_queue" && prior_origin != origin.tag()) {
+                if prior != original || (prior_origin != "legacy_queue" && prior_origin != origin) {
                     return Err(QueueError::Conflict.into());
                 }
                 return Ok((admission(c, id, &self.id)?, false));
@@ -343,11 +354,15 @@ impl SessionDb {
                     original,
                     hash,
                     mode,
-                    if origin == input_queue::QueueOrigin::TaskNotification { format!("notice-{}", self.new_message_id()) } else { self.new_message_id() },
-                    origin.tag()
+                    if origin == input_queue::QueueOrigin::TaskNotification.tag() { format!("notice-{}", self.new_message_id()) } else { self.new_message_id() },
+                    origin
                 ],
             )?;
-            Ok((admission(c, c.last_insert_rowid(), &self.id)?, true))
+            let item = admission(c, c.last_insert_rowid(), &self.id)?;
+            if let Some(sender) = watcher {
+                watches::register(c, sender, self, &item.delivery)?;
+            }
+            Ok((item, true))
         })
     }
     pub(super) fn desktop_dispatch_candidate(&self) -> Result<Option<input_queue::QueueItem>> {
@@ -1428,6 +1443,11 @@ impl DeliveryOwner {
                     }
                 } else {
                     tx.append_user(&claim.id, &payload, &claim.prompt_origin, memory.as_ref())?;
+                    // A live steer does not own a delivery_generation. Record the
+                    // actual consuming turn in the same commit as its receipt.
+                    if claim.steer && claim.request_id.as_deref().is_some_and(|id| id.starts_with("internal-cli:session-send:")) {
+                        watches::bind_steer(tx.0, &claim.id)?;
+                    }
                     // The running loop consumes in-turn steers directly.
                     tx.0.execute(
                         "INSERT INTO deepseek_code_delivery_generations(delivery_id)

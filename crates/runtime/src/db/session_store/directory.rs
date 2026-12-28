@@ -27,6 +27,48 @@ pub struct DirectoryEntry {
     pub(super) metadata_revision: i64,
     pub(super) stored_title: Option<String>,
 }
+
+/// Tool discovery must not synthesize a missing title from a private prompt.
+pub(crate) struct SessionSummary {
+    pub id: String,
+    pub incarnation: String,
+    pub title: Option<String>,
+    pub project: Option<String>,
+    pub project_id: Option<String>,
+}
+
+impl SessionDb {
+    pub(crate) fn session_summaries(
+        &self,
+        all: bool,
+        id: Option<&str>,
+    ) -> Result<Vec<SessionSummary>> {
+        self.read_peer_endpoint(|c| {
+            let mut q = c.prepare_cached(
+                "SELECT s.id,s.incarnation,s.title,p.name,s.project_id
+                 FROM deepseek_code_conversations src JOIN deepseek_code_conversations s
+                 LEFT JOIN deepseek_code_projects p ON p.id=s.project_id
+                 WHERE src.id=?1 AND src.incarnation=?2 AND src.archived=0 AND s.id<>src.id
+                   AND s.archived=0 AND s.workspace_mode='code' AND coalesce(p.is_archived,0)=0
+                   AND (?3 OR s.project_id=src.project_id) AND (?4 IS NULL OR s.id=?4)
+                 ORDER BY s.updated_at DESC,s.id",
+            )?;
+            let rows = q.query_map(
+                rusqlite::params![self.id(), self.incarnation(), all, id],
+                |r| {
+                    Ok(SessionSummary {
+                        id: r.get(0)?,
+                        incarnation: r.get(1)?,
+                        title: r.get(2)?,
+                        project: r.get(3)?,
+                        project_id: r.get(4)?,
+                    })
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
 const FIELDS: &str = "SELECT id, title, model, provider, workspace_path, project_id,
     research_mode, pinned, archived, created_at, updated_at, message_count, workspace_mode,
     incarnation, first_prompt, latest_prompt, git_branch, transcript_bytes, last_turn_status,

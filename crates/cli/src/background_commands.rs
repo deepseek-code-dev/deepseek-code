@@ -1156,11 +1156,15 @@ pub(crate) fn run_limit_reached(session: &Session, cli: &crate::args::Cli) -> bo
 
 /// Whether this session still owns managed background work that a one-shot
 /// frontend must wait for: a live managed shell, a live monitor or an owned
-/// background agent job. A `Bash(detach: true)` service is unmanaged and never
+/// background agent job or a watched live recipient. A detached service never
 /// keeps the process alive.
 pub(crate) fn has_managed_background(session: &Session) -> bool {
     !deepseek_code_core::tools::managed_work::running(&session.paths.data_dir, &session.id)
         .is_empty()
+        || session
+            .selected_session()
+            .and_then(|sender| sender.has_active_session_watches())
+            .unwrap_or(false)
 }
 
 /// Keeps a `-p`/`--print` run alive while this session still owns managed

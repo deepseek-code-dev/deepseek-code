@@ -401,14 +401,6 @@ impl ToolLoopExecutor {
                 result.is_err(),
             ));
         }
-        if tool_name == "SendMessage" && tool_input["notify_when_idle"] == true {
-            return CallStep::Finished((
-                tool_input.clone(),
-                "Error: notify_when_idle is not supported by this runtime yet; send without it."
-                    .into(),
-                true,
-            ));
-        }
         // Like the reference CLI, a bare {to, message} is a send.
         let normalized_message;
         let tool_input = if tool_name == "SendMessage" && tool_input["operation"].is_null() {
@@ -416,7 +408,9 @@ impl ToolLoopExecutor {
             input["operation"] = json!("send");
             if let Some(object) = input.as_object_mut() {
                 object.remove("summary");
-                object.remove("notify_when_idle");
+                if object.get("notify_when_idle") != Some(&Value::Bool(true)) {
+                    object.remove("notify_when_idle");
+                }
             }
             normalized_message = input;
             &normalized_message
@@ -450,6 +444,39 @@ impl ToolLoopExecutor {
                 PermissionResult::Granted => {}
             }
             *body_start = Some(std::time::Instant::now());
+            if tool_input["notify_when_idle"] == true {
+                let target = (|| -> Result<Value> {
+                    let to = tool_input["to"]
+                        .as_str()
+                        .context("Expected a session UUID")?;
+                    anyhow::ensure!(
+                        tool_input["operation"] == "send" && tool_input["message"].is_string(),
+                        "notify_when_idle requires a text send to one session"
+                    );
+                    let root = self
+                        .search_config_path
+                        .as_deref()
+                        .and_then(crate::data_layout::data_root_of)
+                        .context("Session directory unavailable")?;
+                    let context = crate::services::session_messages::context(root)?;
+                    let peers = crate::tools::agent_messages::list_agents(
+                        &context,
+                        self.conv_id.as_deref().context("Missing sender")?,
+                    )?;
+                    anyhow::ensure!(
+                        peers["agents"]
+                            .as_array()
+                            .is_some_and(|rows| rows.iter().any(|r| r["to"] == to)),
+                        "Use a UUID from ListAgents or use SessionSend directly"
+                    );
+                    Ok(
+                        json!({"session_id":to,"message":tool_input["message"],"notify_when_idle":true,"request_id":tool_input["request_id"]}),
+                    )
+                })();
+                return self
+                    .route_backend(tool_input, "SessionSend", target, _tool_use_id)
+                    .await;
+            }
             let mut result = Box::pin(self.route_session_message(tool_input, _tool_use_id)).await;
             let failed = result.is_err();
             if matches!(
@@ -503,6 +530,17 @@ impl ToolLoopExecutor {
         }
         if tool_name == "Agent" {
             *body_start = Some(std::time::Instant::now());
+            match delegation::external_backend(tool_input) {
+                Ok(None) => {}
+                Ok(Some((backend, args))) => {
+                    return self
+                        .route_backend(tool_input, backend, Ok(args), _tool_use_id)
+                        .await;
+                }
+                Err(error) => {
+                    return CallStep::Finished((tool_input.clone(), error.to_string(), true))
+                }
+            }
             let normalized = delegation::normalize_agent_input(
                 tool_input,
                 !nested && self.delegation_depth == 0 && self.conv_id.is_some(),
@@ -647,6 +685,32 @@ impl ToolLoopExecutor {
 
         // Inline handlers below run here, not in the later builtin batch.
         *body_start = Some(std::time::Instant::now());
+        if matches!(tool_name, "ListSessions" | "SessionSend") {
+            let result = match self.session_search_storage() {
+                Some(ExecutorHistory::Session(sender))
+                    if self.conv_id.as_deref() == Some(sender.id()) =>
+                {
+                    let (name, input, call, cwd) = (
+                        tool_name.to_owned(),
+                        tool_input.clone(),
+                        _tool_use_id.to_owned(),
+                        self.workspace_cwd.clone(),
+                    );
+                    tokio::task::spawn_blocking(crate::tools::path_scope::carry(move || {
+                        crate::tools::session_control::execute(&sender, &cwd, &name, input, &call)
+                    }))
+                    .await
+                    .context("Session operation interrupted")
+                    .and_then(|result| result)
+                }
+                _ => Err(anyhow!("{tool_name} requires a stored session")),
+            };
+            let failed = result.is_err();
+            let text = result
+                .map(|v| v.to_string())
+                .unwrap_or_else(|error| format!("Error: {error:#}"));
+            return CallStep::Finished((tool_input.clone(), text, failed));
+        }
         if crate::tools::toolscript::is_toolscript(tool_name) {
             return CallStep::Finished(
                 self.execute_toolscript_tool(tool_input, _tool_use_id).await,
@@ -1003,6 +1067,31 @@ impl ToolLoopExecutor {
                     && call.id == _tool_use_id
             }),
         )
+    }
+
+    /// An alias must pass the target's availability, hooks and permission checks too.
+    async fn route_backend(
+        &mut self,
+        source: &Value,
+        name: &str,
+        args: Result<Value>,
+        id: &str,
+    ) -> CallStep {
+        let args = match args {
+            Ok(args) if self.builtin_names().contains(name) => args,
+            Ok(_) => {
+                return CallStep::Finished((
+                    source.clone(),
+                    format!("{name} is unavailable in this session"),
+                    true,
+                ))
+            }
+            Err(error) => {
+                return CallStep::Finished((source.clone(), format!("Error: {error:#}"), true))
+            }
+        };
+        let (_, output, failed) = Box::pin(self.execute_tool_call(name, &args, id)).await;
+        CallStep::Finished((source.clone(), output, failed))
     }
 
     fn file_key(&self, file_path: &str) -> std::path::PathBuf {

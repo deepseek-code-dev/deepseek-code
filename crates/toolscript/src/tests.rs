@@ -531,6 +531,8 @@ fn non_json_arguments_are_rejected_before_the_host_callback() {
     let source = r#"
         const makers = [
             () => undefined,
+            () => ({ missing: undefined }),
+            () => ({ list: [undefined] }),
             () => ({ fn: function () {} }),
             () => ({ big: 1n }),
             () => ({ number: NaN }),
@@ -558,6 +560,8 @@ fn non_json_arguments_are_rejected_before_the_host_callback() {
             "non_json_value",
             "non_json_value",
             "non_json_value",
+            "non_json_value",
+            "non_json_value",
             "invalid_number",
             "cyclic_value",
             "non_json_value",
@@ -565,6 +569,46 @@ fn non_json_arguments_are_rejected_before_the_host_callback() {
     );
     assert_eq!(handler.records().len(), 0);
     assert_eq!(outcome.calls_started, 0);
+}
+
+#[test]
+fn only_script_results_normalize_undefined() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let (engine, _) = build_engine(handler, default_limits());
+    let source = r#"
+        return { missing: undefined, keep: null, nested: [undefined, { x: undefined, y: 1 }] };
+    "#;
+    let result = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(
+        result.value,
+        json!({"keep": null, "nested": [null, {"y": 1}]})
+    );
+    let result =
+        block_on(engine.run("return undefined;", &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(result.value, json!(null));
+
+    let source = "return { missing: undefined, fn: () => 1 };";
+    let error = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap_err();
+    assert!(
+        matches!(error, ToolScriptError::Script { code: Some(code), .. } if code == "non_json_value")
+    );
+}
+
+#[test]
+fn result_budget_counts_only_emitted_fields_and_nulls() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let mut limits = default_limits();
+    limits.max_script_result_bytes = 7;
+    let (engine, _) = build_engine(handler, limits);
+    let source = "return { omitted: undefined, x: 1, extra: undefined };";
+    let result = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(result.value, json!({"x": 1}));
+    let source = "return [undefined, 0];";
+    let error = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap_err();
+    assert!(matches!(
+        error,
+        ToolScriptError::ResultTooLarge { limit: 7, .. }
+    ));
 }
 
 #[test]

@@ -76,7 +76,29 @@ pub(super) fn js_to_json<'js>(
     max_depth: usize,
     max_bytes: usize,
 ) -> Result<Value, BoundaryError> {
+    convert_json(value, trusted_prototype, max_depth, max_bytes, false)
+}
+
+/// Only the final script result may omit undefined fields and map other
+/// undefined values to null. All other boundary checks still apply.
+pub(super) fn script_result_to_json<'js>(
+    value: JsValue<'js>,
+    trusted_prototype: &JsValue<'js>,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<Value, BoundaryError> {
+    convert_json(value, trusted_prototype, max_depth, max_bytes, true)
+}
+
+fn convert_json<'js>(
+    value: JsValue<'js>,
+    trusted_prototype: &JsValue<'js>,
+    max_depth: usize,
+    max_bytes: usize,
+    script_result: bool,
+) -> Result<Value, BoundaryError> {
     let mut converter = Converter {
+        script_result,
         trusted_prototype,
         max_depth,
         limit: max_bytes,
@@ -99,6 +121,7 @@ pub(super) fn js_to_json<'js>(
 }
 
 struct Converter<'js, 'p> {
+    script_result: bool,
     trusted_prototype: &'p JsValue<'js>,
     max_depth: usize,
     limit: usize,
@@ -113,10 +136,10 @@ impl<'js> Converter<'js, '_> {
                 limit: self.max_depth,
             });
         }
-        if value.is_undefined() {
+        if value.is_undefined() && !self.script_result {
             return Err(BoundaryError::NonJson { kind: "undefined" });
         }
-        if value.is_null() {
+        if value.is_null() || value.is_undefined() {
             self.charge(4)?;
             return Ok(Value::Null);
         }
@@ -283,25 +306,32 @@ impl<'js> Converter<'js, '_> {
         self.visited.push(value.clone());
         self.charge(2)?;
         let mut map = Map::new();
-        let mut first = true;
         for key in object.keys::<std::string::String>() {
             let key = key.map_err(|_| read_failure(&value))?;
-            let serialized_key =
-                serde_json::to_string(&key).map_err(|_| BoundaryError::ReadFailure {
-                    message: "cannot serialize an object key".to_owned(),
-                })?;
-            if !first {
-                self.charge(1)?;
+            // Strict boundaries check the budget before invoking a getter.
+            if !self.script_result {
+                self.charge_key(&key, map.is_empty())?;
             }
-            self.charge(serialized_key.len() + 1)?;
             let item = object
                 .get::<_, JsValue>(key.as_str())
                 .map_err(|_| read_failure(&value))?;
+            if self.script_result {
+                if item.is_undefined() {
+                    continue;
+                }
+                self.charge_key(&key, map.is_empty())?;
+            }
             map.insert(key, self.convert(item, depth + 1)?);
-            first = false;
         }
         self.visited.pop();
         Ok(Value::Object(map))
+    }
+
+    fn charge_key(&mut self, key: &str, first: bool) -> Result<(), BoundaryError> {
+        let serialized = serde_json::to_string(key).map_err(|_| BoundaryError::ReadFailure {
+            message: "cannot serialize an object key".to_owned(),
+        })?;
+        self.charge(serialized.len() + 1 + usize::from(!first))
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), BoundaryError> {

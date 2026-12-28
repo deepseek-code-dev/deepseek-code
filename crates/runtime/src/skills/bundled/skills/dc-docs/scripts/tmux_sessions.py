@@ -62,6 +62,9 @@ def redact(text):
 def run(*command, check=True):
     done = subprocess.run(command, capture_output=True, text=True)
     if check and done.returncode:
+        if command[-2:-1] == ("--",):
+            # Both send-keys and dcl may echo the message on failure.
+            raise Refused(f"{command[0]} failed (exit {done.returncode}); check delivery before retrying")
         raise Refused(f"{command[0]} failed: {redact((done.stderr or done.stdout).strip()[:400])}")
     return done.stdout
 
@@ -328,13 +331,22 @@ def cmd_report(data, args):
     return 0
 
 
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        if self.prog.endswith(" send"):
+            # Invalid option values may be the message itself.
+            message = "invalid send arguments; give one message as text or with --file"
+        super().error(message)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-dir")
-    commands = p.add_subparsers(dest="command", required=True)
+    commands = p.add_subparsers(dest="command", required=True, parser_class=CommandParser)
     c = commands.add_parser("status", help="list the dcl sessions in tmux")
     c.add_argument("--json", action="store_true")
-    c = commands.add_parser("send", help="send one message and check that a turn starts")
+    c = commands.add_parser("send", allow_abbrev=False, help="send one message and check that a turn starts")
+    send = c
     c.add_argument("session")
     c.add_argument("text", nargs="?")
     c.add_argument("--file", help="read the message from a file")
@@ -350,9 +362,23 @@ def main(argv=None):
     c.add_argument("--background", action="store_true", help="also wait for background tasks")
     c = commands.add_parser("report", help="the last reply and the failed tool calls of the last turn")
     c.add_argument("session")
-    args = p.parse_args(argv)
-    if args.command == "send" and bool(args.file) == bool(args.text):
-        p.error("give the message either as text or with --file")
+    args, extra = p.parse_known_args(argv)
+    if args.command == "send":
+        # argparse can consume the optional text as absent when an option
+        # separates it from session. Accept only one leftover literal.
+        if args.text is None and extra:
+            if len(extra) == 2 and extra[0] == "--":
+                args.text = extra[1]
+            elif len(extra) == 1 and not extra[0].startswith("-"):
+                args.text = extra[0]
+            else:
+                send.error("invalid message")
+        elif extra:
+            send.error("unexpected arguments")
+        if (args.file is None) == (args.text is None):
+            send.error("give the message either as text or with --file")
+    elif extra:
+        p.error("unrecognized arguments: " + " ".join(extra))
     try:
         return globals()[f"cmd_{args.command}"](resolve_data_dir(args.data_dir), args)
     except (Refused, OSError, sqlite3.Error) as error:

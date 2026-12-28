@@ -29,6 +29,8 @@ const UNAVAILABLE: &[&str] = &[
     "ImageGeneration",
     // Messages teammates and subagents, which a remote session never has.
     "SendMessage",
+    "ListSessions",
+    "SessionSend",
 ];
 
 pub struct McpHostOptions {

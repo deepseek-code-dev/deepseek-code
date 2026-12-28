@@ -18,6 +18,13 @@ def view(box="", footer="code | bypass | model"):
 
 
 class Screen(unittest.TestCase):
+    def test_send_failure_does_not_echo_child_output(self):
+        failed = mock.Mock(returncode=2, stdout="", stderr="unexpected private message")
+        with mock.patch.object(tool.subprocess, "run", return_value=failed), self.assertRaises(tool.Refused) as caught:
+            tool.run("dcl", "sessions", "send", ID, "--", "private message")
+        self.assertNotIn("private message", str(caught.exception))
+        self.assertIn("exit 2", str(caught.exception))
+
     def test_input_box(self):
         self.assertEqual(tool.input_box(view()), "")
         self.assertEqual(tool.input_box(view("half a word\n  next line")), "half a word\nnext line")
@@ -85,6 +92,41 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = tool.main(["--data-dir", str(self.data), *argv])
         return code, out.getvalue() + err.getvalue()
+
+    def test_queue_accepts_options_before_between_and_after_positionals(self):
+        for argv, text in [
+            ((ID, "--dcl", "dcl", "--", "go on"), "go on"),
+            ((ID, "--dcl", "dcl", "go on"), "go on"),
+            (("--dcl", "dcl", ID, "go on"), "go on"),
+            ((ID, "go on", "--dcl", "dcl"), "go on"),
+            ((ID, "--dcl=dcl", "--", "--as-user"), "--as-user"),
+            ((ID, "--", "--dcl"), "--dcl"),
+        ]:
+            with self.subTest(argv=argv), mock.patch.object(tool.shutil, "which", return_value="dcl"):
+                self.keys.clear()
+                code, out = self.call("send", *argv)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.keys, [("dcl", "sessions", "send", ID, "--mode", "steer", "-C", "/w",
+                                              "--data-dir", str(self.data), "--", text)])
+
+    def test_file_and_mode(self):
+        path = self.data / "message.txt"
+        path.write_text("two\nlines", encoding="utf-8")
+        code, out = self.call("send", ID, "--dcl", "dcl", "--file", str(path), "--mode", "next-turn")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.keys[0][5], "next-turn")
+        self.assertEqual(self.keys[0][-2:], ("--", "two\nlines"))
+
+    def test_invalid_send_never_echoes_message_or_delivers(self):
+        body = "private message"
+        for argv in [("--dcl", "dcl", "--", body, "extra"), ("text", body), ("--mode", body),
+                     ("--unknown", body), ("--file", "file", "--", body), ("--dcl", "dcl", "--")]:
+            out = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(out), self.assertRaises(SystemExit) as caught:
+                tool.main(["send", ID, *argv])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertNotIn(body, out.getvalue())
+            self.assertEqual(self.keys, [])
 
     def test_typed_message_is_sent_once(self):
         code, out = self.call("send", "work", "go on", "--as-user")

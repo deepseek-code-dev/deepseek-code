@@ -179,7 +179,7 @@ pub(super) fn shortcut(name: &str) -> Option<&'static str> {
 pub(super) fn hosted(name: &str) -> bool {
     matches!(
         name,
-        CATALOG | "LSP" | "Agent" | "SendMessage" | "ListAgents"
+        CATALOG | "LSP" | "Agent" | "SendMessage" | "ListAgents" | "ListSessions" | "SessionSend"
     ) || crate::mcp::states::server_of(name).is_some()
 }
 
@@ -199,6 +199,9 @@ pub(super) fn unsupported_nested_tool(name: &str, input: &Value) -> Option<Strin
         return Some("Use the exact LSP or mcp__server__tool name".into());
     }
     if name == "Agent" {
+        if input.get("backend").is_some() && input["backend"] != "native" {
+            return Some("Call the standalone CLI backend directly outside ToolScript".into());
+        }
         return (input["run_in_background"] == true
             || input["subagent_type"] == "fork"
             || input["agent_type"] == "fork")
@@ -210,7 +213,7 @@ pub(super) fn unsupported_nested_tool(name: &str, input: &Value) -> Option<Strin
     if name == "TaskUpdate" && input.get("handledFailures").is_some() {
         return Some("Acknowledge failure notifications in the owning turn, not a script".into());
     }
-    if matches!(name, "Bash" | "Node" | "Python" | "SSH")
+    if matches!(name, "Bash" | "Node" | "Python" | "SSH" | "DeepSeekCode")
         && (input["run_in_background"] == true || input["detach"] == true)
     {
         return Some(format!(

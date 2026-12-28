@@ -2,6 +2,8 @@
 //! deepseek-code (`dcl`), Claude Code (`claude`) or OpenAI Codex (`codex`). A
 //! tool is offered only when its executable is on PATH; signing in to an agent
 //! or configuring its provider is left to the user.
+use super::background_shell;
+use crate::native_engine::provider_manager::ResolvedProvider;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -51,7 +53,7 @@ pub fn is_external_agent(tool: &str) -> bool {
 
 fn schema(agent: &Agent) -> Value {
     let name = agent.name;
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "prompt": {"type": "string", "description": format!("The complete task for {name}. It does not see this conversation, so include every file, constraint and expected result it needs.")},
@@ -62,7 +64,16 @@ fn schema(agent: &Agent) -> Value {
         },
         "required": ["prompt"],
         "additionalProperties": false
-    })
+    });
+    if agent.command == "dcl" {
+        let fields = &mut schema["properties"];
+        fields["cwd"] = json!({"type":"string","description":"Existing authorized project directory, absolute or relative to the workspace. Must match a resumed session."});
+        fields["use_session_provider"] = json!({"type":"boolean","default":false,"description":"Use the calling session's provider and model instead of dcl defaults. An explicit model overrides the inherited model."});
+        fields["run_in_background"] = json!({"type":"boolean","default":false,"description":"Return a managed task ID immediately, without a time limit. Completion notifies you; TaskGet reads output and TaskStop cancels."});
+        fields["timeout_secs"]["description"] = json!("Foreground only; ignored in background.");
+        fields["session_id"]["description"] = json!("Resume a closed dcl session only. This launches a process, not a wake-up. Use SessionSend for an active or open session.");
+    }
+    schema
 }
 
 /// Definitions for the agents installed on this machine.
@@ -72,12 +83,20 @@ pub(super) fn definitions() -> Vec<super::ToolDefinition> {
         .filter(|agent| !(agent.command == "dcl" && std::env::var_os(NESTED_ENV).is_some()))
         .filter(|agent| deepseek_code_foundation::executable::find_on_path(agent.command).is_some())
         .map(|agent| super::ToolDefinition {
-            summary: Some(format!("Delegate a self-contained task to {}", agent.name)),
+            summary: Some(if agent.command == "dcl" {
+                "Launch dcl or resume a closed session; use SessionSend to wake one".into()
+            } else {
+                format!("Delegate a self-contained task to {}", agent.name)
+            }),
             name: agent.tool.into(),
-            description: format!(
-                "Delegate a self-contained task to {} (the `{}` CLI installed on this machine) and return its final answer. Use it for a second opinion, a review, or work the user explicitly wants {} to do. It runs non-interactively in the project directory: read-only by default, mode=edit lets it change files. It cannot ask questions, so give it the full context. Each call starts a new {} session unless session_id continues an earlier one from a previous result. Requires approval.",
-                agent.name, agent.command, agent.name, agent.name
-            ),
+            description: if agent.command == "dcl" {
+                "Launch a new non-interactive dcl process for a self-contained task, or resume a closed session in the same project. This is not a wake-up tool: use SessionSend for an active or open session. Give the full task; dcl cannot ask questions. Read-only by default; mode=edit allows file edits. Waits for the final answer unless run_in_background=true. Requires approval.".into()
+            } else {
+                format!(
+                    "Delegate a self-contained task to {} (the `{}` CLI installed on this machine) and return its final answer. Use it for a second opinion, a review, or work the user explicitly wants {} to do. It runs non-interactively in the project directory: read-only by default, mode=edit lets it change files. It cannot ask questions, so give it the full context. Each call starts a new {} session unless session_id continues an earlier one from a previous result. Requires approval.",
+                    agent.name, agent.command, agent.name, agent.name
+                )
+            },
             input_schema: schema(agent),
         })
         .collect()
@@ -126,6 +145,14 @@ fn external_prompt(task: &str) -> [String; 2] {
     ["--".into(), task.into()]
 }
 
+fn edit_mode(input: &Value) -> Result<bool> {
+    match input["mode"].as_str().unwrap_or("read-only") {
+        "read-only" => Ok(false),
+        "edit" => Ok(true),
+        other => bail!("mode must be read-only or edit, not {other}"),
+    }
+}
+
 fn arguments(
     agent: &Agent,
     input: &Value,
@@ -133,11 +160,7 @@ fn arguments(
     cwd: &str,
     answer_file: &Path,
 ) -> Result<Vec<String>> {
-    let edit = match input["mode"].as_str().unwrap_or("read-only") {
-        "read-only" => false,
-        "edit" => true,
-        other => bail!("mode must be read-only or edit, not {other}"),
-    };
+    let edit = edit_mode(input)?;
     let session = requested_session(agent, input)?;
     let mut args: Vec<String> = Vec::new();
     match agent.command {
@@ -377,6 +400,38 @@ fn codex_progress_from_line(line: &str) -> Option<(Option<String>, &'static str,
     }
 }
 
+fn dcl_cwd(input: &Value, workspace: &str) -> Result<String> {
+    let path = match input.get("cwd") {
+        None => ".",
+        Some(value) => value
+            .as_str()
+            .filter(|path| !path.trim().is_empty())
+            .context("DeepSeekCode cwd must be a nonempty directory path")?,
+    };
+    let dir = dunce::canonicalize(Path::new(workspace).join(path))
+        .with_context(|| format!("Cannot resolve DeepSeekCode cwd {path}"))?;
+    ensure!(dir.is_dir(), "DeepSeekCode cwd is not a directory: {path}");
+    ensure!(
+        super::is_shell_cwd_allowed(&dir, workspace),
+        "DeepSeekCode cwd is outside the authorized directories: {path}"
+    );
+    dir.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("DeepSeekCode cwd is not a UTF-8 path"))
+}
+
+fn check_resume(root: &Path, id: &str, cwd: &str, workspace: &str) -> Result<()> {
+    super::session_control::ensure_closed(root, id)?;
+    // --resume restores the target's own roots, not just the process cwd.
+    let stores = crate::db::session_store::Stores::open(root)?;
+    let target = super::session_control::authorized_workspace(&stores, id, workspace)?;
+    ensure!(
+        target == Path::new(cwd),
+        "DeepSeekCode cwd must match the resumed session's workspace"
+    );
+    Ok(())
+}
+
 /// Starts the agent with the arguments the tool exposes and waits for it.
 /// Tests call this with a controlled fake executable; production resolves the
 /// executable from PATH first.
@@ -388,40 +443,95 @@ async fn run_agent(
     cwd: &str,
     timeout: Duration,
 ) -> Result<Value> {
-    run_bound_agent(agent, program, input, cwd, timeout, None, None).await
+    run_bound_agent(agent, program, input, cwd, timeout, None, None, None).await
 }
 
-async fn run_bound_agent(agent: &Agent, program: &Path, input: &Value, cwd: &str, timeout: Duration,
-    binding: Option<&crate::native_engine::session_binding::BindingSnapshot>,
-    progress: Option<ProgressCallback>) -> Result<Value> {
+async fn run_bound_agent(
+    agent: &Agent,
+    program: &Path,
+    input: &Value,
+    cwd: &str,
+    timeout: Duration,
+    provider: Option<&ResolvedProvider>,
+    root: Option<&Path>,
+    progress: Option<ProgressCallback>,
+) -> Result<Value> {
     let prompt = prompt(input)?;
     let session_requested = requested_session(agent, input)?;
     let answer_dir = tempfile::tempdir()?;
     let answer_file = answer_dir.path().join("answer.txt");
     let mut command = tokio::process::Command::new(program);
-    use crate::services::background_sessions::{strip_internal_env, CHILD_API_KEY_ENV};
+    use crate::services::background_sessions::{
+        strip_internal_env, PromptOrigin, CHILD_API_KEY_ENV, WORKER_MODEL_ENV,
+    };
     strip_internal_env(&mut command);
     command
         .env_remove(CHILD_API_KEY_ENV)
-        .args(arguments(agent, input, prompt, cwd, &answer_file)?)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     if agent.command == "dcl" {
-        if let Some(binding) = binding {
+        let binding = provider.and_then(ResolvedProvider::binding_snapshot);
+        if let Some(binding) = &binding {
             for (name, value) in &binding.environment {
-                match value { Some(value) => command.env(name, value), None => command.env_remove(name) };
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
             }
         }
         strip_internal_env(&mut command);
         command.env_remove(CHILD_API_KEY_ENV).env(NESTED_ENV, "1");
+        if input["use_session_provider"] == true {
+            let provider = provider.context("No current session provider is available")?;
+            let selector = model(input);
+            let (args, env) = crate::native_engine::child_session::child_cli_arguments(
+                provider,
+                selector.as_deref().unwrap_or(&provider.model.id),
+                if edit_mode(input)? {
+                    "acceptEdits"
+                } else {
+                    "default"
+                },
+                root.context("No current session data directory is available")?,
+            );
+            command.args(["-p", "--output-format", "json"]).args(args);
+            command.envs(
+                env.into_iter()
+                    .filter(|(key, _)| selector.is_none() || key != WORKER_MODEL_ENV),
+            );
+            if let Some(id) = &session_requested {
+                command.arg("--resume").arg(id);
+            }
+            command.args(PromptOrigin::Generated.arguments(prompt));
+        } else {
+            if let Some(root) = root {
+                command.arg("--data-dir").arg(root);
+            }
+            command.args(arguments(agent, input, prompt, cwd, &answer_file)?);
+        }
+    } else {
+        command.args(arguments(agent, input, prompt, cwd, &answer_file)?);
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    if agent.command == "dcl" && input["run_in_background"] == true {
+        // The managed process owner handles process groups, cancellation, logs
+        // and wake-ups. Do not put the prompt or launch environment in metadata.
+        return background_shell::start(
+            command,
+            None,
+            "dcl",
+            "DeepSeekCode",
+            "dcl -p",
+            None,
+            background_shell::Interaction::None,
+        );
     }
     #[cfg(unix)]
     command.process_group(0);
-    #[cfg(windows)]
-    command.creation_flags(0x08000000);
     let started = std::time::Instant::now();
     let mut child = crate::foreground::launch(|| command.spawn())
         .with_context(|| format!("Cannot start {}", program.display()))?;
@@ -591,18 +701,15 @@ async fn run_bound_agent(agent: &Agent, program: &Path, input: &Value, cwd: &str
 }
 
 pub(super) async fn execute(tool: &str, input: Value, cwd: &str) -> Result<Value> {
-    execute_bound(tool, input, cwd, None).await
-}
-
-pub(crate) async fn execute_bound(tool: &str, input: Value, cwd: &str, binding: Option<&crate::native_engine::session_binding::BindingSnapshot>) -> Result<Value> {
-    execute_bound_with_progress(tool, input, cwd, binding, None).await
+    execute_bound_with_progress(tool, input, cwd, None, None, None).await
 }
 
 pub(crate) async fn execute_bound_with_progress(
     tool: &str,
     input: Value,
     cwd: &str,
-    binding: Option<&crate::native_engine::session_binding::BindingSnapshot>,
+    provider: Option<&ResolvedProvider>,
+    data_root: Option<&Path>,
     progress: Option<ProgressCallback>,
 ) -> Result<Value> {
     let agent = agent(tool).context("Unknown external agent")?;
@@ -619,7 +726,30 @@ pub(crate) async fn execute_bound_with_progress(
         .as_u64()
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(10, MAX_TIMEOUT_SECS);
-    run_bound_agent(agent, &program, &input, cwd, Duration::from_secs(timeout), binding, progress).await
+    let owner = background_shell::owner();
+    let root = owner.as_ref().map(|(path, _)| path.as_path()).or(data_root);
+    let directory;
+    let cwd = if agent.command == "dcl" {
+        directory = dcl_cwd(&input, cwd)?;
+        if let Some(id) = requested_session(agent, &input)? {
+            let root = root.context("DeepSeekCode resume requires a session data directory")?;
+            check_resume(root, &id, &directory, cwd)?;
+        }
+        directory.as_str()
+    } else {
+        cwd
+    };
+    run_bound_agent(
+        agent,
+        &program,
+        &input,
+        cwd,
+        Duration::from_secs(timeout),
+        provider,
+        root,
+        progress,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -628,6 +758,244 @@ mod tests {
 
     fn codex() -> &'static Agent {
         &AGENTS[2]
+    }
+
+    #[test]
+    fn dcl_launch_options_are_not_exposed_to_other_agents() {
+        for agent in AGENTS {
+            let fields = &schema(agent)["properties"];
+            for key in ["cwd", "use_session_provider", "run_in_background"] {
+                assert_eq!(fields[key].is_object(), agent.command == "dcl");
+            }
+            assert_eq!(fields["timeout_secs"]["maximum"], 3600);
+        }
+        let fields = &schema(&AGENTS[0])["properties"];
+        assert_eq!(fields["run_in_background"]["default"], false);
+        assert_eq!(fields["use_session_provider"]["default"], false);
+        assert!(fields["session_id"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("SessionSend"));
+    }
+
+    #[tokio::test]
+    async fn dcl_cwd_respects_canonical_roots_and_live_permissions() -> Result<()> {
+        use super::super::path_scope;
+        use crate::permissions::PermissionMode;
+
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let project = root.join("project");
+        let sibling = root.join("sibling");
+        let workspace = project.to_str().unwrap();
+        std::fs::create_dir_all(project.join("nested"))?;
+        std::fs::create_dir(&sibling)?;
+        std::fs::write(project.join("file"), b"")?;
+        assert_eq!(dcl_cwd(&json!({"cwd":"nested/.."}), workspace)?, workspace);
+        for bad in ["file", "missing", " ", "../sibling"] {
+            assert!(dcl_cwd(&json!({"cwd":bad}), workspace).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, project.join("link"))?;
+            assert!(dcl_cwd(&json!({"cwd":"link"}), workspace).is_err());
+        }
+        let input = json!({"cwd":"../sibling"});
+        path_scope::scope(vec![sibling.clone()], async {
+            assert_eq!(
+                dcl_cwd(&input, workspace).unwrap(),
+                sibling.to_str().unwrap()
+            );
+        })
+        .await;
+        let manager = crate::runtime::default_permissions();
+        path_scope::with_permissions(Some(manager.clone()), async {
+            manager.set_mode(PermissionMode::BypassPermissions);
+            assert_eq!(
+                dcl_cwd(&input, workspace).unwrap(),
+                sibling.to_str().unwrap()
+            );
+            manager.set_mode(PermissionMode::AcceptEdits);
+            assert!(dcl_cwd(&input, workspace).is_err());
+        })
+        .await;
+        Ok(())
+    }
+
+    #[test]
+    fn dcl_resume_checks_the_saved_workspace() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let workspace = root.to_str().unwrap();
+        let paths = crate::runtime::RuntimePaths::new(data.path().to_owned())?;
+        let stores = paths.open_database()?;
+        stores.create_code_session(&root, "fixture", "fixture", SESSION)?;
+        check_resume(data.path(), SESSION, workspace, workspace)?;
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub)?;
+        let err = check_resume(data.path(), SESSION, sub.to_str().unwrap(), workspace).unwrap_err();
+        assert!(err.to_string().contains("must match"), "{err:#}");
+        let _presence = stores.acquire_presence(SESSION)?;
+        let busy = check_resume(data.path(), SESSION, workspace, workspace).unwrap_err();
+        assert!(busy.to_string().contains("SessionSend"), "{busy:#}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dcl_provider_is_opt_in_and_credentials_stay_out_of_argv() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let dir = tempfile::tempdir()?;
+        let fake = fake_agent(dir.path(), r#"{"result":"ok"}"#, "", 0);
+        let provider = ResolvedProvider {
+            provider: serde_json::from_value(
+                json!({"id":"fixture","name":"fixture","base_url":"http://127.0.0.1:1","api_key":"fixture-key","api_format":"openai","models":[],"enabled":true}),
+            )?,
+            model: serde_json::from_value(
+                json!({"id":"selected","name":"fixture","enabled":true,"supports_vision":false,"supports_web_search":false}),
+            )?,
+        };
+        for (input, expected) in [
+            (json!({"prompt":"start"}), None),
+            (
+                json!({"prompt":"start","use_session_provider":true}),
+                Some("selected"),
+            ),
+            (
+                json!({"prompt":"start","use_session_provider":true,"model":"override"}),
+                Some("override"),
+            ),
+        ] {
+            let answer = run_bound_agent(
+                &AGENTS[0],
+                &fake.program,
+                &input,
+                dir.path().to_str().unwrap(),
+                Duration::from_secs(10),
+                Some(&provider),
+                Some(data.path()),
+                None,
+            )
+            .await?;
+            assert_eq!(answer["answer"], "ok");
+            let args = recorded(&fake.argv);
+            let option = |key: &str| {
+                args.windows(2)
+                    .find(|pair| pair[0] == key)
+                    .map(|pair| pair[1].as_str())
+            };
+            assert_eq!(option("--provider"), expected.map(|_| "fixture"));
+            assert_eq!(option("--model"), expected);
+            assert_eq!(option("--api-key-env").is_some(), expected.is_some());
+            assert!(!args.iter().any(|arg| arg.contains("fixture-key")));
+            assert_eq!(option("--permission-mode"), Some("default"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dcl_background_uses_managed_output_and_ignores_foreground_timeout() -> Result<()> {
+        crate::config::OrchestrationConfig::init_global().unwrap();
+        let dir = tempfile::tempdir()?;
+        let session = uuid::Uuid::new_v4().to_string();
+        let cwd = dir.path().to_str().unwrap();
+        for (exit, status) in [(0, "completed"), (1, "failed")] {
+            let fake = fake_agent(dir.path(), r#"{"result":"background answer"}"#, "", exit);
+            let task = background_shell::scope(
+                Some((dir.path().to_owned(), session.clone())),
+                run_agent(
+                    &AGENTS[0],
+                    &fake.program,
+                    &json!({"prompt":"go","run_in_background":true}),
+                    cwd,
+                    Duration::ZERO,
+                ),
+            )
+            .await?;
+            assert_eq!(task["status"], "running");
+            let result = crate::tools::tasks::execute_for_session_async(
+                "TaskGet",
+                json!({"task_id":task["task_id"],"block":true,"timeout":5000}),
+                dir.path(),
+                &session,
+            )
+            .await?;
+            assert_eq!(result["status"], status, "{result}");
+            assert!(result["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("background answer"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dcl_task_stop_cancels_the_managed_process_tree() -> Result<()> {
+        crate::config::OrchestrationConfig::init_global().unwrap();
+        let dir = tempfile::tempdir()?;
+        let session = uuid::Uuid::new_v4().to_string();
+        let (program, child) = slow_agent(dir.path());
+        let task = background_shell::scope(
+            Some((dir.path().to_owned(), session.clone())),
+            run_agent(
+                &AGENTS[0],
+                &program,
+                &json!({"prompt":"go","run_in_background":true}),
+                dir.path().to_str().unwrap(),
+                Duration::ZERO,
+            ),
+        )
+        .await?;
+        let pid: u32 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&child)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let stop = crate::tools::tasks::execute_for_session(
+            "TaskStop",
+            json!({"task_id":task["task_id"]}),
+            dir.path(),
+            &session,
+        )?;
+        assert_eq!(stop["cancellation_requested"], true);
+        let result = crate::tools::tasks::execute_for_session_async(
+            "TaskGet",
+            json!({"task_id":task["task_id"],"block":true,"timeout":5000}),
+            dir.path(),
+            &session,
+        )
+        .await?;
+        assert_eq!(result["status"], "cancelled", "{result}");
+        assert!(wait_until_gone(pid).await, "child {pid} survived TaskStop");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dcl_foreground_still_times_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (program, _) = slow_agent(dir.path());
+        let error = run_agent(
+            &AGENTS[0],
+            &program,
+            &json!({"prompt":"go"}),
+            dir.path().to_str().unwrap(),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "{error:#}");
+        Ok(())
     }
 
     #[test]

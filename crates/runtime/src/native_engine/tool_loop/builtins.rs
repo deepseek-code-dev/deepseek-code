@@ -156,7 +156,8 @@ pub(super) async fn execute_builtin_tool(
             name,
             input,
             cwd,
-            provider.binding_snapshot().as_deref(),
+            Some(provider),
+            search_config_path.and_then(crate::data_layout::data_root_of),
             Some(progress),
         )
         .await;

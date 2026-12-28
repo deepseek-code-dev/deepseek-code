@@ -1088,6 +1088,8 @@ impl PermissionManager {
         let delegation = context.tool_name == "Agent"
             || (context.tool_name == "team" && context.tool_input["operation"] == "run");
         let read_only = Self::is_read_only_tool(&context.tool_name)
+            || (context.tool_name == "ListSessions"
+                && context.tool_input["scope"].as_str().unwrap_or("project") == "project")
             || (context.tool_name == "Config"
                 && matches!(
                     context.tool_input["operation"].as_str(),
@@ -2226,6 +2228,55 @@ mod policy_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_local_session_discovery_is_read_only() {
+        let permissions = manager(PermissionMode::AskPermissions);
+        let mut call = context("ListSessions");
+        assert_eq!(
+            permissions.check_permission(&call),
+            PermissionResult::Granted
+        );
+        call.tool_input = serde_json::json!({"scope":"all"});
+        for request in [call, context("SessionSend")] {
+            assert!(matches!(
+                permissions.check_permission(&request),
+                PermissionResult::RequiresConfirmation(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn deepseek_code_background_still_requires_launch_approval() {
+        let mut call = context("DeepSeekCode");
+        call.tool_input = serde_json::json!({
+            "prompt":"review", "cwd":"subdir", "run_in_background":true
+        });
+        let permissions = manager(PermissionMode::AskPermissions);
+        assert!(matches!(
+            permissions.check_permission(&call),
+            PermissionResult::RequiresConfirmation(_)
+        ));
+        permissions.set_mode(PermissionMode::DontAsk);
+        assert!(matches!(
+            permissions.check_permission(&call),
+            PermissionResult::Denied(_)
+        ));
+        permissions.set_mode(PermissionMode::BypassPermissions);
+        assert_eq!(
+            permissions.check_permission(&call),
+            PermissionResult::Granted
+        );
+        permissions.set_mode(PermissionMode::AskPermissions);
+        permissions.set_session_rules(
+            "session",
+            HashMap::from([("DeepSeekCode".into(), PermissionAction::Deny)]),
+        );
+        assert!(matches!(
+            permissions.check_permission(&call),
+            PermissionResult::Denied(_)
+        ));
     }
 
     #[test]

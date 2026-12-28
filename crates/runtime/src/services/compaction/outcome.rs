@@ -124,7 +124,11 @@ fn task_state(fields: &Value, _: &Value) -> ToolOutcome {
     state(fields, HandleKind::Task, task_id(fields))
 }
 
-fn agent(fields: &Value, _: &Value) -> ToolOutcome {
+fn agent(fields: &Value, args: &Value) -> ToolOutcome {
+    // Agent(backend=dcl) returns the managed shell's task_id, not a child agent_id.
+    if args["backend"] == "dcl" {
+        return task_state(fields, args);
+    }
     state(fields, HandleKind::Agent, fields["agent_id"].as_str())
 }
 
@@ -290,7 +294,7 @@ fn contract(name: &str) -> Option<Contract> {
         },
         "GitHub" => github,
         "Agent" => agent,
-        "Workflow" | "ToolScript" => task_state,
+        "Workflow" | "ToolScript" | "DeepSeekCode" => task_state,
         "TaskCreate" | "TaskUpdate" => task_record,
         "TaskGet" | "AgentOutput" | "BashOutput" => task_get,
         "TaskStop" => task_stop,

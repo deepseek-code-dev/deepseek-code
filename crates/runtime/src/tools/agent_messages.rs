@@ -8,14 +8,14 @@ pub(super) fn definition() -> super::ToolDefinition {
         "to":{"description":"Recipient: a teammate name, \"*\" for your team or running background agents, \"parent\", or the `to` value from a ListAgents row","type":"string","maxLength":300},
         "summary":{"description":"Short label (5-10 words) shown only in your transcript; the recipient sees message.","type":"string","maxLength":200},
         "message":{"default":"","description":"Body text, or a structured team-protocol payload. The recipient sees the sender, delivery state and full text, so begin with one self-contained sentence.","type":["string","object"]},
-        "notify_when_idle":{"description":"Not supported by this runtime yet; leave unset.","type":"boolean"},
+        "notify_when_idle":{"description":"For one session UUID from ListAgents and a text message: route through SessionSend to wake the recipient and get a turn status notification. Requires SessionSend loaded and allowed. Omit for ordinary mailbox delivery.","type":"boolean"},
         "operation":{"description":"Team protocol operation; defaults to send.","type":"string","enum":["send","receive","pending_count","mark_read","sent","peers","shutdown_request","shutdown_response","plan_approval_response","request_status"]},
         "request_id":{"type":"string"},"approve":{"description":"true/false or yes/no"},"reason":{"type":"string"},"feedback":{"type":"string"},"message_id":{"type":"string"},"unread_only":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":1}
     },"required":["to","message"],"additionalProperties":false})}
 }
 
 pub(super) fn list_agents_definition() -> super::ToolDefinition {
-    super::ToolDefinition { summary: Some("Show the background agents and project sessions you can message".into()),name:"ListAgents".into(),description:"Show the background agents and project sessions you can message. Rows cover child agents plus other sessions of this project, never the current session; each gives the `to` value for SendMessage, a display name, the kind and whether it is running or idle. An empty result means there is nobody to contact.".into(),input_schema:json!({"type":"object","properties":{
+    super::ToolDefinition { summary: Some("Show owned agents and related sessions in this project".into()),name:"ListAgents".into(),description:"Show owned background agents and related sessions in this project, never this session. Each row gives the `to` value for SendMessage, name, kind and status. Use ListSessions for unrelated sessions or other projects.".into(),input_schema:json!({"type":"object","properties":{
         "channel":{"description":"Reserved; no channel filtering in this build.","type":"string","maxLength":256},
         "q":{"description":"Reserved; no text filter in this build.","type":"string","maxLength":256}
     },"additionalProperties":false})}
@@ -41,7 +41,7 @@ pub fn list_agents(context: &crate::services::ServiceContext, session: &str) -> 
         rows.push(json!({"to":peer["id"],"name":peer["title"],"kind":"session","status":if peer["receiver_active"] == true { "running" } else { "idle" }}));
     }
     let content = if rows.is_empty() {
-        "No agents or sessions to message.".to_owned()
+        "No owned agents or related sessions in this project. Use ListSessions for other sessions (scope=all across projects).".to_owned()
     } else {
         rows.iter()
             .map(|row| {

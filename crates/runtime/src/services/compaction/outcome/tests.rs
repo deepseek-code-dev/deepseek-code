@@ -63,7 +63,14 @@ const FLAG_ONLY: &[(&[&str], &str)] = &[
         "Workspace and mode transitions have no background execution outcome.",
     ),
     (
-        &["ListAgents", "SendMessage", "TeamCreate", "team"],
+        &[
+            "ListAgents",
+            "ListSessions",
+            "SessionSend",
+            "SendMessage",
+            "TeamCreate",
+            "team",
+        ],
         "Session directories, mailbox receipts and coordination documents describe other objects.",
     ),
     (
@@ -79,7 +86,7 @@ const FLAG_ONLY: &[(&[&str], &str)] = &[
         "The success receipt describes a saved image; generation failures are stored separately.",
     ),
     (
-        &["DeepSeekCode", "ClaudeCode", "Codex"],
+        &["ClaudeCode", "Codex"],
         "The adapter checks the child process before returning its answer and session ID.",
     ),
     (
@@ -231,6 +238,20 @@ fn node_outcome_distinguishes_failed_runs_from_promoted_tasks() {
     assert!(!promoted.failed && promoted.unfinished());
     let cancelled = read(json!({"task_id":"job", "status":"cancelled"}));
     assert_eq!(cancelled.terminal_for, Some((promoted.pending.unwrap(), TerminalState::Cancelled)));
+}
+
+#[test]
+fn standalone_dcl_keeps_the_task_handle_across_compaction() {
+    let args = json!({"backend":"dcl","run_in_background":true});
+    let started = json!({"task_id":"child","status":"running"});
+    for name in ["DeepSeekCode", "Agent"] {
+        let launch = tool_outcome(name, false, &started, &args);
+        let handle = launch.pending.unwrap();
+        assert_eq!(handle.kind, HandleKind::Task);
+        assert_eq!(handle.id, "child");
+        let answer = json!({"session_id":"saved","answer":"running"});
+        assert!(!tool_outcome(name, false, &answer, &args).unfinished());
+    }
 }
 
 #[test]

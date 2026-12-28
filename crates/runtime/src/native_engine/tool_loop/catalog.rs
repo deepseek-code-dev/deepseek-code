@@ -262,9 +262,10 @@ const PLAN_TOOLS: [&str; 2] = ["EnterPlanMode", "ExitPlanMode"];
 /// Tools that are only useful together. Loading the second one later changes
 /// the tool list again, which invalidates the provider's prompt cache, so it
 /// rides along whenever it can be loaded.
-const COMPANIONS: [(&str, &str); 3] = [
+const COMPANIONS: [(&str, &str); 4] = [
     (crate::tools::cua_repl::CUA_JS_NAME, crate::tools::cua_repl::CUA_JS_RESET_NAME),
     ("Agent", "SendMessage"),
+    ("ListSessions", "SessionSend"),
     ("EnterPlanMode", "ExitPlanMode"),
 ];
 

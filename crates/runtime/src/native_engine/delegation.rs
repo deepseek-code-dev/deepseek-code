@@ -90,13 +90,64 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
         input_schema: json!({"type":"object","properties":{
             "description":{"description":"Short label (about 3-5 words) for the task.","type":"string"},
             "prompt":{"description":"What the child agent should do.","type":"string"},
+            "backend":{"type":"string","enum":["native","dcl","claude","codex"],"default":"native","description":"Use native for a child, or launch a standalone CLI via its loaded tool (DeepSeekCode, ClaudeCode or Codex). CLI backends default to foreground, read-only; use SessionSend instead to wake an open session."},
+            "mode":{"type":"string","enum":["read-only","edit"],"description":"CLI backends only."},
+            "session_id":{"type":"string","description":"CLI backend session UUID to resume. For dcl, closed sessions only."},
+            "cwd":{"type":"string","description":"dcl only: authorized working directory."},
+            "use_session_provider":{"type":"boolean","description":"dcl only: inherit this session's provider and model."},
             "subagent_type":{"description":"Agent definition to use; choose from the runtime list, or \"fork\" to branch this session.","type":"string"},
             "model":{"description":"Optional model override for this agent: a model ID configured for the current provider. If omitted, the agent uses the parent's model.","type":"string"},
             "effort":{"description":"Overrides the child's reasoning effort. Pass it only when the user, AGENTS.md or a skill explicitly names a level for this work; omit it to use the agent type's normal setting.","type":"string","enum":["low","medium","high","xhigh","max"]},
             "isolation":{"description":"Optional isolation. Omit or use null for the current workspace. Use worktree only when the task requests an isolated copy.","type":["string","null"],"enum":["worktree",null]},
-            "run_in_background":{"description":"Defaults to true, or false for web-fetch. Set to false to wait for the agent's result in this turn.","type":"boolean"}
+            "run_in_background":{"description":"Defaults to true for native main-session children except web-fetch. Optional for dcl, unsupported for claude/codex.","type":"boolean"}
         },"required":["description","prompt"],"additionalProperties":false})
     }]
+}
+
+/// Translate only the shared CLI fields. Never silently drop a requested
+/// isolation boundary or start a native child when a backend is unavailable.
+pub(super) fn external_backend(input: &Value) -> Result<Option<(&'static str, Value)>> {
+    let name = match input.get("backend").map(Value::as_str) {
+        None | Some(Some("native")) => {
+            for field in ["mode", "session_id", "cwd", "use_session_provider"] {
+                ensure!(input[field].is_null(), "{field} requires a CLI backend");
+            }
+            return Ok(None);
+        }
+        Some(Some("dcl")) => "DeepSeekCode",
+        Some(Some("claude")) => "ClaudeCode",
+        Some(Some("codex")) => "Codex",
+        _ => anyhow::bail!("Unknown Agent backend; choose native, dcl, claude or codex"),
+    };
+    for field in ["subagent_type", "agent_type", "isolation", "effort"] {
+        ensure!(
+            input[field].is_null(),
+            "{field} requires the native backend"
+        );
+    }
+    let mut args = json!({"prompt":input["prompt"]});
+    for field in [
+        "mode",
+        "model",
+        "session_id",
+        "cwd",
+        "use_session_provider",
+        "run_in_background",
+    ] {
+        if let Some(value) = input.get(field) {
+            if name != "DeepSeekCode"
+                && matches!(field, "cwd" | "use_session_provider" | "run_in_background")
+            {
+                ensure!(
+                    field == "run_in_background" && value == false,
+                    "{field} is not supported by {name}"
+                );
+                continue;
+            }
+            args[field] = value.clone();
+        }
+    }
+    Ok(Some((name, args)))
 }
 
 /// Maps the reference Agent input onto the delegation fields: subagent_type
@@ -2449,6 +2500,29 @@ mod sdk_agent_fields_tests;
 #[cfg(test)]
 #[path = "tests/delegation_fork_tests.rs"]
 mod fork_tests;
+
+#[cfg(test)]
+#[test]
+fn agent_backend_forwards_only_supported_cli_options() -> Result<()> {
+    assert!(external_backend(&json!({"prompt":"p"}))?.is_none());
+    assert!(external_backend(&json!({"backend":"native","subagent_type":"fork"}))?.is_none());
+    let (tool, args) = external_backend(&json!({"backend":"dcl","description":"label","prompt":"p","cwd":"dir","mode":"edit","model":"m","use_session_provider":true,"run_in_background":true}))?.unwrap();
+    assert_eq!(tool, "DeepSeekCode");
+    assert_eq!(
+        args,
+        json!({"prompt":"p","cwd":"dir","mode":"edit","model":"m","use_session_provider":true,"run_in_background":true})
+    );
+    for (backend, name) in [("claude", "ClaudeCode"), ("codex", "Codex")] {
+        let pair =
+            external_backend(&json!({"backend":backend,"prompt":"p","run_in_background":false}))?
+                .unwrap();
+        assert_eq!(pair, (name, json!({"prompt":"p"})));
+        assert!(external_backend(&json!({"backend":backend,"run_in_background":true})).is_err());
+    }
+    assert!(external_backend(&json!({"backend":"dcl","isolation":"worktree"})).is_err());
+    assert!(external_backend(&json!({"backend":"unknown"})).is_err());
+    Ok(())
+}
 
 #[cfg(test)]
 #[test]

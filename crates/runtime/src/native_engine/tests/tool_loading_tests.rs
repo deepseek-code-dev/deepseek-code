@@ -57,6 +57,94 @@ fn names(executor: &ToolLoopExecutor) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn session_tools_load_together_and_route_through_the_stored_session() -> Result<()> {
+    use crate::db::session_store::Stores;
+    let dir = tempfile::tempdir()?;
+    let db = Stores::open(dir.path())?;
+    let create = || {
+        db.create_code_session(
+            dir.path(),
+            "fixture",
+            "fixture",
+            &uuid::Uuid::new_v4().to_string(),
+        )
+    };
+    let sender = create()?;
+    let target = create()?;
+    let _lease = db.acquire_presence(target.id())?;
+    let mut executor = executor(dir.path())
+        .with_conv_id(sender.id().into())
+        .with_executor_history(ExecutorHistory::Session(sender))?;
+    let (_, output, failed) = executor
+        .execute_tool_call("ToolLoad", &json!({"names":["ListSessions"]}), "load")
+        .await;
+    assert!(
+        !failed && names(&executor).contains(&"SessionSend".to_owned()),
+        "{output}"
+    );
+    let (_, output, failed) = executor
+        .execute_tool_call("ListSessions", &json!({}), "lookup")
+        .await;
+    assert!(!failed && output.contains(target.id()), "{output}");
+    let input = json!({"session_id":target.id(),"message":"test"});
+    let (_, output, failed) = executor
+        .execute_tool_call("SessionSend", &input, "send")
+        .await;
+    assert!(!failed, "{output}");
+    assert_eq!(target.queue_items()?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_aliases_require_the_target_tool_and_known_peer() -> Result<()> {
+    use crate::db::session_store::Stores;
+    let dir = tempfile::tempdir()?;
+    let db = Stores::open(dir.path())?;
+    let id = || uuid::Uuid::new_v4().to_string();
+    let sender = db.create_code_session(dir.path(), "fixture", "fixture", &id())?;
+    let target = sender.derive_owned_child(&id(), dir.path())?;
+    let other = db.create_code_session(dir.path(), "fixture", "fixture", &id())?;
+    let _lease = db.acquire_presence(target.id())?;
+    let mut executor = executor(dir.path())
+        .with_conv_id(sender.id().into())
+        .with_executor_history(ExecutorHistory::Session(sender))?;
+    let (_, output, failed) = executor
+        .execute_tool_call("ToolLoad", &json!({"names":["Agent"]}), "agent")
+        .await;
+    assert!(!failed, "{output}");
+    let launch = json!({"description":"fixture","backend":"dcl","prompt":"test","cwd":"missing"});
+    let (_, output, failed) = executor.execute_tool_call("Agent", &launch, "start").await;
+    assert!(failed && output.contains("not loaded"), "{output}");
+    let message = |to: &str| json!({"to":to,"message":"test","notify_when_idle":true});
+    let (_, output, failed) = executor
+        .execute_tool_call("SendMessage", &message(target.id()), "early")
+        .await;
+    assert!(failed && output.contains("not loaded"), "{output}");
+    assert!(target.queue_items()?.is_empty());
+    let (_, output, failed) = executor
+        .execute_tool_call("ToolLoad", &json!({"names":["SessionSend"]}), "load")
+        .await;
+    assert!(!failed, "{output}");
+    let (_, output, failed) = executor
+        .execute_tool_call("SendMessage", &message(other.id()), "unrelated")
+        .await;
+    assert!(failed && output.contains("ListAgents"), "{output}");
+    assert!(other.queue_items()?.is_empty());
+    let (_, output, failed) = executor
+        .execute_tool_call("SendMessage", &message(target.id()), "send")
+        .await;
+    assert!(!failed, "{output}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&output)?["notify_when_idle"],
+        true
+    );
+    let items = target.queue_items()?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].prompt_origin, "generated");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_mode_decides_which_tools_are_sent_and_callable() {
     let dir = tempfile::tempdir().unwrap();
     let mut executor = executor(dir.path());

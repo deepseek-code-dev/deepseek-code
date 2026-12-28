@@ -9,7 +9,7 @@
 //! Only compiled on targets where `rquickjs` is linked. Everything stays on the
 //! calling thread; there is no `Send`/`Sync` assertion or cross-thread hand-off.
 
-use super::boundary::{js_to_json, BoundaryError};
+use super::boundary::{js_to_json, script_result_to_json, BoundaryError};
 use super::host::HostState;
 use super::node_compat;
 use super::{
@@ -373,10 +373,7 @@ fn convert_script_result<'js>(
     trusted_prototype: &JsValue<'js>,
     limits: &ToolScriptLimits,
 ) -> Result<Value, ToolScriptError> {
-    if value.is_undefined() {
-        return Ok(Value::Null);
-    }
-    match js_to_json(
+    match script_result_to_json(
         value,
         trusted_prototype,
         limits.max_boundary_depth,

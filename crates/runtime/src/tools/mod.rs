@@ -69,6 +69,7 @@ pub mod sandbox;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod sandbox_seccomp;
 pub mod scheduled;
+pub(crate) mod session_control;
 pub mod session_worktree;
 pub mod teams;
 pub(crate) mod utf8;
@@ -223,6 +224,8 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         // `worktree` stays dispatchable for older transcripts; the model sees Enter/ExitWorktree.
         agent_messages::definition(),
         agent_messages::list_agents_definition(),
+        session_control::list_definition(),
+        session_control::send_definition(),
         // `cron` stays dispatchable for older transcripts; the model sees the reference trio.
         crate::services::goal_proposals::definition(),
         crate::services::compaction_requests::definition(),
