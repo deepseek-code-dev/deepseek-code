@@ -10,10 +10,15 @@
 mod cdp;
 pub mod chrome;
 pub mod connect;
+mod grants;
 mod page;
 
 pub use cdp::Notice;
 pub use connect::{Endpoint, TargetChoice};
+pub use grants::{
+    clean_name, is_extension_id, sensitive, Grants, Staging, UploadFile, MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_FILES,
+};
 pub use page::{redact_url, OpError, Spec, ACTION_TIMEOUT, NAVIGATION_TIMEOUT, PAGE_CALL_LIMIT};
 
 use anyhow::Result;
@@ -40,6 +45,22 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("history", true),
     ("elementEvaluate", true),
     ("setInputFiles", true),
+    ("dragTo", true),
+    ("route", true),
+    ("unroute", true),
+    ("setCookies", true),
+    ("clearCookies", true),
+    ("cookies", false),
+    ("networkMark", false),
+    ("waitForResponse", false),
+    ("waitForRequest", false),
+    ("responseBody", false),
+    ("dialogPolicy", false),
+    ("dialogs", false),
+    ("waitForPopup", false),
+    ("downloadMark", false),
+    ("waitForDownload", false),
+    ("pdf", false),
     ("read", false),
     ("expect", false),
     ("waitForURL", false),
@@ -60,97 +81,6 @@ pub fn may_change_page(op: &str) -> bool {
     OPERATIONS
         .iter()
         .any(|(name, changes)| *name == op && *changes)
-}
-
-/// What the host, never a script, allows beyond the defaults.
-#[derive(Clone, Debug, Default)]
-pub struct Grants {
-    /// Files inside this folder may be put into a page's file inputs.
-    pub upload_dir: Option<PathBuf>,
-    /// IDs of extensions whose `chrome-extension://` pages may be opened.
-    pub extensions: Vec<String>,
-}
-
-/// At most this many files go into one file input.
-pub const MAX_UPLOAD_FILES: usize = 32;
-
-/// Whether `id` looks like a Chrome extension ID (32 letters a-p).
-pub fn is_extension_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
-}
-
-impl Grants {
-    /// The files a script named, resolved inside the upload folder. Relative
-    /// names are taken from that folder; nothing may leave it, through `..`
-    /// or a link.
-    pub fn upload_files(&self, wanted: &Value) -> Result<Vec<PathBuf>, OpError> {
-        let not_sent = |reason: &'static str, message: String| OpError::NotSent { reason, message };
-        let dir = self.upload_dir.as_ref().ok_or_else(|| {
-            not_sent(
-                "uploads_off",
-                "file uploads are off: the host has allowed no upload folder (for the browser-use command: --upload-dir DIR)".into(),
-            )
-        })?;
-        let root = dir
-            .canonicalize()
-            .map_err(|_| not_sent("uploads_off", "the upload folder is missing".into()))?;
-        let names: Vec<&str> = match wanted {
-            Value::String(name) => vec![name.as_str()],
-            Value::Array(list) => list
-                .iter()
-                .map(|v| v.as_str())
-                .collect::<Option<_>>()
-                .ok_or_else(|| {
-                    not_sent(
-                        "invalid_argument",
-                        "setInputFiles takes file names (strings)".into(),
-                    )
-                })?,
-            _ => {
-                return Err(not_sent(
-                    "invalid_argument",
-                    "setInputFiles takes a file name or a list of them".into(),
-                ))
-            }
-        };
-        if names.len() > MAX_UPLOAD_FILES {
-            return Err(not_sent(
-                "invalid_argument",
-                format!("at most {MAX_UPLOAD_FILES} files"),
-            ));
-        }
-        names
-            .into_iter()
-            .map(|name| {
-                let shown = page::bounded(name, 120);
-                let path = Path::new(name);
-                let joined = if path.is_absolute() {
-                    path.to_owned()
-                } else {
-                    root.join(path)
-                };
-                let real = joined.canonicalize().map_err(|_| {
-                    not_sent(
-                        "file_not_found",
-                        format!("{shown:?} is not a file in the upload folder"),
-                    )
-                })?;
-                if !real.starts_with(&root) {
-                    return Err(not_sent(
-                        "outside_upload_dir",
-                        format!("{shown:?} is outside the upload folder the host allowed"),
-                    ));
-                }
-                if !real.is_file() {
-                    return Err(not_sent(
-                        "file_not_found",
-                        format!("{shown:?} is not a file"),
-                    ));
-                }
-                Ok(real)
-            })
-            .collect()
-    }
 }
 
 /// How a page is started.
@@ -203,6 +133,10 @@ impl ControlledPage {
     /// What the host allows this page beyond the defaults.
     pub fn set_grants(&mut self, grants: Grants) {
         self.grants = grants;
+        // A Chrome this host started reads this machine's disk.
+        if self.chrome.is_some() {
+            self.grants.files_local = true;
+        }
     }
 
     pub async fn open(source: &PageSource, screenshots: PathBuf) -> Result<Self> {
@@ -247,6 +181,32 @@ impl ControlledPage {
             shots: 0,
             grants: Grants::default(),
         })
+    }
+
+    /// Saves downloads into `dir` (browser-wide, for as long as this
+    /// connection lasts); `page.waitForDownload()` then reports them.
+    pub async fn enable_downloads(&self, dir: &Path) -> Result<(), OpError> {
+        std::fs::create_dir_all(dir).map_err(|e| OpError::NotSent {
+            reason: "io_error",
+            message: format!("cannot create the download folder: {e}"),
+        })?;
+        let dir = dir.canonicalize().map_err(|e| OpError::NotSent {
+            reason: "io_error",
+            message: e.to_string(),
+        })?;
+        let driver = self.driver()?;
+        driver
+            .browser_call(
+                "Browser.setDownloadBehavior",
+                json!({"behavior": "allowAndName", "downloadPath": dir, "eventsEnabled": true}),
+            )
+            .await
+            .map_err(|e| OpError::NotSent {
+                reason: "cdp_error",
+                message: format!("cannot allow downloads: {e:#}"),
+            })?;
+        *driver.extras.download_dir.lock().unwrap() = Some(dir);
+        Ok(())
     }
 
     /// Refuses downloads browser-wide for as long as this connection lasts.
@@ -299,7 +259,10 @@ impl ControlledPage {
             driver: Some(driver),
             screenshots,
             shots: 0,
-            grants: Grants::default(),
+            grants: Grants {
+                files_local: true,
+                ..Grants::default()
+            },
         })
     }
 
@@ -332,12 +295,43 @@ impl ControlledPage {
     }
 
     /// Runs one operation. `budget` is what is left of the script's time.
+    /// With `frames`, the operation acts inside that chain of iframes.
     pub async fn run(
         &mut self,
         op: &str,
         args: &Value,
         budget: Duration,
     ) -> Result<Value, OpError> {
+        let chain = match &args["frames"] {
+            Value::Null => Vec::new(),
+            Value::Array(list) if !list.is_empty() && list.len() <= 8 => list
+                .iter()
+                .map(|f| {
+                    let nth = f["nth"].as_i64();
+                    Spec::parse(f).map(|s| (s, nth))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => {
+                return Err(OpError::NotSent {
+                    reason: "invalid_argument",
+                    message: "frames must be a list of up to 8 iframe locators".into(),
+                })
+            }
+        };
+        if chain.is_empty() {
+            return self.run_op(op, args, budget).await;
+        }
+        self.driver()?
+            .enter_frames(&chain, ACTION_TIMEOUT.min(budget))
+            .await?;
+        let result = self.run_op(op, args, budget).await;
+        if let Ok(driver) = self.driver() {
+            driver.leave_frames();
+        }
+        result
+    }
+
+    async fn run_op(&mut self, op: &str, args: &Value, budget: Duration) -> Result<Value, OpError> {
         let invalid = |message: &str| OpError::NotSent {
             reason: "invalid_argument",
             message: message.to_owned(),
@@ -405,8 +399,109 @@ impl ControlledPage {
             })?;
             return Ok(json!({"attached": id}));
         }
+        if op == "waitForPopup" {
+            let id = self
+                .driver()?
+                .next_popup(timeout(NAVIGATION_TIMEOUT)?)
+                .await?;
+            if args["attach"] != false {
+                let driver = self.driver.as_mut().ok_or(OpError::NotSent {
+                    reason: "no_page",
+                    message: "the page is closed".into(),
+                })?;
+                driver
+                    .use_target_keeping(&id, true)
+                    .await
+                    .map_err(|e| OpError::Failed {
+                        reason: "popup_closed",
+                        message: format!("the new tab could not be taken over: {e:#}"),
+                    })?;
+            }
+            return Ok(json!({"targetId": id, "attached": args["attach"] != false}));
+        }
+        if op == "pdf" {
+            self.shots += 1;
+            let name = format!("page-{}-{}.pdf", std::process::id(), self.shots);
+            let dir = self.screenshots.clone();
+            return self
+                .driver()?
+                .pdf(&dir, &name, timeout(NAVIGATION_TIMEOUT)?)
+                .await;
+        }
+        let gate = |on: bool, what: &str| {
+            if on {
+                Ok(())
+            } else {
+                Err(OpError::NotSent {
+                    reason: "not_allowed",
+                    message: format!(
+                        "{what} is off; the host turns it on (browser-use: --allow-{})",
+                        if what == "request interception" {
+                            "routes"
+                        } else {
+                            "cookies"
+                        }
+                    ),
+                })
+            }
+        };
+        let since = args["since"].as_u64().unwrap_or(0);
         let driver = self.driver()?;
         match op {
+            "networkMark" | "downloadMark" => Ok(driver.network_mark()),
+            "waitForResponse" | "waitForRequest" => {
+                let pattern = page::extras::UrlPattern::parse(&args["pattern"])?;
+                let kind = if op == "waitForResponse" {
+                    "response"
+                } else {
+                    "request"
+                };
+                driver
+                    .wait_network(kind, &pattern, since, timeout(Duration::from_secs(30))?)
+                    .await
+            }
+            "responseBody" => {
+                driver
+                    .response_body(&args["requestId"], timeout(Duration::from_secs(30))?)
+                    .await
+            }
+            "route" => {
+                gate(self.grants.routes, "request interception")?;
+                driver.route(&args["pattern"], &args["handler"]).await
+            }
+            "unroute" => {
+                gate(self.grants.routes, "request interception")?;
+                driver
+                    .unroute(args.get("pattern").filter(|p| !p.is_null()))
+                    .await
+            }
+            "cookies" => {
+                gate(self.grants.cookies, "cookie access")?;
+                driver.cookies(&args["urls"]).await
+            }
+            "setCookies" => {
+                gate(self.grants.cookies, "cookie access")?;
+                driver.set_cookies(&args["cookies"]).await
+            }
+            "clearCookies" => {
+                gate(self.grants.cookies, "cookie access")?;
+                driver.clear_cookies(&args["filter"]).await
+            }
+            "dialogPolicy" => driver.set_dialog_policy(args),
+            "dialogs" => Ok(driver.dialog_log()),
+            "waitForDownload" => {
+                driver
+                    .wait_download(since, timeout(Duration::from_secs(120))?)
+                    .await
+            }
+            "dragTo" => {
+                let to = &args["to"];
+                let target = Spec::parse(to)?;
+                let target_nth = to["nth"].as_i64();
+                driver
+                    .drag_to(&spec()?, nth, &target, target_nth, timeout(ACTION_TIMEOUT)?)
+                    .await
+            }
             "targets" => driver.targets().await.map_err(|e| OpError::Failed {
                 reason: "cdp_error",
                 message: format!("{e:#}"),
@@ -469,7 +564,13 @@ impl ControlledPage {
             "setInputFiles" => {
                 let files = self.grants.upload_files(&args["files"])?;
                 driver
-                    .set_input_files(&spec()?, nth, &files, timeout(ACTION_TIMEOUT)?)
+                    .set_input_files(
+                        &spec()?,
+                        nth,
+                        &files,
+                        self.grants.files_local,
+                        timeout(ACTION_TIMEOUT)?,
+                    )
                     .await
             }
             "dblclick" => {
@@ -625,80 +726,4 @@ pub async fn load_extension(ws_url: &str, dir: &Path) -> Result<String> {
 /// Bounded JSON for errors that reach a script or a result.
 pub fn op_error_json(error: &OpError) -> Value {
     json!({"reason": error.reason(), "message": error.to_string()})
-}
-
-#[cfg(test)]
-mod grant_tests {
-    use super::*;
-
-    fn reason(result: Result<Vec<PathBuf>, OpError>) -> &'static str {
-        result.unwrap_err().reason()
-    }
-
-    #[test]
-    fn uploads_stay_inside_the_host_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("a.txt"), "a").unwrap();
-        std::fs::create_dir(root.path().join("sub")).unwrap();
-        std::fs::write(root.path().join("sub/b.txt"), "b").unwrap();
-        std::fs::write(outside.path().join("s.txt"), "s").unwrap();
-        let none = Grants::default();
-        assert_eq!(reason(none.upload_files(&json!("a.txt"))), "uploads_off");
-        let grants = Grants {
-            upload_dir: Some(root.path().to_owned()),
-            extensions: vec![],
-        };
-        let real = root.path().canonicalize().unwrap();
-        assert_eq!(
-            grants.upload_files(&json!(["a.txt", "sub/b.txt"])).unwrap(),
-            vec![real.join("a.txt"), real.join("sub/b.txt")]
-        );
-        let absolute = real.join("a.txt");
-        assert_eq!(
-            grants
-                .upload_files(&json!(absolute.to_str().unwrap()))
-                .unwrap(),
-            vec![absolute]
-        );
-        let escape = format!(
-            "../{}/s.txt",
-            outside.path().file_name().unwrap().to_str().unwrap()
-        );
-        assert_eq!(
-            reason(grants.upload_files(&json!(escape))),
-            "outside_upload_dir"
-        );
-        let other = outside.path().join("s.txt");
-        assert_eq!(
-            reason(grants.upload_files(&json!(other.to_str().unwrap()))),
-            "outside_upload_dir"
-        );
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&other, root.path().join("link.txt")).unwrap();
-            assert_eq!(
-                reason(grants.upload_files(&json!("link.txt"))),
-                "outside_upload_dir"
-            );
-        }
-        assert_eq!(
-            reason(grants.upload_files(&json!("missing.txt"))),
-            "file_not_found"
-        );
-        assert_eq!(reason(grants.upload_files(&json!("sub"))), "file_not_found");
-        assert_eq!(reason(grants.upload_files(&json!([1]))), "invalid_argument");
-        let many: Vec<&str> = vec!["a.txt"; MAX_UPLOAD_FILES + 1];
-        assert_eq!(
-            reason(grants.upload_files(&json!(many))),
-            "invalid_argument"
-        );
-    }
-
-    #[test]
-    fn extension_ids_are_32_letters_a_to_p() {
-        assert!(is_extension_id("nidmcfeadaipnblkkddjmlnjjmhffkea"));
-        assert!(!is_extension_id("nidmcfeadaipnblkkddjmlnjjmhffkez"));
-        assert!(!is_extension_id("abc"));
-    }
 }

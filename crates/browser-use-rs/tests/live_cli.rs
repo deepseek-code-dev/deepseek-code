@@ -676,7 +676,7 @@ fn live_cli_extension_pages_and_uploads() {
     assert_eq!(code, 0);
     let id = started["extensions"][0].as_str().unwrap().to_owned();
     assert_eq!(id.len(), 32);
-    assert_eq!(started["uploads"], true);
+    assert_eq!(started["uploadDir"], true);
     let (code, again) = bu(&["start", "--extension", extension], None);
     assert_eq!(
         code, 2,
@@ -742,6 +742,224 @@ fn live_cli_extension_pages_and_uploads() {
     let (code, status) = bu(&["status"], None);
     assert_eq!(code, 0);
     assert_eq!(status["extensions"][0], id.as_str());
+    let (code, _) = bu(&["stop", "--delete-profile"], None);
+    assert_eq!(code, 0);
+}
+
+/// Key combinations, dialogs a script answers, network waits, routes,
+/// cookies, iframes, drag and drop, uploads (by path and through the page),
+/// the staging area, downloads, PDF and popups, in a managed session.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_frames_popups_network_downloads_and_more() {
+    let site = support::site::start();
+    let home = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let picked = files.path().join("note.txt");
+    std::fs::write(&picked, "hello\n").unwrap();
+    let secret = files.path().join(".env");
+    std::fs::write(&secret, "TOKEN=x\n").unwrap();
+    let headless = std::env::var_os("DISPLAY").is_none();
+    let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env("BROWSER_USE_HOME", home.path())
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(code) = stdin {
+            input.write_all(code.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        eprintln!(
+            "{args:?} -> {} {text}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.status.code().unwrap(),
+            serde_json::from_str(text.trim()).unwrap_or(Value::Null),
+        )
+    };
+    let mut start = vec!["start", "--allow-routes", "--allow-cookies"];
+    if headless {
+        start.push("--headless");
+    }
+    let (code, started) = bu(&start, None);
+    assert_eq!(code, 0, "{started}");
+    let endpoint = started["endpoint"].as_str().unwrap().to_owned();
+    let more = format!("u={}", site.url("/more"));
+    let ok = |args: &[&str], code_text: &str| -> Value {
+        let (code, reply) = bu(args, Some(code_text));
+        assert_eq!(code, 0, "{reply}");
+        reply["result"].clone()
+    };
+
+    // Key combinations.
+    let typed = ok(
+        &["--arg", &more],
+        "await page.goto(browserUse.args.u);\n\
+         await page.locator('#text').press('Control+A');\n\
+         await page.keyboard.type('new');\n\
+         await page.locator('#second').press('Shift+Tab');\n\
+         return [await page.locator('#text').inputValue(), await page.evaluate(() => document.activeElement.id)];",
+    );
+    assert_eq!(typed, json!(["new", "text"]));
+
+    // Dialogs: accepted with prompt text when asked, dismissed by default.
+    let answered = ok(
+        &[],
+        "await page.handleDialogs({confirm: 'accept', prompt: 'accept', promptText: 'Tong'});\n\
+         await page.click('#ask');\n\
+         await expect(page.locator('#answer')).toHaveText('true:Tong');\n\
+         await page.handleDialogs({confirm: 'dismiss', prompt: 'dismiss'});\n\
+         await page.click('#ask');\n\
+         await expect(page.locator('#answer')).toHaveText('false:null');\n\
+         return (await page.dialogs()).map((d) => d.type + ':' + d.action);",
+    );
+    assert_eq!(
+        answered,
+        json!([
+            "confirm:accepted",
+            "prompt:accepted",
+            "confirm:dismissed",
+            "prompt:dismissed"
+        ])
+    );
+
+    // Network waits, started before the click.
+    let network = ok(
+        &[],
+        "const request = page.waitForRequest('**/api/items*');\n\
+         const response = page.waitForResponse(/api\\/items/);\n\
+         await page.click('#load');\n\
+         const r = await response;\n\
+         return [(await request).method(), r.status(), r.ok(), (await r.json()).items];",
+    );
+    assert_eq!(network, json!(["GET", 200, true, ["a", "b"]]));
+
+    // Routes: fulfilled, then aborted, then gone.
+    let routed = ok(
+        &[],
+        "await page.route('**/api/items*', {fulfill: {json: {items: ['x']}}});\n\
+         await page.click('#load');\n\
+         await expect(page.locator('#items')).toHaveText('200:x');\n\
+         await page.route('**/api/items*', {abort: true});\n\
+         await page.click('#load');\n\
+         await expect(page.locator('#items')).toHaveText('failed');\n\
+         await page.unroute();\n\
+         await page.click('#load');\n\
+         await expect(page.locator('#items')).toHaveText('200:a,b');\n\
+         return true;",
+    );
+    assert_eq!(routed, true);
+
+    // Cookies, only because the session allows them.
+    let cookie = format!("base={}", site.base);
+    let cookies = ok(
+        &["--arg", &cookie],
+        "await context.addCookies([{name: 'k', value: 'v', url: browserUse.args.base}]);\n\
+         const seen = await page.evaluate(() => document.cookie);\n\
+         const listed = (await context.cookies()).some((c) => c.name === 'k');\n\
+         await context.clearCookies({name: 'k'});\n\
+         return [seen, listed, await page.evaluate(() => document.cookie)];",
+    );
+    assert_eq!(cookies, json!(["k=v", true, ""]));
+
+    // An iframe of the same site.
+    let framed = ok(
+        &[],
+        "const frame = page.frameLocator('#child');\n\
+         await frame.getByLabel('Inner').fill('hi');\n\
+         await frame.locator('#go').click();\n\
+         await expect(frame.locator('#out')).toHaveText('clicked hi');\n\
+         return await frame.locator('#out').textContent();",
+    );
+    assert_eq!(framed, "clicked hi");
+
+    // HTML5 drag and drop.
+    let dragged = ok(
+        &[],
+        "await page.locator('#drag').dragTo(page.locator('#drop'));\n\
+         return await page.locator('#dropped').textContent();",
+    );
+    assert_eq!(dragged, "payload");
+
+    // Uploads: any file by path, a staged file by name, never a secret.
+    let path_arg = format!("f={}", picked.display());
+    let uploaded = ok(
+        &["--arg", &path_arg],
+        "await page.setInputFiles('#file', browserUse.args.f);\n\
+         return await page.locator('#picked').textContent();",
+    );
+    assert_eq!(uploaded, "note.txt:hello");
+    let (code, staged) = bu(
+        &["upload", picked.to_str().unwrap(), "--name", "staged.txt"],
+        None,
+    );
+    assert_eq!(code, 0, "{staged}");
+    assert_eq!(staged["files"][0]["relativePath"], "staged.txt");
+    assert_eq!(staged["files"][0]["sha256"].as_str().unwrap().len(), 64);
+    let (code, refused) = bu(&["upload", secret.to_str().unwrap()], None);
+    assert_eq!(code, 2, "{refused}");
+    let secret_arg = format!("f={}", secret.display());
+    let (code, refused) = bu(
+        &["--arg", &secret_arg],
+        Some("await page.setInputFiles('#file', browserUse.args.f)"),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(refused["failedStep"]["reason"], "sensitive_file");
+    // Through the page itself, as for a browser on another machine.
+    let (code, via_page) = bu(
+        &["--endpoint", &endpoint, "--arg", &more],
+        Some(
+            "await page.goto(browserUse.args.u);\n\
+             await page.setInputFiles('#file', ['staged.txt']);\n\
+             return await page.locator('#picked').textContent();",
+        ),
+    );
+    assert_eq!(code, 0, "{via_page}");
+    assert_eq!(via_page["result"], "staged.txt:hello");
+    let (_, listed) = bu(&["uploads"], None);
+    assert_eq!(listed["files"].as_array().unwrap().len(), 1);
+
+    // Downloads into the session's folder, under the name the site gave.
+    let download = ok(
+        &[],
+        "const d = page.waitForDownload();\n\
+         await page.click('#save');\n\
+         return await d;",
+    );
+    assert_eq!(download["suggestedFilename"], "report.txt");
+    let saved = std::path::PathBuf::from(download["path"].as_str().unwrap());
+    assert_eq!(saved.file_name().unwrap(), "report.txt");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "attached file\n");
+
+    // PDF: Chrome renders it in both modes since the new headless.
+    let (code, pdf) = bu(&[], Some("return await page.pdf()"));
+    if code == 0 {
+        let path = pdf["result"]["path"].as_str().unwrap();
+        assert!(std::fs::read(path).unwrap().starts_with(b"%PDF"));
+    } else {
+        assert_eq!(pdf["failedStep"]["reason"], "pdf_failed", "{pdf}");
+    }
+
+    // A popup: the script follows it.
+    let popup = ok(
+        &[],
+        "await page.click('#open');\n\
+         const p = await page.waitForPopup();\n\
+         await page.waitForLoadState();\n\
+         return [p.attached, await page.title()];",
+    );
+    assert_eq!(popup, json!([true, "popup page"]));
+
     let (code, _) = bu(&["stop", "--delete-profile"], None);
     assert_eq!(code, 0);
 }

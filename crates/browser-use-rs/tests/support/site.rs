@@ -87,6 +87,44 @@ const PARITY: &str = r##"<!doctype html><meta charset=utf-8><title>parity</title
 <script>let n=0; document.getElementById('keys').addEventListener('keydown', () => { document.getElementById('kc').textContent = String(++n); });
 document.getElementById('keys').addEventListener('keydown', e => { if (e.key === 'Enter') document.title = 'typed ' + e.target.value; });</script>"##;
 
+/// Frames, popups, dialogs, network, downloads, drag and drop, uploads and
+/// key combinations.
+const MORE: &str = r##"<!doctype html><meta charset=utf-8><title>more</title>
+<input id=text value="old text"> <input id=second>
+<button id=ask>ask</button><p id=answer>none</p>
+<button id=load>load</button><p id=items>none</p>
+<button id=open>open</button>
+<a id=save href="/attach.txt">save</a>
+<div id=drag draggable=true style="width:80px;height:40px;background:#9cf">drag me</div>
+<div id=drop style="width:160px;height:80px;background:#fc9;margin-top:20px">drop here</div><p id=dropped>no</p>
+<input id=file type=file multiple><p id=picked>none</p>
+<iframe id=child src="/child" style="width:400px;height:150px"></iframe>
+<script>
+document.getElementById('ask').onclick = () => {
+  const ok = confirm('Delete it?');
+  const name = prompt('Your name?', 'x');
+  document.getElementById('answer').textContent = ok + ':' + name;
+};
+document.getElementById('load').onclick = async () => {
+  try { const r = await fetch('/api/items?q=1'); document.getElementById('items').textContent = r.status + ':' + (await r.json()).items.join(','); }
+  catch (e) { document.getElementById('items').textContent = 'failed'; }
+};
+document.getElementById('open').onclick = () => window.open('/popup');
+const drag = document.getElementById('drag'), drop = document.getElementById('drop');
+drag.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'payload'));
+drop.addEventListener('dragover', e => e.preventDefault());
+drop.addEventListener('drop', e => { e.preventDefault(); document.getElementById('dropped').textContent = e.dataTransfer.getData('text/plain'); });
+document.getElementById('file').addEventListener('change', async e => {
+  const out = []; for (const f of e.target.files) out.push(f.name + ':' + (await f.text()).trim());
+  document.getElementById('picked').textContent = out.join(',');
+});
+</script>"##;
+
+const CHILD: &str = r#"<!doctype html><title>child</title><label>Inner <input id=inner></label><button id=go>go</button><p id=out>idle</p>
+<script>document.getElementById('go').onclick = () => { document.getElementById('out').textContent = 'clicked ' + document.getElementById('inner').value; };</script>"#;
+
+const POPUP: &str = r#"<!doctype html><title>popup page</title><h1>popup</h1>"#;
+
 pub fn start() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -136,12 +174,21 @@ pub fn start() -> Site {
                         "/challenge" => CHALLENGE,
                         "/widget" => WIDGET,
                         "/parity" => PARITY,
+                        "/more" => MORE,
+                        "/child" => CHILD,
+                        "/popup" => POPUP,
+                        "/api/items?q=1" => r#"{"items":["a","b"]}"#,
+                        "/attach.txt" => "attached file\n",
                         "/file.bin" => "binary",
                         _ => FORM,
                     };
                     (
                         if path == "/file.bin" {
                             "application/octet-stream"
+                        } else if path.starts_with("/api/") {
+                            "application/json"
+                        } else if path == "/attach.txt" {
+                            "text/plain\r\nContent-Disposition: attachment; filename=\"report.txt\""
                         } else {
                             "text/html; charset=utf-8"
                         },

@@ -341,8 +341,9 @@ mod tests {
     #[tokio::test]
     async fn unsupported_members_fail_loudly() {
         for code in [
-            "page.frameLocator('iframe')",
-            "await page.dragAndDrop('#a', '#b')",
+            "page.waitForEvent('popup')",
+            "await page.route('**', () => {})",
+            "page.frameLocator('iframe').contentDocument()",
             "await expect(page).toBeVisible()",
             "await expect(42).toBeVisible()",
             "context.pages()",
@@ -358,7 +359,7 @@ mod tests {
             );
             assert!(!error.to_string().is_empty());
         }
-        let error = go("page.frameLocator('iframe')")
+        let error = go("page.waitForEvent('popup')")
             .await
             .unwrap_err()
             .to_string();

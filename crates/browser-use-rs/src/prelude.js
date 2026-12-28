@@ -58,8 +58,8 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
-    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
+    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
+    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
     browserUse: 'args, help, close, getBrowserState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
@@ -111,15 +111,17 @@
   const done = (promise) => promise.then(() => undefined);
 
   // `nth` is undefined for a locator that must match exactly one element.
-  function makeLocator(spec, nth) {
+  function makeLocator(spec, nth, frames = []) {
     const target = nth === undefined ? { by: spec } : { by: spec, nth };
+    if (frames.length > 0) target.frames = frames;
     const link = nth === undefined ? { spec } : { spec, nth };
     const call = (name, extra, options) => op(name, { ...target, ...extra, ...timeoutOf(options) });
     const read = (what, arg, options) => call('read', arg === undefined ? { what } : { what, arg }, options);
     const children = {};
     for (const [name, build] of Object.entries(SPECS)) {
-      children[name] = (...args) => makeLocator({ ...build(...args), parent: link });
+      children[name] = (...args) => makeLocator({ ...build(...args), parent: link }, undefined, frames);
     }
+    const self = nth === undefined ? { by: spec } : { by: spec, nth };
     const locator = strict('locator', {
       ...children,
       fill: (value, options) => done(call('fill', { value: StringCtor(value) }, options)),
@@ -138,8 +140,16 @@
       setChecked: (checked, options) => done(call('check', { checked: checked === true }, options)),
       selectOption: (value, options) => call('selectOption', { value: textOf(value, 'an option value or label') }, options),
       setInputFiles: (files, options) => done(call('setInputFiles', { files: filesOf(files) }, options)),
+      dragTo: (other, options) => {
+        const to = TARGETS.get(other);
+        if (!to) throw new BrowserError('invalid_argument', 'dragTo needs a locator');
+        if (stringify(to.frames || []) !== stringify(frames)) throw new BrowserError('invalid_argument', 'dragTo works within one frame');
+        return done(call('dragTo', { to: to.nth === undefined ? { by: to.by } : { by: to.by, nth: to.nth } }, options));
+      },
+      frameLocator: (selector) => makeFrame([...frames, { by: { kind: 'css', value: selectorOf(selector), parent: link } }]),
+      contentFrame: () => makeFrame([...frames, self]),
       count: async () => {
-        const total = await op('count', { by: spec });
+        const total = await op('count', frames.length > 0 ? { by: spec, frames } : { by: spec });
         if (nth === undefined) return total;
         const index = nth < 0 ? total + nth : nth;
         return index >= 0 && index < total ? 1 : 0;
@@ -169,15 +179,76 @@
         }
         return op('screenshot', target);
       },
-      nth: (index) => makeLocator(spec, nthOf(index)),
-      first: () => makeLocator(spec, 0),
-      last: () => makeLocator(spec, -1),
+      nth: (index) => makeLocator(spec, nthOf(index), frames),
+      first: () => makeLocator(spec, 0, frames),
+      last: () => makeLocator(spec, -1, frames),
     });
     TARGETS.set(locator, target);
     return locator;
   }
 
   const ON_PAGE = (build) => (...args) => makeLocator(build(...args));
+
+  // An iframe: locators made from it act inside it. Frames from another
+  // site that run in their own process are reported, not entered.
+  function makeFrame(frames) {
+    const inside = {};
+    for (const [name, build] of Object.entries(SPECS)) {
+      inside[name] = (...args) => makeLocator(build(...args), undefined, frames);
+    }
+    return strict('frameLocator', {
+      ...inside,
+      frameLocator: (selector) => makeFrame([...frames, { by: SPECS.locator(selector) }]),
+      first: () => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: 0 }]),
+      last: () => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: -1 }]),
+      nth: (index) => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: nthOf(index) }]),
+    });
+  }
+
+  // Waits that must start before the action that causes them: the mark is
+  // taken when the wait is created, the waiting happens when it is awaited.
+  const later = (markOp, waitOp, extra, wrap) => {
+    const mark = op(markOp, {});
+    let started;
+    const start = () => (started = started || mark.then((since) => op(waitOp, { ...extra, since })).then(wrap));
+    return { then: (resolve, reject) => start().then(resolve, reject), catch: (reject) => start().catch(reject), finally: (fn) => start().finally(fn) };
+  };
+  const networkPattern = (pattern, what) => {
+    if (typeof pattern === 'function') throw new BrowserError('invalid_argument', `${what} takes a URL string, a glob or a RegExp, not a function`);
+    return urlPattern(pattern);
+  };
+  const responseOf = (info) => {
+    const text = async () => {
+      const body = await op('responseBody', { requestId: info.requestId });
+      if (body.base64) throw new BrowserError('binary_body', 'the response body is binary; use response.body() for Base64');
+      return body.body;
+    };
+    return freeze({
+      url: () => info.url, status: () => info.status, statusText: () => info.statusText || '', ok: () => info.ok === true,
+      request: () => freeze({ url: () => info.url, method: () => info.method }),
+      headers: () => ({}), resourceType: () => info.resourceType,
+      text, json: async () => parse(await text()),
+      body: async () => (await op('responseBody', { requestId: info.requestId })).body,
+    });
+  };
+  const requestOf = (info) => freeze({ url: () => info.url, method: () => info.method, resourceType: () => info.resourceType });
+  const routeHandler = (handler) => {
+    if (typeof handler === 'function') {
+      throw new BrowserError('invalid_argument', "page.route takes an object, not a function: {abort: true}, {fulfill: {status, body, contentType, headers}} or {continue: {headers}}");
+    }
+    const h = optionsOf(handler);
+    if (h.abort) return { action: 'abort' };
+    if (h.fulfill) {
+      const f = h.fulfill;
+      const body = f.json !== undefined ? stringify(f.json) : f.body === undefined ? '' : StringCtor(f.body);
+      const rule = { action: 'fulfill', status: f.status === undefined ? 200 : f.status, body };
+      const contentType = f.contentType || (f.json !== undefined ? 'application/json' : undefined);
+      if (contentType !== undefined) rule.contentType = StringCtor(contentType);
+      if (f.headers) rule.headers = f.headers;
+      return rule;
+    }
+    return h.continue && h.continue.headers ? { action: 'continue', headers: h.continue.headers } : { action: 'continue' };
+  };
 
   function evaluateArgs(fn, rest, what) {
     const value = { source: functionSource(fn, what), hasArg: rest.length > 0 };
@@ -291,6 +362,23 @@
     isVisible: (selector) => css(selector).isVisible(),
     isChecked: (selector) => css(selector).isChecked(),
     waitForSelector: (selector, options) => css(selector).waitFor(options),
+    frameLocator: (selector) => makeFrame([{ by: SPECS.locator(selector) }]),
+    dragAndDrop: (source, target, options) => css(source).dragTo(css(target), options),
+    waitForResponse: (pattern, options) => later('networkMark', 'waitForResponse', { pattern: networkPattern(pattern, 'waitForResponse'), ...timeoutOf(options) }, responseOf),
+    waitForRequest: (pattern, options) => later('networkMark', 'waitForRequest', { pattern: networkPattern(pattern, 'waitForRequest'), ...timeoutOf(options) }, requestOf),
+    waitForDownload: (options) => later('downloadMark', 'waitForDownload', timeoutOf(options), (d) => d),
+    waitForPopup: (options) => {
+      const { attach } = optionsOf(options);
+      return op('waitForPopup', { ...timeoutOf(options), attach: attach !== false });
+    },
+    handleDialogs: (options) => op('dialogPolicy', optionsOf(options)),
+    dialogs: () => op('dialogs', {}),
+    route: (pattern, handler) => op('route', { pattern: networkPattern(pattern, 'route'), handler: routeHandler(handler) }).then(() => undefined),
+    unroute: (pattern) => op('unroute', pattern === undefined ? {} : { pattern: networkPattern(pattern, 'unroute') }).then(() => undefined),
+    pdf: (options) => {
+      if (options !== undefined && Object.keys(options).length > 0) throw new BrowserError('invalid_argument', 'page.pdf() takes no options; the host chooses the file');
+      return op('pdf', {});
+    },
     waitForURL: (pattern, options) => op('waitForURL', { pattern: urlPattern(pattern), ...timeoutOf(options) }).then(() => undefined),
     waitForLoadState: (state, options) => op('waitForLoadState', { state: state === undefined ? 'load' : StringCtor(state), ...timeoutOf(options) }).then(() => undefined),
     waitForTimeout: (ms) => {
@@ -316,10 +404,12 @@
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
     expect: SUPPORTED.expect.split(', '),
-    notSupported: ['context', 'page.on', 'waitForEvent', 'waitForResponse', 'route', 'frames and iframes', 'uploads outside the folder the host allowed', 'downloads', 'pdf', 'cookies and storage APIs', 'key combinations', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
+    context: ['cookies', 'addCookies', 'clearCookies'],
+    notSupported: ['page.on and waitForEvent (use waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs)', 'route handlers as functions (pass an object)', 'cross-origin iframes that run in their own process (use targets/attach)', 'uploading keys, credentials or browser profiles', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
     humanVerification: 'goto fails with reason human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until the check is gone.',
-    keys: 'press takes one key: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character',
-    notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Dialogs are answered by the host and reported.',
+    keys: 'press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or a single character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C',
+    gated: 'page.route and context cookies work only when the host turns them on (browser-use --allow-routes, --allow-cookies); downloads only with a download folder',
+    notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm, prompt, promptText, beforeunload}) says accept. Start waitForResponse, waitForRequest and waitForDownload before the action that causes them, then await them.',
   });
 
   const browserUse = strict('browserUse', {
@@ -367,7 +457,11 @@
     browserUse: { value: browserUse, enumerable: true },
     console: { value: consoleObject, enumerable: true },
     log: { value: write, enumerable: true },
-    context: { value: notHere('context'), enumerable: true },
+    context: { value: strict('context', {
+      cookies: (urls) => op('cookies', urls === undefined ? {} : { urls: Array.isArray(urls) ? urls : [StringCtor(urls)] }),
+      addCookies: (cookies) => op('setCookies', { cookies }).then(() => undefined),
+      clearCookies: (filter) => op('clearCookies', { filter: optionsOf(filter) }).then(() => undefined),
+    }), enumerable: true },
     expect: { value: (subject) => expectOf(subject), enumerable: true },
   });
 })();

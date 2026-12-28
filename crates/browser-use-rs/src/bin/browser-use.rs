@@ -7,6 +7,7 @@
 //! script. Nothing here starts Node.js, Java, Python or dsb.
 
 use anyhow::{bail, ensure, Context, Result};
+use browser_use_rs::MAX_UPLOAD_BYTES;
 use browser_use_rs::{
     connect::{ALLOW_REMOTE_ENV, ENDPOINT_ENV},
     script::{self, PageSlot, ScriptFailure},
@@ -14,7 +15,8 @@ use browser_use_rs::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -30,10 +32,14 @@ USAGE
   browser-use status [--session NAME]
   browser-use serve [--headless] [--chrome PATH] [--endpoint URL [--allow-remote] [--target ID]]
                     [--screenshots DIR] [--upload-dir DIR] [--allow-extension ID]...
+                    [--download-dir DIR] [--allow-routes] [--allow-cookies]
   browser-use run (-e CODE | --file PATH | --file -) [--arg KEY=VALUE]... [--args JSON]
                   [--endpoint URL] [--allow-remote] [--target ID | --close-tab]
                   [--timeout-ms N] [--state] [--screenshots DIR]
   browser-use targets [--endpoint URL] [--allow-remote]
+  browser-use upload FILE... [--name NAME] [--session NAME]
+  browser-use upload --stdin --name NAME | --delete NAME
+  browser-use uploads [--session NAME]
   browser-use api
   browser-use --version
 
@@ -43,7 +49,9 @@ start   Starts a Chrome that keeps running after this command exits (managed
         Prints {"endpoint":…,"pid":…}. If it is already running, reuses it.
         --extension DIR loads that unpacked extension (repeatable) and lets
         scripts open its chrome-extension:// pages; the reply lists the IDs.
-        --upload-dir DIR lets locator.setInputFiles() use files in DIR only.
+        --upload-dir DIR limits locator.setInputFiles() to files in DIR
+        (and the staging area); without it any file may be uploaded except
+        keys, credentials, browser profiles and other sensitive files.
         Both hold until `stop`; run and serve also take --upload-dir, and
         --allow-extension ID for an extension already in another browser.
 run     Without --endpoint and without DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT,
@@ -71,6 +79,11 @@ run --endpoint URL (or DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT)
         call. --close-tab closes a tab this call opened. Exit status: 0 ok,
         1 failed, not run or busy, 3 outcome unknown, 4 human verification
         needed, 2 usage.
+upload  Stages files for setInputFiles (like dsb's upload endpoint): prints
+        path, relativePath, bytes and sha256; setInputFiles('relativePath')
+        finds them. serve takes {"op":"upload","filename":…,"contentBase64":…}
+        (or "content"), {"op":"uploads"} and {"op":"deleteUpload","name":…}.
+        Files reach a browser on another machine through the page itself.
 targets Lists the endpoint's pages and webviews (id, type, title, redacted URL)
         without attaching to any of them.
 api     Prints the supported script API.
@@ -117,6 +130,14 @@ struct Options {
     /// IDs of extensions already in the browser whose pages may be opened.
     allow_extensions: Vec<String>,
     upload_dir: Option<PathBuf>,
+    /// `upload`: files, or the staged name for --delete.
+    positional: Vec<String>,
+    name: Option<String>,
+    stdin_file: bool,
+    delete: bool,
+    allow_routes: bool,
+    allow_cookies: bool,
+    download_dir: Option<PathBuf>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
@@ -167,6 +188,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
                 o.allow_extensions.push(id);
             }
             "--upload-dir" => o.upload_dir = Some(value("--upload-dir")?.into()),
+            "--name" => o.name = Some(value("--name")?),
+            "--allow-routes" => o.allow_routes = true,
+            "--allow-cookies" => o.allow_cookies = true,
+            "--download-dir" => o.download_dir = Some(value("--download-dir")?.into()),
+            "--stdin" => o.stdin_file = true,
+            "--delete" => o.delete = true,
+            other if o.command == "upload" && !other.starts_with('-') => {
+                o.positional.push(other.to_owned())
+            }
             other => bail!("unknown option {other}"),
         }
     }
@@ -190,7 +220,10 @@ fn upload_dir(dir: Option<&PathBuf>) -> Result<Option<PathBuf>> {
     .transpose()
 }
 
+/// What scripts may do beyond the defaults. `saved` is the managed
+/// session's state when the browser is the one `start` launched here.
 fn grants(o: &Options, saved: Option<&ManagedState>) -> Result<Grants> {
+    let managed = Managed::new(o.session.as_deref())?;
     let mut extensions: Vec<String> = saved.map(|s| s.extensions.clone()).unwrap_or_default();
     extensions.extend(o.allow_extensions.iter().cloned());
     let upload_dir = match upload_dir(o.upload_dir.as_ref())? {
@@ -199,7 +232,25 @@ fn grants(o: &Options, saved: Option<&ManagedState>) -> Result<Grants> {
     };
     Ok(Grants {
         upload_dir,
+        staging_dir: Some(managed.staging().dir),
+        protected: managed.profiles(),
+        uploads_off: false,
+        // A browser `start` launched runs on this machine; any other browser
+        // gets the files' bytes through the page.
+        files_local: saved.is_some(),
         extensions,
+        routes: o.allow_routes || saved.is_some_and(|s| s.allow_routes),
+        cookies: o.allow_cookies || saved.is_some_and(|s| s.allow_cookies),
+        // Downloads go to the session's folder in a browser this command
+        // started; another browser's settings change only on request.
+        download_dir: match &o.download_dir {
+            Some(dir) => Some(dir.clone()),
+            None if saved.is_some_and(|s| s.download_dir.is_some()) => {
+                saved.and_then(|s| s.download_dir.clone())
+            }
+            None if saved.is_some() || endpoint(o)?.is_none() => Some(managed.file("-downloads")),
+            None => None,
+        },
     })
 }
 
@@ -304,7 +355,12 @@ impl Host {
             match ControlledPage::open(&self.source, self.screenshots.clone()).await {
                 Ok(mut page) => {
                     page.set_grants(self.grants.clone());
-                    if self.managed {
+                    if let Some(dir) = &self.grants.download_dir {
+                        if let Err(e) = page.enable_downloads(dir).await {
+                            page.detach().await;
+                            return refuse("not_run", format!("{e}; no script sent"));
+                        }
+                    } else if self.managed {
                         if let Err(e) = page.deny_downloads().await {
                             page.detach().await;
                             return refuse("not_run", format!("{e}; no script sent"));
@@ -432,10 +488,6 @@ fn host(o: &Options) -> Result<Host> {
     );
     let (source, profile) = match endpoint(o)? {
         Some(endpoint) => {
-            ensure!(
-                !(endpoint.remote && o.upload_dir.is_some()),
-                "--upload-dir needs a browser on this machine: Chrome reads the files from its own disk"
-            );
             let target = match &o.target {
                 Some(id) => TargetChoice::Existing(id.clone()),
                 None => TargetChoice::NewTab,
@@ -503,6 +555,14 @@ async fn serve(o: Options) -> Result<i32> {
                 out.write_all(format!("{reply}\n").as_bytes()).await?;
                 out.flush().await?;
                 return Ok(0);
+            }
+            Ok(request)
+                if matches!(
+                    request.get("op").and_then(Value::as_str),
+                    Some("upload" | "uploads" | "deleteUpload")
+                ) =>
+            {
+                staging_request(&o, &request)
             }
             Ok(request) if request.is_object() => host.execute(&request).await,
             _ => {
@@ -649,6 +709,12 @@ struct ManagedState {
     extensions: Vec<String>,
     #[serde(default, rename = "uploadDir")]
     upload_dir: Option<PathBuf>,
+    #[serde(default, rename = "allowRoutes")]
+    allow_routes: bool,
+    #[serde(default, rename = "allowCookies")]
+    allow_cookies: bool,
+    #[serde(default, rename = "downloadDir")]
+    download_dir: Option<PathBuf>,
 }
 
 /// A named managed session's files.
@@ -695,6 +761,24 @@ impl Managed {
 
     fn screenshots(&self) -> PathBuf {
         self.file("-screenshots")
+    }
+
+    /// Files staged with `browser-use upload` for this session.
+    fn staging(&self) -> browser_use_rs::Staging {
+        browser_use_rs::Staging {
+            dir: self.file("-uploads"),
+        }
+    }
+
+    /// Every managed Chrome profile here: never uploaded.
+    fn profiles(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.to_string_lossy().ends_with("-profile"))
+            .collect()
     }
 
     /// One command at a time per session; released by the OS on exit.
@@ -814,6 +898,9 @@ async fn start(o: Options) -> Result<i32> {
         uncertain: None,
         extensions: loaded,
         upload_dir: upload,
+        allow_routes: o.allow_routes,
+        allow_cookies: o.allow_cookies,
+        download_dir: o.download_dir.clone(),
     };
     managed.save(&state)?;
     let mut reply = json!({"ok": true, "started": true, "session": managed.name, "endpoint": state.endpoint, "pid": pid, "headless": o.headless});
@@ -821,7 +908,13 @@ async fn start(o: Options) -> Result<i32> {
         reply["extensions"] = json!(state.extensions);
     }
     if state.upload_dir.is_some() {
-        reply["uploads"] = json!(true);
+        reply["uploadDir"] = json!(true);
+    }
+    if o.allow_routes {
+        reply["routes"] = json!(true);
+    }
+    if o.allow_cookies {
+        reply["cookies"] = json!(true);
     }
     println!("{reply}");
     Ok(0)
@@ -870,7 +963,7 @@ async fn status(o: Options) -> Result<i32> {
     let managed = Managed::new(o.session.as_deref())?;
     let reply = match managed.load()? {
         Some(state) => {
-            json!({"session": managed.name, "running": managed.running(&state), "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless, "targetId": state.target_id, "uncertain": state.uncertain.is_some(), "extensions": state.extensions, "uploads": state.upload_dir.is_some()})
+            json!({"session": managed.name, "running": managed.running(&state), "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless, "targetId": state.target_id, "uncertain": state.uncertain.is_some(), "extensions": state.extensions, "uploadDir": state.upload_dir.is_some(), "routes": state.allow_routes, "cookies": state.allow_cookies})
         }
         None => json!({"session": managed.name, "running": false}),
     };
@@ -890,6 +983,90 @@ async fn targets(mut o: Options) -> Result<i32> {
     })?;
     println!("{}", endpoint.pages(CONNECT_TIMEOUT).await?);
     Ok(0)
+}
+
+/// `browser-use upload FILE…`, `--stdin --name NAME`, `--delete NAME`, and
+/// `browser-use uploads`: the staging area, like dsb's upload endpoint.
+fn upload(o: Options) -> Result<i32> {
+    let managed = Managed::new(o.session.as_deref())?;
+    let staging = managed.staging();
+    let reply = if o.command == "uploads" {
+        json!({"ok": true, "files": staging.list()?})
+    } else if o.delete {
+        let name = o
+            .name
+            .as_deref()
+            .or(o.positional.first().map(String::as_str))
+            .context("--delete needs the staged file name")?;
+        json!({"ok": true, "deleted": staging.delete(name)?})
+    } else if o.stdin_file {
+        let name = o.name.as_deref().context("--stdin needs --name")?;
+        let mut data = Vec::new();
+        std::io::stdin()
+            .take(MAX_UPLOAD_BYTES + 1)
+            .read_to_end(&mut data)?;
+        json!({"ok": true, "files": [staging.save(name, &data)?]})
+    } else {
+        ensure!(!o.positional.is_empty(), "upload needs one or more files");
+        ensure!(
+            o.name.is_none() || o.positional.len() == 1,
+            "--name renames one file only"
+        );
+        let protected = managed.profiles();
+        let files: Vec<Value> = o
+            .positional
+            .iter()
+            .map(|f| staging.copy_in(Path::new(f), o.name.as_deref(), &protected))
+            .collect::<Result<_>>()?;
+        json!({"ok": true, "files": files})
+    };
+    println!("{reply}");
+    Ok(0)
+}
+
+/// serve's staging requests: {"op":"upload","filename":…,"contentBase64"|"content":…},
+/// {"op":"uploads"} and {"op":"deleteUpload","name":…}.
+fn staging_request(o: &Options, request: &Value) -> Value {
+    use base64::Engine;
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let answer = || -> Result<Value> {
+        let staging = Managed::new(o.session.as_deref())?.staging();
+        Ok(match request["op"].as_str() {
+            Some("uploads") => json!({"files": staging.list()?}),
+            Some("deleteUpload") => {
+                let name = request["name"]
+                    .as_str()
+                    .context("deleteUpload needs name")?;
+                json!({"deleted": staging.delete(name)?})
+            }
+            _ => {
+                let name = request["filename"]
+                    .as_str()
+                    .context("upload needs filename")?;
+                let data = match (
+                    request["contentBase64"].as_str(),
+                    request["content"].as_str(),
+                ) {
+                    (Some(b64), _) => base64::engine::general_purpose::STANDARD
+                        .decode(b64.split_whitespace().collect::<String>())
+                        .context("contentBase64 is not Base64")?,
+                    (None, Some(text)) => text.as_bytes().to_vec(),
+                    _ => bail!("upload needs contentBase64 or content"),
+                };
+                staging.save(name, &data)?
+            }
+        })
+    };
+    match answer() {
+        Ok(mut body) => {
+            body["ok"] = json!(true);
+            body["id"] = id;
+            body
+        }
+        Err(e) => {
+            json!({"id": id, "ok": false, "kind": "not_run", "error": format!("{e:#}"), "steps": 0})
+        }
+    }
 }
 
 async fn api() -> Result<i32> {
@@ -940,7 +1117,8 @@ fn main() {
             println!("browser-use {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        command @ ("serve" | "run" | "targets" | "api" | "start" | "stop" | "status") => {
+        command @ ("serve" | "run" | "targets" | "api" | "start" | "stop" | "status" | "upload"
+        | "uploads") => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -954,6 +1132,7 @@ fn main() {
                     "start" => start(options).await,
                     "stop" => stop(options).await,
                     "status" => status(options).await,
+                    "upload" | "uploads" => upload(options),
                     _ => api().await,
                 }
             });

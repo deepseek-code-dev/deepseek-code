@@ -19,8 +19,8 @@ use std::time::Duration;
 /// A CDP command whose method is a constant of this crate.
 #[derive(Debug, Clone)]
 pub(crate) struct Raw {
-    method: &'static str,
-    params: Value,
+    pub(crate) method: &'static str,
+    pub(crate) params: Value,
 }
 
 impl Serialize for Raw {
@@ -66,8 +66,9 @@ pub(crate) struct Driver {
     pub(crate) page: Page,
     pub(crate) ownership: Ownership,
     handler: tokio::task::JoinHandle<()>,
-    watchers: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) watchers: Vec<tokio::task::JoinHandle<()>>,
     pub(crate) notices: Arc<Mutex<Vec<Notice>>>,
+    pub(crate) extras: Arc<crate::page::extras::Extras>,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -125,6 +126,7 @@ impl Driver {
             handler,
             watchers: Vec::new(),
             notices: Arc::default(),
+            extras: Arc::default(),
         };
         driver.watch().await?;
         Ok(driver)
@@ -143,16 +145,33 @@ impl Driver {
             .await?;
         let dialog_page = self.page.clone();
         let dialog_notes = self.notices.clone();
+        let dialog_extras = self.extras.clone();
         self.watchers.push(tokio::spawn(async move {
             while let Some(event) = dialogs.next().await {
                 let kind = format!("{:?}", event.r#type).to_ascii_lowercase();
-                let accept = kind == "alert";
+                // Alerts are accepted; the rest as the script chose (dismissed by default).
+                let policy = dialog_extras.dialog_policy.lock().unwrap().clone();
+                let (accept, text) = match kind.as_str() {
+                    "alert" => (true, None),
+                    "confirm" => (policy.confirm, None),
+                    "prompt" => (policy.prompt.is_some(), policy.prompt.clone()),
+                    _ => (policy.beforeunload, None),
+                };
+                let mut params = json!({"accept": accept});
+                if let Some(text) = text {
+                    params["promptText"] = json!(text);
+                }
                 let _ = dialog_page
                     .execute(Raw {
                         method: "Page.handleJavaScriptDialog",
-                        params: json!({"accept": accept}),
+                        params,
                     })
                     .await;
+                dialog_extras.note_dialog(
+                    &kind,
+                    &event.message,
+                    if accept { "accepted" } else { "dismissed" },
+                );
                 dialog_notes.lock().unwrap().push(Notice {
                     kind: "dialog",
                     detail: format!("{kind}: {}", bounded(&event.message, 200)),
@@ -163,18 +182,24 @@ impl Driver {
         let mut targets = self.browser.event_listener::<EventTargetCreated>().await?;
         let own = self.page.target_id().clone();
         let popup_notes = self.notices.clone();
+        let popup_extras = self.extras.clone();
         self.watchers.push(tokio::spawn(async move {
             while let Some(event) = targets.next().await {
                 if event.target_info.opener_id.as_ref() == Some(&own) {
+                    popup_extras
+                        .popups
+                        .lock()
+                        .unwrap()
+                        .push(event.target_info.target_id.inner().clone());
                     popup_notes.lock().unwrap().push(Notice {
                         kind: "popup",
-                        detail: "the page opened a new tab or window; the native Browser keeps controlling the original page".into(),
+                        detail: "the page opened a new tab or window; the native Browser keeps controlling the original page (browserUse.waitForPopup() switches to it)".into(),
                         action: None,
                     });
                 }
             }
         }));
-        Ok(())
+        self.watch_extras().await
     }
 
     /// A browser-level command (not tied to the controlled page).
@@ -218,9 +243,15 @@ impl Driver {
     /// Switches to another existing page of the same browser. The previous
     /// page is left as it is, except a tab this host opened, which is closed.
     pub(crate) async fn use_target(&mut self, id: &str) -> Result<()> {
+        self.use_target_keeping(id, false).await
+    }
+
+    /// Like [`Self::use_target`]; with `keep`, a tab this host opened stays
+    /// open (for following a popup it opened).
+    pub(crate) async fn use_target_keeping(&mut self, id: &str, keep: bool) -> Result<()> {
         let page = find_page(&self.browser, id).await?;
         let previous = std::mem::replace(&mut self.page, page);
-        if self.ownership == Ownership::Tab {
+        if self.ownership == Ownership::Tab && !keep {
             let _ = previous.close().await;
         }
         if self.ownership != Ownership::Browser {

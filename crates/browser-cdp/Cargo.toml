@@ -10,6 +10,8 @@ name = "browser_cdp"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+regex = "1"
+sha2 = "0.10"
 # Pinned: the native driver was validated against this exact release.
 chromiumoxide = { version = "=0.9.1", default-features = false }
 chromiumoxide_types = "=0.9.1"

@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(crate) mod extras;
+
 const HELPERS: &str = include_str!("helpers.js");
 
 /// What a locator points at: a CSS string or a structured locator (text,
@@ -234,13 +236,20 @@ pub(crate) fn bounded(text: &str, limit: usize) -> String {
 
 impl Driver {
     async fn world(&self) -> OpResult<World> {
-        let tree = self
-            .call("Page.getFrameTree", json!({}))
-            .await
-            .map_err(cdp_failed)?;
-        let frame = tree["frameTree"]["frame"]["id"]
-            .as_str()
-            .ok_or_else(|| OpError::failed("cdp_error", "no main frame"))?;
+        let scoped = self.scoped_frame().map(|s| s.frame_id);
+        let tree;
+        let frame = match &scoped {
+            Some(id) => id.as_str(),
+            None => {
+                tree = self
+                    .call("Page.getFrameTree", json!({}))
+                    .await
+                    .map_err(cdp_failed)?;
+                tree["frameTree"]["frame"]["id"]
+                    .as_str()
+                    .ok_or_else(|| OpError::failed("cdp_error", "no main frame"))?
+            }
+        };
         let created = self
             .call(
                 "Page.createIsolatedWorld",
@@ -405,8 +414,16 @@ impl Driver {
                     .collect();
                 let x = xs.iter().sum::<f64>() / xs.len().max(1) as f64;
                 let y = ys.iter().sum::<f64>() / ys.len().max(1) as f64;
+                // Inside a frame the hit test runs in the frame's own viewport.
+                let (ox, oy) = self.scoped_frame().map(|s| s.offset).unwrap_or((0.0, 0.0));
                 let hit = self
-                    .helper(&world, Some(&element), "hits", &[json!(x), json!(y)], true)
+                    .helper(
+                        &world,
+                        Some(&element),
+                        "hits",
+                        &[json!(x - ox), json!(y - oy)],
+                        true,
+                    )
                     .await?["value"]
                     .clone();
                 if hit["ok"] != true {
@@ -543,10 +560,10 @@ impl Driver {
         key: &str,
         timeout: Duration,
     ) -> OpResult<Value> {
-        let Some(spec) = key_spec(key) else {
+        let Some(combo) = extras::key_combo(key) else {
             return Err(OpError::not_sent(
                 "invalid_argument",
-                format!("press does not know the key {key:?}; use Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character"),
+                format!("press does not know the key {key:?}; use Enter, Tab, Escape, Backspace, Delete, Insert, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space, F1-F12 or a single character, optionally after Control+, Shift+, Alt+, Meta+ or ControlOrMeta+"),
             ));
         };
         let (world, element, _, _) = self.ready_point(selector, nth, timeout, false).await?;
@@ -566,22 +583,9 @@ impl Driver {
                 format!("{selector:?} could not take the keyboard focus (nothing was pressed)"),
             ));
         }
-        let (name, code, vk, text) = spec;
-        let down = if text.is_empty() {
-            "rawKeyDown"
-        } else {
-            "keyDown"
-        };
-        for kind in [down, "keyUp"] {
-            let mut event = json!({"type": kind, "key": name, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
-            if kind == "keyDown" {
-                event["text"] = json!(text);
-                event["unmodifiedText"] = json!(text);
-            }
-            self.call("Input.dispatchKeyEvent", event)
-                .await
-                .map_err(|e| unknown(format!("{e:#}")))?;
-        }
+        self.send_combo(&combo)
+            .await
+            .map_err(|e| unknown(format!("{e:#}")))?;
         Ok(Value::Null)
     }
 
@@ -1061,6 +1065,19 @@ fn key_spec(key: &str) -> Option<(String, String, u32, String)> {
         "PageUp" => named("PageUp", "PageUp", 33, ""),
         "PageDown" => named("PageDown", "PageDown", 34, ""),
         "Space" | " " => named(" ", "Space", 32, " "),
+        "Insert" => named("Insert", "Insert", 45, ""),
+        "F1" => named("F1", "F1", 112, ""),
+        "F2" => named("F2", "F2", 113, ""),
+        "F3" => named("F3", "F3", 114, ""),
+        "F4" => named("F4", "F4", 115, ""),
+        "F5" => named("F5", "F5", 116, ""),
+        "F6" => named("F6", "F6", 117, ""),
+        "F7" => named("F7", "F7", 118, ""),
+        "F8" => named("F8", "F8", 119, ""),
+        "F9" => named("F9", "F9", 120, ""),
+        "F10" => named("F10", "F10", 121, ""),
+        "F11" => named("F11", "F11", 122, ""),
+        "F12" => named("F12", "F12", 123, ""),
         _ => {
             let mut chars = key.chars();
             let c = chars.next()?;
@@ -1079,6 +1096,45 @@ fn key_spec(key: &str) -> Option<(String, String, u32, String)> {
             };
             Some((c.to_string(), code, vk, c.to_string()))
         }
+    }
+}
+
+/// Puts files built from bytes into a file input and tells the page, as a
+/// person's choice in the file chooser would.
+const PUT_FILES: &str = "function(files) { const list = new DataTransfer(); for (const f of files) { const raw = atob(f.data); const bytes = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i); list.items.add(new File([bytes], f.name, { type: f.type })); } this.files = list.files; this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return this.files.length; }";
+
+/// A content type from the file name, for files built in the page.
+fn mime_of(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "bak" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
     }
 }
 
@@ -1304,29 +1360,14 @@ impl Driver {
 
     /// Sends one key to whatever has the focus.
     async fn press_spec(&self, key: &str) -> OpResult<()> {
-        let (name, code, vk, text) = key_spec(key)
+        let combo = extras::key_combo(key)
             .ok_or_else(|| OpError::not_sent("invalid_argument", format!("unknown key {key:?}")))?;
-        let down = if text.is_empty() {
-            "rawKeyDown"
-        } else {
-            "keyDown"
-        };
-        for kind in [down, "keyUp"] {
-            let mut event = json!({"type": kind, "key": name, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
-            if kind == "keyDown" {
-                event["text"] = json!(text);
-                event["unmodifiedText"] = json!(text);
-            }
-            self.call("Input.dispatchKeyEvent", event)
-                .await
-                .map_err(cdp_failed)?;
-        }
-        Ok(())
+        self.send_combo(&combo).await.map_err(cdp_failed)
     }
 
     /// page.keyboard.press / type: to the focused element, whatever it is.
     pub(crate) async fn keyboard(&self, op: &str, text: &str) -> OpResult<Value> {
-        if op == "press" && key_spec(text).is_none() {
+        if op == "press" && extras::key_combo(text).is_none() {
             return Err(OpError::not_sent(
                 "invalid_argument",
                 format!("press does not know the key {text:?}"),
@@ -1690,7 +1731,8 @@ impl Driver {
         &self,
         selector: &Spec,
         nth: Option<i64>,
-        files: &[std::path::PathBuf],
+        files: &[crate::UploadFile],
+        local: bool,
         timeout: Duration,
     ) -> OpResult<Value> {
         let world = self.world().await?;
@@ -1730,16 +1772,55 @@ impl Driver {
                 ))
             }
         }
-        let paths: Vec<String> = files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let call = self.call(
-            "DOM.setFileInputFiles",
-            json!({"files": paths, "objectId": element}),
-        );
-        match tokio::time::timeout(timeout.max(Duration::from_secs(1)), call).await {
-            Ok(Ok(_)) => Ok(json!({"files": files.len()})),
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        let call = if local {
+            // The browser reads this machine's disk: hand it the paths.
+            let paths: Vec<String> = files
+                .iter()
+                .map(|f| f.path.to_string_lossy().into_owned())
+                .collect();
+            self.call(
+                "DOM.setFileInputFiles",
+                json!({"files": paths, "objectId": element}),
+            )
+        } else {
+            // A browser elsewhere cannot open these paths: build the files in
+            // the page from their bytes, as a person's file chooser would.
+            use base64::Engine;
+            let mut payload = Vec::with_capacity(files.len());
+            for file in files {
+                let data = std::fs::read(&file.path).map_err(|_| {
+                    OpError::not_sent("file_not_found", format!("{:?} cannot be read", file.name))
+                })?;
+                payload.push(json!({
+                    "name": file.name,
+                    "type": mime_of(&file.name),
+                    "data": base64::engine::general_purpose::STANDARD.encode(data),
+                }));
+            }
+            self.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": element,
+                    "functionDeclaration": PUT_FILES,
+                    "arguments": [{"value": payload}],
+                    "returnByValue": true,
+                }),
+            )
+        };
+        match tokio::time::timeout(timeout.max(Duration::from_secs(5)), call).await {
+            Ok(Ok(reply)) if reply.get("exceptionDetails").is_none() => {
+                Ok(json!({"files": names, "via": if local { "path" } else { "page" }}))
+            }
+            Ok(Ok(reply)) => Err(OpError::OutcomeUnknown(format!(
+                "the files were sent but the page reported an error: {}",
+                bounded(
+                    reply["exceptionDetails"]["exception"]["description"]
+                        .as_str()
+                        .unwrap_or("error"),
+                    200
+                )
+            ))),
             Ok(Err(e)) => Err(OpError::OutcomeUnknown(format!(
                 "the files were sent but not confirmed: {}",
                 bounded(&format!("{e:#}"), 200)
