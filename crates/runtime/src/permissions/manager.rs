@@ -1098,6 +1098,8 @@ impl PermissionManager {
             // Listing the connected chats sends nothing.
             || (context.tool_name == crate::tools::im_notify::IM_NOTIFY_NAME
                 && context.tool_input["action"] == "list_targets")
+            // Only listing local connection profiles is a read. No action means run.
+            || (context.tool_name == "SSH" && context.tool_input["action"] == "list")
             // PR workflow reads do not authorize writes through the same tool.
             || (context.tool_name == "GitHub"
                 && crate::tools::github::is_read_operation(
@@ -1927,6 +1929,54 @@ mod policy_tests {
             PermissionResult::RequiresConfirmation(_)
         ));
         assert_eq!(decision.origin, DecisionOrigin::DefaultPrompt);
+    }
+
+    #[test]
+    fn ssh_list_is_read_only_but_respects_explicit_policy() {
+        let mut call = context("SSH");
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::AskPermissions,
+            PermissionMode::AcceptEdits,
+            PermissionMode::PlanMode,
+            PermissionMode::DontAsk,
+        ] {
+            let manager = manager(mode);
+            for input in [
+                serde_json::json!({"action":"list"}),
+                serde_json::json!({"action":"list","host":"example.invalid"}),
+            ] {
+                call.tool_input = input;
+                let decision = manager.evaluate_permission(&call);
+                assert_eq!(decision.result, PermissionResult::Granted, "{mode:?}");
+                assert!(!decision.classifier_eligible);
+            }
+            for action in [PermissionAction::Confirm, PermissionAction::Deny] {
+                manager.set_session_rules("session", HashMap::from([("SSH".into(), action)]));
+                let decision = manager.evaluate_permission(&call);
+                assert_eq!(decision.origin, DecisionOrigin::ExplicitRule);
+                assert_ne!(decision.result, PermissionResult::Granted);
+                assert!(!decision.classifier_eligible);
+            }
+        }
+        for input in [
+            serde_json::json!({"command":"pwd"}),
+            serde_json::json!({"action":"run","command":"pwd"}),
+            serde_json::json!({"action":"save"}),
+            serde_json::json!({"action":"delete"}),
+            serde_json::json!({"action":"unknown"}),
+        ] {
+            call.tool_input = input;
+            assert!(
+                manager(PermissionMode::Auto)
+                    .evaluate_permission(&call)
+                    .classifier_eligible
+            );
+            assert!(matches!(
+                manager(PermissionMode::PlanMode).check_permission(&call),
+                PermissionResult::Denied(_)
+            ));
+        }
     }
 
     #[test]
