@@ -157,3 +157,51 @@ Not verified: a real Windows machine and Tauri/WebView2 (no Windows host here; W
 | attach mode, `HTTP(S)_PROXY`/`ALL_PROXY=http://127.0.0.1:9`, `NO_PROXY=127.0.0.1,localhost` | same probe programs; **no** Chrome started | model fixture on loopback; CDP **directly** to `192.0.2.2:9444` (2: `/json/version` + WebSocket), none to the proxy port | passed |
 
 No `java`, `dsb`, `npx` or real `node`/`python` ran anywhere in either trace. Chrome's own process tree contacted Google hosts (and DNS) as recorded in phase A; that is Chrome's background traffic, not the controller. Not traced separately: compaction/resume and on-demand (`ToolLoad`) paths; the in-process ToolScript path is covered by unit tests, not by this trace.
+
+## Phase D — native latency and memory (N8)
+
+**No dsb baseline.** On Dec 28 the user chose not to build dsb in this environment, so the numbers below are native absolute values only. They are not a comparison: no speed-up or memory saving is claimed.
+
+Harness: `tools::browser::tests::bench_native_latency_and_memory` (`-p deepseek-code-runtime`, ignored), built with `cargo test --release`. It calls `native::execute`, the same entry an approved Browser call reaches in `builtins.rs`, so model generation and approval are excluded. Local Rust page (the `native_site` fixture), Chrome for Testing 156 **headful on Xvfb**, non-root, 4 vCPU Xeon 2.1 GHz. Nothing is pre-warmed: each call creates its QuickJS realm; Chrome starts on the first call of a session. Three full runs; raw samples in `evidence/phase-d-native-bench-headful*.json`.
+
+- Cold: a new session each time, from dispatch to the returned title (launch Chrome with a fresh profile, connect, `goto` local page, `title`), then `browserUse.close`. 7 per run.
+- Warm: one session, 3 warm-up rounds, then 40 rounds of the four operations in turn: empty call (`return 1`), title, form (goto + fill + click + wait for the server receipt + read it), screenshot.
+
+| Operation | Samples (ok / n) | p50 ms (run 1 / 2 / 3) | p95 ms (run 1 / 2 / 3) |
+|---|---|---|---|
+| cold start to first title | 21 / 21 | 413 / 419 / 412 | 1067 / 442 / 420 (run 1's first launch: 1067; the other 20 cold starts 396–442) |
+| empty call | 120 / 120 | 1.2 / 1.2 / 1.2 | 1.5 / 1.6 / 1.6 |
+| title | 120 / 120 | 2.1 / 2.2 / 2.3 | 2.5 / 2.8 / 2.7 |
+| form submit + receipt | 120 / 120, server count exactly 40 per run | 159.9 / 159.5 / 159.4 | 162.6 / 163.0 / 161.9 |
+| screenshot (1280×900 PNG to file) | 120 / 120 | 37.7 / 38.7 / 37.5 | 66.0 / 71.0 / 65.1 |
+
+Memory, PSS from `/proc/<pid>/smaps_rollup` (KiB; swap 0 in every sample, the machine has no swap). Peaks are sampled every 100 ms during the warm rounds, so a shorter spike can be missed.
+
+| Part | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| ① controller in-process, before any Browser use | 25 610 | 25 262 | 25 467 |
+| ① with a live page, idle (increment) | 36 626 (+11 016) | 36 404 (+11 142) | 36 336 (+10 869) |
+| ① peak during warm rounds | 37 242 | 37 492 | 37 076 |
+| ② external controller process (JVM, Node…) | none | none | none |
+| ③ Chrome process group, idle (14 processes) | 496 387 | 501 859 | 499 275 |
+| ③ Chrome peak | 563 211 | 582 701 | 579 653 |
+| ④ total idle (① with page + ③) | ≈533 000 | ≈538 300 | ≈535 600 |
+
+① is the test process that hosts the runtime library, not a full `dcl`: the increment (~11 MiB) is what opening one native page adds to the host process (QuickJS realm thread, Tokio tasks, chromiumoxide handler, buffers). It was not measured as "`dcl` with Browser vs the same `dcl` build without Browser". The Chrome group is headful Chrome on Xvfb with its GPU, network, storage and renderer processes; the same Chrome would run under dsb, so it is not a native-only cost.
+
+Observation: the form round trip (~160 ms) is dominated by navigation to a page served with `Connection: close` and the receipt wait's polling, not by the controller (an empty call is ~1.2 ms, a CDP-backed title ~2 ms).
+
+Not measured: dsb (no baseline), headless mode, Windows/macOS, a remote endpoint's latency, and memory of a full release `dcl`.
+
+## Final requirement table (N1–N8)
+
+| ID | 实现位置 | 命令/场景 | 实际结果与数量 | 证据路径 | 未验证/风险 |
+|---|---|---|---|---|---|
+| N1 全链路不依赖 Java/Node/dsb | `crates/browser-cdp`（chromiumoxide 0.9.1）、`crates/browser-use-rs`、`runtime/src/tools/browser/native.rs` | A 依赖审计；D strace 真实 dcl 端到端（启动模式、带代理的远程端点模式）；dsb 哨兵 + 失败桩 | 依赖树无 node/v8/napi/jni/pyo3；dcl 进程树没有运行 java、dsb、npx 或真正的 node/python；哨兵 **0** 次请求；控制端连接只到本机（或配置的端点），设了代理仍直连；无回退 | `evidence/phase-a-cargo-tree-features.txt`、`phase-a-process-split.txt`、`phase-d-zero-node-trace.txt` | dcl 自身的系统提示环境探测会跑 `node --version`/`python3 --version`（不属于 Browser 链路）；Chrome 自身仍访问 Google 后台；压缩/恢复和按需加载路径未单独跟踪 |
+| N2 一次 JS 脚本完成业务 | `prelude.js`、`script.rs`、`page.rs` | `live_script_acceptance_and_second_read`；CLI e2e | 方案验收脚本原样跑通，带中文/引号/换行的输入字节一致，服务端计数 **1**，6 步；第二次调用同页读回，计数仍 1；截图可读 | `evidence/phase-b-acceptance.png`、`phase-a-form.png` | — |
+| N3 受限 VM | `toolscript` `with_prelude`、`prelude.js`、`script.rs` | `browser-use-rs --lib`（10）、toolscript（51）、`live_script_failures_are_bounded_and_not_replayed` | 无 tools/require/fs/process/fetch/桥接；7 个不支持接口明确报错；死循环、永不完成的 Promise、64 MiB 内存上限、1 MiB 源码、取消、未等待动作均受控，下一次脚本正常 | 本文件 Phase B | 未做模糊测试 |
+| N4 所有权与生命周期 | `session.rs`（绑定文件、`File::try_lock`、进程内注册表）、`chrome.rs`（PDEATHSIG、进程组） | `live_session`（2）、`live_native_owned_page`、`live_remote`（2）、单元测试 | 跨进程只有一个所有者，另一个 Busy；宿主被 SIGKILL 时 Chrome 一起退出；崩溃后 `ensure_page:false` 不开页、绑定保留、重开为全新空白页且不重放；拒绝/仅加载不建状态；远程模式只关自己开的标签、接管页面只断开 | 本文件 Phase C 与拆分后一节 | Windows/macOS 启动路径未实测；远程端点的浏览器归用户所有，接管页面后的状态由用户负责 |
+| N5 不重放 | `script.rs` 执行台账、`page.rs` OutcomeUnknown、`recovery.rs` `CheckOrigin` | `live_native_owned_page`、`live_script_failures…`、CLI e2e | 吞掉未知结果并返回 ok 的脚本仍判为未知，后续点击未发送（计数 **0**）；同批兄弟调用和精确重放被拦；固定只读检查只读本会话活页；崩溃后为 Closed；服务端始终计数 **1** | 本文件 Phase B、C | — |
+| N6 权限与凭据 | `native.rs` `validate`、`builtins.rs` 原有审批/Hook/Vault 路径 | 单元测试（数据目录保持为空）、CLI e2e（批准、`--disallowed-tools` 拒绝、假 Vault 引用） | Vault 引用、saveToVault、openLoginLink、profile、attach_images、sensitive、嵌套 ToolScript 进程均在加锁、绑定或启动 Chrome 前拒绝；拒绝的 dcl 不建任何原生状态 | 本文件 Phase C | 原生凭据能力属 E，未实现；未逐项检查历史与缓存文件中无原值（预拒绝在读取原值之前） |
+| N7 兼容与回退 | `browser/mod.rs`、`engine_core.rs`、`toolscript_job.rs`（未设或 `dsb` 时走原路径） | runtime Browser 测试 49 过 4 忽略；CLI 3；`stable_prefix` 9；`dcl` bin 1；`cargo check --all-targets`；skills 82 | 默认 dsb 行为与工具定义不变，前缀稳定；dsb 绑定不读不改不迁移；切回只需新会话不设开关 | 本文件 Phase C；`docs/browser-tool.md` | dsb 真机用例需独立 dsb 服务，本环境未跑；显式切回只做了配置层测试 |
+| N8 内存与延迟 | `bench_native_latency_and_memory` | Release，三轮：冷启动 7×3、热调用 4 种各 40×3 | 成功率 100%；冷启动 p50 ≈ 410 ms；空调用 1.2 ms、标题 ≈ 2 ms、表单 ≈ 160 ms、截图 ≈ 38 ms（p50）；控制端进程增量 ≈ 11 MiB PSS，无外部控制进程；Chrome 进程组空闲 ≈ 490 MiB | `evidence/phase-d-native-bench-headful*.json` | **没有 dsb 基线**（用户选择不构建），不声称提速或省内存；未测完整 release dcl 的增量、无头模式、远程延迟、Windows/macOS |

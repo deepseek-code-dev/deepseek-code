@@ -1079,3 +1079,161 @@ async fn every_session_shell_exports_the_browser_task() -> Result<()> {
     }
     Ok(())
 }
+
+/// PSS and swap (KiB) of one process, from smaps_rollup.
+#[cfg(target_os = "linux")]
+fn pss_kib(pid: u32) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+    };
+    Some((field("Pss:")?, field("Swap:").unwrap_or(0)))
+}
+
+/// Summed PSS and swap (KiB) and process count of a process group.
+#[cfg(target_os = "linux")]
+fn group_pss_kib(pgid: u32) -> (u64, u64, usize) {
+    let mut total = (0, 0, 0);
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else { continue };
+        if rest.split_whitespace().nth(2).and_then(|g| g.parse::<u32>().ok()) != Some(pgid) {
+            continue;
+        }
+        if let Some((pss, swap)) = pss_kib(pid) {
+            total = (total.0 + pss, total.1 + swap, total.2 + 1);
+        }
+    }
+    total
+}
+
+/// Native latency and memory samples for the acceptance record (phase D).
+/// Writes raw samples and a summary to BROWSER_NATIVE_BENCH_OUT. Same entry
+/// as an approved Browser call (`native::execute`), local page, real Chrome.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "benchmark: needs a real Chrome and a display"]
+async fn bench_native_latency_and_memory() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+    let out = std::env::var("BROWSER_NATIVE_BENCH_OUT").context("BROWSER_NATIVE_BENCH_OUT")?;
+    let cold_runs: usize = std::env::var("BENCH_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let warm_rounds: usize = std::env::var("BENCH_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let (base, submissions) = native_site();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let me = std::process::id();
+    let run = |session: String, input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, &session, &input, false).await }
+    };
+    let chrome_pid = |session: &str| {
+        let layout = crate::data_layout::DataLayout::from_root(&root);
+        let paths = browser_use_rs::session::Paths::new(
+            &layout.state_dir("browser-native"),
+            &layout.cache_dir("tool-outputs").join("browser-native"),
+            session,
+        );
+        browser_use_rs::session::current(&paths)
+    };
+    let form_url = format!("{base}/form");
+    // Warm the process itself (allocator, TLS, runtime) without any Browser use.
+    let _ = run("bench-help".into(), json!({"code":"return browserUse.help()","ensure_page":false})).await?;
+    let before = pss_kib(me).context("self pss")?;
+
+    // Cold: a new session each time; from dispatch to the first title.
+    let mut cold = Vec::new();
+    for i in 0..cold_runs {
+        let session = format!("bench-cold-{i}");
+        let start = Instant::now();
+        let result = run(session.clone(), json!({"code":"await page.goto(browserUse.args.url); return await page.title()","args":{"url":form_url}})).await;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let ok = result.as_ref().is_ok_and(|v| v.to_string().contains("result: native"));
+        cold.push(json!({"ms": ms, "ok": ok}));
+        run(session, json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    }
+
+    // Warm: one session, warmed up, then the four operations alternated.
+    let warm = "bench-warm".to_string();
+    run(warm.clone(), json!({"code":"await page.goto(browserUse.args.url); return await page.title()","args":{"url":form_url}})).await?;
+    let pid = {
+        let controller = chrome_pid(&warm).context("controller")?;
+        let slot = controller.slot.lock().await;
+        slot.as_ref().and_then(browser_use_rs::ControlledPage::pid).context("pid")?
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let idle_self = pss_kib(me).context("self pss")?;
+    let idle_chrome = group_pss_kib(pid);
+    let ops: [(&str, Value, &str); 4] = [
+        ("empty", json!({"code":"return 1","ensure_page":false}), "result: 1"),
+        ("title", json!({"code":"return await page.title()","ensure_page":false}), "result: native"),
+        ("form", json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#go'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()","args":{"url":form_url,"v":"bench"},"ensure_page":false}), "已收到：bench"),
+        ("screenshot", json!({"code":"return await page.screenshot()","ensure_page":false}), ".png"),
+    ];
+    for _ in 0..3 {
+        for (_, input, _) in &ops {
+            run(warm.clone(), input.clone()).await?;
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak_self = Arc::new(AtomicU64::new(0));
+    let peak_chrome = Arc::new(AtomicU64::new(0));
+    let sampler = {
+        let (stop, peak_self, peak_chrome) = (stop.clone(), peak_self.clone(), peak_chrome.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if let Some((pss, _)) = pss_kib(me) {
+                    peak_self.fetch_max(pss, Ordering::SeqCst);
+                }
+                peak_chrome.fetch_max(group_pss_kib(pid).0, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
+    let forms_before = submissions.load(Ordering::SeqCst);
+    let mut warm_samples: std::collections::BTreeMap<&str, Vec<Value>> = Default::default();
+    for _ in 0..warm_rounds {
+        for (name, input, expect) in &ops {
+            let start = Instant::now();
+            let result = run(warm.clone(), input.clone()).await;
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let ok = result.as_ref().is_ok_and(|v| v.to_string().contains(expect));
+            warm_samples.entry(name).or_default().push(json!({"ms": ms, "ok": ok}));
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    sampler.join().ok();
+    let forms = submissions.load(Ordering::SeqCst) - forms_before;
+    let after_close = {
+        run(warm.clone(), json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        pss_kib(me)
+    };
+    let stats = |samples: &[Value]| {
+        let mut ms: Vec<f64> = samples.iter().filter(|s| s["ok"] == true).filter_map(|s| s["ms"].as_f64()).collect();
+        ms.sort_by(f64::total_cmp);
+        let pick = |q: f64| if ms.is_empty() { None } else { Some(ms[((ms.len() - 1) as f64 * q).round() as usize]) };
+        json!({"n": samples.len(), "ok": ms.len(), "p50_ms": pick(0.5), "p95_ms": pick(0.95), "min_ms": ms.first(), "max_ms": ms.last()})
+    };
+    let report = json!({
+        "chrome": std::env::var("DEEPSEEK_CODE_BROWSER_CHROME").ok(),
+        "headless": std::env::var(native::HEADLESS_ENV).ok(),
+        "cold": {"summary": stats(&cold), "samples": cold},
+        "warm": warm_samples.iter().map(|(k, v)| (k.to_string(), json!({"summary": stats(v), "samples": v}))).collect::<serde_json::Map<_, _>>(),
+        "form_submissions_in_warm_rounds": forms,
+        "memory_kib": {
+            "self_before_browser": {"pss": before.0, "swap": before.1},
+            "self_idle_with_page": {"pss": idle_self.0, "swap": idle_self.1},
+            "self_peak_sampled": peak_self.load(Ordering::SeqCst),
+            "self_after_close": after_close.map(|(pss, swap)| json!({"pss": pss, "swap": swap})),
+            "chrome_idle": {"pss": idle_chrome.0, "swap": idle_chrome.1, "processes": idle_chrome.2},
+            "chrome_peak_sampled": peak_chrome.load(Ordering::SeqCst),
+        },
+    });
+    std::fs::write(&out, serde_json::to_string_pretty(&report)?)?;
+    ensure!(forms == warm_rounds, "one submission per form round: {forms}");
+    Ok(())
+}
