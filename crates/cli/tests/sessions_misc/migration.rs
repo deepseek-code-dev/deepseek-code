@@ -134,6 +134,17 @@ fn legacy_skill_import_is_isolated_previewed_and_discoverable() {
         .unwrap()
         .iter()
         .any(|skill| skill["name"] == "Legacy Fixture"));
+    let hits = success(invoke(root, &["skills", "search", "legacy-fixture"]));
+    assert_eq!(hits[0]["name"], "Legacy Fixture");
+    assert_eq!(hits[0]["commandName"], "legacy-fixture");
+    for name in ["Legacy Fixture", "legacy-fixture"] {
+        let help = invoke(root, &["skills", "help", name]);
+        assert!(help.status.success());
+        assert_eq!(
+            String::from_utf8(help.stdout).unwrap().trim_end(),
+            markdown.trim_end()
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(source.join("example/SKILL.md")).unwrap(),
         markdown

@@ -1,4 +1,5 @@
 //! Discover only enabled, unambiguous skills that the shared engine can execute.
+pub(crate) mod listing;
 #[cfg(test)]
 use crate::fixture_sql::FixtureSql;
 use deepseek_code_core::{runtime::RuntimePaths, skills::SkillsManager};
@@ -458,9 +459,7 @@ pub async fn state_command(
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
-        (Some(name), None) => Ok(line(name)),
-        (Some(name), Some(label)) => {
-            let update: states::SkillState = label.parse()?;
+        (Some(name), state) => {
             let known = stored.contains_key(name)
                 || installed.contains_key(name)
                 || discovered.contains_key(name)
@@ -470,6 +469,8 @@ pub async fn state_command(
                     })?
                     .contains_key(name);
             anyhow::ensure!(known, "Unknown skill {name}");
+            let Some(label) = state else { return Ok(line(name)); };
+            let update: states::SkillState = label.parse()?;
             states::set(&paths.data_dir, name, update)?;
             Ok(format!("{name}  {}", update.label()))
         }

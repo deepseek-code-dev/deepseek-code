@@ -144,7 +144,6 @@ use args::{Cli, Commands, McpCommands, ModeCommands, OutputFormat, SessionComman
 use deepseek_code_core::{
     mcp::McpServerManager,
     runtime::{RuntimePaths, SessionStore},
-    skills::SkillsManager,
 };
 use std::{
     collections::BTreeMap,
@@ -1248,100 +1247,35 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     *preview,
                 )?);
             }
-            let manager = SkillsManager::with_path(paths.data_dir.join("skills"));
-            let skills = manager.load_skills().await?;
+            use skill_commands::listing;
+            let workspace = std::env::current_dir()?;
+            if let SkillsCommands::State { skill, state } = action {
+                println!("{}", skill_commands::state_command(
+                    &paths, &workspace, skill.as_deref(), state.as_deref(),
+                ).await?);
+                return Ok(());
+            }
+            let mut entries = listing::load(&paths, &workspace).await?;
             match action {
-                SkillsCommands::ImportLegacy { .. } => unreachable!(),
-                SkillsCommands::List => {
-                    use deepseek_code_core::skills::{discovery, states, SkillSource};
-                    let workspace = std::env::current_dir()?;
-                    let mode = deepseek_code_core::modes::active_mode_for_workspace(
-                        &paths.data_dir,
-                        Some(&workspace),
-                    );
-                    let stored = states::load(&paths.data_dir);
-                    // Match by path, not display name: slash names can be normalized,
-                    // and a project command may shadow an installed skill.
-                    let commands = discovery::discover_unfiltered(&paths.data_dir, &workspace);
-                    let by_dir: std::collections::HashMap<_, _> = commands
-                        .values()
-                        .filter_map(|cmd| Some((cmd.path.parent()?, cmd)))
-                        .collect();
-                    let listed = skills
-                        .iter()
-                        .map(|skill| {
-                            let bundled = skill.source == SkillSource::Bundled;
-                            let command = skill
-                                .source_dir
-                                .as_deref()
-                                .and_then(|dir| by_dir.get(std::path::Path::new(dir)));
-                            let name = command.map_or(&skill.name, |cmd| &cmd.name);
-                            let state = states::effective_in(&stored, name, bundled);
-                            let effective = deepseek_code_core::modes::effective_skill_state(
-                                &mode, &stored, name, bundled,
-                            );
-                            let enabled = command.is_some() && effective.enables(skill.enabled);
-                            let callable = enabled
-                                && mode.tools.allows_exact("Skill")
-                                && effective != states::SkillState::UserOnly
-                                && command.is_some_and(|cmd| cmd.model_invocable());
-                            let mut value = serde_json::to_value(skill)?;
-                            value["installed"] = true.into();
-                            value["state"] = serde_json::Value::String(state.label().into());
-                            value["enabled"] = state.enables(skill.enabled).into();
-                            value["activeMode"] = mode.id.as_str().into();
-                            value["modeEnabled"] = enabled.into();
-                            value["modelInvocable"] = callable.into();
-                            Ok(value)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    println!("{}", serde_json::to_string_pretty(&listed)?);
-                    return Ok(());
-                }
-                SkillsCommands::State { skill, state } => {
-                    let workspace = std::env::current_dir()?;
-                    println!(
-                        "{}",
-                        skill_commands::state_command(
-                            &paths,
-                            &workspace,
-                            skill.as_deref(),
-                            state.as_deref()
-                        )
-                        .await?
-                    );
-                    return Ok(());
-                }
-                SkillsCommands::Search { query } => {
-                    let query = query.to_lowercase();
-                    let selected: Vec<_> = skills
-                        .iter()
-                        .filter(|s| {
-                            format!("{} {}", s.name, s.description)
-                                .to_lowercase()
-                                .contains(&query)
-                        })
-                        .collect();
-                    println!("{}", serde_json::to_string_pretty(&selected)?);
-                    return Ok(());
-                }
-                SkillsCommands::Help { skill } | SkillsCommands::Execute { skill, .. } => {
-                    let found = skills
-                        .iter()
-                        .find(|s| &s.id == skill || &s.name == skill)
-                        .context("Skill not found")?;
-                    let content = manager.get_skill_content(&found.id, "SKILL.md")?;
-                    if let SkillsCommands::Execute { args, .. } = action {
-                        ensure!(found.enabled, "Skill is disabled");
-                        cli.original_user_input = Some(args.join(" "));
-                        skill_prompt = Some(format!(
-                            "Use this skill for the following task:\n\n{content}\n\nTask: {}",
-                            args.join(" ")
-                        ));
-                    } else {
-                        println!("{content}");
-                        return Ok(());
+                SkillsCommands::ImportLegacy { .. } | SkillsCommands::State { .. } => unreachable!(),
+                SkillsCommands::List | SkillsCommands::Search { .. } => {
+                    if let SkillsCommands::Search { query } = action {
+                        let query = query.to_lowercase();
+                        entries.retain(|entry| entry.skill.name.to_lowercase().contains(&query)
+                            || entry.command_name.to_lowercase().contains(&query)
+                            || entry.skill.description.to_lowercase().contains(&query));
                     }
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                    return Ok(());
+                }
+                SkillsCommands::Help { skill } => {
+                    let found = listing::find(&entries, skill)?;
+                    println!("{}", found.skill.content.as_deref().context("Skill content unavailable")?);
+                    return Ok(());
+                }
+                SkillsCommands::Execute { skill, args } => {
+                    cli.original_user_input = Some(args.join(" "));
+                    skill_prompt = Some(listing::find(&entries, skill)?.invocation(args)?);
                 }
             }
         }
@@ -2815,8 +2749,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     }
                 } else {
                     // Scripts keep the full JSON listing.
-                    let manager = SkillsManager::with_path(paths.data_dir.join("skills"));
-                    match manager.load_skills().await {
+                    match skill_commands::listing::load(&paths, &session.workspace).await {
                         Ok(listed) => match serde_json::to_string_pretty(&listed) {
                             Ok(text) => command_println!("{text}"),
                             Err(error) => command_eprintln!("Error: {error:#}"),

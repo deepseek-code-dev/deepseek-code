@@ -49,6 +49,94 @@ async fn model_skill_respond(
 }
 
 #[tokio::test]
+async fn project_skill_uses_the_same_winner_for_management_and_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let workspace = temp.path().join("project");
+    for (root, body) in [
+        (data.join("skills"), "GLOBAL_BODY"),
+        (workspace.join(".claude/skills"), "CLAUDE_BODY"),
+        (workspace.join(".agents/skills"), "PROJECT_BODY $ARGUMENTS"),
+    ] {
+        let dir = root.join("upwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: upwork\ndescription: Check replies\n---\n{body}")).unwrap();
+    }
+    let command = || {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"));
+        cmd.current_dir(temp.path()).arg("--data-dir").arg(&data).arg("-C").arg(&workspace)
+            .env_remove("DEEPSEEK_CODE_DATA_DIR").kill_on_drop(true);
+        cmd
+    };
+    for args in [vec!["list"], vec!["search", "check replies"]] {
+        let out = command().arg("skills").args(args).output().await.unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let hits: Vec<_> = rows.iter().filter(|row| row["name"] == "upwork").collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["source"], "project");
+        assert_eq!(hits[0]["modeEnabled"], true);
+        assert_eq!(hits[0]["modelInvocable"], true);
+    }
+    let help = command().args(["skills", "help", "upwork"]).output().await.unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("PROJECT_BODY"));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(respond)).with_state(requests.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let out = command().env("SKILL_FIXTURE_KEY", "fixture")
+        .args(["--base-url", &endpoint, "--api-format", "openai", "--api-key-env", "SKILL_FIXTURE_KEY",
+            "--model", "fixture", "skills", "execute", "upwork", "inbox"]).output().await.unwrap();
+    server.abort();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sent = serde_json::to_string(&*requests.lock().unwrap()).unwrap();
+    assert!(sent.contains("PROJECT_BODY inbox"));
+    assert!(!sent.contains("GLOBAL_BODY") && !sent.contains("CLAUDE_BODY"));
+    let off = command().args(["skills", "state", "upwork", "off"]).output().await.unwrap();
+    assert!(off.status.success());
+    let denied = command().args(["skills", "execute", "upwork"]).output().await.unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("disabled"));
+}
+
+#[tokio::test]
+async fn skills_execute_uses_the_slash_name_for_an_installed_display_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let dir = data.join("skills/example");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: Legacy Fixture\ndescription: Imported fixture\n---\nLEGACY_BODY $ARGUMENTS",
+    )
+    .unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/v1/chat/completions", post(respond))
+        .with_state(requests.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_dcl"))
+        .current_dir(temp.path())
+        .env("SKILL_FIXTURE_KEY", "fixture")
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--base-url", &endpoint, "--api-format", "openai"])
+        .args(["--api-key-env", "SKILL_FIXTURE_KEY", "--model", "fixture"])
+        .args(["skills", "execute", "Legacy Fixture", "inbox"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    server.abort();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sent = serde_json::to_string(&*requests.lock().unwrap()).unwrap();
+    assert!(sent.contains("LEGACY_BODY inbox"));
+}
+
+#[tokio::test]
 async fn skills_execute_warns_once_for_missing_classifier() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
