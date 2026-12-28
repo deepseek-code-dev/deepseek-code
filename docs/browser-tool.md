@@ -261,8 +261,9 @@ and the business receipt, never by running it again.
 **Data lifecycle:** per session, under the data directory:
 `state/browser-native/<sha256>.json` (binding), `<sha256>.lock`
 (cross-process owner lock, released by the OS), `<sha256>-profile` (Chrome
-profile, replaced on the next launch, removed by `browserUse.close`), and
-screenshots under `cache/tool-outputs/browser-native/`. The dsb binding
+profile, replaced on the next launch, removed by `browserUse.close`),
+`<sha256>-downloads` (files from `page.waitForDownload()`, only in a Chrome
+this session launched), and screenshots and PDFs under `cache/tool-outputs/browser-native/`. The dsb binding
 `state/browser-bindings` is not read, changed or migrated. Chrome ends with
 `dcl`, including on SIGKILL. An attached browser keeps its own profile and
 pages.
