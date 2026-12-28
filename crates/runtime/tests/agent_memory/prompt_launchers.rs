@@ -230,7 +230,8 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             // Remote development: the binary to copy to the host, the agent
             // there, and the check for dcl's own MCP server.
             | ("client.rs", "find")
-            | ("agent.rs", "relay" | "agent")
+            // Both remote roles now resolve the executable before starting Tokio.
+            | ("agent.rs", "run_from_args")
             | ("mcp.rs", "own")
     ) || reviewed_test_lookup(file, function)
 }
@@ -308,6 +309,12 @@ fn dcl_prompt_launches_require_the_origin_builder() {
     assert_ne!(mutated, headless);
     assert!(!bypasses("headless.rs", &mutated).is_empty());
     for (file, source, from, to) in [
+        (
+            "agent.rs",
+            include_str!("../../src/remote_project/agent.rs"),
+            r#".args(["remote-agent", "--serve"])"#,
+            r#".args(["remote-agent", "--serve"]).arg(task)"#,
+        ),
         (
             "background_sessions.rs",
             include_str!("../../src/services/background_sessions.rs"),
