@@ -104,53 +104,111 @@ pub fn availability() -> Result<PathBuf> {
 
 /// One running Chrome and the private profile it owns.
 pub struct ChromeProcess {
-    child: tokio::process::Child,
-    profile: Option<tempfile::TempDir>,
+    child: std::process::Child,
+    profile: Option<PathBuf>,
     pub(crate) ws_url: String,
     pub(crate) pid: u32,
 }
 
+/// Chrome is started from one thread that lives as long as the process, so
+/// Linux's parent-death signal ends Chrome when dcl itself ends, even if it
+/// is killed. (The signal follows the thread that forked, not the process.)
+fn spawn(mut command: std::process::Command) -> std::io::Result<std::process::Child> {
+    type Job = (
+        std::process::Command,
+        std::sync::mpsc::Sender<std::io::Result<std::process::Child>>,
+    );
+    static LAUNCHER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> =
+        std::sync::OnceLock::new();
+    let sender = LAUNCHER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("browser-launcher".into())
+            .spawn(move || {
+                for (mut command, reply) in rx {
+                    let _ = reply.send(command.spawn());
+                }
+            })
+            .expect("browser launcher thread");
+        std::sync::Mutex::new(tx)
+    });
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl and getppid are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    let (reply, answer) = std::sync::mpsc::channel();
+    sender
+        .lock()
+        .unwrap()
+        .send((command, reply))
+        .map_err(|_| std::io::Error::other("launcher stopped"))?;
+    answer
+        .recv()
+        .map_err(|_| std::io::Error::other("launcher stopped"))?
+}
+
 impl ChromeProcess {
-    /// Starts a visible (or, for explicit tests, headless) Chrome.
-    pub async fn launch(executable: &Path, headless: bool, deadline: Instant) -> Result<Self> {
+    /// Starts a visible (or, for explicit tests, headless) Chrome with a fresh
+    /// profile at `profile`. Anything already there is ours and is removed.
+    pub async fn launch(
+        executable: &Path,
+        headless: bool,
+        profile: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self> {
         availability()?;
-        let profile = tempfile::Builder::new()
-            .prefix("dcl-browser-")
-            .tempdir()
-            .context("Cannot create a private Chrome profile")?;
-        let mut command = tokio::process::Command::new(executable);
+        if profile.exists() {
+            std::fs::remove_dir_all(&profile)
+                .context("Cannot remove the previous native Browser profile")?;
+        }
+        std::fs::create_dir_all(&profile).context("Cannot create a private Chrome profile")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut command = std::process::Command::new(executable);
         command
             .args(ARGS)
-            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg(format!("--user-data-dir={}", profile.display()))
             .args(headless.then_some("--headless=new"))
             .arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
         #[cfg(unix)]
-        command.process_group(0);
-        let child = command
-            .spawn()
-            .with_context(|| format!("Cannot start {}", executable.display()))?;
-        let pid = child.id().context("Chrome exited at once")?;
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child =
+            spawn(command).with_context(|| format!("Cannot start {}", executable.display()))?;
+        let pid = child.id();
         let mut process = Self {
             child,
             profile: Some(profile),
             ws_url: String::new(),
             pid,
         };
-        process.ws_url = process.wait_for_port(deadline).await?;
+        match process.wait_for_port(deadline).await {
+            Ok(url) => process.ws_url = url,
+            Err(error) => {
+                process.shutdown().await;
+                return Err(error);
+            }
+        }
         Ok(process)
     }
 
     async fn wait_for_port(&mut self, deadline: Instant) -> Result<String> {
-        let file = self
-            .profile
-            .as_ref()
-            .unwrap()
-            .path()
-            .join("DevToolsActivePort");
+        let file = self.profile.as_ref().unwrap().join("DevToolsActivePort");
         loop {
             if let Some(status) = self.child.try_wait()? {
                 bail!("Chrome exited during startup ({status}). On Linux check that its sandbox can start and that a display is available");
@@ -171,16 +229,20 @@ impl ChromeProcess {
     /// Ends the whole process group and removes the private profile.
     pub async fn shutdown(mut self) {
         self.kill_group();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+        for _ in 0..100 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if let Some(profile) = self.profile.take() {
             // Chrome's helpers can still hold files for a moment after the main process exits.
-            for _ in 0..20 {
-                if std::fs::remove_dir_all(profile.path()).is_ok() || !profile.path().exists() {
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let _ = profile.close();
         }
     }
 
@@ -194,7 +256,7 @@ impl ChromeProcess {
         unsafe {
             libc::kill(-(self.pid as i32), libc::SIGKILL);
         }
-        let _ = self.child.start_kill();
+        let _ = self.child.kill();
     }
 }
 
@@ -202,6 +264,7 @@ impl Drop for ChromeProcess {
     fn drop(&mut self) {
         if self.profile.is_some() {
             self.kill_group();
+            let _ = self.child.try_wait();
         }
     }
 }

@@ -11,7 +11,7 @@ const BUDGET: Duration = Duration::from_secs(60);
 
 async fn page(dir: &std::path::Path) -> OwnedPage {
     let options = LaunchOptions::discover().expect("Chrome must be available for live tests");
-    OwnedPage::launch(&options, dir.join("shots"))
+    OwnedPage::launch(&options, dir.join("profile"), dir.join("shots"))
         .await
         .expect("launch")
 }

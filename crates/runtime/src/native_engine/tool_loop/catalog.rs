@@ -1022,7 +1022,7 @@ impl ToolLoopExecutor {
             base = base.with_mode(&mode);
         }
         Ok((
-            base.with_browser_available(self.browser.is_some())
+            base.with_browser_available(self.browser.is_some() || self.native_browser)
                 .with_edit_profile(self.edit_tool_profile),
             script_only,
         ))

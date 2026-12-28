@@ -12,7 +12,7 @@ use std::time::Duration;
 
 async fn slot(dir: &std::path::Path) -> PageSlot {
     let options = LaunchOptions::discover().expect("Chrome must be available for live tests");
-    let page = OwnedPage::launch(&options, dir.join("shots"))
+    let page = OwnedPage::launch(&options, dir.join("profile"), dir.join("shots"))
         .await
         .expect("launch");
     Arc::new(tokio::sync::Mutex::new(Some(page)))

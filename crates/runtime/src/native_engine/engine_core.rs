@@ -1383,12 +1383,24 @@ impl QueryEngine {
         // Probe only to choose the session default. A backend coming online
         // later must not reorder the catalog; ToolLoad and explicit settings
         // still work, and execution always verifies the current endpoint.
-        let browser = if customization.loading("Browser").on_demand
+        let probe_browser = customization.loading("Browser").on_demand
             && !customization.tool_loading.contains_key("Browser")
-            && !customization.is_disabled("Browser")
-        {
+            && !customization.is_disabled("Browser");
+        let backend_kind = crate::tools::browser::native::selected();
+        let (browser, browser_available) = if !probe_browser {
+            (None, false)
+        } else if !matches!(backend_kind, Ok(crate::tools::browser::native::Kind::Dsb)) {
+            // Native (or an invalid choice): a bounded local check only. No
+            // dsb discovery, port probe or binding happens in this mode.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let available = backend_kind.is_ok()
+                && *options.browser_resident.get_or_insert_with(crate::tools::browser::native::available);
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let available = false;
+            (None, available)
+        } else {
             use crate::tools::browser::Backend;
-            match options.browser_resident {
+            let backend = match options.browser_resident {
                 Some(true) => Backend::discover().ok(),
                 Some(false) => None,
                 None => {
@@ -1396,12 +1408,12 @@ impl QueryEngine {
                     options.browser_resident = Some(backend.is_some());
                     backend
                 }
-            }
-        } else {
-            None
+            };
+            let available = backend.is_some();
+            (backend, available)
         };
         let customization = customization
-            .with_browser_available(browser.is_some())
+            .with_browser_available(browser_available)
             .with_edit_profile(edit_tool_profile);
         let memory = match crate::services::memory_files::config(&plugin_context) {
             Ok(config) => config,
@@ -2264,6 +2276,7 @@ impl QueryEngine {
         .with_read_only_shell(agent_read_only)
         .with_prompt_profile(prompt_profile)
         .with_edit_tool_profile(edit_tool_profile)
+        .with_native_browser(browser.is_none() && browser_available)
         .with_browser(browser)
         .with_turn_context(turn_context)
         .with_bundled_resources(self.bundled_resources.clone())

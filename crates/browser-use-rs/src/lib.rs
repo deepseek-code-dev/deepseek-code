@@ -72,10 +72,17 @@ pub struct OwnedPage {
 }
 
 impl OwnedPage {
-    pub async fn launch(options: &LaunchOptions, screenshots: PathBuf) -> Result<Self> {
+    /// Launches Chrome with its profile at `profile` (removed first if it
+    /// exists, and again on close) and saves screenshots under `screenshots`.
+    pub async fn launch(
+        options: &LaunchOptions,
+        profile: PathBuf,
+        screenshots: PathBuf,
+    ) -> Result<Self> {
         let deadline = Instant::now() + options.startup_timeout;
         let chrome =
-            chrome::ChromeProcess::launch(&options.executable, options.headless, deadline).await?;
+            chrome::ChromeProcess::launch(&options.executable, options.headless, profile, deadline)
+                .await?;
         let driver =
             match tokio::time::timeout_at(deadline.into(), cdp::Driver::connect(&chrome.ws_url))
                 .await

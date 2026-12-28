@@ -99,6 +99,8 @@ impl ToolLoopExecutor {
             permission_manager: None,
             file_memory: None,
             browser: None,
+            browser_in_job: false,
+            native_browser: false,
             browser_binding: None,
             edit_tool_profile: crate::services::customization::EditToolProfile::Legacy,
             prompt_profile: PromptProfile::Desktop,
@@ -455,6 +457,18 @@ impl ToolLoopExecutor {
 
     pub(crate) fn with_browser(mut self, browser: Option<crate::tools::browser::Backend>) -> Self {
         self.browser = browser;
+        self
+    }
+
+    /// The native Browser is available as the session default.
+    pub(crate) fn with_native_browser(mut self, available: bool) -> Self {
+        self.native_browser = available;
+        self
+    }
+
+    /// Marks an executor that runs inside a ToolScript job.
+    pub(crate) fn with_browser_in_job(mut self) -> Self {
+        self.browser_in_job = true;
         self
     }
 

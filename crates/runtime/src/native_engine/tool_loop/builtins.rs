@@ -639,6 +639,15 @@ impl ToolLoopExecutor {
                 .ok_or_else(|| anyhow!("Browser requires a runtime data directory"))?;
             let session = self.conv_id.as_deref()
                 .ok_or_else(|| anyhow!("Browser requires a session"))?;
+            // The host's choice; an unknown value is refused, never mapped to dsb.
+            if crate::tools::browser::native::selected()? == crate::tools::browser::native::Kind::Native {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    use crate::tools::browser::native;
+                    let run = Box::pin(native::execute(root, session, tool_input, self.browser_in_job));
+                    return Box::pin(self.recovery.run_browser(&native::Native, root, session, tool_input, run)).await;
+                }
+            }
             let mut backend = match &self.browser {
                 Some(backend) => backend.clone(),
                 None => crate::tools::browser::Backend::discover()?,

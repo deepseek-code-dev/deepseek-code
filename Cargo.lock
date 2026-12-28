@@ -2947,6 +2947,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cron",
+ "deepseek-code-browser-use-rs",
  "deepseek-code-computer-control",
  "deepseek-code-computer-use",
  "deepseek-code-core",

@@ -129,7 +129,7 @@ impl Recovery {
     /// Part of the approved serial Browser body, never a new tool invocation.
     pub(super) async fn run_browser<T: Into<Value>>(
         &self,
-        backend: &crate::tools::browser::Backend,
+        backend: &impl crate::tools::browser::CheckOrigin,
         root: &std::path::Path,
         session: &str,
         input: &Value,

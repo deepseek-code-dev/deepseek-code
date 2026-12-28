@@ -925,6 +925,115 @@ async fn live_owned_blank_page() -> Result<()> {
     result
 }
 
+/// A one-page local site that counts submissions on the server.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn native_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let page = if line.starts_with("POST") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!("已收到：{}", String::from_utf8_lossy(&body))
+            } else {
+                "<!doctype html><meta charset=utf-8><title>native</title><textarea id=name></textarea>\
+                 <button id=go onclick=\"fetch('/s',{method:'POST',body:document.getElementById('name').value}).then(r=>r.text()).then(t=>{const p=document.createElement('p');p.id='receipt';p.textContent=t;document.body.append(p)})\">go</button>".into()
+            };
+            let mut stream = stream;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    (base, count)
+}
+
+/// The native backend against a real Chrome: start, reuse across calls,
+/// Busy, recovery check, crash, reopen and close. Needs a non-root user, a
+/// display (Xvfb counts) and Chrome (DEEPSEEK_CODE_BROWSER_CHROME or PATH).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_native_owned_page() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (base, submissions) = native_site();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-native", &input, false).await }
+    };
+    let first = run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#go'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()",
+        "args":{"url":format!("{base}/form"),"v":"中文 \"q\"\nline"},"state":true})).await?;
+    println!("{first}");
+    let first = first.as_str().unwrap();
+    ensure!(first.contains("run_script OK") && first.contains("已收到：中文"), "first call");
+    ensure!(first.contains("\"title\":\"native\"") && first.contains("/form"), "state:true shows URL and title");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "one submission");
+    // Reuse: the same page, read-only, no reload and no second submission.
+    let second = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
+    ensure!(second.as_str().unwrap().contains("已收到：中文"), "page reused: {second}");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "still one submission");
+    // A concurrent call of the same session is Busy and sends nothing.
+    let slow = run(json!({"code":"await page.locator('#never').waitFor({timeout: 1500}).catch(() => {}); return 1","ensure_page":false}));
+    let racing = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        run(json!({"code":"await page.click('#go'); return 2","ensure_page":false})).await
+    };
+    let (slow, racing) = tokio::join!(slow, racing);
+    slow?;
+    let busy = racing.unwrap_err();
+    ensure!(classify_failure(&busy) == Some(BrowserFailure::Busy), "{busy:#}");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "busy call sent nothing");
+    // An unknown outcome carries a native target, and the fixed check reads the live page.
+    let unknown = run(json!({"code":"await page.evaluate(() => new Promise(() => {}))","ensure_page":false,"timeout_ms":1500})).await.unwrap_err();
+    ensure!(classify_failure(&unknown) == Some(BrowserFailure::OutcomeUnknown), "{unknown:#}");
+    let target = unknown_target(&unknown).cloned().context("native target")?;
+    ensure!(native::check_origin(tmp.path(), "live-native", &target).await == OriginCheck::Checked, "origin check");
+    // A crashed Chrome: the binding stays, the page is gone, ensure_page:false opens nothing.
+    let pid = {
+        let paths = browser_use_rs::session::Paths::new(
+            &crate::data_layout::DataLayout::from_root(tmp.path()).state_dir("browser-native"),
+            &crate::data_layout::DataLayout::from_root(tmp.path()).cache_dir("tool-outputs").join("browser-native"),
+            "live-native",
+        );
+        let controller = browser_use_rs::session::current(&paths).context("controller")?;
+        let slot = controller.slot.lock().await;
+        slot.as_ref().and_then(browser_use_rs::OwnedPage::pid).context("pid")?
+    };
+    // SAFETY: the test's own Chrome.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    ensure!(native::check_origin(tmp.path(), "live-native", &target).await == OriginCheck::Closed, "closed after crash");
+    let none = run(json!({"code":"return await page.url()","ensure_page":false})).await.unwrap_err();
+    ensure!(format!("{none:#}").contains("no_page"), "{none:#}");
+    ensure!(native::binding_hint(tmp.path(), "live-native").contains("bound (task_id="), "binding kept");
+    // ensure_page opens a fresh page and says so; nothing is replayed.
+    let reopened = run(json!({"code":"return await page.url()"})).await?;
+    println!("{reopened}");
+    ensure!(reopened.as_str().unwrap().contains("about:blank"), "fresh page");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "no replay after reopen");
+    let closed = run(json!({"code":"await browserUse.close({}); return 'closed'","ensure_page":false})).await?;
+    ensure!(closed.as_str().unwrap().contains("result: closed"), "closed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_session_shell_uses_the_browser_task_before_and_after_binding() -> Result<()> {
     let (b, calls) = mock().await;
