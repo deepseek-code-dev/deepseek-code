@@ -3037,6 +3037,7 @@ mod tests {
         let (_temp, work, roots) = setup();
         let outside = work.parent().unwrap().join("outside.txt");
         let plan = DiskPlan {
+            warnings: Vec::new(),
             changes: vec![DiskChange::Add {
                 path: outside.clone(),
                 raw_path: "outside.txt".into(),

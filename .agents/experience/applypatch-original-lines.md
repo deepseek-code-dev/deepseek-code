@@ -5,18 +5,18 @@ description: A later ambiguous ApplyPatch hunk reports candidate line numbers sh
 
 ## Symptom
 
-After an earlier hunk adds or removes lines, a rejected patch points to the wrong lines in the unchanged file. An insertion using only a closing brace can have several valid matches.
+After an earlier hunk adds or removes lines, a rejected patch points to the wrong lines in the unchanged file. A later hunk referring back to an earlier line can also report a mismatch and discard real edits, even if it only repeats context.
 
 ## Cause
 
-Preflight splices each hunk into an in-memory buffer. Search positions in that buffer include earlier edits even though none of them is on disk. A repeated context line is still ambiguous: the added lines are not search terms.
+The old preflight spliced each hunk into an in-memory buffer and searched only forward. Positions included earlier edits even though none were on disk. A trailing context-only hunk still required a match in the remaining suffix.
 
 ## Fix
 
-Search only the untouched suffix. Its original zero-based start is the original line count minus the suffix length. Include any anchor offset when reporting positions, but splice at the current buffer position. Reject ambiguous matches; retry the complete patch with a distinctive adjacent line as context.
+Locate ranges in the original input. Warn and skip context-only hunks. Keep suffix matching for ordered edits. When a hunk matches only earlier, require global uniqueness for all edits, sort and reject overlaps before reverse splicing. Ambiguous matches still need a distinctive adjacent line.
 
 ## Verification
 
-`cargo test --locked -p deepseek-code-core --lib multi_hunk_errors_use_original_line_numbers_and_require_unique_context` covers insertions, deletions, repeated anchors, missing patterns and a successful retry with unique context.
+`cargo test --locked -p deepseek-code-runtime --lib tools::apply_patch::tests::` covers original line numbers, repeated anchors, reordered disjoint edits, overlaps and duplicate insertions.
 
-`cargo test --locked -p deepseek-code-cli --test tools_cli apply_patch_tool::ambiguous_hunk_reports_read_positions_and_allows_a_whole_patch_retry` checks the model-visible error after a five-line shift and both files' final bytes after retrying with an adjacent function signature.
+`cargo test --locked -p deepseek-code-cli --test tools_cli apply_patch_tool::` includes `ambiguous_hunk_reports_read_positions_and_is_retried_alone` and `context_only_tail_warns_without_losing_real_edits`.

@@ -471,6 +471,7 @@ impl PatchInputs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PatchPlan {
     pub changes: Vec<PlannedChange>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -508,6 +509,7 @@ pub(crate) fn plan_patch(
     inputs: &PatchInputs,
 ) -> Result<PatchPlan, PatchError> {
     let mut changes = Vec::with_capacity(patch.operations.len());
+    let mut warnings = Vec::new();
     for operation in &patch.operations {
         match operation {
             PatchOperation::Add { path, contents } if !inputs.contains(path) => {
@@ -525,7 +527,7 @@ pub(crate) fn plan_patch(
             }
             PatchOperation::Update { path, hunks } => {
                 let old_contents = existing(inputs, path, "Update File")?;
-                let new_contents = apply_update(path, old_contents, hunks)?;
+                let new_contents = apply_update(path, old_contents, hunks, &mut warnings)?;
                 changes.push(PlannedChange::Update {
                     path: path.clone(),
                     old_contents: old_contents.to_vec(),
@@ -547,7 +549,7 @@ pub(crate) fn plan_patch(
                         message: "Move destination already exists in the supplied state".into(),
                     });
                 }
-                let new_contents = apply_update(from, old_contents, hunks)?;
+                let new_contents = apply_update(from, old_contents, hunks, &mut warnings)?;
                 changes.push(PlannedChange::Move {
                     from: from.clone(),
                     to: to.clone(),
@@ -557,7 +559,7 @@ pub(crate) fn plan_patch(
             }
         }
     }
-    Ok(PatchPlan { changes })
+    Ok(PatchPlan { changes, warnings })
 }
 
 fn existing<'a>(inputs: &'a PatchInputs, path: &str, role: &str) -> Result<&'a [u8], PatchError> {
@@ -573,7 +575,61 @@ struct SourceLine {
     term: Option<&'static str>,
 }
 
-fn apply_update(path: &str, contents: &[u8], hunks: &[UpdateHunk]) -> Result<Vec<u8>, PatchError> {
+/// Locate on the original file, never on text added by another hunk.
+fn locate_hunk(
+    path: &str,
+    lines: &[SourceLine],
+    start: usize,
+    number: usize,
+    hunk: &UpdateHunk,
+) -> Result<std::ops::Range<usize>, PatchError> {
+    let anchor = hunk
+        .context
+        .as_deref()
+        .map(|text| {
+            find_context_anchor(&lines[start..], text, start, path, number).map(|at| start + at)
+        })
+        .transpose()?;
+    let pattern: Vec<_> = hunk
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
+            HunkLine::Add(_) => None,
+        })
+        .collect();
+    if pattern.is_empty() {
+        let at = if let Some(at) = anchor {
+            at + 1
+        } else if lines.is_empty() || hunk.end_of_file {
+            lines.len()
+        } else {
+            return Err(PatchError::Update {
+                path: path.to_owned(), hunk: number, mismatch: None,
+                message: "insertion-only hunk needs an unambiguous location: an empty file, a unique '@@ context' anchor, or '*** End of File'".into(),
+            });
+        };
+        return Ok(at..at);
+    }
+    let offset = anchor.unwrap_or(start);
+    let at = offset
+        + find_unique_match(
+            &lines[offset..],
+            &pattern,
+            offset,
+            hunk.end_of_file,
+            path,
+            number,
+        )?;
+    Ok(at..at + pattern.len())
+}
+
+fn apply_update(
+    path: &str,
+    contents: &[u8],
+    hunks: &[UpdateHunk],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<u8>, PatchError> {
     // A move/update without hunks is a pure rename: arbitrary bytes are valid.
     if hunks.is_empty() {
         return Ok(contents.to_vec());
@@ -597,102 +653,72 @@ fn apply_update(path: &str, contents: &[u8], hunks: &[UpdateHunk]) -> Result<Vec
         None => (false, text),
     };
     let mut lines = split_lines(body);
-    let original_len = lines.len();
     let preferred_terminator = lines.iter().find_map(|line| line.term).unwrap_or("\n");
     let preserve_no_final_newline = !body.is_empty() && !body.ends_with('\n');
-    let mut search_start = 0;
-
-    for (hunk_index, hunk) in hunks.iter().enumerate() {
-        let hunk_number = hunk_index + 1;
-        // Earlier hunks only change the prefix. Report positions in the original
-        // file that Read showed, not in the partially edited buffer.
-        let remaining = &lines[search_start..];
-        let original_start = original_len - remaining.len();
-        let anchor = hunk
-            .context
-            .as_deref()
-            .map(|context| {
-                find_context_anchor(remaining, context, original_start, path, hunk_number)
-            })
-            .transpose()?;
-
-        let old_pattern: Vec<&str> = hunk
+    let mut edits: Vec<(usize, std::ops::Range<usize>, &UpdateHunk)> = Vec::new();
+    let mut cursor = 0;
+    let mut unordered = false;
+    for (index, hunk) in hunks.iter().enumerate() {
+        let number = index + 1;
+        if hunk
+            .lines
+            .iter()
+            .all(|line| matches!(line, HunkLine::Context(_)))
+        {
+            warnings.push(format!("{path} (hunk {number}): ignored context-only hunk; no additions or removals. Check for missing edits."));
+            continue;
+        }
+        // Preserve suffix disambiguation for ordered patches. Once order fails,
+        // every hunk must stand on its own, including those already located.
+        let range = match locate_hunk(path, &lines, cursor, number, hunk) {
+            Ok(range) => range,
+            Err(error) if cursor > 0 => {
+                let Ok(range) = locate_hunk(path, &lines, 0, number, hunk) else {
+                    return Err(error);
+                };
+                for (previous, _, prior) in &edits {
+                    locate_hunk(path, &lines, 0, *previous, prior)?;
+                }
+                unordered = true;
+                warnings.push(format!("{path} (hunk {number}): out of order at original line {}; preceding hunk ends at line {cursor}. Sorted by original position.", range.start + 1));
+                range
+            }
+            Err(error) => return Err(error),
+        };
+        cursor = if unordered { 0 } else { range.end };
+        edits.push((number, range, hunk));
+    }
+    if unordered {
+        edits.sort_by_key(|(_, range, _)| (range.start, range.end));
+    }
+    for pair in edits.windows(2) {
+        let (a, first, _) = &pair[0];
+        let (b, second, _) = &pair[1];
+        if first.end > second.start || first == second {
+            return Err(PatchError::Update {
+                path: path.to_owned(), hunk: *a.max(b), mismatch: None,
+                message: format!("hunks {a} and {b} overlap at original line {}; combine them or use disjoint context", second.start + 1),
+            });
+        }
+    }
+    for (_, range, hunk) in edits.into_iter().rev() {
+        let mut original = lines[range.clone()].iter();
+        let replacement: Vec<_> = hunk
             .lines
             .iter()
             .filter_map(|line| match line {
-                HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
-                HunkLine::Add(_) => None,
-            })
-            .collect();
-        if old_pattern.is_empty() {
-            // Insertion-only hunk: an empty file needs no location, a unique
-            // `@@ context` inserts after that line, and End of File appends.
-            let insert_at = if let Some(at) = anchor {
-                search_start + at + 1
-            } else if lines.is_empty() {
-                0
-            } else if hunk.end_of_file {
-                lines.len()
-            } else {
-                return Err(PatchError::Update {
-                    path: path.to_string(),
-                    hunk: hunk_number,
-                    mismatch: None,
-                    message: "insertion-only hunk needs an unambiguous location: an empty file, a unique '@@ context' anchor, or '*** End of File'".into(),
-                });
-            };
-            let additions: Vec<SourceLine> = hunk
-                .lines
-                .iter()
-                .filter_map(|line| match line {
-                    HunkLine::Add(text) => Some(SourceLine {
-                        text: text.clone(),
-                        term: None,
-                    }),
-                    HunkLine::Context(_) | HunkLine::Remove(_) => None,
-                })
-                .collect();
-            let added = additions.len();
-            lines.splice(insert_at..insert_at, additions);
-            search_start = insert_at + added;
-            continue;
-        }
-
-        // Unlike a pure insertion, a context/removal pattern may include the anchor.
-        let offset = anchor.unwrap_or(0);
-        let at = find_unique_match(
-            &remaining[offset..],
-            &old_pattern,
-            original_start + offset,
-            hunk.end_of_file,
-            path,
-            hunk_number,
-        )?;
-        let match_start = search_start + offset + at;
-
-        let mut replacement = Vec::with_capacity(hunk.lines.len());
-        let mut old_offset = 0;
-        for line in &hunk.lines {
-            match line {
-                HunkLine::Context(_) => {
-                    // Keep the matched line's exact text and terminator so
-                    // mixed and CRLF files retain untouched bytes.
-                    replacement.push(lines[match_start + old_offset].clone());
-                    old_offset += 1;
-                }
+                HunkLine::Context(_) => original.next().cloned(),
                 HunkLine::Remove(_) => {
-                    old_offset += 1;
+                    original.next();
+                    None
                 }
-                HunkLine::Add(text) => replacement.push(SourceLine {
+                HunkLine::Add(text) => Some(SourceLine {
                     text: text.clone(),
                     term: None,
                 }),
-            }
-        }
-        let new_len = replacement.len();
-        let match_end = match_start + old_offset;
-        lines.splice(match_start..match_end, replacement);
-        search_start = match_start + new_len;
+            })
+            .collect();
+        lines.splice(range, replacement);
     }
 
     let line_count = lines.len();
@@ -1457,6 +1483,28 @@ mod tests {
             planned_update(&plan, "f.txt"),
             b"fn a()\nsame\nfn b()\nchanged\n"
         );
+    }
+
+    #[test]
+    fn reorders_only_unique_disjoint_original_ranges() {
+        let patch = "*** Begin Patch\n*** Update File: f\n@@\n-c\n+C\n+D\n@@ a\n+insert\n@@\n-b\n+B\n*** End Patch";
+        let plan = plan_text(patch, &[("f", "a\r\nb\nc")]).unwrap();
+        assert_eq!(planned_update(&plan, "f"), b"a\r\ninsert\r\nB\r\nC\r\nD");
+        assert!(plan.warnings[0].contains("out of order at original line 2"));
+        let duplicate = "*** Begin Patch\n*** Update File: f\n@@\n-b\n+B\n@@\n-c\n+C\n@@\n-a\n+A\n*** End Patch";
+        let (_, number, message) = update_error(duplicate, &[("f", "a\nc\nb\nc\n")]);
+        assert_eq!(number, 2);
+        assert!(message.contains("lines 2, 4"));
+    }
+
+    #[test]
+    fn refuses_overlapping_ranges_and_duplicate_insertions_in_original_coordinates() {
+        for body in ["@@\n-b\n+B\n@@\n a\n-b\n+c", "@@ a\n+x\n@@ a\n+y"] {
+            let patch = format!("*** Begin Patch\n*** Update File: f\n{body}\n*** End Patch");
+            let (_, number, message) = update_error(&patch, &[("f", "a\nb\n")]);
+            assert_eq!(number, 2);
+            assert!(message.contains("overlap at original line 2"), "{message}");
+        }
     }
 
     #[test]

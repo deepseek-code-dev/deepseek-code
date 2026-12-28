@@ -495,6 +495,21 @@ async fn mismatch_shows_only_tracked_context_and_retry_writes_exact_bytes() {
 }
 
 #[tokio::test]
+async fn context_only_tail_warns_without_losing_real_edits() {
+    let patch = "*** Begin Patch\n*** Update File: dispatch.rs\n@@\n-old\n+new\n@@\n impl ToolLoopExecutor {\n*** End Patch";
+    let env = start(vec![("ApplyPatch", json!({"patch":patch}))]).await;
+    let path = env.workspace.join("dispatch.rs");
+    std::fs::write(&path, "impl ToolLoopExecutor {\nold\n}\n").unwrap();
+    tool_loading::enable(&env.data, &["ApplyPatch"]);
+    let output = run(&env, "update dispatch", &["accept-edits"]).await;
+    assert!(output.status.success());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "impl ToolLoopExecutor {\nnew\n}\n");
+    let requests = env.fixture.requests.lock().unwrap();
+    let result = last_tool_output(&requests[1]).unwrap();
+    assert!(result.contains("hunk 2") && result.contains("context-only"), "{result}");
+}
+
+#[tokio::test]
 async fn ambiguous_hunk_reports_read_positions_and_is_retried_alone() {
     let mut lines = vec![""; 293];
     lines[261..265].copy_from_slice(&["function a() {", "old", "}", "function b() {"]);

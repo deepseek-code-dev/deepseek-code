@@ -75,7 +75,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
         description: "Apply one multi-file text patch in the workspace. First call `Read` on every existing file to be deleted, moved, or overwritten in this session, wait for the result, and read again if the file has changed since. An update whose hunks all quote existing text (context or removed lines) needs no earlier Read, but read the relevant part of a file you do not know.\n\n\
 The patch is line-oriented and must start with `*** Begin Patch` and end with `*** End Patch`:\n\
 - `*** Add File: path` supplies the whole file, with one `+` line per line (final newline; no lines means empty). To omit the final newline, put `\\ No newline at end of file` on its own line immediately after the last `+` line. Add creates a missing file or replaces an existing file you have read. `*** Delete File: path` immediately followed by `*** Add File: path` requires the file to exist and replaces it in one update.\n\
-- `*** Update File: path` followed by hunks: context lines start with a space, removals with `-`, insertions with `+`. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely. Include a distinctive neighboring line, not just a repeated `}` or blank line.\n\
+- `*** Update File: path` followed by non-overlapping hunks in original file order: context lines start with a space, removals with `-`, insertions with `+`. Each hunk needs an edit. A hunk may start with `@@` or `@@ <context>`; `*** End of File` anchors it to the end. Context and removal lines must match the current file exactly and uniquely. Include a distinctive neighboring line, not just a repeated `}` or blank line.\n\
 - `*** Delete File: path`.\n\
 - `*** Move to: path` immediately after an Update header to rename the file (optionally with hunks).\n\n\
 Every path is validated before anything changes. Relative paths start at the workspace. `..` can cross existing directories, not symbolic links or junctions. Symbolic-link targets are refused. Only full access permits paths outside the workspace/additional directories. Outside bypass mode, sensitive configuration paths require explicit user confirmation. The whole patch is applied or refused, and the result lists applied, unchanged, rolled-back and unrestored paths. This is not crash-atomic across files.".into(),
@@ -555,6 +555,7 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         ));
     }
 
+    let warnings: Vec<_> = plan.warnings.iter().chain(&report.warnings).collect();
     let single = if changed_total == 1 && report.succeeded() {
         changes.first().cloned()
     } else {
@@ -586,7 +587,7 @@ fn result(plan: &DiskPlan, report: &ApplyReport) -> Value {
         })).collect::<Vec<_>>(),
         "created_dirs": paths(report.created_dirs.clone()),
         "removed_dirs": paths(report.removed_dirs.clone()),
-        "warnings": report.warnings,
+        "warnings": warnings,
         "rollback_error": report.rollback_error,
         "changes": changes,
         "changes_truncated": changes_truncated,

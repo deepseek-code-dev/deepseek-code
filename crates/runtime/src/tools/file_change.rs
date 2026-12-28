@@ -168,6 +168,7 @@ pub(super) fn install(
         &roots,
         &DiskPlan {
             changes: vec![change],
+            warnings: Vec::new(),
         },
         Default::default(),
     );

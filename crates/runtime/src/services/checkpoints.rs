@@ -519,7 +519,11 @@ fn apply_checkpoint(checkpoint: &Checkpoint, undo_restore: bool) -> Result<()> {
             }
         });
     }
-    let report = apply_plan(&roots, &DiskPlan { changes }, Default::default());
+    let plan = DiskPlan {
+        changes,
+        warnings: Vec::new(),
+    };
+    let report = apply_plan(&roots, &plan, Default::default());
     ensure!(
         report.succeeded(),
         "Checkpoint install failed: {:?}; unrestored: {:?}; warnings: {:?}",

@@ -400,6 +400,7 @@ fn check_conflicts(endpoints: &[Endpoint]) -> Result<(), FsPatchError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiskPlan {
     pub changes: Vec<DiskChange>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,7 +584,10 @@ pub(crate) fn preflight_patch(
         });
     }
 
-    Ok(DiskPlan { changes })
+    Ok(DiskPlan {
+        changes,
+        warnings: plan.warnings,
+    })
 }
 
 fn take_target(
