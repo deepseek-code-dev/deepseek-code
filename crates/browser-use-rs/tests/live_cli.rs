@@ -329,3 +329,195 @@ fn live_cli_run_attaches_and_leaves_its_tab() {
         "the browser keeps running"
     );
 }
+
+/// `browser-use start`, heredoc runs on the same tab, the new controls, the
+/// human-verification handoff, one run at a time, and `stop`.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_managed_session_controls_and_human_check() {
+    let site = support::site::start();
+    let home = tempfile::tempdir().unwrap();
+    let headless = std::env::var_os("DISPLAY").is_none();
+    let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env("BROWSER_USE_HOME", home.path())
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(code) = stdin {
+            input.write_all(code.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        eprintln!(
+            "{args:?} -> {} {text}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.status.code().unwrap(),
+            serde_json::from_str(text.trim()).unwrap_or(Value::Null),
+        )
+    };
+    let mut start = vec!["start"];
+    if headless {
+        start.push("--headless");
+    }
+    let (code, started) = bu(&start, None);
+    assert_eq!(code, 0);
+    assert_eq!(started["started"], true);
+    let (_, again) = bu(&start, None);
+    assert_eq!(again["started"], false, "a running session is reused");
+    assert_eq!(again["pid"], started["pid"]);
+
+    // Code on stdin, no endpoint: the managed browser, its first blank page.
+    let url = format!("u={}", site.url("/controls"));
+    let (code, first) = bu(
+        &["--arg", &url],
+        Some("await page.goto(browserUse.args.u);\nreturn await page.title();\n"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(first["result"], "controls");
+    let tab = first["targetId"].as_str().unwrap().to_owned();
+    let (_, pages) = bu(&["targets"], None);
+    assert_eq!(
+        pages.as_array().unwrap().len(),
+        1,
+        "the start page was reused: {pages}"
+    );
+
+    // The next call continues on the same tab with the new controls.
+    let (code, controls) = bu(
+        &[
+            "-e",
+            r#"
+        const byLabel = await page.selectOption('#size', 'Medium');
+        const title = await page.title();
+        let disabled; try { await page.selectOption('#size', 'l'); } catch (e) { disabled = e.reason; }
+        let missing; try { await page.locator('#size').selectOption('XL'); } catch (e) { missing = e.reason; }
+        let typed; try { await page.fill('#size', 'm'); } catch (e) { typed = e.reason; }
+        await page.fill('#q', '查询');
+        await page.locator('#q').press('Enter');
+        return {byLabel, title, disabled, missing, typed, searched: await page.title(),
+          first: await page.locator('.item').first().textContent(),
+          second: await page.locator('.item').nth(1).textContent(),
+          last: await page.locator('.item').last().textContent(),
+          none: await page.locator('.item').nth(7).count()};
+    "#,
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{controls}");
+    assert_eq!(controls["targetId"], tab.as_str());
+    assert_eq!(
+        controls["result"],
+        json!({"byLabel": "m", "title": "size m", "disabled": "disabled", "missing": "no_option", "typed": "not_editable",
+               "searched": "searched 查询", "first": "one", "second": "two", "last": "three", "none": 0})
+    );
+    let (code, bad_key) = bu(&["-e", "await page.press('#q', 'Control+A')"], None);
+    assert_eq!(code, 1);
+    assert!(bad_key["error"]
+        .as_str()
+        .unwrap()
+        .contains("press does not know"));
+
+    // A human check stops the script; nothing is clicked; resume waits for it to clear.
+    let url = format!("u={}", site.url("/challenge"));
+    let (code, check) = bu(
+        &[
+            "--arg",
+            &url,
+            "-e",
+            "await page.goto(browserUse.args.u); return 'past'",
+        ],
+        None,
+    );
+    assert_eq!(code, 4, "{check}");
+    assert_eq!(check["kind"], "human_verification");
+    assert!(check["handoff"]
+        .as_str()
+        .unwrap()
+        .contains("never clicks or solves"));
+    let (code, resumed) = bu(
+        &[
+            "-e",
+            "return await browserUse.resumeAfterVerification({timeout: 10000})",
+        ],
+        None,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(resumed["result"]["cleared"], true);
+    assert_eq!(resumed["result"]["title"], "welcome");
+    let url = format!("u={}", site.url("/widget"));
+    assert_eq!(
+        bu(
+            &["--arg", &url, "-e", "await page.goto(browserUse.args.u)"],
+            None
+        )
+        .0,
+        4
+    );
+    let (code, state) = bu(
+        &[
+            "-e",
+            "return (await browserUse.getBrowserState()).humanVerification.kind",
+        ],
+        None,
+    );
+    assert_eq!((code, state["result"].clone()), (0, json!("cloudflare")));
+    assert_eq!(
+        bu(
+            &[
+                "-e",
+                "return await browserUse.resumeAfterVerification({timeout: 800})"
+            ],
+            None
+        )
+        .0,
+        4
+    );
+    assert_eq!(site.count(), 0);
+
+    // One run at a time per session.
+    let slow = Command::new(BIN)
+        .args([
+            "-e",
+            "await page.evaluate(() => new Promise(r => setTimeout(r, 2500))); return 'slow'",
+        ])
+        .env("BROWSER_USE_HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let (code, busy) = bu(&["-e", "return 1"], None);
+    assert_eq!((code, busy["kind"].clone()), (1, json!("busy")));
+    assert!(slow.wait_with_output().unwrap().status.success());
+
+    let (_, status) = bu(&["status"], None);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["targetId"], tab.as_str());
+    let (code, stopped) = bu(&["stop", "--delete-profile"], None);
+    assert_eq!((code, stopped["stopped"].clone()), (0, json!(true)));
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, status) = bu(&["status"], None);
+    assert_eq!(status["running"], false);
+    let profile = home.path().join("default-profile");
+    assert!(!profile.exists(), "profile removed");
+    let left = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            std::fs::read(e.path().join("cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&*profile.to_string_lossy()))
+        })
+        .count();
+    assert_eq!(left, 0, "managed Chrome ended");
+}

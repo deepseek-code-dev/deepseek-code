@@ -1,9 +1,13 @@
 // Trusted helpers, called with Runtime.callFunctionOn in an isolated world.
 // Page scripts cannot see or replace them, and they never run user code.
 ({
-  resolve(selector) {
+  // Without `nth` the selector must match exactly one element; with `nth`
+  // (negative counts from the end) it picks that match or reports 0.
+  resolve(selector, nth) {
     const found = document.querySelectorAll(selector);
-    return found.length === 1 ? found[0] : found.length;
+    if (nth === null || nth === undefined) return found.length === 1 ? found[0] : found.length;
+    const index = nth < 0 ? found.length + nth : nth;
+    return found[index] || 0;
   },
   count(selector) {
     return document.querySelectorAll(selector).length;
@@ -35,6 +39,46 @@
     }
     const describe = (n) => n ? n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') : 'nothing';
     return { ok: false, covering: describe(hit) };
+  },
+  // A page that asks a person to prove they are human. Only strong signals:
+  // known interstitial titles or a visible challenge widget. Reads only.
+  verification() {
+    const title = (document.title || '').trim().toLowerCase();
+    const titles = ['just a moment', 'attention required', 'client challenge', 'verify you are human', 'are you a robot', 'checking your browser', 'human verification', 'security check'];
+    const hit = titles.find((t) => title.startsWith(t));
+    if (hit) return { kind: 'interstitial', detail: 'page title: ' + document.title.slice(0, 80) };
+    const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 30 && r.height > 30 && getComputedStyle(el).visibility !== 'hidden'; };
+    const widgets = [
+      ['cloudflare', '#challenge-form, #cf-challenge-running, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]'],
+      ['hcaptcha', 'iframe[src*="hcaptcha.com"]'],
+      ['recaptcha', 'iframe[src*="/recaptcha/"][src*="anchor"], iframe[src*="/recaptcha/"][src*="bframe"]'],
+      ['perimeterx', '#px-captcha'],
+      ['datadome', 'iframe[src*="captcha-delivery.com"]'],
+      ['arkose', 'iframe[src*="arkoselabs.com"], iframe[src*="funcaptcha.com"]'],
+    ];
+    for (const [kind, selector] of widgets) {
+      const el = [...document.querySelectorAll(selector)].find((e) => e.tagName !== 'IFRAME' || visible(e));
+      if (el) return { kind, detail: kind + ' challenge on the page' };
+    }
+    return null;
+  },
+  focus() {
+    this.focus();
+    return document.activeElement === this || this.contains(document.activeElement);
+  },
+  // Chooses an <option> by value, else by its visible label, and fires the
+  // events a user's choice fires.
+  selectOption(wanted) {
+    if (this.tagName !== 'SELECT') return { ok: false, reason: 'not_select' };
+    const options = [...this.options];
+    const option = options.find((o) => o.value === wanted) || options.find((o) => o.label.trim() === wanted || o.text.trim() === wanted);
+    if (!option) return { ok: false, reason: 'no_option', options: options.slice(0, 20).map((o) => o.value) };
+    if (option.disabled) return { ok: false, reason: 'disabled_option' };
+    this.focus();
+    option.selected = true;
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true, value: this.value };
   },
   focusAndSelect() {
     this.focus();

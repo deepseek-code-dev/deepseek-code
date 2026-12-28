@@ -58,22 +58,43 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, title, url, evaluate, fill, click, locator, screenshot',
-    locator: 'fill, click, count, textContent, waitFor',
-    browserUse: 'args, help, close, getBrowserState, targets, attach',
+    page: 'goto, title, url, evaluate, fill, click, press, selectOption, locator, screenshot',
+    locator: 'fill, click, press, selectOption, count, textContent, waitFor, nth, first, last',
+    browserUse: 'args, help, close, getBrowserState, targets, attach, resumeAfterVerification',
   };
 
-  function makeLocator(selector) {
+  const nthOf = (value) => {
+    if (!Number.isInteger(value)) throw new BrowserError('invalid_argument', 'nth needs an integer (negative counts from the end)');
+    return value;
+  };
+  const textOf = (value, what) => {
+    if (typeof value !== 'string' || value.length === 0) throw new BrowserError('invalid_argument', `expected ${what} as a non-empty string`);
+    return value;
+  };
+
+  // `nth` is undefined for a locator that must match exactly one element.
+  function makeLocator(selector, nth) {
     selectorOf(selector);
+    const at = nth === undefined ? {} : { nth };
     return strict('locator', {
-      fill: (value, options) => op('fill', { selector, value: StringCtor(value), ...timeoutOf(options) }).then(() => undefined),
-      click: (options) => op('click', { selector, ...timeoutOf(options) }).then(() => undefined),
-      count: () => op('count', { selector }),
-      textContent: (options) => op('textContent', { selector, ...timeoutOf(options) }),
+      fill: (value, options) => op('fill', { selector, ...at, value: StringCtor(value), ...timeoutOf(options) }).then(() => undefined),
+      click: (options) => op('click', { selector, ...at, ...timeoutOf(options) }).then(() => undefined),
+      press: (key, options) => op('press', { selector, ...at, key: textOf(key, 'a key name'), ...timeoutOf(options) }).then(() => undefined),
+      selectOption: (value, options) => op('selectOption', { selector, ...at, value: textOf(value, 'an option value or label'), ...timeoutOf(options) }),
+      count: async () => {
+        const total = await op('count', { selector });
+        if (nth === undefined) return total;
+        const index = nth < 0 ? total + nth : nth;
+        return index >= 0 && index < total ? 1 : 0;
+      },
+      textContent: (options) => op('textContent', { selector, ...at, ...timeoutOf(options) }),
       waitFor: (options) => {
         const { state = 'visible' } = optionsOf(options);
-        return op('waitFor', { selector, state, ...timeoutOf(options) }).then(() => undefined);
+        return op('waitFor', { selector, ...at, state, ...timeoutOf(options) }).then(() => undefined);
       },
+      nth: (index) => makeLocator(selector, nthOf(index)),
+      first: () => makeLocator(selector, 0),
+      last: () => makeLocator(selector, -1),
     });
   }
 
@@ -111,6 +132,8 @@
     },
     fill: (selector, value, options) => makeLocator(selector).fill(value, options),
     click: (selector, options) => makeLocator(selector).click(options),
+    press: (selector, key, options) => makeLocator(selector).press(key, options),
+    selectOption: (selector, value, options) => makeLocator(selector).selectOption(value, options),
     locator: (selector) => makeLocator(selector),
     screenshot: (options) => {
       if (options !== undefined) {
@@ -125,8 +148,10 @@
     page: SUPPORTED.page.split(', '),
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
-    notSupported: ['expect', 'getByRole', 'getByLabel', 'getByText', 'context', 'page.on', 'waitForEvent', 'clickElementByIndex', 'executeJs', 'iframes', 'uploads', 'saveToVault', 'openLoginLink', 'resumeAfterVerification'],
-    notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. Dialogs are answered by the host and reported.',
+    notSupported: ['expect', 'getByRole', 'getByLabel', 'getByText', 'context', 'page.on', 'waitForEvent', 'clickElementByIndex', 'executeJs', 'iframes', 'uploads', 'saveToVault', 'openLoginLink', 'solving human checks'],
+    humanVerification: 'goto fails with reason human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until the check is gone.',
+    keys: 'press takes one key: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character',
+    notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). Dialogs are answered by the host and reported.',
   });
 
   const browserUse = strict('browserUse', {
@@ -150,6 +175,7 @@
       }
       return op('attach', { targetId });
     },
+    resumeAfterVerification: (options) => op('resumeAfterVerification', timeoutOf(options)),
     getBrowserState: (options) => {
       const { includeElements = false } = optionsOf(options);
       return op('getBrowserState', { includeElements: includeElements === true });

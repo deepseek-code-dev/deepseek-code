@@ -77,9 +77,10 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run browser JavaScript in a native, sandboxed QuickJS realm that drives a visible Chrome owned by this session".into()),
         description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps. Example: await page.goto(browserUse.args.url); await page.fill('#q', browserUse.args.q); await page.click('#go'); await page.locator('#result').waitFor(); return {title: await page.title(), text: await page.locator('#result').textContent()};
-Supported: page.goto(url) (http, https, about:blank), page.title(), page.url(), page.evaluate(fn, arg) (fn runs in the page and cannot see script variables; pass one JSON arg), page.fill(css, value), page.click(css), page.locator(css) with fill, click, count, textContent, waitFor({state}), page.screenshot() (returns a saved file path), browserUse.args, browserUse.help(), browserUse.getBrowserState({includeElements:true}) (url, title and visible interactive elements with a unique CSS selector each), browserUse.close({}).
+Supported: page.goto(url) (http, https, about:blank), page.title(), page.url(), page.evaluate(fn, arg) (fn runs in the page and cannot see script variables; pass one JSON arg), page.fill(css, value), page.click(css), page.press(css, key) (Enter, Tab, Escape, arrows, Backspace, Delete, Home, End, PageUp, PageDown, Space or one character), page.selectOption(css, valueOrLabel), page.locator(css) with fill, click, press, selectOption, count, textContent, waitFor({state}), nth(i), first(), last(), page.screenshot() (returns a saved file path), browserUse.args, browserUse.help(), browserUse.getBrowserState({includeElements:true}) (url, title and visible interactive elements with a unique CSS selector each), browserUse.close({}).
+Human verification: goto fails with reason human_verification when the page asks a person to prove they are human. Never try to solve or click it; tell the user, and after they complete it in the visible Chrome window, call browserUse.resumeAfterVerification({timeout}) in a new call (it waits, default 120 s, and sends no input).
 If the host configured a CDP endpoint (another browser, possibly on a remote Windows or Linux machine), the page is a new tab there; browserUse.targets() lists that browser's pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one (close then only detaches). Addresses are host settings, never script arguments.
-Not supported here and they fail: expect, getByRole/getByLabel/getByText, clicking by element index, context, page.on, waitForEvent/popups, iframes, uploads, profiles, attach_images, Vault references, saveToVault, openLoginLink and human-check handoff. Use CSS selectors from getBrowserState instead of indexes.
+Not supported here and they fail: expect, getByRole/getByLabel/getByText, clicking by element index, context, page.on, waitForEvent/popups, iframes, uploads, profiles, attach_images, Vault references, saveToVault, openLoginLink and solving human checks. Use CSS selectors from getBrowserState instead of indexes.
 Locators must match exactly one element; actions wait up to 6.5 s (option {timeout}) for it to be visible, enabled and not covered, then send real input. Dialogs are answered by the host (alert accepted, others dismissed) and reported. At most 200 page steps per call. Set state:true to get the final URL and title. ensure_page:false never opens a page.
 Check business results. If an outcome is unknown, never replay; inspect the page first. Never close another task."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
@@ -136,10 +137,6 @@ fn validate(
     for (word, what) in [
         ("saveToVault", "browserUse.saveToVault()"),
         ("openLoginLink", "browserUse.openLoginLink()"),
-        (
-            "resumeAfterVerification",
-            "browserUse.resumeAfterVerification()",
-        ),
     ] {
         ensure!(
             !code.contains(word),
@@ -478,11 +475,6 @@ mod tests {
                 json!({"code":"return await browserUse.openLoginLink()"}),
                 false,
                 "openLoginLink",
-            ),
-            (
-                json!({"code":"return await browserUse.resumeAfterVerification()"}),
-                false,
-                "resumeAfterVerification",
             ),
             (
                 json!({"code":"await browserUse.start({profile:'a'})"}),

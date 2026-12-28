@@ -269,6 +269,101 @@ impl Drop for ChromeProcess {
     }
 }
 
+/// Starts a Chrome that outlives this process (for `browser-use start`): its
+/// own session, no death signal, the given persistent profile. Returns its
+/// pid (also its process group) and loopback WebSocket address. Never as
+/// root, never without the sandbox. End it with [`stop_detached`].
+#[cfg(unix)]
+pub fn launch_detached(
+    executable: &Path,
+    headless: bool,
+    profile: &Path,
+    timeout: Duration,
+) -> Result<(u32, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    availability()?;
+    std::fs::create_dir_all(profile).context("Cannot create the Chrome profile")?;
+    std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700))?;
+    let port_file = profile.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port_file);
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(ARGS)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(headless.then_some("--headless=new"))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and only detaches the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Cannot start {}", executable.display()))?;
+    let pid = child.id();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("Chrome exited during startup ({status}). On Linux check that its sandbox can start and that a display is available");
+        }
+        if let Some(url) = std::fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|t| parse_active_port(&t))
+        {
+            return Ok((pid, url));
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: the group was created for this child alone by setsid.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            bail!("Chrome did not open its debugging port in time");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Whether `pid` is a Chrome using `profile` (guards against a reused pid).
+#[cfg(target_os = "linux")]
+pub fn is_detached_chrome(pid: u32, profile: &Path) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+        let text = String::from_utf8_lossy(&c);
+        text.contains(&format!("--user-data-dir={}", profile.display()))
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn is_detached_chrome(pid: u32, _profile: &Path) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// Ends a Chrome from [`launch_detached`]: asks it to quit, then kills its
+/// whole process group. Only when it is still that Chrome.
+#[cfg(unix)]
+pub fn stop_detached(pid: u32, profile: &Path) {
+    if !is_detached_chrome(pid, profile) {
+        return;
+    }
+    // SAFETY: the group belongs to the Chrome this command started (checked above).
+    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    for _ in 0..60 {
+        if !is_detached_chrome(pid, profile) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+}
+
 /// `DevToolsActivePort` holds the port and the browser target path. Only a
 /// loopback WebSocket address built from those two lines is accepted.
 pub(crate) fn parse_active_port(text: &str) -> Option<String> {

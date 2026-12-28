@@ -54,6 +54,20 @@ const DIALOGS: &str = r#"<!doctype html><title>dialogs</title>
 <button id=popup onclick="window.open('/form')">popup</button>
 <a id=download href="/file.bin" download>download</a>"#;
 
+const CONTROLS: &str = r#"<!doctype html><meta charset=utf-8><title>controls</title>
+<select id=size><option value=s>Small</option><option value=m>Medium</option><option value=l disabled>Large</option></select>
+<input id=q><ul><li class=item>one</li><li class=item>two</li><li class=item>three</li></ul>
+<script>
+document.getElementById('size').addEventListener('change', e => { document.title = 'size ' + e.target.value; });
+document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'Enter') document.title = 'searched ' + e.target.value; });
+</script>"#;
+
+const CHALLENGE: &str = r#"<!doctype html><title>Just a moment...</title><p>checking</p>
+<script>setTimeout(() => { document.title = 'welcome'; document.body.innerHTML = '<p id=in>in</p>'; }, 2000)</script>"#;
+
+const WIDGET: &str = r#"<!doctype html><title>sign in</title><input id=user>
+<div class=cf-turnstile style="width:300px;height:65px;background:#eee"></div>"#;
+
 pub fn start() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -99,6 +113,9 @@ pub fn start() -> Site {
                         "/covered" => COVERED,
                         "/swap" => SWAP,
                         "/dialogs" => DIALOGS,
+                        "/controls" => CONTROLS,
+                        "/challenge" => CHALLENGE,
+                        "/widget" => WIDGET,
                         "/file.bin" => "binary",
                         _ => FORM,
                     };

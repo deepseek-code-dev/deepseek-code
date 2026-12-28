@@ -177,6 +177,11 @@ impl Driver {
         Ok(())
     }
 
+    /// A browser-level command (not tied to the controlled page).
+    pub(crate) async fn browser_call(&self, method: &'static str, params: Value) -> Result<Value> {
+        Ok(self.browser.execute(Raw { method, params }).await?.result)
+    }
+
     pub(crate) async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
         Ok(self.page.execute(Raw { method, params }).await?.result)
     }
@@ -263,6 +268,27 @@ impl Driver {
         }
         self.handler.abort();
     }
+}
+
+/// Sends one browser-level command over its own short connection, then
+/// disconnects. Used for a browser this host started and keeps running.
+pub(crate) async fn browser_command(
+    ws_url: &str,
+    method: &'static str,
+    params: Value,
+) -> Result<()> {
+    let config = HandlerConfig {
+        ignore_https_errors: false,
+        request_timeout: Duration::from_secs(10),
+        ..HandlerConfig::default()
+    };
+    let (browser, mut handler) = Browser::connect_with_config(ws_url, config)
+        .await
+        .context("Cannot attach to the browser's CDP endpoint")?;
+    let pump = tokio::spawn(async move { while handler.next().await.is_some() {} });
+    let result = browser.execute(Raw { method, params }).await;
+    pump.abort();
+    result.map(|_| ()).map_err(Into::into)
 }
 
 /// Which page to control after connecting.

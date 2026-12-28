@@ -15,7 +15,31 @@ cargo build --release -p deepseek-code-browser-use-rs --bin browser-use
 On Linux x86-64 the release binary is about 10 MB and links only libc,
 libm and libgcc_s; it needs Chrome, nothing else.
 
-## Two ways to keep a page
+## Quick start (like dsb)
+
+```sh
+browser-use start                    # a visible Chrome that keeps running (--headless for none)
+browser-use --arg url=https://example.org <<'JS'
+await page.goto(browserUse.args.url);
+return await page.title();
+JS
+browser-use -e 'return await page.url()'   # same tab as the call before
+browser-use stop                     # clean quit; --delete-profile also removes cookies
+```
+
+`start` launches a Chrome that outlives the command (its own session, a
+persistent profile under `$BROWSER_USE_HOME`, `$XDG_STATE_HOME/browser-use`
+or `~/.local/state/browser-use`, named by `--session NAME`, default
+`default`). Every later call without `--endpoint` runs in that browser on the
+same tab (`--new-tab` for another), one call at a time per session (a second
+concurrent call gets `kind: "busy"`). Downloads are refused while a call is
+connected. `status` shows the session. `stop` asks Chrome to quit cleanly, so
+cookies and storage stay in the profile for the next `start`.
+
+The script is not Node.js: it runs in QuickJS with `page`, locators,
+`browserUse`, `console` and `log`, and has no `require`, `fs` or `fetch`.
+
+## Two other ways to keep a page
 
 Chrome belongs to the process that launched it and ends with it, so a page
 survives between calls only in one of these two shapes.
@@ -50,6 +74,8 @@ answered, popups), `note` (a page that ended), `targetId`, and on failure
 | `failed` | The script ran and failed with a known outcome (`failedStep` says which step) |
 | `outcome_unknown` | Something that may have changed the page was sent and not confirmed. Do not run it again; check the page and the business receipt first |
 | `replay_blocked` | The request repeats the exact script and arguments that just had an unknown outcome; nothing was sent |
+| `human_verification` | The page asks a person to prove they are human; nothing was clicked or solved (see below) |
+| `busy` | Another call of the same managed session is running (`run` only); nothing was sent |
 
 Without `--endpoint`, `serve` launches its own Chrome on the first request
 that needs a page: `DEEPSEEK_CODE_BROWSER_CHROME`, `--chrome` or PATH, a
@@ -71,10 +97,33 @@ browser-use targets --endpoint http://127.0.0.1:9222
 `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT`). Without `--target` it opens a new tab
 and leaves it open; the reply's `targetId` names it for the next call.
 `--close-tab` closes a tab this call opened. Code comes from `-e`, `--file
-PATH` or `--file -` (stdin); `--arg KEY=VALUE` adds strings, `--args JSON`
-an object. Exit status: 0 ok, 1 failed or not run, 3 outcome unknown, 2 bad
-usage or endpoint. `targets` lists pages and webviews from `/json/list`
+PATH` or stdin (`--file -` or a heredoc); `--arg KEY=VALUE` adds strings,
+`--args JSON` an object. Exit status: 0 ok, 1 failed, not run or busy, 3
+outcome unknown, 4 human verification needed, 2 bad usage or endpoint. `targets` lists pages and webviews from `/json/list`
 without attaching to them.
+
+## Human verification
+
+browser-use never clicks, bypasses or solves a human check. When a page asks
+a person to prove they are human (a challenge interstitial such as "Just a
+moment...", or a visible Cloudflare, reCAPTCHA, hCaptcha, PerimeterX,
+DataDome or Arkose widget), `goto` fails with reason `human_verification`,
+the reply's `kind` is `human_verification` (exit 4) with a `handoff` note,
+and `getBrowserState()` carries `humanVerification`. A person completes the
+check in the visible browser window (a headless browser has none: restart
+without `--headless`, or use your own Chrome through `--endpoint`). Then
+`return await browserUse.resumeAfterVerification({timeout})` waits, sending
+no input, until the check is gone (default 120 s) and returns
+`{cleared, url, title}`.
+
+## Script API additions
+
+`page.press(css, key)` / `locator.press(key)` press one key (Enter, Tab,
+Escape, Backspace, Delete, arrows, Home, End, PageUp, PageDown, Space or one
+character). `page.selectOption(css, valueOrLabel)` / `locator.selectOption`
+choose an option of a `<select>`. `locator.nth(i)`, `first()` and `last()`
+pick one of several matches (negative `i` counts from the end); a plain
+locator still has to match exactly one element.
 
 ## Endpoints and safety
 
@@ -89,8 +138,8 @@ without attaching to them.
 - Screenshots go to `--screenshots DIR` (default
   `$TMPDIR/browser-use-<pid>`), which is kept after exit so the caller can
   read them.
-- Vault references, uploads, popups, iframes, `expect` and role locators are
-  not supported (see `browser-use api`).
+- Vault references, uploads, popups, iframes, `expect`, role locators and
+  key combinations are not supported (see `browser-use api`).
 
 ## Live tests
 
@@ -99,6 +148,8 @@ cargo test -p deepseek-code-browser-use-rs --test live_cli -- --include-ignored
 ```
 
 `live_cli_serve_keeps_one_page_and_blocks_replay` (launch mode, headful when
-`DISPLAY` is set) and `live_cli_run_attaches_and_leaves_its_tab` (a headless
-Chrome started by the test). Run as a non-root user with
+`DISPLAY` is set), `live_cli_run_attaches_and_leaves_its_tab` (a headless
+Chrome started by the test) and `live_cli_managed_session_controls_and_human_check`
+(`start`, heredoc calls on one tab, `press`, `selectOption`, `nth`, the
+human-verification handoff, `busy`, `stop`). Run as a non-root user with
 `DEEPSEEK_CODE_BROWSER_CHROME` set.

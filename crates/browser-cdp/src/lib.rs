@@ -30,12 +30,15 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("evaluate", true),
     ("click", true),
     ("fill", true),
+    ("press", true),
+    ("selectOption", true),
     ("textContent", false),
     ("count", false),
     ("waitFor", false),
     ("screenshot", false),
     ("getBrowserState", false),
     ("targets", false),
+    ("resumeAfterVerification", false),
     ("attach", false),
 ];
 
@@ -134,6 +137,19 @@ impl ControlledPage {
         })
     }
 
+    /// Refuses downloads browser-wide for as long as this connection lasts.
+    /// For a browser this host started and keeps running across connections.
+    pub async fn deny_downloads(&self) -> Result<(), OpError> {
+        self.driver()?
+            .browser_call("Browser.setDownloadBehavior", json!({"behavior": "deny"}))
+            .await
+            .map(|_| ())
+            .map_err(|e| OpError::NotSent {
+                reason: "cdp_error",
+                message: format!("cannot refuse downloads: {e:#}"),
+            })
+    }
+
     /// Whether this host launched the browser (and close ends it).
     pub fn owns_browser(&self) -> bool {
         self.chrome.is_some()
@@ -218,6 +234,15 @@ impl ControlledPage {
                 .as_str()
                 .ok_or_else(|| invalid(&format!("{op} needs a string {key}")))
         };
+        let nth = match &args["nth"] {
+            Value::Null => None,
+            Value::Number(n) => Some(
+                n.as_i64()
+                    .filter(|n| n.unsigned_abs() <= 100_000)
+                    .ok_or_else(|| invalid("nth must be an integer"))?,
+            ),
+            _ => return Err(invalid("nth must be an integer")),
+        };
         let timeout = |default: Duration| -> Result<Duration, OpError> {
             let wanted = match &args["timeout"] {
                 Value::Null => default,
@@ -270,27 +295,57 @@ impl ControlledPage {
             }
             "click" => {
                 driver
-                    .click(text("selector")?, timeout(ACTION_TIMEOUT)?)
+                    .click(text("selector")?, nth, timeout(ACTION_TIMEOUT)?)
                     .await
             }
             "fill" => {
                 driver
-                    .fill(text("selector")?, text("value")?, timeout(ACTION_TIMEOUT)?)
+                    .fill(
+                        text("selector")?,
+                        nth,
+                        text("value")?,
+                        timeout(ACTION_TIMEOUT)?,
+                    )
+                    .await
+            }
+            "press" => {
+                driver
+                    .press(
+                        text("selector")?,
+                        nth,
+                        text("key")?,
+                        timeout(ACTION_TIMEOUT)?,
+                    )
+                    .await
+            }
+            "selectOption" => {
+                driver
+                    .select_option(
+                        text("selector")?,
+                        nth,
+                        text("value")?,
+                        timeout(ACTION_TIMEOUT)?,
+                    )
                     .await
             }
             "textContent" => {
                 driver
-                    .text_content(text("selector")?, timeout(ACTION_TIMEOUT)?)
+                    .text_content(text("selector")?, nth, timeout(ACTION_TIMEOUT)?)
                     .await
             }
             "count" => driver.count(text("selector")?).await,
             "waitFor" => {
                 let state = args["state"].as_str().unwrap_or("visible");
                 driver
-                    .wait_for(text("selector")?, state, timeout(ACTION_TIMEOUT)?)
+                    .wait_for(text("selector")?, nth, state, timeout(ACTION_TIMEOUT)?)
                     .await
             }
             "getBrowserState" => driver.browser_state(args["includeElements"] == true).await,
+            "resumeAfterVerification" => {
+                driver
+                    .resume_after_verification(timeout(Duration::from_secs(120))?)
+                    .await
+            }
             _ => Err(OpError::NotSent {
                 reason: "unsupported",
                 message: format!("{op} is not supported by the native Browser"),
@@ -323,6 +378,12 @@ impl ControlledPage {
             chrome.shutdown().await;
         }
     }
+}
+
+/// Asks a Chrome to quit cleanly (it writes cookies and storage to its
+/// profile first). The caller still ends the process if it does not exit.
+pub async fn close_browser(ws_url: &str) -> Result<()> {
+    cdp::browser_command(ws_url, "Browser.close", json!({})).await
 }
 
 /// Bounded JSON for errors that reach a script or a result.

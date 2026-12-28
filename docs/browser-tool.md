@@ -210,19 +210,27 @@ return {title: await page.title(), receipt: await page.locator('#receipt').textC
 ```
 
 **Supported:** `page.goto` (http, https, about:blank), `title`, `url`,
-`evaluate(fn, arg)`, `fill`, `click`, `screenshot` (saved file path),
-`locator(css)` with `fill`, `click`, `count`, `textContent`,
-`waitFor({state})`; `browserUse.args`, `help()`, `getBrowserState`,
-`close`, and with an endpoint `targets()` and `attach({targetId})`.
+`evaluate(fn, arg)`, `fill`, `click`, `press` (one key), `selectOption`,
+`screenshot` (saved file path), `locator(css)` with `fill`, `click`,
+`press`, `selectOption`, `count`, `textContent`, `waitFor({state})`,
+`nth(i)`, `first()`, `last()`; `browserUse.args`, `help()`,
+`getBrowserState`, `close`, `resumeAfterVerification`, and with an
+endpoint `targets()` and `attach({targetId})`.
 `console.log` output is returned. Limits: 1 MiB source, 200 page steps,
 64 MiB VM memory, 6.5 s per action, `timeout_ms` 1..900000.
 
 **Not supported (fail with a clear error):** `expect`, role/label/text
 locators, index clicks, `context`, `page.on`, popups and `waitForEvent`,
 iframes, uploads, profiles, `attach_images`, `sensitive:true`, Vault
-references, `saveToVault`, `openLoginLink`, human-check hand-off, and
+references, `saveToVault`, `openLoginLink`, key combinations, and
 Browser calls from a ToolScript worker process. Vault references are
 refused before any page opens.
+
+**Human verification:** the native Browser never clicks or solves a human
+check. `goto` fails with reason `human_verification` when a page asks a
+person to prove they are human; the person completes it in the visible
+Chrome window, and `browserUse.resumeAfterVerification({timeout})` (a new
+call) waits without sending input until the check is gone.
 
 **Failures:** an action that may have reached the page and whose result is
 unknown (crash, disconnect, timeout after dispatch, any `evaluate`) is

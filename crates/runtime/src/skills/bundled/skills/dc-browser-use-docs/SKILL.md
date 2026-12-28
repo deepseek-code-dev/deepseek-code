@@ -17,15 +17,17 @@ description: Browser 工具使用指南。写一次完成业务的页面脚本�
 
 | 对象 | 方法 |
 |---|---|
-| `page` | `goto(url)`（只限 http、https、about:blank）、`title()`、`url()`、`evaluate(fn, arg)`、`fill(css, value)`、`click(css)`、`locator(css)`、`screenshot()` |
-| locator | `fill`、`click`、`count`、`textContent`、`waitFor({state})`，state 为 visible、hidden、attached、detached |
-| `browserUse` | `args`、`help()`、`getBrowserState({includeElements:true})`、`close({})`、`targets()`、`attach({targetId})` |
+| `page` | `goto(url)`（只限 http、https、about:blank）、`title()`、`url()`、`evaluate(fn, arg)`、`fill(css, value)`、`click(css)`、`press(css, key)`、`selectOption(css, 值或标签)`、`locator(css)`、`screenshot()` |
+| locator | `fill`、`click`、`press(key)`、`selectOption(value)`、`count`、`textContent`、`waitFor({state})`（state 为 visible、hidden、attached、detached），以及 `nth(i)`、`first()`、`last()` |
+| `browserUse` | `args`、`help()`、`getBrowserState({includeElements:true})`、`close({})`、`targets()`、`attach({targetId})`、`resumeAfterVerification({timeout})` |
 
-调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有 `expect`、`getByRole`/`getByLabel`/`getByText`、按索引点击、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、上传、命名 profile、`attach_images`、Vault 引用、`saveToVault`、`openLoginLink` 和人机验证交接。dsb 后端支持其中大部分，写法见 dsb 的文档。
+`press` 一次按一个键：Enter、Tab、Escape、Backspace、Delete、方向键、Home、End、PageUp、PageDown、Space 或单个字符，不支持组合键。`<select>` 用 `selectOption`，按 value 或可见文字选择，`fill` 对它会立即报 `not_editable`。
+
+调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有 `expect`、`getByRole`/`getByLabel`/`getByText`、按索引点击、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、上传、命名 profile、`attach_images`、Vault 引用、`saveToVault` 和 `openLoginLink`，也不会替人完成人机验证。dsb 后端支持其中大部分，写法见 dsb 的文档。
 
 ## 选择器与等待
 
-- 选择器必须正好匹配一个元素。匹配到多个会报 `several_matches`，换更精确的 CSS，不要加 `:first`。
+- 选择器必须正好匹配一个元素。匹配到多个会报 `several_matches`：换更精确的 CSS，或者确实要第几个时用 `nth(i)`、`first()`、`last()`（负数从末尾数）。
 - 不知道选什么时，先读状态：`return await browserUse.getBrowserState({includeElements:true})`。每个可操作元素带角色、名称和一个已验证唯一的 `selector`，下一步直接用这个选择器。不要按索引操作，索引在导航后会失效。
 - `click`、`fill` 默认最多等 6.5 秒，直到元素可见、可用、没有被遮挡，然后发送真实的鼠标和键盘输入。超时会说明原因：`not_found`、`disabled`、`covered`、`not_editable`、`not_visible`。可以传 `{timeout: 毫秒}`。
 - 用 `locator(css).waitFor()` 等待结果出现，不要用固定延时。
@@ -56,6 +58,13 @@ return await page.evaluate(id => document.getElementById(id).textContent, id);
 - 脚本自己 `catch` 掉错误再返回成功，结果仍然算未知。
 - `Busy` 表示同一会话的另一次调用正在运行，或者另一个 dcl 进程控制着这个会话的页面。等它结束，不要强制重启。
 - 页面所在的浏览器退出或崩溃后，绑定还在，但页面没了。`ensure_page:false` 时不会新开页面；需要时省略它，会开一个新页面，原来的登录状态不会带过来。
+
+## 人机验证
+
+- 页面要求证明“你是人”（Cloudflare、reCAPTCHA、hCaptcha 等验证页或验证框）时，`goto` 会报 `human_verification`，`getBrowserState()` 的结果里也会有 `humanVerification`。
+- 不要尝试点击、绕过或破解验证。告诉用户在打开的 Chrome 窗口里自己完成。
+- 用户说完成后，在新的一次调用里执行 `return await browserUse.resumeAfterVerification()`。它只等待验证消失（默认最多 120 秒，可传 `{timeout}`），不发送任何输入，通过后返回 `{cleared:true, url, title}`，然后接着做原来的事。
+- 无头浏览器没有窗口，人无法完成验证。
 
 ## 连接已有的浏览器（本机或远程 Windows/Linux）
 

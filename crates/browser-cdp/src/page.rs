@@ -171,10 +171,22 @@ impl Driver {
     }
 
     /// The single element matching `selector`, waiting while there is none.
-    async fn unique(&self, world: &World, selector: &str, deadline: Instant) -> OpResult<String> {
+    async fn unique(
+        &self,
+        world: &World,
+        selector: &str,
+        nth: Option<i64>,
+        deadline: Instant,
+    ) -> OpResult<String> {
         loop {
             let found = self
-                .helper(world, None, "resolve", &[json!(selector)], false)
+                .helper(
+                    world,
+                    None,
+                    "resolve",
+                    &[json!(selector), json!(nth)],
+                    false,
+                )
                 .await?;
             if let Some(id) = found["objectId"].as_str() {
                 return Ok(id.to_owned());
@@ -199,6 +211,7 @@ impl Driver {
     async fn ready_point(
         &self,
         selector: &str,
+        nth: Option<i64>,
         timeout: Duration,
         editable: bool,
     ) -> OpResult<(World, String, f64, f64)> {
@@ -208,7 +221,7 @@ impl Driver {
         loop {
             let attempt = async {
                 let world = self.world().await?;
-                let element = self.unique(&world, selector, Instant::now()).await?;
+                let element = self.unique(&world, selector, nth, Instant::now()).await?;
                 let state = self
                     .helper(&world, Some(&element), "inspect", &[], true)
                     .await?["value"]
@@ -220,6 +233,13 @@ impl Driver {
                     return Ok(Err(("disabled", String::new())));
                 }
                 if editable && state["editable"] != true {
+                    if state["tag"] == "select" {
+                        // A <select> never becomes a text field: say so at once.
+                        return Ok(Ok(Err(OpError::failed(
+                            "not_editable",
+                            format!("{selector:?} is a <select>; use selectOption(value) instead of fill (nothing was typed)"),
+                        ))));
+                    }
                     return Ok(Err(("not_editable", String::new())));
                 }
                 if !editable {
@@ -257,10 +277,11 @@ impl Driver {
                         hit["covering"].as_str().unwrap_or("").to_owned(),
                     )));
                 }
-                Ok(Ok((world, element, x, y)))
+                Ok(Ok(Ok((world, element, x, y))))
             };
             match attempt.await {
-                Ok(Ok(found)) => return Ok(found),
+                Ok(Ok(Ok(found))) => return Ok(found),
+                Ok(Ok(Err(error))) => return Err(error),
                 Ok(Err((reason, what))) => {
                     last = reason;
                     detail = what;
@@ -293,8 +314,13 @@ impl Driver {
         }
     }
 
-    pub(crate) async fn click(&self, selector: &str, timeout: Duration) -> OpResult<Value> {
-        let (_world, _element, x, y) = self.ready_point(selector, timeout, false).await?;
+    pub(crate) async fn click(
+        &self,
+        selector: &str,
+        nth: Option<i64>,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let (_world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
         // From here on the page may react, so any failure is an unknown outcome.
         let mouse = |kind: &'static str| json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": if kind == "mousePressed" { 1 } else { 0 }, "clickCount": 1});
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
@@ -311,10 +337,11 @@ impl Driver {
     pub(crate) async fn fill(
         &self,
         selector: &str,
+        nth: Option<i64>,
         value: &str,
         timeout: Duration,
     ) -> OpResult<Value> {
-        let (world, element, _, _) = self.ready_point(selector, timeout, true).await?;
+        let (world, element, _, _) = self.ready_point(selector, nth, timeout, true).await?;
         let unknown = |error: OpError| {
             OpError::OutcomeUnknown(format!(
                 "filling {selector:?} was sent but not confirmed: {error}"
@@ -369,10 +396,109 @@ impl Driver {
         Ok(())
     }
 
-    pub(crate) async fn text_content(&self, selector: &str, timeout: Duration) -> OpResult<Value> {
+    /// Focuses the element and presses one key (Enter, Tab, Escape, arrows,
+    /// Backspace, Delete, Home, End, PageUp, PageDown, Space or one character).
+    pub(crate) async fn press(
+        &self,
+        selector: &str,
+        nth: Option<i64>,
+        key: &str,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let Some(spec) = key_spec(key) else {
+            return Err(OpError::not_sent(
+                "invalid_argument",
+                format!("press does not know the key {key:?}; use Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character"),
+            ));
+        };
+        let (world, element, _, _) = self.ready_point(selector, nth, timeout, false).await?;
+        let unknown = |what: String| {
+            OpError::OutcomeUnknown(format!(
+                "pressing {key} on {selector:?} was sent but not confirmed: {}",
+                bounded(&what, 200)
+            ))
+        };
+        let focused = self
+            .helper(&world, Some(&element), "focus", &[], true)
+            .await
+            .map_err(|e| unknown(e.to_string()))?;
+        if focused["value"] != true {
+            return Err(OpError::failed(
+                "not_focused",
+                format!("{selector:?} could not take the keyboard focus (nothing was pressed)"),
+            ));
+        }
+        let (name, code, vk, text) = spec;
+        let down = if text.is_empty() {
+            "rawKeyDown"
+        } else {
+            "keyDown"
+        };
+        for kind in [down, "keyUp"] {
+            let mut event = json!({"type": kind, "key": name, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
+            if kind == "keyDown" {
+                event["text"] = json!(text);
+                event["unmodifiedText"] = json!(text);
+            }
+            self.call("Input.dispatchKeyEvent", event)
+                .await
+                .map_err(|e| unknown(format!("{e:#}")))?;
+        }
+        Ok(Value::Null)
+    }
+
+    /// Chooses an option of a <select> by value or visible label.
+    pub(crate) async fn select_option(
+        &self,
+        selector: &str,
+        nth: Option<i64>,
+        value: &str,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let (world, element, _, _) = self.ready_point(selector, nth, timeout, false).await?;
+        let reply = self
+            .helper(
+                &world,
+                Some(&element),
+                "selectOption",
+                &[json!(value)],
+                true,
+            )
+            .await
+            .map_err(|e| {
+                OpError::OutcomeUnknown(format!(
+                    "choosing {value:?} in {selector:?} was sent but not confirmed: {e}"
+                ))
+            })?["value"]
+            .clone();
+        if reply["ok"] == true {
+            return Ok(reply["value"].clone());
+        }
+        Err(match reply["reason"].as_str() {
+            Some("no_option") => OpError::failed(
+                "no_option",
+                format!(
+                    "{selector:?} has no option with value or label {value:?}; values: {}",
+                    reply["options"]
+                ),
+            ),
+            Some("disabled_option") => OpError::failed(
+                "disabled",
+                format!("the option {value:?} of {selector:?} is disabled"),
+            ),
+            _ => OpError::failed("not_select", format!("{selector:?} is not a <select>")),
+        })
+    }
+
+    pub(crate) async fn text_content(
+        &self,
+        selector: &str,
+        nth: Option<i64>,
+        timeout: Duration,
+    ) -> OpResult<Value> {
         let world = self.world().await?;
         let element = self
-            .unique(&world, selector, Instant::now() + timeout)
+            .unique(&world, selector, nth, Instant::now() + timeout)
             .await?;
         Ok(self
             .helper(&world, Some(&element), "text", &[], true)
@@ -391,6 +517,7 @@ impl Driver {
     pub(crate) async fn wait_for(
         &self,
         selector: &str,
+        nth: Option<i64>,
         state: &str,
         timeout: Duration,
     ) -> OpResult<Value> {
@@ -405,7 +532,13 @@ impl Driver {
             let attempt = async {
                 let world = self.world().await?;
                 let found = self
-                    .helper(&world, None, "resolve", &[json!(selector)], false)
+                    .helper(
+                        &world,
+                        None,
+                        "resolve",
+                        &[json!(selector), json!(nth)],
+                        false,
+                    )
                     .await?;
                 let count = found["value"].as_u64().unwrap_or(1);
                 if count > 1 {
@@ -529,7 +662,47 @@ impl Driver {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if let Some(check) = self.verification().await {
+            return Err(human_check(&check));
+        }
         Ok(Value::Null)
+    }
+
+    /// The human verification the page shows, if any. Reads only.
+    pub(crate) async fn verification(&self) -> Option<Value> {
+        let world = self.world().await.ok()?;
+        let found = self
+            .helper(&world, None, "verification", &[], true)
+            .await
+            .ok()?["value"]
+            .clone();
+        found.is_object().then_some(found)
+    }
+
+    /// Waits, without sending any input, until a person has completed the
+    /// page's human verification in this browser.
+    pub(crate) async fn resume_after_verification(&self, timeout: Duration) -> OpResult<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.verification().await {
+                None => {
+                    let url = self.read("location.href").await?;
+                    let title = self.read("document.title").await?;
+                    return Ok(json!({"cleared": true, "url": crate::page::redact_url(url.as_str().unwrap_or_default()), "title": title}));
+                }
+                Some(check) if Instant::now() >= deadline => {
+                    return Err(OpError::failed(
+                        "human_verification",
+                        format!(
+                            "the human verification is still there after {} ms ({}); nothing was clicked",
+                            timeout.as_millis(),
+                            check["detail"].as_str().unwrap_or("challenge")
+                        ),
+                    ))
+                }
+                Some(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
     }
 
     pub(crate) async fn read(&self, expression: &'static str) -> OpResult<Value> {
@@ -648,6 +821,7 @@ impl Driver {
     }
 
     pub(crate) async fn browser_state(&self, include_elements: bool) -> OpResult<Value> {
+        let verification = self.verification().await;
         let world = self.world().await?;
         let mut state = self
             .helper(
@@ -661,6 +835,9 @@ impl Driver {
             .clone();
         if let Some(url) = state["url"].as_str() {
             state["url"] = json!(redact_url(url));
+        }
+        if let Some(check) = verification {
+            state["humanVerification"] = check;
         }
         Ok(state)
     }
@@ -694,6 +871,58 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
+/// The failure a script sees when a page waits for a person.
+fn human_check(check: &Value) -> OpError {
+    OpError::failed(
+        "human_verification",
+        format!(
+            "the page asks a person to prove they are human ({}). Nothing was clicked or solved. Ask a person to complete it in this browser window, then call browserUse.resumeAfterVerification()",
+            check["detail"].as_str().unwrap_or("challenge")
+        ),
+    )
+}
+
+/// Key name, DOM code, Windows virtual key code and the text a key types.
+fn key_spec(key: &str) -> Option<(String, String, u32, String)> {
+    let named = |name: &str, code: &str, vk: u32, text: &str| {
+        Some((name.to_owned(), code.to_owned(), vk, text.to_owned()))
+    };
+    match key {
+        "Enter" => named("Enter", "Enter", 13, "\r"),
+        "Tab" => named("Tab", "Tab", 9, ""),
+        "Escape" => named("Escape", "Escape", 27, ""),
+        "Backspace" => named("Backspace", "Backspace", 8, ""),
+        "Delete" => named("Delete", "Delete", 46, ""),
+        "ArrowUp" => named("ArrowUp", "ArrowUp", 38, ""),
+        "ArrowDown" => named("ArrowDown", "ArrowDown", 40, ""),
+        "ArrowLeft" => named("ArrowLeft", "ArrowLeft", 37, ""),
+        "ArrowRight" => named("ArrowRight", "ArrowRight", 39, ""),
+        "Home" => named("Home", "Home", 36, ""),
+        "End" => named("End", "End", 35, ""),
+        "PageUp" => named("PageUp", "PageUp", 33, ""),
+        "PageDown" => named("PageDown", "PageDown", 34, ""),
+        "Space" | " " => named(" ", "Space", 32, " "),
+        _ => {
+            let mut chars = key.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() || c.is_control() {
+                return None;
+            }
+            let (code, vk) = if c.is_ascii_alphabetic() {
+                (
+                    format!("Key{}", c.to_ascii_uppercase()),
+                    c.to_ascii_uppercase() as u32,
+                )
+            } else if c.is_ascii_digit() {
+                (format!("Digit{c}"), c as u32)
+            } else {
+                (String::new(), 0)
+            };
+            Some((c.to_string(), code, vk, c.to_string()))
+        }
+    }
+}
+
 fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -706,6 +935,16 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_named_or_single_characters() {
+        assert_eq!(key_spec("Enter").unwrap().3, "\r");
+        assert_eq!(key_spec("a").unwrap().1, "KeyA");
+        assert_eq!(key_spec("中").unwrap().3, "中");
+        assert!(key_spec("Control+A").is_none());
+        assert!(key_spec("").is_none());
+        assert!(key_spec("\n").is_none());
+    }
 
     #[test]
     fn urls_lose_credentials_queries_and_fragments() {

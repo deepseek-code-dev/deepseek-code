@@ -219,3 +219,30 @@ Requested on Dec 28 after phase D. `crates/browser-use-rs/src/bin/browser-use.rs
 | after the change: live_driver 3, live_remote 2, live_script 3, live_session 2; runtime browser set 49 (5 ignored), CLI 3, stable_prefix 9, dcl bin 1, toolscript 51, skills 82, `browser-cdp --lib` 6, `browser-use-rs --lib` 10 | all passed |
 
 Not verified: Windows and macOS builds of the command, Tauri/WebView2 through `run`.
+
+
+## browser-use: managed browser, more controls, human-verification handoff, merge
+
+Requested on Dec 28: `start`/`stop` and endpoint-free heredoc calls like dsb, then task tests with the command, fixes, and a merge to main.
+
+**Managed browser.** `browser-use start` launches Chrome detached (`setsid`, persistent profile, sandbox kept, never as root) and records `{pid, endpoint, profile, targetId, uncertain}` in the session state file. Calls without `--endpoint` (`browser-use <<'JS' … JS`, `browser-use -e …`) attach to it, reuse the start page and then the same tab, hold a per-session lock (`busy` for a concurrent call), refuse downloads while connected, and keep the "do not replay an uncertain script" guard across processes. `stop` sends `Browser.close` first and only then signals the process group, after checking that the pid is still that Chrome.
+
+**Task tests and what they found.** Real sites through the sandbox's proxy: github.com repository page read and a link click to Issues worked (its asset host is not allowed in this sandbox, so pages render without CSS/JS); pypi.org answered with a bot-check page. Local scenario site (forms, `<select>`, checkbox, radio, contenteditable, SPA with `pushState` and delayed content, slow navigation, button far below the fold, `target=_blank`, Enter/Escape handlers, concurrent calls, Chrome killed from outside, stop/start):
+
+| Found | Fix |
+|---|---|
+| No way to press a key (Enter to submit a search) | `page.press(css, key)` / `locator.press(key)`: named keys or one character, real `Input.dispatchKeyEvent` after focusing; unknown keys refused before sending |
+| `<select>` could not be set; `fill` waited the full 6.5 s before `not_editable` | `selectOption(valueOrLabel)` (value, then label; reports available values; disabled options refused); `fill` on a `<select>` fails at once with a hint |
+| `locator.first()/nth()` missing, so lists needed `evaluate` | `nth(i)` (negative from the end), `first()`, `last()` on every locator operation |
+| Cookies and localStorage lost after `stop`/`start` (process group was signalled) | clean `Browser.close` before any signal |
+| A Chrome started by `start` saved downloads (the browser-wide setting does not survive the setting connection) | every managed call refuses downloads on its own connection; verified no file lands |
+| `targets` opened a tab to list tabs | reads `/json/list` without attaching |
+| Bot-check pages looked like ordinary pages to the script | human-verification handoff below |
+
+**Human verification.** A trusted helper recognises only strong signals: interstitial titles ("Just a moment", "Attention Required", "Client Challenge", "Verify you are human", …) or a visible Cloudflare/Turnstile, hCaptcha, reCAPTCHA (anchor/bframe), PerimeterX, DataDome or Arkose widget. `goto` then fails with reason `human_verification`; `getBrowserState()` carries `humanVerification`; the command's reply has `kind: human_verification`, a `handoff` note and exit 4. `browserUse.resumeAfterVerification({timeout})` polls every 500 ms without sending any input and returns `{cleared, url, title}` or fails with the same reason. Nothing clicks, bypasses or solves a check. dcl's native Browser now accepts `resumeAfterVerification` too (it only waits); its tool description tells the model to hand the check to the user.
+
+| Test | Result |
+|---|---|
+| live `live_cli_managed_session_controls_and_human_check` (headful on Xvfb) | passed: `start` twice reuses the browser; heredoc call on the start page (1 page total); same `targetId` next call; `selectOption` by label → `size m`, disabled option → `disabled`, missing → `no_option`, `fill` on select → `not_editable`; `fill` + `press('Enter')` → `searched 查询`; `first`/`nth(1)`/`last`/`nth(7).count()` = one/two/three/0; bad key refused; challenge page → exit 4, `resumeAfterVerification` → cleared after the page's own 2 s; widget page → exit 4, state shows `cloudflare`, resume with 800 ms → exit 4; server submissions 0; concurrent call → `busy`; `status`; `stop --delete-profile` → no Chrome left, profile removed |
+| live `live_cli_serve_…`, `live_cli_run_…` | passed |
+| pypi.org search page (real) | `goto` → `human_verification` (title "Client Challenge"); the check did not clear by itself in this sandbox, and nothing was clicked |

@@ -22,6 +22,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const USAGE: &str = r#"browser-use: run Browser JavaScript against Chrome over CDP (no Node.js, Java or dsb)
 
 USAGE
+  browser-use start [--headless] [--chrome PATH] [--session NAME]
+  browser-use [run] (-e CODE | --file PATH | --file - | <<'EOF' … EOF) [--arg KEY=VALUE]...
+                  [--args JSON] [--session NAME] [--new-tab] [--timeout-ms N] [--state]
+  browser-use stop [--session NAME] [--delete-profile]
+  browser-use status [--session NAME]
   browser-use serve [--headless] [--chrome PATH] [--endpoint URL [--allow-remote] [--target ID]]
                     [--screenshots DIR]
   browser-use run (-e CODE | --file PATH | --file -) [--arg KEY=VALUE]... [--args JSON]
@@ -31,6 +36,18 @@ USAGE
   browser-use api
   browser-use --version
 
+start   Starts a Chrome that keeps running after this command exits (managed
+        session NAME, default "default"; persistent profile under
+        $BROWSER_USE_HOME, $XDG_STATE_HOME/browser-use or ~/.local/state/browser-use).
+        Prints {"endpoint":…,"pid":…}. If it is already running, reuses it.
+run     Without --endpoint and without DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT,
+        runs in the managed session's browser and keeps using the same tab
+        on every call (--new-tab for another). One run at a time per session:
+        a second concurrent call gets kind "busy". The code comes from -e,
+        --file, or stdin (a heredoc), so `browser-use <<'EOF'` is enough.
+        An exact repeat of a script whose outcome was unknown is refused.
+stop    Ends the managed Chrome; --delete-profile also removes its profile.
+status  Shows the managed session and whether its Chrome is running.
 serve   Reads one JSON request per line on stdin and writes one JSON reply per
         line on stdout, in order. Without --endpoint it launches its own Chrome
         (DEEPSEEK_CODE_BROWSER_CHROME, --chrome or PATH; never as root, never
@@ -42,11 +59,12 @@ serve   Reads one JSON request per line on stdin and writes one JSON reply per
         Reply:   {"id":1,"ok":true,"result":...,"steps":1,"logs":[...]}
                  {"id":1,"ok":false,"kind":"failed"|"outcome_unknown"|"not_run"|"replay_blocked",
                   "error":"...","steps":0}
-run     One script against an already running browser (--endpoint or
-        DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT). Opens a new tab unless --target is
+run --endpoint URL (or DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT)
+        One script against a browser someone else runs. Opens a new tab unless --target is
         given and leaves it open; the reply carries its targetId for the next
         call. --close-tab closes a tab this call opened. Exit status: 0 ok,
-        1 failed or not run, 3 outcome unknown, 2 usage.
+        1 failed, not run or busy, 3 outcome unknown, 4 human verification
+        needed, 2 usage.
 targets Lists the endpoint's pages and webviews (id, type, title, redacted URL)
         without attaching to any of them.
 api     Prints the supported script API.
@@ -54,10 +72,16 @@ api     Prints the supported script API.
 A non-loopback endpoint also needs --allow-remote (or
 DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1): CDP has no authentication.
 Only http:// and ws:// endpoints; use an SSH tunnel for a remote machine.
+Human checks: when a page asks a person to prove they are human, the
+reply's kind is "human_verification" (exit 4). Nothing is clicked or
+solved. A person completes it in the visible window; then
+`browserUse.resumeAfterVerification({timeout})` waits until it is gone.
 If an outcome is unknown, never run the same script again: check the page
 (for example `return await page.evaluate(() => location.origin)`) and the
 business receipt first. serve refuses an exact replay of an uncertain script.
 "#;
+
+const HANDOFF: &str = "A person has to complete this check in the browser window; browser-use never clicks or solves it. A headless browser has no window: run `browser-use stop` and `browser-use start` without --headless, or use your own Chrome with --endpoint. When the person is done, run `return await browserUse.resumeAfterVerification()` and continue.";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
@@ -79,6 +103,9 @@ struct Options {
     args: serde_json::Map<String, Value>,
     timeout_ms: Option<u64>,
     state: bool,
+    session: Option<String>,
+    new_tab: bool,
+    delete_profile: bool,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
@@ -116,6 +143,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
                 )
             }
             "--state" => o.state = true,
+            "--session" => o.session = Some(value("--session")?),
+            "--new-tab" => o.new_tab = true,
+            "--delete-profile" => o.delete_profile = true,
             other => bail!("unknown option {other}"),
         }
     }
@@ -164,6 +194,8 @@ struct Host {
     screenshots: PathBuf,
     uncertain: Option<[u8; 32]>,
     lost: bool,
+    /// The browser came from `browser-use start`: refuse downloads while connected.
+    managed: bool,
     _profile: Option<tempfile::TempDir>,
 }
 
@@ -224,6 +256,12 @@ impl Host {
         if !self.has_live_page().await && ensure_page {
             match ControlledPage::open(&self.source, self.screenshots.clone()).await {
                 Ok(page) => {
+                    if self.managed {
+                        if let Err(e) = page.deny_downloads().await {
+                            page.detach().await;
+                            return refuse("not_run", format!("{e}; no script sent"));
+                        }
+                    }
                     *self.slot.lock().await = Some(page);
                     if std::mem::take(&mut self.lost) {
                         notes.push(format!("{LOST} A new page was opened."));
@@ -279,8 +317,18 @@ impl Host {
                 failed_step,
             }) => {
                 self.uncertain = None;
-                let mut body =
-                    json!({"ok": false, "kind": "failed", "error": message, "steps": steps});
+                let human = failed_step
+                    .as_ref()
+                    .is_some_and(|step| step["reason"] == "human_verification");
+                let kind = if human {
+                    "human_verification"
+                } else {
+                    "failed"
+                };
+                let mut body = json!({"ok": false, "kind": kind, "error": message, "steps": steps});
+                if human {
+                    body["handoff"] = json!(HANDOFF);
+                }
                 if let Some(step) = failed_step {
                     body["failedStep"] = step;
                 }
@@ -375,6 +423,7 @@ fn host(o: &Options) -> Result<Host> {
         screenshots,
         uncertain: None,
         lost: false,
+        managed: false,
         _profile: profile,
     })
 }
@@ -410,47 +459,342 @@ async fn serve(o: Options) -> Result<i32> {
     Ok(0)
 }
 
-async fn run(o: Options) -> Result<i32> {
-    ensure!(endpoint(&o)?.is_some(), "run needs a running browser: pass --endpoint or set {ENDPOINT_ENV} (use serve to launch Chrome)");
-    let code = match (&o.code, o.file.as_deref()) {
+fn read_code(o: &Options) -> Result<String> {
+    use std::io::IsTerminal;
+    Ok(match (&o.code, o.file.as_deref()) {
         (Some(code), None) => code.clone(),
-        (None, Some("-")) => {
+        (None, Some(path)) if path != "-" => {
+            std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?
+        }
+        (None, Some(_)) | (None, None) if o.file.is_some() || !std::io::stdin().is_terminal() => {
             let mut code = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut code)?;
             code
         }
-        (None, Some(path)) => {
-            std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?
-        }
-        _ => bail!("pass exactly one of -e CODE or --file PATH"),
-    };
+        _ => bail!("pass exactly one of -e CODE, --file PATH, or the code on stdin"),
+    })
+}
+
+fn exit_code(reply: &Value) -> i32 {
+    match reply["kind"].as_str() {
+        None => 0,
+        Some("outcome_unknown") => 3,
+        Some("human_verification") => 4,
+        Some(_) => 1,
+    }
+}
+
+async fn run(mut o: Options) -> Result<i32> {
+    let code = read_code(&o)?;
     ensure!(
         !(o.close_tab && o.target.is_some()),
         "--close-tab only closes a tab this call opened"
     );
-    let mut host = host(&o)?;
+    ensure!(
+        !(o.new_tab && o.target.is_some()),
+        "--new-tab and --target exclude each other"
+    );
     let request = json!({"code": code, "args": Value::Object(o.args.clone()), "timeout_ms": timeout(o.timeout_ms)?.as_millis() as u64, "state": o.state});
+    // A browser someone else runs.
+    if endpoint(&o)?.is_some() {
+        ensure!(
+            o.session.is_none(),
+            "--session is for the managed browser; drop --endpoint"
+        );
+        let mut host = host(&o)?;
+        let mut reply = host.execute(&request).await;
+        if let Value::Object(map) = &mut reply {
+            map.remove("id");
+        }
+        host.close(!o.close_tab).await;
+        if o.close_tab {
+            if let Value::Object(map) = &mut reply {
+                map.remove("targetId");
+            }
+        }
+        println!("{reply}");
+        return Ok(exit_code(&reply));
+    }
+    // The managed browser from `browser-use start`.
+    let managed = Managed::new(o.session.as_deref())?;
+    let Some(_lock) = managed.try_lock()? else {
+        let reply = json!({"ok": false, "kind": "busy", "error": "Another browser-use run of this session is in progress; no script sent", "steps": 0});
+        println!("{reply}");
+        return Ok(1);
+    };
+    let mut state = managed.load()?.with_context(|| {
+        format!(
+            "No browser for session {:?}: run `browser-use start` first, or pass --endpoint",
+            managed.name
+        )
+    })?;
+    ensure!(
+        managed.running(&state),
+        "The managed Chrome of session {:?} is not running: run `browser-use start`",
+        managed.name
+    );
+    o.endpoint = Some(state.endpoint.clone());
+    if o.screenshots.is_none() {
+        o.screenshots = Some(managed.screenshots());
+    }
+    if o.target.is_none() && !o.new_tab {
+        // The session's tab when it still exists; otherwise the blank page the
+        // managed Chrome opened at start; otherwise a new tab.
+        let endpoint = endpoint(&o)?.context("endpoint")?;
+        let pages = endpoint.pages(CONNECT_TIMEOUT).await?;
+        let pages = pages.as_array().cloned().unwrap_or_default();
+        o.target = match &state.target_id {
+            Some(id) if pages.iter().any(|p| p["targetId"] == id.as_str()) => Some(id.clone()),
+            _ if state.target_id.is_none() => pages
+                .iter()
+                .find(|p| p["type"] == "page" && p["url"] == "about:")
+                .and_then(|p| p["targetId"].as_str().map(str::to_owned)),
+            _ => None,
+        };
+    }
+    let mut host = host(&o)?;
+    host.uncertain = state.uncertain;
+    host.managed = true;
     let mut reply = host.execute(&request).await;
     if let Value::Object(map) = &mut reply {
         map.remove("id");
     }
+    let closed = reply["closed"] == true;
     host.close(!o.close_tab).await;
-    if o.close_tab {
+    state.uncertain = host.uncertain;
+    if o.close_tab || closed {
+        state.target_id = None;
         if let Value::Object(map) = &mut reply {
             map.remove("targetId");
         }
+    } else if let Some(id) = reply["targetId"].as_str() {
+        state.target_id = Some(id.to_owned());
     }
+    managed.save(&state)?;
     println!("{reply}");
-    Ok(match reply["kind"].as_str() {
-        None => 0,
-        Some("outcome_unknown") => 3,
-        Some(_) => 1,
-    })
+    Ok(exit_code(&reply))
 }
 
-async fn targets(o: Options) -> Result<i32> {
-    let endpoint =
-        endpoint(&o)?.with_context(|| format!("targets needs --endpoint or {ENDPOINT_ENV}"))?;
+/// What `browser-use start` records for a session.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+struct ManagedState {
+    pid: u32,
+    endpoint: String,
+    profile: PathBuf,
+    headless: bool,
+    #[serde(default, rename = "targetId")]
+    target_id: Option<String>,
+    #[serde(default)]
+    uncertain: Option<[u8; 32]>,
+}
+
+/// A named managed session's files.
+struct Managed {
+    name: String,
+    dir: PathBuf,
+}
+
+impl Managed {
+    fn new(name: Option<&str>) -> Result<Self> {
+        let name = name.unwrap_or("default");
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "--session must be 1-64 letters, digits, - or _"
+        );
+        let dir = match std::env::var_os("BROWSER_USE_HOME").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+                Some(dir) => PathBuf::from(dir).join("browser-use"),
+                None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                    .join(".local/state/browser-use"),
+            },
+        };
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            dir,
+        })
+    }
+
+    fn file(&self, suffix: &str) -> PathBuf {
+        self.dir.join(format!("{}{suffix}", self.name))
+    }
+
+    fn screenshots(&self) -> PathBuf {
+        self.file("-screenshots")
+    }
+
+    /// One command at a time per session; released by the OS on exit.
+    fn try_lock(&self) -> Result<Option<std::fs::File>> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.file(".lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn wait_lock(&self) -> Result<std::fs::File> {
+        for _ in 0..600 {
+            if let Some(lock) = self.try_lock()? {
+                return Ok(lock);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        bail!("session {:?} stayed busy for a minute", self.name)
+    }
+
+    fn load(&self) -> Result<Option<ManagedState>> {
+        match std::fs::read(self.file(".json")) {
+            Ok(bytes) => Ok(Some(
+                serde_json::from_slice(&bytes).context("unreadable session state")?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, state: &ManagedState) -> Result<()> {
+        let path = self.file(".json");
+        let temp = self.file(".json.tmp");
+        std::fs::write(&temp, serde_json::to_vec_pretty(state)?)?;
+        std::fs::rename(&temp, &path)?;
+        Ok(())
+    }
+
+    fn running(&self, state: &ManagedState) -> bool {
+        browser_use_rs::chrome::is_detached_chrome(state.pid, &state.profile)
+    }
+}
+
+async fn start(o: Options) -> Result<i32> {
+    ensure!(
+        o.endpoint.is_none() && o.target.is_none(),
+        "start launches its own Chrome; use run --endpoint for another browser"
+    );
+    let managed = Managed::new(o.session.as_deref())?;
+    let _lock = managed.wait_lock()?;
+    if let Some(state) = managed.load()? {
+        if managed.running(&state) {
+            let reply = json!({"ok": true, "started": false, "session": managed.name, "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless});
+            println!("{reply}");
+            return Ok(0);
+        }
+    }
+    let mut options = LaunchOptions::discover()?;
+    if let Some(path) = &o.chrome {
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "--chrome must be an absolute path to the Chrome executable"
+        );
+        options.executable = path.clone();
+    }
+    if !o.headless {
+        ensure!(
+            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            "No display for a visible Chrome: set DISPLAY or WAYLAND_DISPLAY, or pass --headless"
+        );
+    }
+    let profile = managed.file("-profile");
+    let (pid, ws) = browser_use_rs::chrome::launch_detached(
+        &options.executable,
+        o.headless,
+        &profile,
+        CONNECT_TIMEOUT,
+    )?;
+    let port = ws
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split('/').next())
+        .context("unexpected DevTools address")?;
+    let state = ManagedState {
+        pid,
+        endpoint: format!("http://127.0.0.1:{port}"),
+        profile,
+        headless: o.headless,
+        target_id: None,
+        uncertain: None,
+    };
+    managed.save(&state)?;
+    let reply = json!({"ok": true, "started": true, "session": managed.name, "endpoint": state.endpoint, "pid": pid, "headless": o.headless});
+    println!("{reply}");
+    Ok(0)
+}
+
+async fn stop(o: Options) -> Result<i32> {
+    let managed = Managed::new(o.session.as_deref())?;
+    let _lock = managed.wait_lock()?;
+    let state = managed.load()?;
+    let was_running = state.as_ref().is_some_and(|s| managed.running(s));
+    if let Some(state) = state.as_ref().filter(|s| managed.running(s)) {
+        // A clean quit first, so cookies and storage reach the profile.
+        if let Ok(endpoint) = Endpoint::parse(&state.endpoint, false) {
+            if let Ok(ws) = endpoint.websocket(Duration::from_secs(5)).await {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    browser_use_rs::close_browser(&ws),
+                )
+                .await;
+            }
+        }
+        for _ in 0..100 {
+            if !managed.running(state) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        browser_use_rs::chrome::stop_detached(state.pid, &state.profile);
+    }
+    let _ = std::fs::remove_file(managed.file(".json"));
+    if o.delete_profile {
+        let profile = managed.file("-profile");
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let reply = json!({"ok": true, "session": managed.name, "stopped": was_running, "profileDeleted": o.delete_profile});
+    println!("{reply}");
+    Ok(0)
+}
+
+async fn status(o: Options) -> Result<i32> {
+    let managed = Managed::new(o.session.as_deref())?;
+    let reply = match managed.load()? {
+        Some(state) => {
+            json!({"session": managed.name, "running": managed.running(&state), "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless, "targetId": state.target_id, "uncertain": state.uncertain.is_some()})
+        }
+        None => json!({"session": managed.name, "running": false}),
+    };
+    println!("{reply}");
+    Ok(0)
+}
+
+async fn targets(mut o: Options) -> Result<i32> {
+    if endpoint(&o)?.is_none() {
+        let managed = Managed::new(o.session.as_deref())?;
+        if let Some(state) = managed.load()?.filter(|s| managed.running(s)) {
+            o.endpoint = Some(state.endpoint);
+        }
+    }
+    let endpoint = endpoint(&o)?.with_context(|| {
+        format!("targets needs --endpoint, {ENDPOINT_ENV} or a browser from `browser-use start`")
+    })?;
     println!("{}", endpoint.pages(CONNECT_TIMEOUT).await?);
     Ok(0)
 }
@@ -474,7 +818,19 @@ async fn api() -> Result<i32> {
 }
 
 fn main() {
-    let options = match parse(std::env::args().skip(1)) {
+    use std::io::IsTerminal;
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `browser-use <<'EOF'` and `browser-use -e …` mean `run`.
+    match argv.first().map(String::as_str) {
+        None if !std::io::stdin().is_terminal() => argv.insert(0, "run".into()),
+        Some(first)
+            if first.starts_with('-') && !matches!(first, "-h" | "--help" | "--version" | "-V") =>
+        {
+            argv.insert(0, "run".into())
+        }
+        _ => {}
+    }
+    let options = match parse(argv.into_iter()) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("browser-use: {e:#}\n\n{USAGE}");
@@ -491,7 +847,7 @@ fn main() {
             println!("browser-use {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        command @ ("serve" | "run" | "targets" | "api") => {
+        command @ ("serve" | "run" | "targets" | "api" | "start" | "stop" | "status") => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -502,6 +858,9 @@ fn main() {
                     "serve" => serve(options).await,
                     "run" => run(options).await,
                     "targets" => targets(options).await,
+                    "start" => start(options).await,
+                    "stop" => stop(options).await,
+                    "status" => status(options).await,
                     _ => api().await,
                 }
             });
