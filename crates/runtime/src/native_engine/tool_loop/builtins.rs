@@ -644,7 +644,10 @@ impl ToolLoopExecutor {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     use crate::tools::browser::native;
-                    let run = Box::pin(native::execute(root, session, tool_input, self.browser_in_job));
+                    // Type-erased: the CDP driver's types would otherwise reach every
+                    // caller's `Send` check and overflow the trait solver.
+                    let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> =
+                        Box::pin(native::execute(root, session, tool_input, self.browser_in_job));
                     return Box::pin(self.recovery.run_browser(&native::Native, root, session, tool_input, run)).await;
                 }
             }

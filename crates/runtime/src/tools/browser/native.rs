@@ -416,7 +416,10 @@ impl super::CheckOrigin for Native {
         session: &'a str,
         target: &'a BrowserTarget,
     ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a {
-        check_origin(root, session, target)
+        // Type-erased, like the native execute future (see builtins.rs).
+        let check: std::pin::Pin<Box<dyn std::future::Future<Output = OriginCheck> + Send + 'a>> =
+            Box::pin(check_origin(root, session, target));
+        check
     }
 }
 
