@@ -37,6 +37,9 @@ pub struct Endpoint {
     /// For a `ws://` endpoint: the path (and query) as configured.
     path: String,
     pub remote: bool,
+    /// `https://` or `wss://`: discovery and the WebSocket use TLS, with the
+    /// server's certificate checked against the public web roots.
+    tls: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +62,11 @@ impl Endpoint {
     /// or `ws://host:port/devtools/browser/<id>`.
     pub fn parse(text: &str, allow_remote: bool) -> Result<Self> {
         let url = url::Url::parse(text.trim()).context("Invalid CDP endpoint")?;
-        let scheme = match url.scheme() {
-            "http" => Scheme::Http,
-            "ws" => Scheme::Ws,
-            "https" | "wss" => bail!("TLS CDP endpoints are not supported yet; use an SSH tunnel to a local http:// or ws:// port"),
+        let (scheme, tls) = match url.scheme() {
+            "http" => (Scheme::Http, false),
+            "ws" => (Scheme::Ws, false),
+            "https" => (Scheme::Http, true),
+            "wss" => (Scheme::Ws, true),
             other => bail!("Unsupported CDP endpoint scheme {other}:"),
         };
         ensure!(
@@ -73,8 +77,7 @@ impl Endpoint {
             .host_str()
             .context("The CDP endpoint needs a host")?
             .to_owned();
-        let port = url
-            .port()
+        let port = if tls { url.port_or_known_default() } else { url.port() }
             .context("The CDP endpoint needs an explicit port")?;
         let remote = !is_loopback(&host);
         ensure!(
@@ -106,6 +109,7 @@ impl Endpoint {
             port,
             path,
             remote,
+            tls,
         })
     }
 
@@ -130,21 +134,19 @@ impl Endpoint {
 
     /// A short description without path or query, which can hold a token.
     pub fn display(&self) -> String {
-        format!(
-            "{}://{}",
-            if self.scheme == Scheme::Http {
-                "http"
-            } else {
-                "ws"
-            },
-            self.authority()
-        )
+        let scheme = match (self.scheme, self.tls) {
+            (Scheme::Http, false) => "http",
+            (Scheme::Http, true) => "https",
+            (Scheme::Ws, false) => "ws",
+            (Scheme::Ws, true) => "wss",
+        };
+        format!("{scheme}://{}", self.authority())
     }
 
     /// The browser's WebSocket address, discovering it for http:// endpoints.
     pub async fn websocket(&self, timeout: Duration) -> Result<String> {
         if self.scheme == Scheme::Ws {
-            return Ok(format!("ws://{}{}", self.authority(), self.path));
+            return Ok(format!("{}://{}{}", self.ws_scheme(), self.authority(), self.path));
         }
         let body = tokio::time::timeout(timeout, self.get("/json/version"))
             .await
@@ -185,7 +187,8 @@ impl Endpoint {
         let url =
             url::Url::parse(named).context("Invalid WebSocket address from the CDP endpoint")?;
         ensure!(
-            url.scheme() == "ws" && url.path().starts_with("/devtools/browser/"),
+            (url.scheme() == "ws" || (self.tls && url.scheme() == "wss"))
+                && url.path().starts_with("/devtools/browser/"),
             "The CDP endpoint named an unexpected WebSocket"
         );
         let host = url.host_str().unwrap_or_default();
@@ -193,19 +196,52 @@ impl Endpoint {
         ensure!(
             (is_loopback(host)
                 || host.trim_matches(['[', ']']) == self.host.trim_matches(['[', ']']))
-                && (port == self.port || is_loopback(host)),
+                && (port == self.port || is_loopback(host) || self.tls),
             "The CDP endpoint pointed to a different host; refusing to follow it"
         );
-        Ok(format!("ws://{}{}", self.authority(), url.path()))
+        Ok(format!("{}://{}{}", self.ws_scheme(), self.authority(), url.path()))
+    }
+
+    fn ws_scheme(&self) -> &'static str {
+        if self.tls {
+            "wss"
+        } else {
+            "ws"
+        }
     }
 
     /// One HTTP/1.1 GET without proxy, redirects or keep-alive; 64 KiB at most.
     async fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let host = self.host.trim_matches(['[', ']']);
+        let tcp = tokio::net::TcpStream::connect((host, self.port))
+            .await
+            .context("Cannot reach the CDP endpoint")?;
+        if !self.tls {
+            return self.exchange(tcp, path).await;
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .context("The CDP endpoint's host is not a valid TLS name")?;
+        let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .context("TLS with the CDP endpoint failed (its certificate must be valid for the host)")?;
+        self.exchange(stream, path).await
+    }
+
+    async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+        path: &str,
+    ) -> Result<Vec<u8>> {
         const LIMIT: usize = 64 * 1024;
-        let mut stream =
-            tokio::net::TcpStream::connect((self.host.trim_matches(['[', ']']), self.port))
-                .await
-                .context("Cannot reach the CDP endpoint")?;
         let request = format!("GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", self.authority());
         stream.write_all(request.as_bytes()).await?;
         let mut reply = Vec::new();
@@ -274,9 +310,16 @@ mod tests {
         assert!(error.contains(ALLOW_REMOTE_ENV), "{error}");
         let remote = Endpoint::parse("http://192.168.1.20:9222", true).unwrap();
         assert!(remote.remote);
+        let tls = Endpoint::parse("https://cdp.example.test", true).unwrap();
+        assert_eq!(tls.display(), "https://cdp.example.test:443");
+        assert_eq!(
+            tls.accept_websocket("ws://localhost:9222/devtools/browser/x").unwrap(),
+            "wss://cdp.example.test:443/devtools/browser/x"
+        );
+        assert!(Endpoint::parse("wss://127.0.0.1:9222/devtools/browser/x", false).is_ok());
         for bad in [
-            "https://127.0.0.1:9222",
-            "wss://127.0.0.1:9222/devtools/browser/x",
+            "https://user:pw@127.0.0.1:9222",
+            "wss://127.0.0.1:9222/devtools/page/x",
             "file:///tmp/x",
             "http://user:pw@127.0.0.1:9222",
             "http://127.0.0.1",

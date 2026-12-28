@@ -46,11 +46,14 @@ pub(crate) fn is_selected() -> bool {
 
 fn paths(root: &Path, session: &str) -> Paths {
     let layout = crate::data_layout::DataLayout::from_root(root);
-    Paths::new(
+    let mut paths = Paths::new(
         &layout.state_dir("browser-native"),
         &layout.cache_dir("tool-outputs").join("browser-native"),
         session,
-    )
+    );
+    // DeepSeek Code's own data (Vault, sessions, settings) is never uploaded.
+    paths.protected.push(root.to_owned());
+    paths
 }
 
 /// Whether a native page could be opened here. Bounded and local: it looks
@@ -77,11 +80,11 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run browser JavaScript in a native, sandboxed QuickJS realm that drives a visible Chrome owned by this session".into()),
         description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps. Example: await page.goto(browserUse.args.url); await page.fill('#q', browserUse.args.q); await page.click('#go'); await page.locator('#result').waitFor(); return {title: await page.title(), text: await page.locator('#result').textContent()};
-Supported: page.goto(url) (http, https, about:blank), goBack, goForward, reload, title(), url(), content(), page.evaluate(fn, arg) (fn runs in the page and cannot see script variables; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle (chainable, nth(i)/first()/last()), with fill, clear, click, dblclick, hover, press(key), type(text), check, uncheck, selectOption(valueOrLabel), textContent, innerText, getAttribute, inputValue, isVisible, isEnabled, isChecked, count, waitFor({state}), evaluate(fn(el, arg)), screenshot(); page.keyboard.press/type, waitForURL(url|glob|RegExp), waitForLoadState, waitForTimeout, page.screenshot({fullPage}) (returns a saved file path), expect(locator|page) with toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle and .not, browserUse.args, browserUse.help(), browserUse.getBrowserState({includeElements:true}) (url, title and visible interactive elements with a unique CSS selector each), browserUse.close({}).
+Supported: page.goto(url) (http, https, about:blank), goBack, goForward, reload, title(), url(), content(), page.evaluate(fn, arg) (fn runs in the page and cannot see script variables; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle (chainable, nth(i)/first()/last()), page.frameLocator(css) for iframes of the same site, with fill, clear, click, dblclick, hover, press(key or combination such as Control+A, Shift+Tab), type(text), check, uncheck, selectOption(valueOrLabel), setInputFiles(path or [paths]) (any local file except keys, credentials, browser profiles and DeepSeek Code data), dragTo(locator), textContent, innerText, getAttribute, inputValue, isVisible, isEnabled, isChecked, count, waitFor({state}), evaluate(fn(el, arg)), screenshot(); page.keyboard.press/type, waitForURL(url|glob|RegExp), waitForLoadState, waitForTimeout, page.screenshot({fullPage}) and page.pdf() (return a saved file path); start before the action and then await: page.waitForResponse(url|glob|RegExp) (response.status(), ok(), json(), text()), page.waitForRequest, page.waitForDownload() (saved file path, own Chrome only); page.waitForPopup() switches to a tab the page opened; page.handleDialogs({confirm:'accept', prompt:'accept', promptText}) and page.dialogs(); expect(locator|page) with toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle and .not, browserUse.args, browserUse.help(), browserUse.getBrowserState({includeElements:true}) (url, title and visible interactive elements with a unique CSS selector each), browserUse.close({}).
 Human verification: goto fails with reason human_verification when the page asks a person to prove they are human. Never try to solve or click it; tell the user, and after they complete it in the visible Chrome window, call browserUse.resumeAfterVerification({timeout}) in a new call (it waits, default 120 s, and sends no input).
 If the host configured a CDP endpoint (another browser, possibly on a remote Windows or Linux machine), the page is a new tab there; browserUse.targets() lists that browser's pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one (close then only detaches). Addresses are host settings, never script arguments.
-Not supported here and they fail: key combinations, clicking by element index, context, page.on, waitForEvent/waitForResponse/routes, popups, iframes, uploads, profiles, attach_images, Vault references, saveToVault, openLoginLink and solving human checks. Use CSS selectors from getBrowserState instead of indexes.
-Locators must match exactly one element; actions wait up to 6.5 s (option {timeout}) for it to be visible, enabled and not covered, then send real input. Dialogs are answered by the host (alert accepted, others dismissed) and reported. At most 200 page steps per call. Set state:true to get the final URL and title. ensure_page:false never opens a page.
+Not supported here and they fail: clicking by element index, page.on/waitForEvent, page.route and context cookies (unless the host sets DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES=1 or DEEPSEEK_CODE_BROWSER_ALLOW_COOKIES=1), cross-origin iframes that run in their own process, uploading sensitive files, profiles, attach_images, Vault references, saveToVault, openLoginLink and solving human checks. Use CSS selectors from getBrowserState instead of indexes.
+Locators must match exactly one element; actions wait up to 6.5 s (option {timeout}) for it to be visible, enabled and not covered, then send real input. Dialogs are answered by the host (alert accepted, others dismissed unless page.handleDialogs says accept) and reported. At most 200 page steps per call. Set state:true to get the final URL and title. ensure_page:false never opens a page.
 Check business results. If an outcome is unknown, never replay; inspect the page first. Never close another task."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":format!("{} The label and code are visible; never include secrets in either.", super::super::SCRIPT_LABEL_DESCRIPTION)},
@@ -95,11 +98,28 @@ Check business results. If an outcome is unknown, never replay; inspect the page
     }
 }
 
+/// What kind of call this is. Calls that touch the Vault or a protected
+/// login link withhold what the page could echo back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Plain,
+    /// Args hold Vault references, expanded only for this call.
+    Vault,
+    /// browserUse.saveToVault(): the fixed save script.
+    Save,
+    /// browserUse.openLoginLink(): the fixed navigation with a one-use ticket.
+    Login,
+}
+
+/// The fixed navigation behind a login ticket. The URL never reaches model code.
+const LOGIN_NAVIGATE: &str = r#"if ((await page.evaluate(() => location.origin)) !== browserUse.args.origin) throw Error('Page changed');
+await page.goto(browserUse.args.url);"#;
+
 /// Refusals that need no page, no lock and no Chrome.
 fn validate(
     input: &Value,
     nested: bool,
-) -> Result<(String, Value, bool, bool, Duration, Option<i64>)> {
+) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode)> {
     let obj = input.as_object().context("Expected Browser input object")?;
     ensure!(
         obj.keys().all(|key| matches!(
@@ -131,18 +151,40 @@ fn validate(
     let args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
     ensure!(args.is_object(), "Browser args must be an object");
     ensure!(
-        !code.contains("vault://") && !super::has_reference(&args)?,
-        "The native Browser does not accept Vault references yet; no script sent and no credential was read"
+        !code.contains("vault://"),
+        "Put Vault references in Browser args values, not code"
     );
-    for (word, what) in [
-        ("saveToVault", "browserUse.saveToVault()"),
-        ("openLoginLink", "browserUse.openLoginLink()"),
-    ] {
+    let only = |keys: &[&str]| obj.keys().all(|k| keys.contains(&k.as_str()));
+    let save = deepseek_code_vault::is_browser_save(code);
+    ensure!(
+        save || !code.contains("saveToVault"),
+        "browserUse.saveToVault() must be the whole script, with origin, selector, name and field in args. No script sent."
+    );
+    let login = code == crate::tools::login_links::OPEN;
+    ensure!(
+        login || !code.contains("openLoginLink"),
+        "Login link requires exactly browserUse.openLoginLink() with args {{origin,ref}}"
+    );
+    let references = super::has_reference(&args)?;
+    let mode = if save {
         ensure!(
-            !code.contains(word),
-            "{what} is not available with the native Browser; no script sent"
+            only(&["code", "args", "description"]) && !references,
+            "Vault save accepts only origin, selector, name and field in args"
         );
-    }
+        Mode::Save
+    } else if login {
+        ensure!(
+            only(&["code", "args", "description"])
+                && args.as_object().is_some_and(|o| o.len() == 2)
+                && !references,
+            "Login link requires exactly browserUse.openLoginLink() with args {{origin,ref}}"
+        );
+        Mode::Login
+    } else if references {
+        Mode::Vault
+    } else {
+        Mode::Plain
+    };
     ensure!(!super::starts_task(code), "browserUse.start() is a dsb call; the native Browser opens its page itself (ensure_page). No script sent");
     ensure!(
         !obj.contains_key("profile"),
@@ -160,8 +202,10 @@ fn validate(
         flag("sensitive")? != Some(true),
         "sensitive is not supported by the native Browser; no script sent"
     );
-    let state = flag("state")?.unwrap_or(false);
-    let ensure_page = flag("ensure_page")?.unwrap_or(true);
+    // Never report page state from a call that saw a credential.
+    let state = flag("state")?.unwrap_or(false) && mode == Mode::Plain;
+    // Saving and login links act on the page the user is looking at.
+    let ensure_page = flag("ensure_page")?.unwrap_or(true) && matches!(mode, Mode::Plain | Mode::Vault);
     let ms = obj
         .get("timeout_ms")
         .map_or(Some(300_000), Value::as_u64)
@@ -178,6 +222,7 @@ fn validate(
         ensure_page,
         Duration::from_millis(ms),
         requested,
+        mode,
     ))
 }
 
@@ -222,9 +267,24 @@ pub(crate) async fn execute(
     session: &str,
     input: &Value,
     nested: bool,
+    links: Option<&crate::tools::login_links::LoginLinks>,
 ) -> Result<Value> {
     ensure!(!session.is_empty(), "Browser requires a session");
-    let (code, args, state, ensure_page, timeout, requested) = validate(input, nested)?;
+    let (code, mut args, state, ensure_page, timeout, requested, mode) =
+        validate(input, nested)?;
+    // Check access before any page is touched or any value is read.
+    let vault = match mode {
+        Mode::Vault | Mode::Save => Some(super::super::vault::current().context(
+            "Browser Vault access requires an authorized local foreground turn; no script sent",
+        )?),
+        _ => None,
+    };
+    if mode == Mode::Login {
+        ensure!(
+            links.is_some(),
+            "Protected login links require a direct Browser call outside plan mode, subagents and scripts"
+        );
+    }
     let paths = paths(root, session);
     if let Some(id) = requested {
         ensure!(
@@ -270,6 +330,76 @@ pub(crate) async fn execute(
     } else if !controller.has_live_page().await {
         notes.extend(controller.take_lost());
     }
+    match mode {
+        Mode::Save => {
+            ensure!(
+                controller.has_live_page().await,
+                "{}\nVault save requires an active page",
+                bound(id)
+            );
+            let access = vault.as_ref().expect("checked above");
+            let plan = super::save::SavePlan::new(args, access)?;
+            let done = script::run(
+                controller.slot.clone(),
+                super::save::SAVE_JS,
+                plan.args.clone(),
+                Duration::from_secs(10),
+                deepseek_code_toolscript::Cancellation::new(),
+            )
+            .await;
+            // Nothing from the page but the ciphertext crosses this boundary.
+            let result = match done {
+                Ok(done) => done.result,
+                Err(ScriptFailure::OutcomeUnknown { .. }) => {
+                    return Err(unknown(session, id, super::save::SAVE_FAILED.into()))
+                }
+                Err(_) => return Err(failure(None, super::save::SAVE_FAILED)),
+            };
+            let saved = plan.finish(&result, access)?;
+            return Ok(Value::String(format!("{saved}\n{}", bound(id))));
+        }
+        Mode::Login => {
+            let links = links.expect("checked above");
+            let origin = args["origin"].as_str().context("Missing login origin")?.to_owned();
+            let reference = args["ref"].as_str().context("Missing login reference")?.to_owned();
+            ensure!(
+                controller.has_live_page().await,
+                "{}\nOpen the sign-in page first",
+                bound(id)
+            );
+            ensure!(
+                controller.origin().await.flatten().as_deref() == Some(origin.as_str()),
+                "Open the authorized sign-in origin first; login link not used"
+            );
+            let url = links.take(&origin, &reference)?;
+            let done = script::run(
+                controller.slot.clone(),
+                LOGIN_NAVIGATE,
+                json!({"origin": origin, "url": url}),
+                Duration::from_secs(30),
+                deepseek_code_toolscript::Cancellation::new(),
+            )
+            .await;
+            if done.is_err() {
+                return Err(unknown(
+                    session,
+                    id,
+                    "Sign-in outcome unknown. Do not resubmit the link.".into(),
+                ));
+            }
+            let check = sign_in_note(&controller).await;
+            return Ok(Value::String(format!(
+                "{}\nLogin link opened once. {check}",
+                bound(id)
+            )));
+        }
+        Mode::Vault => {
+            let access = vault.as_ref().expect("checked above");
+            super::expand_args(&mut args, access)
+                .map_err(|e| anyhow::anyhow!("{}", access.redact(&format!("{e:#}"))))?;
+        }
+        Mode::Plain => {}
+    }
     let outcome = script::run(
         controller.slot.clone(),
         &code,
@@ -295,6 +425,43 @@ pub(crate) async fn execute(
             None => (Vec::new(), None),
         }
     };
+    if mode == Mode::Vault {
+        // The script saw credentials: its result, logs, messages and the
+        // page's dialogs could echo them. Only fixed words go back.
+        let note = match &outcome {
+            Ok(_) => "The result is withheld because args used the Vault.".to_owned(),
+            Err(ScriptFailure::Failed { failed_step, .. }) => {
+                let step = failed_step
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            "Step {} failed ({}). ",
+                            s["method"].as_str().unwrap_or("?"),
+                            s["reason"].as_str().unwrap_or("failed")
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("{step}The message is withheld because args used the Vault. Check the page before any retry.")
+            }
+            Err(ScriptFailure::NotRun(_)) => {
+                "The script was not run. The message is withheld because args used the Vault.".to_owned()
+            }
+            Err(ScriptFailure::OutcomeUnknown { .. }) => {
+                return Err(unknown(
+                    session,
+                    id,
+                    format!("{}\nBrowser Vault script outcome unknown; do not replay", bound(id)),
+                ))
+            }
+        };
+        let ok = outcome.is_ok();
+        let look = sign_in_note(&controller).await;
+        let mut lines = notes;
+        lines.push(format!("{note} {look}"));
+        return super::output::render(root, id, &json!({"ok": ok, "msg": lines.join("\n")}))
+            .map(Value::String)
+            .map_err(|e| failure(None, e.to_string()));
+    }
     let mut data = json!({});
     if !notes.is_empty() {
         data["note"] = json!(notes.join(" "));
@@ -362,6 +529,25 @@ pub(crate) async fn execute(
     super::output::render(root, id, &reply)
         .map(Value::String)
         .map_err(|e| failure(None, e.to_string()))
+}
+
+/// What the page shows after a sign-in step, in fixed words: whether a
+/// person must complete a check, never the URL or page text.
+async fn sign_in_note(controller: &session::NativeSession) -> String {
+    let mut slot = controller.slot.lock().await;
+    let Some(page) = slot.as_mut() else {
+        return "The page is gone.".into();
+    };
+    match page
+        .run("getBrowserState", &json!({}), Duration::from_secs(5))
+        .await
+    {
+        Ok(state) if !state["humanVerification"].is_null() => {
+            "The page asks a person to prove they are human: tell the user to complete it in the browser window, then call browserUse.resumeAfterVerification() in a new call.".into()
+        }
+        Ok(_) => "Check the signed-in state in a separate call without Vault args.".into(),
+        Err(_) => "Look at the page in a separate call without Vault args.".into(),
+    }
 }
 
 /// The fixed recovery look: the origin of this session's live native page in
@@ -472,12 +658,22 @@ mod tests {
             (
                 json!({"code":"return await browserUse.saveToVault()","args":{}}),
                 false,
-                "saveToVault",
+                "Vault",
             ),
             (
                 json!({"code":"return await browserUse.openLoginLink()"}),
                 false,
                 "openLoginLink",
+            ),
+            (
+                json!({"code":crate::tools::login_links::OPEN,"args":{"origin":"https://a.test","ref":"x"}}),
+                false,
+                "Protected login links",
+            ),
+            (
+                json!({"code":"await page.click('#a'); await browserUse.saveToVault()"}),
+                false,
+                "must be the whole script",
             ),
             (
                 json!({"code":"await browserUse.start({profile:'a'})"}),
@@ -517,7 +713,7 @@ mod tests {
             ),
         ];
         for (input, nested, expected) in cases {
-            let error = execute(dir.path(), "s1", &input, nested).await.unwrap_err();
+            let error = execute(dir.path(), "s1", &input, nested, None).await.unwrap_err();
             assert!(
                 format!("{error:#}").contains(expected),
                 "{input}: {error:#}"
@@ -540,6 +736,7 @@ mod tests {
             "s2",
             &json!({"code":"return browserUse.help()","ensure_page":false}),
             false,
+            None,
         )
         .await
         .unwrap();
@@ -561,13 +758,14 @@ mod tests {
             "s2",
             &json!({"code":"return await page.title()","ensure_page":false}),
             false,
+            None,
         )
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("no_page"), "{error:#}");
         assert!(super::super::classify_failure(&error).is_none());
         // The explicit task ID of this session is accepted.
-        let closed = execute(dir.path(), "s2", &json!({"code":"await browserUse.close({}); return 'done'","ensure_page":false,"task_id":id.to_string()}), false)
+        let closed = execute(dir.path(), "s2", &json!({"code":"await browserUse.close({}); return 'done'","ensure_page":false,"task_id":id.to_string()}), false, None)
             .await
             .unwrap();
         assert!(closed.as_str().unwrap().contains("result: done"));
@@ -591,6 +789,7 @@ mod tests {
             "s3",
             &json!({"code":"return 1","ensure_page":false}),
             false,
+            None,
         )
         .await
         .unwrap();

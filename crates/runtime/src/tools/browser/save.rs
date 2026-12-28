@@ -67,6 +67,46 @@ impl Backend {
         sent_to: &mut Option<i64>,
     ) -> Result<String> {
         let access = self.vault_access()?;
+        let plan = SavePlan::new(args, &access)?;
+        let id = binding::saved(root, session, self, None)?
+            .context("Vault save requires a bound page")?;
+        ensure!(
+            self.task_active(id).await?,
+            "Vault save requires an active page"
+        );
+        let params = json!({"code":SAVE_JS, "state":false, "sensitive":true,
+            "args":plan.args.clone(),"timeoutMs":10000});
+        // Never send the dsb reply (including errors, state and attachments) to the renderer.
+        *sent_to = Some(id);
+        let reply = self
+            .command(id, "run_script", params, Duration::from_secs(15))
+            .await
+            .map_err(|e| failure(classify_failure(&e), SAVE_FAILED))?;
+        if reply["ok"] != true {
+            return Err(failure(script_failure(&reply), SAVE_FAILED));
+        }
+        let saved = plan.finish(&reply["data"]["result"], &self.vault_access()?)?;
+        Ok(format!("{saved}\n{}", bound(id)))
+    }
+}
+
+/// The fixed page script that encrypts a new credential for this host.
+pub(super) const SAVE_JS: &str = include_str!("save.js");
+pub(super) const SAVE_FAILED: &str =
+    "Vault save failed; check the HTTPS origin and unique visible token field";
+
+/// One Vault save: where the value goes and the key that decrypts it.
+pub(super) struct SavePlan {
+    name: String,
+    field: String,
+    private: agreement::EphemeralPrivateKey,
+    /// The fixed script's arguments: origin, selector and public key.
+    pub(super) args: Value,
+}
+
+impl SavePlan {
+    /// Checks the destination before any page is touched.
+    pub(super) fn new(args: Value, access: &deepseek_code_vault::References) -> Result<Self> {
         let Destination {
             origin,
             selector,
@@ -86,8 +126,6 @@ impl Backend {
                 && selector.len() <= 512,
             "Expected an exact HTTPS origin and a unique CSS selector"
         );
-        let id = binding::saved(root, session, self, None)?
-            .context("Vault save requires a bound page")?;
         if let Some(entry) = access.vault().list()?.iter().find(|e| e.name == name) {
             ensure!(
                 entry.enabled
@@ -98,10 +136,6 @@ impl Backend {
                 "Vault field already exists or credential unavailable"
             );
         }
-        ensure!(
-            self.task_active(id).await?,
-            "Vault save requires an active page"
-        );
         let private =
             agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
                 .ok()
@@ -110,30 +144,30 @@ impl Backend {
             .compute_public_key()
             .ok()
             .context("Cannot initialize Vault transfer")?;
-        let params = json!({"code":include_str!("save.js"), "state":false, "sensitive":true,
-            "args":{"origin":origin,"selector":selector,"publicKey":STANDARD.encode(public)},"timeoutMs":10000});
-        // Never send the dsb reply (including errors, state and attachments) to the renderer.
-        const FAILED: &str =
-            "Vault save failed; check the HTTPS origin and unique visible token field";
-        *sent_to = Some(id);
-        let reply = self
-            .command(id, "run_script", params, Duration::from_secs(15))
-            .await
-            .map_err(|e| failure(classify_failure(&e), FAILED))?;
-        if reply["ok"] != true {
-            return Err(failure(script_failure(&reply), FAILED));
-        }
-        let result = &reply["data"]["result"];
+        Ok(Self {
+            name,
+            field,
+            private,
+            args: json!({"origin":origin,"selector":selector,"publicKey":STANDARD.encode(public)}),
+        })
+    }
+
+    /// Decrypts the fixed script's result and stores it.
+    pub(super) fn finish(
+        self,
+        result: &Value,
+        access: &deepseek_code_vault::References,
+    ) -> Result<String> {
         if let Some(reason) = result["refused"].as_str().and_then(refusal) {
             anyhow::bail!("Vault save failed: {reason}. Nothing was saved");
         }
-        let value = decrypt(private, result).context(FAILED)?;
-        self.vault_access()?
+        let value = decrypt(self.private, result).context(SAVE_FAILED)?;
+        access
             .vault()
-            .insert_field(&name, &field, value)
+            .insert_field(&self.name, &self.field, value)
             .map_err(|_| {
                 anyhow::anyhow!("Vault insert not confirmed; check field metadata before retrying")
             })?;
-        Ok(format!("Saved vault://{name}/{field}\n{}", bound(id)))
+        Ok(format!("Saved vault://{}/{}", self.name, self.field))
     }
 }

@@ -964,6 +964,65 @@ fn native_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     (base, count)
 }
 
+/// The native backend with Vault references: the value reaches the page, but
+/// the result, logs, errors and dialogs that could echo it never come back.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_native_vault_args_are_withheld() -> Result<()> {
+    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+    use std::sync::atomic::Ordering;
+    let (base, submissions) = native_site();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let vault = Vault::open(&root)?;
+    vault.initialize(Some("fixture passphrase"))?;
+    let secret = "fixture-native-secret";
+    vault.save(
+        &Entry {
+            name: "login".into(),
+            fields: vec!["token".into()],
+            enabled: true,
+            ..Entry::default()
+        },
+        &Fields::from([("token".into(), Zeroizing::new(secret.to_owned()))]),
+    )?;
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-vault", &input, false, None).await }
+    };
+    // Without the turn's Vault access nothing is read and nothing is sent.
+    let refused = run(json!({"code":"return 1","args":{"t":"vault://login/token"}}))
+        .await
+        .unwrap_err();
+    ensure!(format!("{refused:#}").contains("Vault access"), "{refused:#}");
+    let (typed, thrown, echoed) = crate::tools::vault::scope(Some(vault), async {
+        let typed = run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.t); await page.click('#go'); await page.locator('#receipt').waitFor(); console.log(browserUse.args.t); return await page.locator('#receipt').textContent()",
+            "args":{"url":format!("{base}/form"),"t":"vault://login/token"},"state":true})).await;
+        let thrown = run(json!({"code":"await page.evaluate((t) => alert(t), browserUse.args.t); throw new Error(browserUse.args.t)",
+            "args":{"t":"vault://login/token"},"ensure_page":false})).await;
+        let echoed = run(json!({"code":"await page.click('#missing', {timeout: 300})",
+            "args":{"t":"vault://login/token"},"ensure_page":false})).await;
+        (typed, thrown, echoed)
+    })
+    .await;
+    let typed = typed?;
+    let typed = typed.as_str().unwrap();
+    println!("{typed}");
+    ensure!(typed.contains("The result is withheld") && !typed.contains(secret), "{typed}");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "the value was submitted once");
+    let thrown = format!("{:#}", thrown.unwrap_err());
+    println!("{thrown}");
+    ensure!(thrown.contains("withheld") && !thrown.contains(secret), "{thrown}");
+    let echoed = format!("{:#}", echoed.unwrap_err());
+    ensure!(echoed.contains("Step click failed (not_found)") && !echoed.contains(secret), "{echoed}");
+    // A later call without Vault args sees the page as it is.
+    let receipt = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
+    ensure!(receipt.as_str().unwrap().contains(secret), "the page itself shows what it got");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    Ok(())
+}
+
 /// The native backend against a real Chrome: start, reuse across calls,
 /// Busy, recovery check, crash, reopen and close. Needs a non-root user, a
 /// display (Xvfb counts) and Chrome (DEEPSEEK_CODE_BROWSER_CHROME or PATH).
@@ -977,7 +1036,7 @@ async fn live_native_owned_page() -> Result<()> {
     let root = tmp.path().to_path_buf();
     let run = |input: Value| {
         let root = root.clone();
-        async move { native::execute(&root, "live-native", &input, false).await }
+        async move { native::execute(&root, "live-native", &input, false, None).await }
     };
     let first = run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#go'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()",
         "args":{"url":format!("{base}/form"),"v":"中文 \"q\"\nline"},"state":true})).await?;
@@ -1128,7 +1187,7 @@ async fn bench_native_latency_and_memory() -> Result<()> {
     let me = std::process::id();
     let run = |session: String, input: Value| {
         let root = root.clone();
-        async move { native::execute(&root, &session, &input, false).await }
+        async move { native::execute(&root, &session, &input, false, None).await }
     };
     let chrome_pid = |session: &str| {
         let layout = crate::data_layout::DataLayout::from_root(&root);

@@ -33,6 +33,11 @@ pub struct Paths {
     pub lock: PathBuf,
     pub profile: PathBuf,
     pub screenshots: PathBuf,
+    /// Downloads of a Chrome this host launched.
+    pub downloads: PathBuf,
+    /// Never uploaded: this host's state (profiles included) and whatever
+    /// the host adds, such as its data directory.
+    pub protected: Vec<PathBuf>,
 }
 
 impl Paths {
@@ -43,6 +48,8 @@ impl Paths {
             lock: state.join(format!("{key}.lock")),
             profile: state.join(format!("{key}-profile")),
             screenshots: screenshots.join(&key[..16]),
+            downloads: state.join(format!("{key}-downloads")),
+            protected: vec![state.to_owned()],
         }
     }
 }
@@ -212,7 +219,25 @@ impl NativeSession {
                 timeout: *timeout,
             },
         };
-        let page = ControlledPage::open(&source, self.paths.screenshots.clone()).await?;
+        let mut page = ControlledPage::open(&source, self.paths.screenshots.clone()).await?;
+        let launched = matches!(opener, Opener::Launch(_));
+        let on = |key: &str| std::env::var(key).is_ok_and(|v| v == "1");
+        page.set_grants(crate::Grants {
+            protected: self.paths.protected.clone(),
+            files_local: launched,
+            routes: on("DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES"),
+            cookies: on("DEEPSEEK_CODE_BROWSER_ALLOW_COOKIES"),
+            download_dir: launched.then(|| self.paths.downloads.clone()),
+            ..crate::Grants::default()
+        });
+        // Downloads land in this session's folder in a Chrome this host
+        // owns; another browser's settings are left alone.
+        if launched {
+            if let Err(error) = page.enable_downloads(&self.paths.downloads).await {
+                page.close().await;
+                anyhow::bail!("{error}");
+            }
+        }
         *self.slot.lock().await = Some(page);
         Ok(self
             .lost

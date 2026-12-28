@@ -647,8 +647,21 @@ impl ToolLoopExecutor {
                     use crate::tools::browser::native;
                     // Type-erased: the CDP driver's types would otherwise reach every
                     // caller's `Send` check and overflow the trait solver.
+                    let links = if tool_input["code"] == crate::tools::login_links::OPEN {
+                        anyhow::ensure!(
+                            self.may_open_login_link(tool_use_id),
+                            "Protected login links require a direct Browser call outside plan mode, subagents and scripts"
+                        );
+                        Some(&self.login_links)
+                    } else {
+                        None
+                    };
+                    let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
                     let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> =
-                        Box::pin(native::execute(root, session, tool_input, self.browser_in_job));
+                        Box::pin(crate::tools::vault::scope(
+                            vault,
+                            native::execute(root, session, tool_input, self.browser_in_job, links),
+                        ));
                     return Box::pin(self.recovery.run_browser(&native::Native, root, session, tool_input, run)).await;
                 }
             }

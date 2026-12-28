@@ -457,8 +457,11 @@ dependencies = [
  "futures-util",
  "log",
  "pin-project-lite",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.28.0",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]
@@ -2554,19 +2557,23 @@ name = "deepseek-code-browser-cdp"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "async-tungstenite",
  "base64 0.22.1",
  "chromiumoxide",
  "chromiumoxide_types",
  "futures",
  "libc",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "url",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]
@@ -11345,6 +11352,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.10.6",
  "thiserror 2.0.18",
  "utf-8",
