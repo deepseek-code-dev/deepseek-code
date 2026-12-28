@@ -68,6 +68,25 @@ const CHALLENGE: &str = r#"<!doctype html><title>Just a moment...</title><p>chec
 const WIDGET: &str = r#"<!doctype html><title>sign in</title><input id=user>
 <div class=cf-turnstile style="width:300px;height:65px;background:#eee"></div>"#;
 
+const PARITY: &str = r##"<!doctype html><meta charset=utf-8><title>parity</title>
+<nav><a href="/form">Order form</a></nav>
+<h1>Settings</h1>
+<label for=email>Email address</label><input id=email placeholder="you@example.com">
+<label><input type=checkbox id=news> Newsletter</label>
+<button data-testid=save-btn class="btn primary" onclick="document.getElementById('status').textContent='Saved!'">Save</button>
+<button disabled>Delete</button>
+<button aria-label="Close dialog">x</button>
+<img alt="Company logo" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width=20 height=20>
+<span title="Help text">?</span>
+<p id=status></p>
+<div id=menu onmouseenter="document.getElementById('sub').style.display='block'">Menu<div id=sub style="display:none"><a href="#x">Sub item</a></div></div>
+<div id=dbl ondblclick="this.textContent='double'">dbl me</div>
+<input id=keys><span id=kc>0</span>
+<ul><li>Apple</li><li>Banana</li><li>Cherry</li></ul>
+<section aria-label=Cart><button>Remove</button></section><section aria-label=Wishlist><button>Remove</button></section>
+<script>let n=0; document.getElementById('keys').addEventListener('keydown', () => { document.getElementById('kc').textContent = String(++n); });
+document.getElementById('keys').addEventListener('keydown', e => { if (e.key === 'Enter') document.title = 'typed ' + e.target.value; });</script>"##;
+
 pub fn start() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -116,6 +135,7 @@ pub fn start() -> Site {
                         "/controls" => CONTROLS,
                         "/challenge" => CHALLENGE,
                         "/widget" => WIDGET,
+                        "/parity" => PARITY,
                         "/file.bin" => "binary",
                         _ => FORM,
                     };

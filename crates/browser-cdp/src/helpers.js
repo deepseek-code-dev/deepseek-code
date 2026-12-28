@@ -1,17 +1,217 @@
 // Trusted helpers, called with Runtime.callFunctionOn in an isolated world.
 // Page scripts cannot see or replace them, and they never run user code.
-({
-  // Without `nth` the selector must match exactly one element; with `nth`
+(() => {
+  // ---- Locator engine. A spec is a CSS string or
+  // {kind, value, name, exact, parent: {spec, nth}} with kind css, text, role,
+  // label, placeholder, testId, altText or title. Text values may be
+  // {regex: {source, flags}}.
+  const norm = (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim();
+  const matches = (actual, want, exact) => {
+    const text = norm(actual);
+    if (want && typeof want === 'object' && want.regex) return new RegExp(want.regex.source, want.regex.flags || '').test(text);
+    const target = norm(want);
+    return exact ? text === target : text.toLowerCase().includes(target.toLowerCase());
+  };
+  const rendered = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const implicitRole = (el) => {
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    switch (tag) {
+      case 'a': case 'area': return el.hasAttribute('href') ? 'link' : null;
+      case 'button': case 'summary': return 'button';
+      case 'input':
+        if (['button', 'submit', 'reset', 'image'].includes(type)) return 'button';
+        if (type === 'checkbox') return 'checkbox';
+        if (type === 'radio') return 'radio';
+        if (type === 'range') return 'slider';
+        if (type === 'number') return 'spinbutton';
+        if (type === 'search') return 'searchbox';
+        if (type === 'hidden' || type === 'file') return null;
+        return el.hasAttribute('list') ? 'combobox' : 'textbox';
+      case 'textarea': return 'textbox';
+      case 'select': return el.multiple || el.size > 1 ? 'listbox' : 'combobox';
+      case 'option': return 'option';
+      case 'h1': case 'h2': case 'h3': case 'h4': case 'h5': case 'h6': return 'heading';
+      case 'img': return el.getAttribute('alt') === '' ? 'presentation' : 'img';
+      case 'ul': case 'ol': return 'list';
+      case 'li': return 'listitem';
+      case 'nav': return 'navigation';
+      case 'main': return 'main';
+      case 'header': return 'banner';
+      case 'footer': return 'contentinfo';
+      case 'form': return 'form';
+      case 'table': return 'table';
+      case 'tr': return 'row';
+      case 'td': return 'cell';
+      case 'th': return 'columnheader';
+      case 'dialog': return 'dialog';
+      case 'p': return 'paragraph';
+      case 'article': return 'article';
+      case 'aside': return 'complementary';
+      case 'section': return el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby') ? 'region' : null;
+      case 'fieldset': return 'group';
+      case 'progress': return 'progressbar';
+      default: return el.isContentEditable ? 'textbox' : null;
+    }
+  };
+  const roleOf = (el) => (el.getAttribute('role') || '').trim().split(/\s+/)[0] || implicitRole(el);
+  const byIds = (ids) => norm(ids.split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent).join(' '));
+  const labelText = (el) => {
+    const ids = el.getAttribute('aria-labelledby');
+    if (ids && byIds(ids)) return byIds(ids);
+    if (norm(el.getAttribute('aria-label'))) return norm(el.getAttribute('aria-label'));
+    if (el.labels && el.labels.length) return norm([...el.labels].map((l) => l.innerText || l.textContent).join(' '));
+    return '';
+  };
+  const nameOf = (el) => {
+    const label = labelText(el);
+    if (label) return label;
+    const tag = el.tagName;
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type)) return norm(el.value || (type === 'submit' ? 'Submit' : type === 'reset' ? 'Reset' : ''));
+    if (tag === 'IMG' || (tag === 'INPUT' && type === 'image')) return norm(el.getAttribute('alt') || el.getAttribute('title'));
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return norm(el.getAttribute('title') || el.getAttribute('placeholder'));
+    return norm(el.innerText || el.textContent) || norm(el.getAttribute('title'));
+  };
+  const all = (root) => [...root.querySelectorAll('*')].filter((el) => !['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE'].includes(el.tagName));
+  let find;
+  const one = (link) => {
+    const found = find(link.spec);
+    if (link.nth === null || link.nth === undefined) return found.length === 1 ? found[0] : null;
+    return found[link.nth < 0 ? found.length + link.nth : link.nth] || null;
+  };
+  find = (spec) => {
+    if (typeof spec === 'string') spec = { kind: 'css', value: spec };
+    let root = document;
+    if (spec.parent) {
+      root = one(spec.parent);
+      if (!root) return [];
+    }
+    const { kind, value, name, exact } = spec;
+    switch (kind) {
+      case 'css': return [...root.querySelectorAll(value)];
+      case 'text': {
+        // Innermost elements whose text matches, hidden ones included (as in
+        // Playwright); visibility is for the action or assertion to judge.
+        const hits = all(root).filter((el) => matches(el.textContent, value, exact));
+        return hits.filter((el) => !hits.some((other) => other !== el && el.contains(other)));
+      }
+      case 'role': return all(root).filter((el) => roleOf(el) === value && rendered(el)
+        && (name === undefined || name === null || matches(nameOf(el), name, exact)));
+      case 'label': return all(root).filter((el) => rendered(el) && labelText(el) && matches(labelText(el), value, exact));
+      case 'placeholder': return [...root.querySelectorAll('[placeholder]')].filter((el) => matches(el.getAttribute('placeholder'), value, exact));
+      case 'testId': return [...root.querySelectorAll('[data-testid]')].filter((el) => el.getAttribute('data-testid') === value);
+      case 'altText': return [...root.querySelectorAll('[alt]')].filter((el) => matches(el.getAttribute('alt'), value, exact));
+      case 'title': return [...root.querySelectorAll('[title]')].filter((el) => matches(el.getAttribute('title'), value, exact));
+      default: throw new Error('unknown locator kind ' + kind);
+    }
+  };
+  const visible = (el) => {
+    if (!el.isConnected) return false;
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
+      && (typeof el.checkVisibility !== 'function' || el.checkVisibility());
+  };
+  const valueOf = (el) => (el.isContentEditable ? el.innerText : el.value);
+  const checkedOf = (el) => {
+    if (el.type === 'checkbox' || el.type === 'radio') return el.checked;
+    const aria = el.getAttribute('aria-checked');
+    return aria === null ? null : aria === 'true';
+  };
+
+  return ({
+  // Without `nth` the spec must match exactly one element; with `nth`
   // (negative counts from the end) it picks that match or reports 0.
-  resolve(selector, nth) {
-    const found = document.querySelectorAll(selector);
+  resolve(spec, nth) {
+    const found = find(spec);
     if (nth === null || nth === undefined) return found.length === 1 ? found[0] : found.length;
     const index = nth < 0 ? found.length + nth : nth;
     return found[index] || 0;
   },
-  count(selector) {
-    return document.querySelectorAll(selector).length;
+  count(spec) {
+    return find(spec).length;
   },
+  // Reads of one element (`this`), bounded.
+  read(what, arg) {
+    const el = this;
+    switch (what) {
+      case 'innerText': return el.innerText;
+      case 'innerHTML': return el.innerHTML.length > 200000 ? el.innerHTML.slice(0, 200000) + '…[truncated]' : el.innerHTML;
+      case 'getAttribute': return el.getAttribute(arg);
+      case 'inputValue': return valueOf(el);
+      case 'isVisible': return visible(el);
+      case 'isEnabled': return !(typeof el.matches === 'function' && el.matches(':disabled'));
+      case 'isChecked': return checkedOf(el);
+      case 'boundingBox': { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }
+      default: throw new Error('unknown read ' + what);
+    }
+  },
+  // One observation for expect(); never changes the page.
+  assess(spec, nth, matcher, expected) {
+    if (matcher === 'toHaveCount') {
+      const n = find(spec).length;
+      return { pass: n === expected, actual: n };
+    }
+    const found = find(spec);
+    let el;
+    if (nth === null || nth === undefined) {
+      if (found.length > 1) return { pass: false, actual: found.length + ' matches', strict: true };
+      el = found[0];
+    } else {
+      el = found[nth < 0 ? found.length + nth : nth];
+    }
+    if (!el) {
+      if (matcher === 'toBeHidden') return { pass: true, actual: 'absent' };
+      if (matcher === 'toBeAttached') return { pass: false, actual: 'absent' };
+      return { pass: false, actual: 'no element' };
+    }
+    switch (matcher) {
+      case 'toBeAttached': return { pass: true, actual: 'attached' };
+      case 'toBeVisible': return { pass: visible(el), actual: visible(el) ? 'visible' : 'hidden' };
+      case 'toBeHidden': return { pass: !visible(el), actual: visible(el) ? 'visible' : 'hidden' };
+      case 'toBeEnabled': case 'toBeDisabled': {
+        const enabled = !el.matches(':disabled');
+        return { pass: matcher === 'toBeEnabled' ? enabled : !enabled, actual: enabled ? 'enabled' : 'disabled' };
+      }
+      case 'toBeChecked': return { pass: checkedOf(el) === true, actual: String(checkedOf(el)) };
+      case 'toBeFocused': return { pass: document.activeElement === el, actual: document.activeElement === el ? 'focused' : 'not focused' };
+      case 'toBeEditable': {
+        const editable = !el.matches(':disabled') && ((['INPUT', 'TEXTAREA'].includes(el.tagName) && !el.readOnly) || el.isContentEditable);
+        return { pass: editable, actual: editable ? 'editable' : 'not editable' };
+      }
+      case 'toBeEmpty': {
+        const empty = ['INPUT', 'TEXTAREA'].includes(el.tagName) ? el.value === '' : norm(el.textContent) === '';
+        return { pass: empty, actual: empty ? 'empty' : 'not empty' };
+      }
+      case 'toHaveText': return { pass: matches(el.textContent, expected, !(expected && expected.regex)), actual: norm(el.textContent).slice(0, 200) };
+      case 'toContainText': return { pass: matches(el.textContent, expected, false), actual: norm(el.textContent).slice(0, 200) };
+      case 'toHaveValue': return { pass: matches(valueOf(el), expected, !(expected && expected.regex)), actual: String(valueOf(el)).slice(0, 200) };
+      case 'toHaveAttribute': {
+        const actual = el.getAttribute(expected.name);
+        const pass = expected.value === undefined ? actual !== null : actual !== null && matches(actual, expected.value, !(expected.value && expected.value.regex));
+        return { pass, actual: actual === null ? 'absent' : actual.slice(0, 200) };
+      }
+      case 'toHaveClass': return { pass: matches(el.className, expected, !(expected && expected.regex)), actual: String(el.className).slice(0, 200) };
+      default: throw new Error('unknown matcher ' + matcher);
+    }
+  },
+  assessPage(matcher, expected) {
+    const actual = matcher === 'toHaveURL' ? location.href : document.title;
+    return { pass: matches(actual, expected, !(expected && expected.regex)), actual: actual.slice(0, 300) };
+  },
+  urlMatches(pattern) {
+    const url = location.href;
+    if (pattern.regex) return new RegExp(pattern.regex.source, pattern.regex.flags || '').test(url);
+    if (!pattern.glob) return url === pattern.exact;
+    const source = pattern.glob.split('**').map((part) => part.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*');
+    return new RegExp('^' + source + '$').test(url);
+  },
+  content() {
+    const html = document.documentElement ? document.documentElement.outerHTML : '';
+    return html.length > 500000 ? html.slice(0, 500000) + '<!--[truncated]-->' : html;
+  },
+
   // Runs with `this` bound to the element.
   inspect() {
     const el = this;
@@ -152,4 +352,5 @@
     if (omitted) out.omittedElements = omitted;
     return out;
   },
-})
+});
+})()

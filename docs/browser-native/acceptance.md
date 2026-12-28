@@ -246,3 +246,32 @@ Requested on Dec 28: `start`/`stop` and endpoint-free heredoc calls like dsb, th
 | live `live_cli_managed_session_controls_and_human_check` (headful on Xvfb) | passed: `start` twice reuses the browser; heredoc call on the start page (1 page total); same `targetId` next call; `selectOption` by label → `size m`, disabled option → `disabled`, missing → `no_option`, `fill` on select → `not_editable`; `fill` + `press('Enter')` → `searched 查询`; `first`/`nth(1)`/`last`/`nth(7).count()` = one/two/three/0; bad key refused; challenge page → exit 4, `resumeAfterVerification` → cleared after the page's own 2 s; widget page → exit 4, state shows `cloudflare`, resume with 800 ms → exit 4; server submissions 0; concurrent call → `busy`; `status`; `stop --delete-profile` → no Chrome left, profile removed |
 | live `live_cli_serve_…`, `live_cli_run_…` | passed |
 | pypi.org search page (real) | `goto` → `human_verification` (title "Client Challenge"); the check did not clear by itself in this sandbox, and nothing was clicked |
+
+
+## browser-use vs dsb: what was added for parity, and what is still missing
+
+Requested on Dec 28 ("哪些功能是 deepseek-browser-use 有的,但是目前的 browser-use 没有的 … 如果需要请支持"). Compared against dsb's server-script surface (`docs/server-script.md`) and its registry method list.
+
+| Area | dsb | browser-use now |
+|---|---|---|
+| Locators | full Playwright locators | CSS, `getByRole` (implicit roles and accessible names, `{name, exact}`, RegExp), `getByText`, `getByLabel`, `getByPlaceholder`, `getByTestId`, `getByAltText`, `getByTitle`, chaining, `nth/first/last`; trusted helpers in an isolated world |
+| Actions | click, fill, type, press, check, hover, dblclick, select, drag, upload, mouse/keyboard | click, fill, clear, dblclick, hover, press, type, check/uncheck/setChecked, selectOption, keyboard.press/type, scrollIntoViewIfNeeded. Not: drag, upload, raw mouse, key combinations |
+| Reads | text, html, value, attribute, state, box, listeners | textContent, innerText, innerHTML (200 000 chars), getAttribute, inputValue, isVisible/Hidden/Enabled/Disabled/Checked, boundingBox, count, locator.evaluate, page.content (500 000 chars). Not: listeners |
+| Navigation and waits | goto, back, forward, reload, waitForURL/LoadState/Function/Response | goto, goBack, goForward, reload, waitForURL (exact, glob, RegExp), waitForLoadState (load, domcontentloaded), waitForTimeout, locator.waitFor. Not: networkidle, waitForFunction, waitForResponse/Request |
+| Assertions | 17 locator + 2 page matchers, `.not` | the same 17 + 2, `.not`, retrying observations only (default 5 s); failure reports the actual value |
+| Screenshots | page, element, full page, PDF | page, full page, element. Not: PDF |
+| Tabs and frames | popups, newPage, frames | popups are reported; `browserUse.targets()/attach({targetId})` switch pages. Not: frames/iframes, `context.newPage` |
+| Network, cookies, storage, emulation | route, requests log, cookies, storage, viewport, geolocation, offline, headers, credentials | not added: each widens what a script can change or read beyond the page (credentials, other sites' cookies, traffic); left for a separate, reviewed step |
+| Credentials | Vault, saveToVault, openLoginLink | not supported (plan phase E) |
+| Human checks | handoff and resume | handoff and `resumeAfterVerification` (only waits; never solves) |
+| Profiles | named, cloned, user profile | one persistent profile per managed session (`--session NAME`); no cloning, no user's own profile |
+| Android / WebView | adb forward | not added; any Chrome/Edge/WebView2 with a CDP port works through `--endpoint` |
+
+Findings while testing the additions on the local scenario page: `getByText` picked a visible container when the matching text sat in a hidden child (fixed: innermost match first, as Playwright); a `<section>` with `aria-label` had no `region` role (fixed). `goBack` to a page restored from the back/forward cache keeps the state the script left (correct browser behaviour, noted in the test).
+
+| Test | Result |
+|---|---|
+| live `live_cli_locators_expect_keyboard_and_history` (headful on Xvfb) | passed: label/placeholder/role/test-id/alt/title/text locators, chained region → button, strict failure `several_matches`, 6 assertions passing and one failing with `assertion_failed`, hover reveals a menu, dblclick, `type` fires 3 keydowns, `keyboard.press('Enter')`, check/uncheck, clear + `toBeEmpty`, `locator.evaluate`, `content`, full-page and element screenshots, link click + `waitForURL('**/form')`, back/forward/reload, `waitForURL` timeout; no form submitted |
+| `browser-use-rs --lib` 10 (unsupported list updated), `browser-cdp --lib` 7, `--bins` 3 | passed |
+| all live suites after the change: live_cli 4, live_driver 3, live_remote 2, live_script 3, live_session 2, runtime `live_native_owned_page` 1, CLI `live_native_browser_without_dsb` 1 | passed |
+| regressions: runtime browser set 49 (5 ignored), CLI 3, stable_prefix 9, dcl bin 1, toolscript 51, skills 82, `cargo check -p deepseek-code-cli --all-targets` | passed |

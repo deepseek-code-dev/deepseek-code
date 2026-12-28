@@ -209,13 +209,18 @@ await page.locator('#receipt').waitFor();
 return {title: await page.title(), receipt: await page.locator('#receipt').textContent()};
 ```
 
-**Supported:** `page.goto` (http, https, about:blank), `title`, `url`,
-`evaluate(fn, arg)`, `fill`, `click`, `press` (one key), `selectOption`,
-`screenshot` (saved file path), `locator(css)` with `fill`, `click`,
-`press`, `selectOption`, `count`, `textContent`, `waitFor({state})`,
-`nth(i)`, `first()`, `last()`; `browserUse.args`, `help()`,
-`getBrowserState`, `close`, `resumeAfterVerification`, and with an
-endpoint `targets()` and `attach({targetId})`.
+**Supported:** navigation (`goto` to http, https or about:blank, `goBack`,
+`goForward`, `reload`, `waitForURL`, `waitForLoadState`), locators
+(`locator(css)`, `getByRole/Text/Label/Placeholder/TestId/AltText/Title`,
+chained, `nth/first/last`), actions (`fill`, `clear`, `click`,
+`dblclick`, `hover`, `press`, `type`, `check`, `uncheck`, `selectOption`,
+`page.keyboard`), reads (`textContent`, `innerText`, `innerHTML`,
+`getAttribute`, `inputValue`, `is*`, `boundingBox`, `count`,
+`locator.evaluate`, `page.content`), `expect` assertions with `.not`,
+screenshots of the viewport, the full page or one element, `evaluate`,
+`browserUse.args`, `help()`, `getBrowserState`, `close`,
+`resumeAfterVerification`, and with an endpoint `targets()` and
+`attach({targetId})`. The full list: [browser-use-cli.md](browser-native/browser-use-cli.md#script-api).
 `console.log` output is returned. Limits: 1 MiB source, 200 page steps,
 64 MiB VM memory, 6.5 s per action, `timeout_ms` 1..900000.
 

@@ -58,9 +58,10 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, title, url, evaluate, fill, click, press, selectOption, locator, screenshot',
-    locator: 'fill, click, press, selectOption, count, textContent, waitFor, nth, first, last',
+    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
+    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
     browserUse: 'args, help, close, getBrowserState, targets, attach, resumeAfterVerification',
+    expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
 
   const nthOf = (value) => {
@@ -71,75 +72,231 @@
     if (typeof value !== 'string' || value.length === 0) throw new BrowserError('invalid_argument', `expected ${what} as a non-empty string`);
     return value;
   };
+  // A string, or a RegExp sent as {regex: {source, flags}}.
+  const textArg = (value, what) => {
+    if (value instanceof RegExp) return { regex: { source: value.source, flags: value.flags.replace(/[gyd]/g, '') } };
+    if (typeof value === 'string') return value;
+    throw new BrowserError('invalid_argument', `${what} must be a string or a RegExp`);
+  };
+  const exactOf = (spec, options) => {
+    const { exact } = optionsOf(options);
+    if (exact !== undefined) spec.exact = exact === true;
+    return spec;
+  };
+  const SPECS = {
+    locator: (css) => ({ kind: 'css', value: selectorOf(css) }),
+    getByText: (text, options) => exactOf({ kind: 'text', value: textArg(text, 'getByText') }, options),
+    getByRole: (role, options) => {
+      const spec = { kind: 'role', value: textOf(role, 'a role') };
+      const { name } = optionsOf(options);
+      if (name !== undefined) spec.name = textArg(name, 'name');
+      return exactOf(spec, options);
+    },
+    getByLabel: (text, options) => exactOf({ kind: 'label', value: textArg(text, 'getByLabel') }, options),
+    getByPlaceholder: (text, options) => exactOf({ kind: 'placeholder', value: textArg(text, 'getByPlaceholder') }, options),
+    getByTestId: (id) => ({ kind: 'testId', value: textOf(id, 'a test id') }),
+    getByAltText: (text, options) => exactOf({ kind: 'altText', value: textArg(text, 'getByAltText') }, options),
+    getByTitle: (text, options) => exactOf({ kind: 'title', value: textArg(text, 'getByTitle') }, options),
+  };
+  // Lets expect() find the target of a locator proxy.
+  const TARGETS = new WeakMap();
+  const done = (promise) => promise.then(() => undefined);
 
   // `nth` is undefined for a locator that must match exactly one element.
-  function makeLocator(selector, nth) {
-    selectorOf(selector);
-    const at = nth === undefined ? {} : { nth };
-    return strict('locator', {
-      fill: (value, options) => op('fill', { selector, ...at, value: StringCtor(value), ...timeoutOf(options) }).then(() => undefined),
-      click: (options) => op('click', { selector, ...at, ...timeoutOf(options) }).then(() => undefined),
-      press: (key, options) => op('press', { selector, ...at, key: textOf(key, 'a key name'), ...timeoutOf(options) }).then(() => undefined),
-      selectOption: (value, options) => op('selectOption', { selector, ...at, value: textOf(value, 'an option value or label'), ...timeoutOf(options) }),
+  function makeLocator(spec, nth) {
+    const target = nth === undefined ? { by: spec } : { by: spec, nth };
+    const link = nth === undefined ? { spec } : { spec, nth };
+    const call = (name, extra, options) => op(name, { ...target, ...extra, ...timeoutOf(options) });
+    const read = (what, arg, options) => call('read', arg === undefined ? { what } : { what, arg }, options);
+    const children = {};
+    for (const [name, build] of Object.entries(SPECS)) {
+      children[name] = (...args) => makeLocator({ ...build(...args), parent: link });
+    }
+    const locator = strict('locator', {
+      ...children,
+      fill: (value, options) => done(call('fill', { value: StringCtor(value) }, options)),
+      clear: (options) => done(call('fill', { value: '' }, options)),
+      click: (options) => {
+        const { clickCount } = optionsOf(options);
+        return done(call(clickCount === 2 ? 'dblclick' : 'click', {}, options));
+      },
+      dblclick: (options) => done(call('dblclick', {}, options)),
+      hover: (options) => done(call('hover', {}, options)),
+      press: (key, options) => done(call('press', { key: textOf(key, 'a key name') }, options)),
+      type: (text, options) => done(call('type', { text: StringCtor(text) }, options)),
+      pressSequentially: (text, options) => done(call('type', { text: StringCtor(text) }, options)),
+      check: (options) => done(call('check', { checked: true }, options)),
+      uncheck: (options) => done(call('check', { checked: false }, options)),
+      setChecked: (checked, options) => done(call('check', { checked: checked === true }, options)),
+      selectOption: (value, options) => call('selectOption', { value: textOf(value, 'an option value or label') }, options),
       count: async () => {
-        const total = await op('count', { selector });
+        const total = await op('count', { by: spec });
         if (nth === undefined) return total;
         const index = nth < 0 ? total + nth : nth;
         return index >= 0 && index < total ? 1 : 0;
       },
-      textContent: (options) => op('textContent', { selector, ...at, ...timeoutOf(options) }),
+      textContent: (options) => call('textContent', {}, options),
+      innerText: (options) => read('innerText', undefined, options),
+      innerHTML: (options) => read('innerHTML', undefined, options),
+      getAttribute: (name, options) => read('getAttribute', textOf(name, 'an attribute name'), options),
+      inputValue: (options) => read('inputValue', undefined, options),
+      isVisible: () => read('isVisible'),
+      isHidden: async () => !(await read('isVisible')),
+      isEnabled: () => read('isEnabled'),
+      isDisabled: async () => !(await read('isEnabled')),
+      isChecked: () => read('isChecked'),
+      boundingBox: (options) => read('boundingBox', undefined, options),
       waitFor: (options) => {
         const { state = 'visible' } = optionsOf(options);
-        return op('waitFor', { selector, ...at, state, ...timeoutOf(options) }).then(() => undefined);
+        return done(call('waitFor', { state }, options));
       },
-      nth: (index) => makeLocator(selector, nthOf(index)),
-      first: () => makeLocator(selector, 0),
-      last: () => makeLocator(selector, -1),
+      evaluate(fn, ...rest) {
+        return op('elementEvaluate', { ...target, ...evaluateArgs(fn, rest, 'locator.evaluate') });
+      },
+      scrollIntoViewIfNeeded: () => done(op('elementEvaluate', { ...target, source: '(el) => el.scrollIntoView({block: "center", inline: "center"})', hasArg: false })),
+      screenshot: (options) => {
+        if (options !== undefined && Object.keys(options).length > 0) {
+          throw new BrowserError('invalid_argument', 'locator.screenshot() takes no options; the host chooses the file');
+        }
+        return op('screenshot', target);
+      },
+      nth: (index) => makeLocator(spec, nthOf(index)),
+      first: () => makeLocator(spec, 0),
+      last: () => makeLocator(spec, -1),
     });
+    TARGETS.set(locator, target);
+    return locator;
   }
 
-  function functionSource(fn) {
+  const ON_PAGE = (build) => (...args) => makeLocator(build(...args));
+
+  function evaluateArgs(fn, rest, what) {
+    const value = { source: functionSource(fn, what), hasArg: rest.length > 0 };
+    if (rest.length > 0) {
+      const arg = rest[0];
+      let text;
+      try { text = stringify(arg); } catch (error) {
+        throw new BrowserError('invalid_argument', what + ' argument must be JSON: ' + error.message);
+      }
+      if (text === undefined || typeof arg === 'function') {
+        throw new BrowserError('invalid_argument', what + ' argument must be JSON-serialisable (no functions, symbols or undefined)');
+      }
+      value.arg = parse(text);
+    }
+    return value;
+  }
+
+  const urlPattern = (pattern) => {
+    if (pattern instanceof RegExp) return textArg(pattern);
+    if (typeof pattern === 'string' && pattern.length > 0) return pattern.includes('*') ? { glob: pattern } : { exact: pattern };
+    throw new BrowserError('invalid_argument', 'waitForURL needs a URL string, a glob with * or **, or a RegExp');
+  };
+
+  function expectOf(subject) {
+    const isPage = subject === page;
+    const target = isPage ? null : TARGETS.get(subject);
+    if (!isPage && !target) throw new BrowserError('invalid_argument', 'expect() takes a locator or page');
+    const build = (negate) => {
+      const assert = (matcher, expected, options) => done(op('expect', {
+        ...(isPage ? { page: true } : target), matcher, not: negate,
+        ...(expected === undefined ? {} : { expected }), ...timeoutOf(options),
+      }));
+      const matchers = isPage ? {
+        toHaveURL: (value, options) => assert('toHaveURL', textArg(value, 'toHaveURL'), options),
+        toHaveTitle: (value, options) => assert('toHaveTitle', textArg(value, 'toHaveTitle'), options),
+      } : {
+        toBeVisible: (options) => assert('toBeVisible', undefined, options),
+        toBeHidden: (options) => assert('toBeHidden', undefined, options),
+        toBeEnabled: (options) => assert('toBeEnabled', undefined, options),
+        toBeDisabled: (options) => assert('toBeDisabled', undefined, options),
+        toBeChecked: (options) => assert('toBeChecked', undefined, options),
+        toBeFocused: (options) => assert('toBeFocused', undefined, options),
+        toBeEditable: (options) => assert('toBeEditable', undefined, options),
+        toBeEmpty: (options) => assert('toBeEmpty', undefined, options),
+        toBeAttached: (options) => assert('toBeAttached', undefined, options),
+        toHaveText: (value, options) => assert('toHaveText', textArg(value, 'toHaveText'), options),
+        toContainText: (value, options) => assert('toContainText', textArg(value, 'toContainText'), options),
+        toHaveValue: (value, options) => assert('toHaveValue', textArg(value, 'toHaveValue'), options),
+        toHaveClass: (value, options) => assert('toHaveClass', textArg(value, 'toHaveClass'), options),
+        toHaveCount: (count, options) => {
+          if (!Number.isInteger(count) || count < 0) throw new BrowserError('invalid_argument', 'toHaveCount needs a whole number');
+          return assert('toHaveCount', count, options);
+        },
+        toHaveAttribute: (name, value, options) => {
+          const expected = { name: textOf(name, 'an attribute name') };
+          if (value !== undefined && !(value && typeof value === 'object' && !(value instanceof RegExp))) expected.value = textArg(value, 'toHaveAttribute');
+          return assert('toHaveAttribute', expected, value && typeof value === 'object' && !(value instanceof RegExp) ? value : options);
+        },
+      };
+      return matchers;
+    };
+    return strict('expect', { ...build(false), not: strict('expect', build(true)) });
+  }
+
+  function functionSource(fn, what = 'page.evaluate') {
     if (typeof fn === 'function') {
       const source = toSource.call(fn);
       if (source.includes('[native code]')) {
-        throw new BrowserError('invalid_argument', 'page.evaluate needs a function written in the script, not a built-in');
+        throw new BrowserError('invalid_argument', what + ' needs a function written in the script, not a built-in');
       }
       return source;
     }
     if (typeof fn === 'string') return '() => (' + fn + '\n)';
-    throw new BrowserError('invalid_argument', 'page.evaluate needs a function or an expression string');
+    throw new BrowserError('invalid_argument', what + ' needs a function or an expression string');
   }
 
+  const css = (selector) => makeLocator(SPECS.locator(selector));
   const page = strict('page', {
     goto: (url, options) => op('goto', { url: StringCtor(url), ...timeoutOf(options) }).then(() => null),
+    goBack: (options) => op('history', { which: 'goBack', ...timeoutOf(options) }).then(() => null),
+    goForward: (options) => op('history', { which: 'goForward', ...timeoutOf(options) }).then(() => null),
+    reload: (options) => op('history', { which: 'reload', ...timeoutOf(options) }).then(() => null),
     title: () => op('title', {}),
     url: () => op('url', {}),
+    content: () => op('content', {}),
     evaluate(fn, ...rest) {
-      const source = functionSource(fn);
-      const value = { source, hasArg: rest.length > 0 };
-      if (rest.length > 0) {
-        const arg = rest[0];
-        let text;
-        try { text = stringify(arg); } catch (error) {
-          throw new BrowserError('invalid_argument', 'page.evaluate argument must be JSON: ' + error.message);
-        }
-        if (text === undefined || typeof arg === 'function') {
-          throw new BrowserError('invalid_argument', 'page.evaluate argument must be JSON-serialisable (no functions, symbols or undefined)');
-        }
-        value.arg = parse(text);
-      }
-      return op('evaluate', value);
+      return op('evaluate', evaluateArgs(fn, rest, 'page.evaluate'));
     },
-    fill: (selector, value, options) => makeLocator(selector).fill(value, options),
-    click: (selector, options) => makeLocator(selector).click(options),
-    press: (selector, key, options) => makeLocator(selector).press(key, options),
-    selectOption: (selector, value, options) => makeLocator(selector).selectOption(value, options),
-    locator: (selector) => makeLocator(selector),
+    locator: (selector) => css(selector),
+    getByText: ON_PAGE(SPECS.getByText),
+    getByRole: ON_PAGE(SPECS.getByRole),
+    getByLabel: ON_PAGE(SPECS.getByLabel),
+    getByPlaceholder: ON_PAGE(SPECS.getByPlaceholder),
+    getByTestId: ON_PAGE(SPECS.getByTestId),
+    getByAltText: ON_PAGE(SPECS.getByAltText),
+    getByTitle: ON_PAGE(SPECS.getByTitle),
+    fill: (selector, value, options) => css(selector).fill(value, options),
+    click: (selector, options) => css(selector).click(options),
+    dblclick: (selector, options) => css(selector).dblclick(options),
+    hover: (selector, options) => css(selector).hover(options),
+    press: (selector, key, options) => css(selector).press(key, options),
+    type: (selector, text, options) => css(selector).type(text, options),
+    check: (selector, options) => css(selector).check(options),
+    uncheck: (selector, options) => css(selector).uncheck(options),
+    selectOption: (selector, value, options) => css(selector).selectOption(value, options),
+    textContent: (selector, options) => css(selector).textContent(options),
+    innerText: (selector, options) => css(selector).innerText(options),
+    getAttribute: (selector, name, options) => css(selector).getAttribute(name, options),
+    inputValue: (selector, options) => css(selector).inputValue(options),
+    isVisible: (selector) => css(selector).isVisible(),
+    isChecked: (selector) => css(selector).isChecked(),
+    waitForSelector: (selector, options) => css(selector).waitFor(options),
+    waitForURL: (pattern, options) => op('waitForURL', { pattern: urlPattern(pattern), ...timeoutOf(options) }).then(() => undefined),
+    waitForLoadState: (state, options) => op('waitForLoadState', { state: state === undefined ? 'load' : StringCtor(state), ...timeoutOf(options) }).then(() => undefined),
+    waitForTimeout: (ms) => {
+      if (!Number.isInteger(ms) || ms < 0) throw new BrowserError('invalid_argument', 'waitForTimeout needs whole milliseconds');
+      return op('waitForTimeout', { ms }).then(() => undefined);
+    },
+    keyboard: strict('keyboard', {
+      press: (key) => op('keyboard', { action: 'press', text: textOf(key, 'a key name') }).then(() => undefined),
+      type: (text) => op('keyboard', { action: 'type', text: StringCtor(text) }).then(() => undefined),
+    }),
     screenshot: (options) => {
-      if (options !== undefined) {
-        throw new BrowserError('invalid_argument', 'native page.screenshot() takes no options; the host chooses the file');
+      const { fullPage, ...rest } = optionsOf(options);
+      if (Object.keys(rest).length > 0) {
+        throw new BrowserError('invalid_argument', 'page.screenshot() takes only {fullPage}; the host chooses the file');
       }
-      return op('screenshot', {});
+      return op('screenshot', fullPage === true ? { fullPage: true } : {});
     },
   });
 
@@ -148,10 +305,11 @@
     page: SUPPORTED.page.split(', '),
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
-    notSupported: ['expect', 'getByRole', 'getByLabel', 'getByText', 'context', 'page.on', 'waitForEvent', 'clickElementByIndex', 'executeJs', 'iframes', 'uploads', 'saveToVault', 'openLoginLink', 'solving human checks'],
+    expect: SUPPORTED.expect.split(', '),
+    notSupported: ['context', 'page.on', 'waitForEvent', 'waitForResponse', 'route', 'frames and iframes', 'uploads', 'downloads', 'pdf', 'cookies and storage APIs', 'key combinations', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
     humanVerification: 'goto fails with reason human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until the check is gone.',
     keys: 'press takes one key: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character',
-    notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). Dialogs are answered by the host and reported.',
+    notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Dialogs are answered by the host and reported.',
   });
 
   const browserUse = strict('browserUse', {
@@ -200,6 +358,6 @@
     console: { value: consoleObject, enumerable: true },
     log: { value: write, enumerable: true },
     context: { value: notHere('context'), enumerable: true },
-    expect: { value: () => unsupported('expect', 'expect'), enumerable: true },
+    expect: { value: (subject) => expectOf(subject), enumerable: true },
   });
 })();

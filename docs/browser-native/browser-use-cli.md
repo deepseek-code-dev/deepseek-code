@@ -116,14 +116,37 @@ without `--headless`, or use your own Chrome through `--endpoint`). Then
 no input, until the check is gone (default 120 s) and returns
 `{cleared, url, title}`.
 
-## Script API additions
+## Script API
 
-`page.press(css, key)` / `locator.press(key)` press one key (Enter, Tab,
-Escape, Backspace, Delete, arrows, Home, End, PageUp, PageDown, Space or one
-character). `page.selectOption(css, valueOrLabel)` / `locator.selectOption`
-choose an option of a `<select>`. `locator.nth(i)`, `first()` and `last()`
-pick one of several matches (negative `i` counts from the end); a plain
-locator still has to match exactly one element.
+`browser-use api` prints the list. In short:
+
+- **Locators:** `page.locator(css)`, `getByRole(role, {name, exact})`,
+  `getByText`, `getByLabel`, `getByPlaceholder`, `getByTestId`,
+  `getByAltText`, `getByTitle`; all chain (`page.getByRole('region', {name:
+  'Cart'}).getByRole('button', {name: 'Remove'})`) and narrow with `nth(i)`,
+  `first()`, `last()`. Texts and names match case-insensitively as
+  substrings unless `{exact: true}`, or take a RegExp. A locator must match
+  exactly one element when it acts.
+- **Actions:** `fill`, `clear`, `click`, `dblclick`, `hover`, `press(key)`,
+  `type(text)` (key by key), `check`, `uncheck`, `setChecked`,
+  `selectOption(valueOrLabel)`, `scrollIntoViewIfNeeded`,
+  `page.keyboard.press/type` (to the focused element). One key at a time: no
+  key combinations.
+- **Reads:** `textContent`, `innerText`, `innerHTML`, `getAttribute`,
+  `inputValue`, `isVisible`, `isHidden`, `isEnabled`, `isDisabled`,
+  `isChecked`, `boundingBox`, `count`, `locator.evaluate(fn(el, arg))` (in an
+  isolated world: the DOM, not the page's scripts), `page.content()`.
+- **Navigation and waits:** `goto`, `goBack`, `goForward`, `reload`,
+  `waitForURL(url | glob | RegExp)`, `waitForLoadState('load' |
+  'domcontentloaded')`, `waitForTimeout(ms)`, `locator.waitFor({state})`.
+- **Assertions:** `expect(locator)` with `toBeVisible`, `toBeHidden`,
+  `toBeEnabled`, `toBeDisabled`, `toBeChecked`, `toBeFocused`,
+  `toBeEditable`, `toBeEmpty`, `toBeAttached`, `toHaveText`,
+  `toContainText`, `toHaveValue`, `toHaveCount`, `toHaveAttribute`,
+  `toHaveClass`; `expect(page)` with `toHaveURL`, `toHaveTitle`; all with
+  `.not`. They retry observations for up to 5 s (`{timeout}`) and never act.
+- **Screenshots:** `page.screenshot()`, `page.screenshot({fullPage: true})`,
+  `locator.screenshot()`; the host picks the file.
 
 ## Endpoints and safety
 

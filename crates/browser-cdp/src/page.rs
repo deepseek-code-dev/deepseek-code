@@ -11,6 +11,144 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const HELPERS: &str = include_str!("helpers.js");
+
+/// What a locator points at: a CSS string or a structured locator (text,
+/// role, label, placeholder, test id, alt text, title), optionally inside
+/// another locator. Validated by [`Spec::parse`]; `label` is for messages.
+#[derive(Clone)]
+pub struct Spec {
+    pub(crate) value: Value,
+    pub(crate) label: String,
+}
+
+impl std::fmt::Debug for Spec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.label)
+    }
+}
+
+const KINDS: &[&str] = &[
+    "css",
+    "text",
+    "role",
+    "label",
+    "placeholder",
+    "testId",
+    "altText",
+    "title",
+];
+
+impl Spec {
+    pub fn css(selector: &str) -> Self {
+        Self {
+            value: json!(selector),
+            label: selector.to_owned(),
+        }
+    }
+
+    /// From a script's `selector` (CSS string) or `by` (structured) argument.
+    pub fn parse(args: &Value) -> Result<Self, OpError> {
+        if let Some(css) = args["selector"].as_str() {
+            return Self::checked_css(css);
+        }
+        Self::structured(&args["by"], 0)
+    }
+
+    fn checked_css(css: &str) -> Result<Self, OpError> {
+        if css.is_empty() || css.len() > 4096 {
+            return Err(OpError::not_sent(
+                "invalid_argument",
+                "a CSS selector must be 1..4096 characters",
+            ));
+        }
+        Ok(Self::css(css))
+    }
+
+    fn structured(by: &Value, depth: usize) -> Result<Self, OpError> {
+        let invalid = |m: &str| OpError::not_sent("invalid_argument", m.to_owned());
+        let object = by
+            .as_object()
+            .ok_or_else(|| invalid("a locator needs a selector"))?;
+        if depth > 8 {
+            return Err(invalid("locators may be nested at most 8 deep"));
+        }
+        for key in object.keys() {
+            if !matches!(key.as_str(), "kind" | "value" | "name" | "exact" | "parent") {
+                return Err(invalid(&format!("unknown locator field {key}")));
+            }
+        }
+        let kind = by["kind"].as_str().unwrap_or_default();
+        if !KINDS.contains(&kind) {
+            return Err(invalid(&format!("unknown locator kind {kind:?}")));
+        }
+        let text = |v: &Value, what: &str| -> Result<String, OpError> {
+            match v {
+                Value::String(s) if s.len() <= 4096 => Ok(format!("{s:?}")),
+                Value::Object(o) if o.len() == 1 => {
+                    let source = v["regex"]["source"].as_str().filter(|s| s.len() <= 4096);
+                    let flags = v["regex"]["flags"].as_str().unwrap_or_default();
+                    match source {
+                        Some(source) if flags.chars().all(|c| "imsu".contains(c)) => {
+                            Ok(format!("/{source}/{flags}"))
+                        }
+                        _ => Err(invalid(&format!("{what} must be a string or a RegExp"))),
+                    }
+                }
+                _ => Err(invalid(&format!("{what} must be a string or a RegExp"))),
+            }
+        };
+        let value = match kind {
+            "css" => {
+                let css = by["value"]
+                    .as_str()
+                    .ok_or_else(|| invalid("a CSS locator needs a string"))?;
+                Self::checked_css(css)?.label
+            }
+            "testId" | "role" => {
+                let v = by["value"]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && v.len() <= 200)
+                    .ok_or_else(|| invalid(&format!("{kind} needs a string")))?;
+                if kind == "role" {
+                    v.to_owned()
+                } else {
+                    format!("{v:?}")
+                }
+            }
+            _ => text(&by["value"], kind)?,
+        };
+        if !(by["exact"].is_null() || by["exact"].is_boolean()) {
+            return Err(invalid("exact must be true or false"));
+        }
+        let mut label = if kind == "css" {
+            value
+        } else {
+            format!("{kind}={value}")
+        };
+        if !by["name"].is_null() {
+            if kind != "role" {
+                return Err(invalid("name applies to getByRole only"));
+            }
+            label = format!("{label}[name={}]", text(&by["name"], "name")?);
+        }
+        if !by["parent"].is_null() {
+            let link = &by["parent"];
+            let parent = Self::structured(&link["spec"], depth + 1)?;
+            let nth = match &link["nth"] {
+                Value::Null => String::new(),
+                Value::Number(n) if n.as_i64().is_some_and(|n| n.unsigned_abs() <= 100_000) => {
+                    format!(" >> nth={n}")
+                }
+                _ => return Err(invalid("nth must be an integer")),
+            };
+            label = format!("{}{nth} >> {label}", parent.label);
+        }
+        Ok(Self {
+            value: by.clone(),
+            label,
+        })
+    }
+}
 const POLL: Duration = Duration::from_millis(100);
 
 /// dsb's default action timeout.
@@ -174,7 +312,7 @@ impl Driver {
     async fn unique(
         &self,
         world: &World,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         deadline: Instant,
     ) -> OpResult<String> {
@@ -184,7 +322,7 @@ impl Driver {
                     world,
                     None,
                     "resolve",
-                    &[json!(selector), json!(nth)],
+                    &[selector.value.clone(), json!(nth)],
                     false,
                 )
                 .await?;
@@ -210,7 +348,7 @@ impl Driver {
     /// except reads and scrolling.
     async fn ready_point(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         timeout: Duration,
         editable: bool,
@@ -316,7 +454,7 @@ impl Driver {
 
     pub(crate) async fn click(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         timeout: Duration,
     ) -> OpResult<Value> {
@@ -336,7 +474,7 @@ impl Driver {
 
     pub(crate) async fn fill(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         value: &str,
         timeout: Duration,
@@ -400,7 +538,7 @@ impl Driver {
     /// Backspace, Delete, Home, End, PageUp, PageDown, Space or one character).
     pub(crate) async fn press(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         key: &str,
         timeout: Duration,
@@ -450,7 +588,7 @@ impl Driver {
     /// Chooses an option of a <select> by value or visible label.
     pub(crate) async fn select_option(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         value: &str,
         timeout: Duration,
@@ -492,7 +630,7 @@ impl Driver {
 
     pub(crate) async fn text_content(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         timeout: Duration,
     ) -> OpResult<Value> {
@@ -506,17 +644,17 @@ impl Driver {
             .clone())
     }
 
-    pub(crate) async fn count(&self, selector: &str) -> OpResult<Value> {
+    pub(crate) async fn count(&self, selector: &Spec) -> OpResult<Value> {
         let world = self.world().await?;
         Ok(self
-            .helper(&world, None, "count", &[json!(selector)], true)
+            .helper(&world, None, "count", &[selector.value.clone()], true)
             .await?["value"]
             .clone())
     }
 
     pub(crate) async fn wait_for(
         &self,
-        selector: &str,
+        selector: &Spec,
         nth: Option<i64>,
         state: &str,
         timeout: Duration,
@@ -536,7 +674,7 @@ impl Driver {
                         &world,
                         None,
                         "resolve",
-                        &[json!(selector), json!(nth)],
+                        &[selector.value.clone(), json!(nth)],
                         false,
                     )
                     .await?;
@@ -797,8 +935,12 @@ impl Driver {
     }
 
     pub(crate) async fn screenshot(&self, dir: &Path, name: &str) -> OpResult<Value> {
+        self.capture(dir, name, json!({"format": "png"})).await
+    }
+
+    async fn capture(&self, dir: &Path, name: &str, params: Value) -> OpResult<Value> {
         let shot = self
-            .call("Page.captureScreenshot", json!({"format": "png"}))
+            .call("Page.captureScreenshot", params)
             .await
             .map_err(cdp_failed)?;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -930,6 +1072,701 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
     Some((width, height))
+}
+
+/// Operations added for parity with the dsb script surface: reads, checks,
+/// hover, double click, typing, keyboard, history, waits, assertions,
+/// content and element-scoped evaluate and screenshots.
+impl Driver {
+    /// Reads one element. `is*` reads do not wait for the element.
+    pub(crate) async fn read_element(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        what: &str,
+        arg: Option<&str>,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        if !matches!(
+            what,
+            "innerText"
+                | "innerHTML"
+                | "getAttribute"
+                | "inputValue"
+                | "isVisible"
+                | "isEnabled"
+                | "isChecked"
+                | "boundingBox"
+        ) {
+            return Err(OpError::not_sent(
+                "unsupported",
+                format!("{what} is not a supported read"),
+            ));
+        }
+        let quick = what.starts_with("is");
+        let world = self.world().await?;
+        let deadline = if quick {
+            Instant::now()
+        } else {
+            Instant::now() + timeout
+        };
+        let element = match self.unique(&world, selector, nth, deadline).await {
+            Ok(element) => element,
+            Err(OpError::Failed {
+                reason: "not_found",
+                ..
+            }) if what == "isVisible" => return Ok(json!(false)),
+            Err(error) => return Err(error),
+        };
+        Ok(self
+            .helper(
+                &world,
+                Some(&element),
+                "read",
+                &[json!(what), json!(arg)],
+                true,
+            )
+            .await?["value"]
+            .clone())
+    }
+
+    /// Sets a checkbox or radio by clicking it only when its state differs,
+    /// then confirms the new state.
+    pub(crate) async fn set_checked(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        checked: bool,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let world = self.world().await?;
+        let element = self
+            .unique(&world, selector, nth, Instant::now() + timeout)
+            .await?;
+        let now = self
+            .helper(
+                &world,
+                Some(&element),
+                "read",
+                &[json!("isChecked"), Value::Null],
+                true,
+            )
+            .await?["value"]
+            .clone();
+        if now.is_null() {
+            return Err(OpError::failed(
+                "not_checkable",
+                format!("{selector:?} is not a checkbox or radio (nothing was clicked)"),
+            ));
+        }
+        if now == json!(checked) {
+            return Ok(Value::Null);
+        }
+        self.click_count(selector, nth, timeout, 1).await?;
+        let world = self
+            .world()
+            .await
+            .map_err(|e| unknown_after("checking", selector, e))?;
+        let element = self
+            .unique(&world, selector, nth, Instant::now())
+            .await
+            .map_err(|e| unknown_after("checking", selector, e))?;
+        let after = self
+            .helper(
+                &world,
+                Some(&element),
+                "read",
+                &[json!("isChecked"), Value::Null],
+                true,
+            )
+            .await
+            .map_err(|e| unknown_after("checking", selector, e))?["value"]
+            .clone();
+        if after != json!(checked) {
+            return Err(OpError::Failed {
+                reason: "state_mismatch",
+                message: format!("after the click, {selector:?} is still {}; the page may handle it differently, check before any retry", if checked { "unchecked" } else { "checked" }),
+            });
+        }
+        Ok(Value::Null)
+    }
+
+    /// Moves the mouse onto the element (menus, tooltips).
+    pub(crate) async fn hover(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let (_world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y}),
+        )
+        .await
+        .map_err(|e| {
+            OpError::OutcomeUnknown(format!(
+                "hover on {selector:?} was sent but not confirmed: {}",
+                bounded(&format!("{e:#}"), 200)
+            ))
+        })?;
+        Ok(Value::Null)
+    }
+
+    /// A click with `count` presses (2 = double click).
+    pub(crate) async fn click_count(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        timeout: Duration,
+        count: u32,
+    ) -> OpResult<Value> {
+        let (_world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        let mut events = vec![json!({"type": "mouseMoved", "x": x, "y": y})];
+        for n in 1..=count {
+            for kind in ["mousePressed", "mouseReleased"] {
+                events.push(json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": if kind == "mousePressed" { 1 } else { 0 }, "clickCount": n}));
+            }
+        }
+        for event in events {
+            self.call("Input.dispatchMouseEvent", event)
+                .await
+                .map_err(|e| {
+                    OpError::OutcomeUnknown(format!(
+                        "click on {selector:?} was sent but not confirmed: {}",
+                        bounded(&format!("{e:#}"), 200)
+                    ))
+                })?;
+        }
+        Ok(Value::Null)
+    }
+
+    /// Types `text` key by key into the element, after the existing value
+    /// (unlike fill, which replaces it). For fields that react to keystrokes.
+    pub(crate) async fn type_text(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        text: &str,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        if text.chars().count() > 10_000 {
+            return Err(OpError::not_sent(
+                "invalid_argument",
+                "type takes at most 10000 characters; use fill for long text",
+            ));
+        }
+        let (world, element, _, _) = self.ready_point(selector, nth, timeout, true).await?;
+        let focused = self
+            .helper(&world, Some(&element), "focus", &[], true)
+            .await
+            .map_err(|e| unknown_after("typing into", selector, e))?;
+        if focused["value"] != true {
+            return Err(OpError::failed(
+                "not_focused",
+                format!("{selector:?} could not take the keyboard focus (nothing was typed)"),
+            ));
+        }
+        self.type_keys(text)
+            .await
+            .map_err(|e| unknown_after("typing into", selector, e))?;
+        Ok(Value::Null)
+    }
+
+    async fn type_keys(&self, text: &str) -> OpResult<()> {
+        for c in text.chars() {
+            let key = match c {
+                '\n' => "Enter".to_owned(),
+                '\t' => "Tab".to_owned(),
+                c => c.to_string(),
+            };
+            self.press_spec(&key).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends one key to whatever has the focus.
+    async fn press_spec(&self, key: &str) -> OpResult<()> {
+        let (name, code, vk, text) = key_spec(key)
+            .ok_or_else(|| OpError::not_sent("invalid_argument", format!("unknown key {key:?}")))?;
+        let down = if text.is_empty() {
+            "rawKeyDown"
+        } else {
+            "keyDown"
+        };
+        for kind in [down, "keyUp"] {
+            let mut event = json!({"type": kind, "key": name, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk});
+            if kind == "keyDown" {
+                event["text"] = json!(text);
+                event["unmodifiedText"] = json!(text);
+            }
+            self.call("Input.dispatchKeyEvent", event)
+                .await
+                .map_err(cdp_failed)?;
+        }
+        Ok(())
+    }
+
+    /// page.keyboard.press / type: to the focused element, whatever it is.
+    pub(crate) async fn keyboard(&self, op: &str, text: &str) -> OpResult<Value> {
+        if op == "press" && key_spec(text).is_none() {
+            return Err(OpError::not_sent(
+                "invalid_argument",
+                format!("press does not know the key {text:?}"),
+            ));
+        }
+        if op == "type" && text.chars().count() > 10_000 {
+            return Err(OpError::not_sent(
+                "invalid_argument",
+                "keyboard.type takes at most 10000 characters",
+            ));
+        }
+        let sent = if op == "press" {
+            self.press_spec(text).await
+        } else {
+            self.type_keys(text).await
+        };
+        sent.map_err(|e| {
+            OpError::OutcomeUnknown(format!("keyboard input was sent but not confirmed: {e}"))
+        })?;
+        Ok(Value::Null)
+    }
+
+    /// goBack, goForward and reload, waiting for the new document.
+    pub(crate) async fn history(&self, which: &str, timeout: Duration) -> OpResult<Value> {
+        let before = self.loader().await;
+        let before_url = self.read("location.href").await.ok();
+        let sent = match which {
+            "reload" => self.call("Page.reload", json!({})).await.map(|_| true),
+            _ => {
+                let history = self
+                    .call("Page.getNavigationHistory", json!({}))
+                    .await
+                    .map_err(cdp_failed)?;
+                let index = history["currentIndex"].as_i64().unwrap_or(0);
+                let target = if which == "goBack" {
+                    index - 1
+                } else {
+                    index + 1
+                };
+                match history["entries"]
+                    .as_array()
+                    .and_then(|e| e.get(target as usize))
+                    .filter(|_| target >= 0)
+                {
+                    None => return Ok(Value::Null),
+                    Some(entry) => self
+                        .call(
+                            "Page.navigateToHistoryEntry",
+                            json!({"entryId": entry["id"]}),
+                        )
+                        .await
+                        .map(|_| true),
+                }
+            }
+        };
+        if let Err(error) = sent {
+            return Err(OpError::OutcomeUnknown(format!(
+                "{which} was sent but not confirmed: {}",
+                bounded(&format!("{error:#}"), 200)
+            )));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            // A new document has a new loader; a same-document entry
+            // (pushState) keeps the loader but changes the URL.
+            let changed = self.loader().await != before
+                || self.read("location.href").await.ok() != before_url;
+            let ready = self.read("document.readyState").await.ok();
+            if changed && ready.as_ref().and_then(Value::as_str) == Some("complete") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(OpError::failed(
+                    "timeout",
+                    format!(
+                        "{which}: the page did not finish loading within {} ms",
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(check) = self.verification().await {
+            return Err(human_check(&check));
+        }
+        Ok(Value::Null)
+    }
+
+    async fn loader(&self) -> Option<String> {
+        self.call("Page.getFrameTree", json!({}))
+            .await
+            .ok()
+            .and_then(|t| {
+                t["frameTree"]["frame"]["loaderId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+    }
+
+    /// Waits until the URL matches: exact text, a glob with * and **, or a RegExp.
+    pub(crate) async fn wait_for_url(&self, pattern: &Value, timeout: Duration) -> OpResult<Value> {
+        let shown = pattern_label(pattern)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(world) = self.world().await {
+                if self
+                    .helper(&world, None, "urlMatches", &[pattern.clone()], true)
+                    .await
+                    .map(|r| r["value"] == true)
+                    .unwrap_or(false)
+                    && self
+                        .read("document.readyState")
+                        .await
+                        .ok()
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        != Some("loading")
+                {
+                    return Ok(Value::Null);
+                }
+            }
+            if Instant::now() >= deadline {
+                let now = self.read("location.href").await.unwrap_or_default();
+                return Err(OpError::failed(
+                    "timeout",
+                    format!(
+                        "the URL did not match {shown} within {} ms (now {})",
+                        timeout.as_millis(),
+                        redact_url(now.as_str().unwrap_or_default())
+                    ),
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    pub(crate) async fn wait_for_load_state(
+        &self,
+        state: &str,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let accept: &[&str] = match state {
+            "load" => &["complete"],
+            "domcontentloaded" => &["interactive", "complete"],
+            _ => return Err(OpError::not_sent(
+                "invalid_argument",
+                "waitForLoadState takes load or domcontentloaded (networkidle is not supported)",
+            )),
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(ready) = self
+                .read("document.readyState")
+                .await
+                .ok()
+                .as_ref()
+                .and_then(Value::as_str)
+            {
+                if accept.contains(&ready) {
+                    return Ok(Value::Null);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(OpError::failed(
+                    "timeout",
+                    format!(
+                        "the page did not reach {state} within {} ms",
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// expect(locator|page).matcher(expected): repeated observations until the
+    /// assertion holds or the time is up. Never acts on the page.
+    pub(crate) async fn expect(
+        &self,
+        target: Option<(&Spec, Option<i64>)>,
+        matcher: &str,
+        expected: &Value,
+        negate: bool,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        const LOCATOR: &[&str] = &[
+            "toBeVisible",
+            "toBeHidden",
+            "toBeEnabled",
+            "toBeDisabled",
+            "toBeChecked",
+            "toBeFocused",
+            "toBeEditable",
+            "toBeEmpty",
+            "toBeAttached",
+            "toHaveText",
+            "toContainText",
+            "toHaveValue",
+            "toHaveCount",
+            "toHaveAttribute",
+            "toHaveClass",
+        ];
+        const PAGE: &[&str] = &["toHaveURL", "toHaveTitle"];
+        let known = if target.is_some() { LOCATOR } else { PAGE };
+        if !known.contains(&matcher) {
+            return Err(OpError::not_sent(
+                "unsupported",
+                format!(
+                    "expect(...).{matcher} is not supported; supported: {}",
+                    known.join(", ")
+                ),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut last = json!(null);
+        loop {
+            let observed = async {
+                let world = self.world().await?;
+                let reply = match target {
+                    Some((spec, nth)) => {
+                        self.helper(
+                            &world,
+                            None,
+                            "assess",
+                            &[
+                                spec.value.clone(),
+                                json!(nth),
+                                json!(matcher),
+                                expected.clone(),
+                            ],
+                            true,
+                        )
+                        .await?
+                    }
+                    None => {
+                        self.helper(
+                            &world,
+                            None,
+                            "assessPage",
+                            &[json!(matcher), expected.clone()],
+                            true,
+                        )
+                        .await?
+                    }
+                };
+                Ok::<Value, OpError>(reply["value"].clone())
+            }
+            .await;
+            match observed {
+                Ok(seen) => {
+                    if seen["pass"].as_bool() == Some(!negate) {
+                        return Ok(Value::Null);
+                    }
+                    last = seen;
+                }
+                Err(OpError::Failed {
+                    reason: "page_changed" | "cdp_error",
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                let what = match target {
+                    Some((spec, _)) => format!("{spec:?}"),
+                    None => "the page".to_owned(),
+                };
+                let mut actual = last["actual"].to_string();
+                if matcher == "toHaveURL" {
+                    actual = format!(
+                        "{:?}",
+                        redact_url(last["actual"].as_str().unwrap_or_default())
+                    );
+                }
+                let strict = if last["strict"] == true {
+                    "; the locator matches several elements, narrow it or use nth()"
+                } else {
+                    ""
+                };
+                return Err(OpError::failed(
+                    "assertion_failed",
+                    format!(
+                        "expect({what}){}.{matcher} failed after {} ms: actual {actual}{strict}",
+                        if negate { ".not" } else { "" },
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// The document's HTML, at most 500 000 characters.
+    pub(crate) async fn content(&self) -> OpResult<Value> {
+        let world = self.world().await?;
+        Ok(self.helper(&world, None, "content", &[], true).await?["value"].clone())
+    }
+
+    /// locator.evaluate(fn, arg): fn(element, arg) in the isolated world
+    /// (the DOM, not the page's own scripts).
+    pub(crate) async fn element_evaluate(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        source: &str,
+        arg: Option<&Value>,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let world = self.world().await?;
+        let element = self
+            .unique(&world, selector, nth, Instant::now() + timeout)
+            .await?;
+        let mut arguments = vec![];
+        if let Some(arg) = arg {
+            arguments.push(json!({"value": arg}));
+        }
+        let call = self.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": element,
+                "functionDeclaration": format!("function(arg) {{ return ({source}\n)(this, arg); }}"),
+                "arguments": arguments,
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+        );
+        let reply = match tokio::time::timeout(
+            PAGE_CALL_LIMIT.min(timeout.max(Duration::from_secs(1))),
+            call,
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => {
+                return Err(OpError::OutcomeUnknown(format!(
+                    "locator.evaluate was sent but not confirmed: {}",
+                    bounded(&format!("{e:#}"), 200)
+                )))
+            }
+            Err(_) => {
+                return Err(OpError::OutcomeUnknown(
+                    "locator.evaluate did not finish in time".into(),
+                ))
+            }
+        };
+        if let Some(details) = reply.get("exceptionDetails") {
+            let text = details["exception"]["description"]
+                .as_str()
+                .or(details["text"].as_str())
+                .unwrap_or("error");
+            return Err(OpError::failed(
+                "page_exception",
+                bounded(text.lines().next().unwrap_or(text), 300),
+            ));
+        }
+        Ok(reply["result"]["value"].clone())
+    }
+
+    /// A screenshot of the full page or of one element's box.
+    pub(crate) async fn screenshot_area(
+        &self,
+        dir: &Path,
+        name: &str,
+        element: Option<(&Spec, Option<i64>)>,
+        full_page: bool,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let mut params = json!({"format": "png"});
+        if let Some((selector, nth)) = element {
+            let world = self.world().await?;
+            let id = self
+                .unique(&world, selector, nth, Instant::now() + timeout)
+                .await?;
+            let _ = self
+                .call("DOM.scrollIntoViewIfNeeded", json!({"objectId": id}))
+                .await;
+            let r = self
+                .helper(
+                    &world,
+                    Some(&id),
+                    "read",
+                    &[json!("boundingBox"), Value::Null],
+                    true,
+                )
+                .await?["value"]
+                .clone();
+            let metrics = self
+                .call("Page.getLayoutMetrics", json!({}))
+                .await
+                .map_err(cdp_failed)?;
+            let (sx, sy) = (
+                metrics["cssVisualViewport"]["pageX"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+                metrics["cssVisualViewport"]["pageY"]
+                    .as_f64()
+                    .unwrap_or(0.0),
+            );
+            let (w, h) = (
+                r["width"].as_f64().unwrap_or(0.0),
+                r["height"].as_f64().unwrap_or(0.0),
+            );
+            if w < 1.0 || h < 1.0 {
+                return Err(OpError::failed(
+                    "not_visible",
+                    format!("{selector:?} has no visible box to capture"),
+                ));
+            }
+            params["clip"] = json!({"x": r["x"].as_f64().unwrap_or(0.0) + sx, "y": r["y"].as_f64().unwrap_or(0.0) + sy, "width": w, "height": h, "scale": 1});
+            params["captureBeyondViewport"] = json!(true);
+        } else if full_page {
+            let metrics = self
+                .call("Page.getLayoutMetrics", json!({}))
+                .await
+                .map_err(cdp_failed)?;
+            let size = &metrics["cssContentSize"];
+            let (w, h) = (
+                size["width"].as_f64().unwrap_or(1280.0),
+                size["height"].as_f64().unwrap_or(900.0).min(20_000.0),
+            );
+            params["clip"] = json!({"x": 0, "y": 0, "width": w, "height": h, "scale": 1});
+            params["captureBeyondViewport"] = json!(true);
+        }
+        self.capture(dir, name, params).await
+    }
+}
+
+fn unknown_after(what: &str, selector: &Spec, error: OpError) -> OpError {
+    OpError::OutcomeUnknown(format!(
+        "{what} {selector:?} was sent but not confirmed: {error}"
+    ))
+}
+
+/// A URL pattern from a script: {exact}, {glob} or {regex:{source,flags}}.
+fn pattern_label(pattern: &Value) -> OpResult<String> {
+    let invalid = || {
+        OpError::not_sent(
+            "invalid_argument",
+            "waitForURL needs a URL, a glob with * or **, or a RegExp",
+        )
+    };
+    if let Some(exact) = pattern["exact"].as_str() {
+        return Ok(format!("{:?}", redact_url(exact)));
+    }
+    if let Some(glob) = pattern["glob"].as_str().filter(|g| g.len() <= 4096) {
+        return Ok(format!("{glob:?}"));
+    }
+    match (
+        pattern["regex"]["source"].as_str(),
+        pattern["regex"]["flags"].as_str().unwrap_or_default(),
+    ) {
+        (Some(source), flags)
+            if source.len() <= 4096 && flags.chars().all(|c| "imsu".contains(c)) =>
+        {
+            Ok(format!("/{source}/{flags}"))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 #[cfg(test)]

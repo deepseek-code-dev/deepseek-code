@@ -17,17 +17,21 @@ description: Browser 工具使用指南。写一次完成业务的页面脚本�
 
 | 对象 | 方法 |
 |---|---|
-| `page` | `goto(url)`（只限 http、https、about:blank）、`title()`、`url()`、`evaluate(fn, arg)`、`fill(css, value)`、`click(css)`、`press(css, key)`、`selectOption(css, 值或标签)`、`locator(css)`、`screenshot()` |
-| locator | `fill`、`click`、`press(key)`、`selectOption(value)`、`count`、`textContent`、`waitFor({state})`（state 为 visible、hidden、attached、detached），以及 `nth(i)`、`first()`、`last()` |
+| `page` | `goto(url)`（只限 http、https、about:blank）、`goBack()`、`goForward()`、`reload()`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`waitForURL(网址、通配符或正则)`、`waitForLoadState()`、`waitForTimeout(ms)`、`keyboard.press/type`、`screenshot({fullPage})`，以及按 CSS 直接操作的 `fill`、`click`、`press`、`selectOption` 等 |
+| 定位 | `page.locator(css)`、`getByRole(role, {name})`、`getByText`、`getByLabel`、`getByPlaceholder`、`getByTestId`、`getByAltText`、`getByTitle`，可以链式缩小范围，可用 `nth(i)`、`first()`、`last()` |
+| locator 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(key)`、`type(text)`、`check`、`uncheck`、`selectOption(value)`、`scrollIntoViewIfNeeded`、`screenshot()` |
+| locator 读取 | `textContent`、`innerText`、`innerHTML`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`boundingBox`、`count`、`waitFor({state})`、`evaluate(fn(el, arg))` |
+| 断言 | `expect(locator)` 的 `toBeVisible`、`toBeHidden`、`toBeEnabled`、`toBeDisabled`、`toBeChecked`、`toHaveText`、`toContainText`、`toHaveValue`、`toHaveCount`、`toHaveAttribute`、`toHaveClass` 等，`expect(page)` 的 `toHaveURL`、`toHaveTitle`，都支持 `.not`，默认重试 5 秒，只观察不操作 |
 | `browserUse` | `args`、`help()`、`getBrowserState({includeElements:true})`、`close({})`、`targets()`、`attach({targetId})`、`resumeAfterVerification({timeout})` |
 
 `press` 一次按一个键：Enter、Tab、Escape、Backspace、Delete、方向键、Home、End、PageUp、PageDown、Space 或单个字符，不支持组合键。`<select>` 用 `selectOption`，按 value 或可见文字选择，`fill` 对它会立即报 `not_editable`。
 
-调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有 `expect`、`getByRole`/`getByLabel`/`getByText`、按索引点击、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、上传、命名 profile、`attach_images`、Vault 引用、`saveToVault` 和 `openLoginLink`，也不会替人完成人机验证。dsb 后端支持其中大部分，写法见 dsb 的文档。
+调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有组合键、按索引点击、`waitForResponse`、路由拦截、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、上传、命名 profile、`attach_images`、Vault 引用、`saveToVault` 和 `openLoginLink`，也不会替人完成人机验证。dsb 后端支持其中大部分，写法见 dsb 的文档。
 
 ## 选择器与等待
 
-- 选择器必须正好匹配一个元素。匹配到多个会报 `several_matches`：换更精确的 CSS，或者确实要第几个时用 `nth(i)`、`first()`、`last()`（负数从末尾数）。
+- 优先用 `getByRole`、`getByLabel`、`getByText` 这类按用户所见来定位的写法，比长 CSS 路径更稳。名字和文字默认不区分大小写、按包含匹配，要精确匹配传 `{exact: true}`，也可以传正则。
+- 定位必须正好匹配一个元素。匹配到多个会报 `several_matches`：换更精确的 CSS，或者确实要第几个时用 `nth(i)`、`first()`、`last()`（负数从末尾数）。
 - 不知道选什么时，先读状态：`return await browserUse.getBrowserState({includeElements:true})`。每个可操作元素带角色、名称和一个已验证唯一的 `selector`，下一步直接用这个选择器。不要按索引操作，索引在导航后会失效。
 - `click`、`fill` 默认最多等 6.5 秒，直到元素可见、可用、没有被遮挡，然后发送真实的鼠标和键盘输入。超时会说明原因：`not_found`、`disabled`、`covered`、`not_editable`、`not_visible`。可以传 `{timeout: 毫秒}`。
 - 用 `locator(css).waitFor()` 等待结果出现，不要用固定延时。

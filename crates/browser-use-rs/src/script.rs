@@ -341,8 +341,10 @@ mod tests {
     #[tokio::test]
     async fn unsupported_members_fail_loudly() {
         for code in [
-            "await page.getByRole('button')",
-            "await expect(page).toHaveTitle('x')",
+            "page.frameLocator('iframe')",
+            "await page.setInputFiles('#f', 'x')",
+            "await expect(page).toBeVisible()",
+            "await expect(42).toBeVisible()",
             "context.pages()",
             "await browserUse.clickElementByIndex(1)",
             "await page.screenshot({path: '/etc/x.png'})",
@@ -356,7 +358,7 @@ mod tests {
             );
             assert!(!error.to_string().is_empty());
         }
-        let error = go("await page.getByRole('button')")
+        let error = go("page.frameLocator('iframe')")
             .await
             .unwrap_err()
             .to_string();

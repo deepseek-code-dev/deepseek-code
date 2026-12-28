@@ -521,3 +521,98 @@ fn live_cli_managed_session_controls_and_human_check() {
         .count();
     assert_eq!(left, 0, "managed Chrome ended");
 }
+
+/// The locator, assertion, keyboard and history surface added for parity
+/// with dsb scripts, through `serve`.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_locators_expect_keyboard_and_history() {
+    let site = support::site::start();
+    let shots = tempfile::tempdir().unwrap();
+    let mut command = Command::new(BIN);
+    command.arg("serve").arg("--screenshots").arg(shots.path());
+    if std::env::var_os("DISPLAY").is_none() {
+        command.arg("--headless");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdout.next().unwrap().unwrap();
+    let mut send = |code: &str| -> Value {
+        writeln!(stdin, "{}", json!({"code": code, "args": {"s": site.base}})).unwrap();
+        let line = stdout.next().unwrap().unwrap();
+        eprintln!("{line}");
+        serde_json::from_str(&line).unwrap()
+    };
+    let reply = send(
+        r#"
+        const r = {};
+        await page.goto(browserUse.args.s + '/parity');
+        await page.getByLabel('Email address').fill('a@b.c');
+        r.email = await page.getByPlaceholder('you@example').inputValue();
+        await page.getByRole('checkbox', {name: 'Newsletter'}).check();
+        r.checked = await page.getByLabel('Newsletter').isChecked();
+        await page.getByTestId('save-btn').click();
+        await expect(page.locator('#status')).toHaveText('Saved!');
+        await expect(page.getByRole('button', {name: 'Delete'})).toBeDisabled();
+        await expect(page.getByRole('button', {name: 'Save'})).toHaveClass(/primary/);
+        await expect(page.getByRole('heading', {name: 'Settings'})).toBeVisible();
+        await expect(page).toHaveTitle('parity');
+        await expect(page.getByText('Sub item')).toBeHidden();
+        await page.locator('#menu').hover();
+        await expect(page.getByText('Sub item')).toBeVisible({timeout: 2000});
+        await page.locator('#dbl').dblclick();
+        r.dbl = await page.locator('#dbl').innerText();
+        await page.locator('#keys').type('abc');
+        r.keys = await page.locator('#kc').textContent();
+        await page.keyboard.press('Enter');
+        r.enter = await page.title();
+        r.close = await page.getByRole('button', {name: 'Close dialog'}).getAttribute('aria-label');
+        r.logo = await page.getByAltText('Company logo').count();
+        r.help = await page.getByTitle('Help text').innerText();
+        r.cherry = await page.getByText('Cherry', {exact: true}).textContent();
+        await expect(page.getByRole('listitem')).toHaveCount(3);
+        r.cart = await page.getByRole('region', {name: 'Cart'}).getByRole('button', {name: 'Remove'}).count();
+        try { await page.getByRole('button', {name: 'Remove'}).click({timeout: 300}); } catch (e) { r.strict = e.reason; }
+        try { await expect(page.locator('#status')).toHaveText('Nope', {timeout: 300}); } catch (e) { r.failed = e.reason; }
+        await expect(page.locator('#status')).not.toHaveText('Nope');
+        r.evalEl = await page.locator('h1').evaluate((el, suffix) => el.tagName + suffix, '!');
+        r.html = (await page.content()).includes('<h1>Settings</h1>');
+        await page.getByLabel('Newsletter').uncheck();
+        r.unchecked = await page.getByLabel('Newsletter').isChecked();
+        await page.getByLabel('Email address').clear();
+        await expect(page.getByLabel('Email address')).toBeEmpty();
+        r.full = (await page.screenshot({fullPage: true})).height > 0;
+        r.element = (await page.locator('h1').screenshot()).height < 100;
+        await page.getByRole('link', {name: 'Order form'}).click();
+        await page.waitForURL('**/form');
+        // Back restores the page from the back/forward cache, title as the script left it.
+        await page.goBack();
+        r.back = await page.title();
+        await page.goForward();
+        await page.reload();
+        await page.waitForLoadState();
+        r.forward = await page.title();
+        try { await page.waitForURL(/never/, {timeout: 300}); } catch (e) { r.waitFail = e.reason; }
+        return r;
+    "#,
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({"email": "a@b.c", "checked": true, "dbl": "double", "keys": "3", "enter": "typed abc",
+               "close": "Close dialog", "logo": 1, "help": "?", "cherry": "Cherry", "cart": 1,
+               "strict": "several_matches", "failed": "assertion_failed", "evalEl": "H1!", "html": true,
+               "unchecked": false, "full": true, "element": true, "back": "typed abc", "forward": "表单测试",
+               "waitFail": "timeout"})
+    );
+    assert_eq!(site.count(), 0);
+    let unsupported = send("await page.keyboard.press('Control+A')");
+    assert_eq!(unsupported["kind"], "failed");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

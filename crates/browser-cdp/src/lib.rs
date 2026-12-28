@@ -14,7 +14,7 @@ mod page;
 
 pub use cdp::Notice;
 pub use connect::{Endpoint, TargetChoice};
-pub use page::{redact_url, OpError, ACTION_TIMEOUT, NAVIGATION_TIMEOUT, PAGE_CALL_LIMIT};
+pub use page::{redact_url, OpError, Spec, ACTION_TIMEOUT, NAVIGATION_TIMEOUT, PAGE_CALL_LIMIT};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -32,6 +32,19 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("fill", true),
     ("press", true),
     ("selectOption", true),
+    ("check", true),
+    ("hover", true),
+    ("dblclick", true),
+    ("type", true),
+    ("keyboard", true),
+    ("history", true),
+    ("elementEvaluate", true),
+    ("read", false),
+    ("expect", false),
+    ("waitForURL", false),
+    ("waitForLoadState", false),
+    ("waitForTimeout", false),
+    ("content", false),
     ("textContent", false),
     ("count", false),
     ("waitFor", false),
@@ -255,11 +268,30 @@ impl ControlledPage {
             };
             Ok(wanted.min(budget))
         };
+        let spec = || Spec::parse(args);
         if op == "screenshot" {
             self.shots += 1;
             let name = format!("shot-{}-{}.png", std::process::id(), self.shots);
             let dir = self.screenshots.clone();
-            return self.driver()?.screenshot(&dir, &name).await;
+            let element = if args["selector"].is_null() && args["by"].is_null() {
+                None
+            } else {
+                Some(spec()?)
+            };
+            let full = args["fullPage"] == true;
+            if element.is_none() && !full {
+                return self.driver()?.screenshot(&dir, &name).await;
+            }
+            return self
+                .driver()?
+                .screenshot_area(
+                    &dir,
+                    &name,
+                    element.as_ref().map(|s| (s, nth)),
+                    full,
+                    timeout(ACTION_TIMEOUT)?,
+                )
+                .await;
         }
         if op == "attach" {
             let id = text("targetId")?.to_owned();
@@ -293,53 +325,118 @@ impl ControlledPage {
                     .evaluate(source, arg, PAGE_CALL_LIMIT.min(budget))
                     .await
             }
-            "click" => {
-                driver
-                    .click(text("selector")?, nth, timeout(ACTION_TIMEOUT)?)
-                    .await
-            }
+            "click" => driver.click(&spec()?, nth, timeout(ACTION_TIMEOUT)?).await,
             "fill" => {
                 driver
-                    .fill(
-                        text("selector")?,
-                        nth,
-                        text("value")?,
-                        timeout(ACTION_TIMEOUT)?,
-                    )
+                    .fill(&spec()?, nth, text("value")?, timeout(ACTION_TIMEOUT)?)
                     .await
             }
             "press" => {
                 driver
-                    .press(
-                        text("selector")?,
-                        nth,
-                        text("key")?,
-                        timeout(ACTION_TIMEOUT)?,
-                    )
+                    .press(&spec()?, nth, text("key")?, timeout(ACTION_TIMEOUT)?)
                     .await
             }
             "selectOption" => {
                 driver
-                    .select_option(
-                        text("selector")?,
-                        nth,
-                        text("value")?,
-                        timeout(ACTION_TIMEOUT)?,
-                    )
+                    .select_option(&spec()?, nth, text("value")?, timeout(ACTION_TIMEOUT)?)
                     .await
             }
             "textContent" => {
                 driver
-                    .text_content(text("selector")?, nth, timeout(ACTION_TIMEOUT)?)
+                    .text_content(&spec()?, nth, timeout(ACTION_TIMEOUT)?)
                     .await
             }
-            "count" => driver.count(text("selector")?).await,
+            "count" => driver.count(&spec()?).await,
             "waitFor" => {
                 let state = args["state"].as_str().unwrap_or("visible");
                 driver
-                    .wait_for(text("selector")?, nth, state, timeout(ACTION_TIMEOUT)?)
+                    .wait_for(&spec()?, nth, state, timeout(ACTION_TIMEOUT)?)
                     .await
             }
+            "check" => {
+                let checked = args["checked"]
+                    .as_bool()
+                    .ok_or_else(|| invalid("check needs checked: true or false"))?;
+                driver
+                    .set_checked(&spec()?, nth, checked, timeout(ACTION_TIMEOUT)?)
+                    .await
+            }
+            "hover" => driver.hover(&spec()?, nth, timeout(ACTION_TIMEOUT)?).await,
+            "dblclick" => {
+                driver
+                    .click_count(&spec()?, nth, timeout(ACTION_TIMEOUT)?, 2)
+                    .await
+            }
+            "type" => {
+                driver
+                    .type_text(&spec()?, nth, text("text")?, timeout(ACTION_TIMEOUT)?)
+                    .await
+            }
+            "keyboard" => {
+                let action = text("action")?;
+                if !matches!(action, "press" | "type") {
+                    return Err(invalid("keyboard action must be press or type"));
+                }
+                driver.keyboard(action, text("text")?).await
+            }
+            "history" => {
+                let which = text("which")?;
+                if !matches!(which, "goBack" | "goForward" | "reload") {
+                    return Err(invalid("history needs goBack, goForward or reload"));
+                }
+                driver.history(which, timeout(NAVIGATION_TIMEOUT)?).await
+            }
+            "elementEvaluate" => {
+                let source = text("source")?;
+                let arg = args.get("arg").filter(|_| args["hasArg"] == true);
+                driver
+                    .element_evaluate(&spec()?, nth, source, arg, timeout(PAGE_CALL_LIMIT)?)
+                    .await
+            }
+            "read" => {
+                let arg = args["arg"].as_str();
+                driver
+                    .read_element(&spec()?, nth, text("what")?, arg, timeout(ACTION_TIMEOUT)?)
+                    .await
+            }
+            "expect" => {
+                let matcher = text("matcher")?;
+                let target = if args["page"] == true {
+                    None
+                } else {
+                    Some(spec()?)
+                };
+                driver
+                    .expect(
+                        target.as_ref().map(|s| (s, nth)),
+                        matcher,
+                        &args["expected"],
+                        args["not"] == true,
+                        timeout(Duration::from_secs(5))?,
+                    )
+                    .await
+            }
+            "waitForURL" => {
+                driver
+                    .wait_for_url(&args["pattern"], timeout(NAVIGATION_TIMEOUT)?)
+                    .await
+            }
+            "waitForLoadState" => {
+                driver
+                    .wait_for_load_state(
+                        args["state"].as_str().unwrap_or("load"),
+                        timeout(NAVIGATION_TIMEOUT)?,
+                    )
+                    .await
+            }
+            "waitForTimeout" => {
+                let ms = args["ms"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("waitForTimeout needs milliseconds"))?;
+                tokio::time::sleep(Duration::from_millis(ms).min(budget)).await;
+                Ok(Value::Null)
+            }
+            "content" => driver.content().await,
             "getBrowserState" => driver.browser_state(args["includeElements"] == true).await,
             "resumeAfterVerification" => {
                 driver
