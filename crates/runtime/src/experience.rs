@@ -198,14 +198,22 @@ pub fn index_line(entry: &Entry) -> String {
 /// search, since an arbitrary first part of the list costs every request
 /// without pointing at the entry the task needs.
 pub fn index_lines(entries: &[Entry]) -> Vec<String> {
-    let lead = "# Experience\n".len() + crate::prompt::EXPERIENCE_LEAD_IN.len();
+    let lead = "# Experience\n".len() + crate::prompt::EXPERIENCE_LEAD_BYTES;
     let lines: Vec<String> = entries.iter().map(index_line).collect();
     let used = lead + lines.iter().map(|line| 1 + line.len()).sum::<usize>();
     if entries.len() <= MAX_ENTRIES && used <= MAX_INDEX_BYTES {
         return lines;
     }
+    let scope = if entries
+        .iter()
+        .all(|entry| entry.relative_path.starts_with(".agents/experience/"))
+    {
+        ".agents/experience/"
+    } else {
+        "the workspace with glob **/.agents/experience/*.md"
+    };
     vec![format!(
-        "[{} entries, too many to list. Grep .agents/experience/ for the symptom's key words before re-deriving a fix.]",
+        "[{} entries, too many to list. Grep {scope} for the symptom's key words before re-deriving a fix.]",
         entries.len()
     )]
 }
@@ -447,10 +455,54 @@ mod tests {
     }
 
     #[test]
+    fn missing_experience_directory_skips_search_and_keeps_child_entries() {
+        let ws = tempdir();
+        let data = tempdir();
+        let reminder = |id| {
+            crate::prompt::experience_for_session(
+                data.path(),
+                id,
+                Some(ws.path()),
+                true,
+                &scan(ws.path()).entries,
+            )
+            .unwrap()
+        };
+        let missing = reminder("missing");
+        assert!(missing.contains(".agents/experience/ directory does not exist"));
+        assert!(!missing.contains("Before re-deriving"));
+        assert!(missing.contains("create the directory if needed"));
+        assert!(!ws.path().join(DIRECTORY).exists());
+        write(
+            ws.path(),
+            "child/.agents/experience/fix.md",
+            "fix",
+            "symptom",
+            "body",
+        );
+        let child = reminder("child");
+        assert!(child.contains("directory does not exist"));
+        assert!(child.contains("child/.agents/experience/fix.md"));
+        write(
+            ws.path(),
+            ".agents/experience/root.md",
+            "root",
+            "symptom",
+            "body",
+        );
+        assert!(reminder("populated").contains("Before re-deriving"));
+        assert_eq!(reminder("missing"), missing);
+    }
+
+    #[test]
     fn renders_empty_as_no_entries() {
-        let reminder = crate::prompt::experience_reminder(&[]);
+        let ws = tempdir();
+        std::fs::create_dir_all(ws.path().join(DIRECTORY)).unwrap();
+        let reminder = crate::prompt::experience_reminder(ws.path(), &[]);
         assert!(reminder.contains("# Experience"));
         assert!(reminder.contains("No entries yet."));
+        assert!(!reminder.contains("does not exist"));
+        assert!(!reminder.contains("Before re-deriving"));
         assert!(!reminder.contains("- .agents/experience/"));
         assert_eq!(reminder.matches("<system-reminder>").count(), 1);
     }
@@ -486,7 +538,7 @@ mod tests {
             "[{} entries, too many to list. Grep .agents/experience/ for the symptom's key words before re-deriving a fix.]",
             MAX_ENTRIES + 1
         )]);
-        let reminder = crate::prompt::experience_reminder(&lines);
+        let reminder = crate::prompt::experience_reminder(ws.path(), &lines);
         assert!(reminder.len() <= MAX_INDEX_BYTES, "{}", reminder.len());
     }
 

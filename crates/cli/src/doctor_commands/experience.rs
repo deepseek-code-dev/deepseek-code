@@ -63,7 +63,7 @@ fn report(
         0
     };
     let context = if enabled {
-        estimate_tokens(&experience_reminder(&lines))
+        estimate_tokens(&experience_reminder(workspace, &lines))
     } else {
         0
     };
@@ -201,7 +201,7 @@ mod tests {
         std::fs::write(dir.join("bad.md"), "PRIVATE INVALID CONTENT").unwrap();
         let scan = || experience::scan(root.path());
         let lines = experience::index_lines(&scan().entries);
-        let total = estimate_tokens(&experience_reminder(&lines));
+        let total = estimate_tokens(&experience_reminder(root.path(), &lines));
         let listing = estimate_tokens(&lines[0]);
         let now = Utc::now();
         let usage = BTreeMap::from([(

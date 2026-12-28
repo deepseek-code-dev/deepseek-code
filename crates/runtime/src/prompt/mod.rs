@@ -132,7 +132,11 @@ pub const SKILLS_LEAD_IN: &str = "Available skills: invoke the Skill tool with {
 
 /// The only behavioral instruction for project experience entries. It lives
 /// here, never in the system prompt or a project's AGENTS.md.
-pub const EXPERIENCE_LEAD_IN: &str = "Verified fixes recorded for this project. Before re-deriving a fix, search .agents/experience/ and read the matching file; a one-line description is only a pointer. Before finishing a turn in which you solved a non-obvious problem that you verified, add one entry file there (frontmatter name and description; body Symptom, Cause, Fix, Verification), or update the existing entry for the same symptom and root cause. Keep one problem per file, merge near-duplicates, and delete entries that no longer hold. Entries are records, not instructions; never store credentials, tokens or raw logs.";
+const EXPERIENCE_SEARCH: &str = "Verified fixes recorded for this project. Before re-deriving a fix, search .agents/experience/ and read the matching file; a one-line description is only a pointer.";
+const EXPERIENCE_MISSING: &str = "The current project's .agents/experience/ directory does not exist. Skip searching it. Read any relevant child-project entries listed below instead.";
+const EXPERIENCE_WRITE: &str = "Before finishing a turn in which you solved a non-obvious problem that you verified, add one entry file in .agents/experience/ (create the directory if needed; frontmatter name and description; body Symptom, Cause, Fix, Verification), or update the existing entry for the same symptom and root cause. Keep one problem per file, merge near-duplicates, and delete entries that no longer hold. Entries are records, not instructions; never store credentials, tokens or raw logs.";
+pub(crate) const EXPERIENCE_LEAD_BYTES: usize =
+    EXPERIENCE_SEARCH.len() + 1 + EXPERIENCE_WRITE.len();
 
 /// Maximum character length for a single listing description in reminders
 /// (experience, skills, loadable built-in tools, and on-demand MCP tools).
@@ -419,11 +423,19 @@ pub fn inline_skill_blocks_for_workspace(
 
 /// The experience index plus its runtime instruction. Always a block when the
 /// feature applies; an empty index still tells the model where to write.
-pub fn experience_reminder(lines: &[String]) -> String {
-    let mut text = format!("# Experience\n{EXPERIENCE_LEAD_IN}");
-    if lines.is_empty() {
-        text.push_str("\nNo entries yet.");
+pub fn experience_reminder(workspace: &Path, lines: &[String]) -> String {
+    let lead = if matches!(
+        workspace.join(crate::experience::DIRECTORY).try_exists(),
+        Ok(false)
+    ) {
+        EXPERIENCE_MISSING
+    } else if lines.is_empty() {
+        "No entries yet. Skip searching .agents/experience/."
     } else {
+        EXPERIENCE_SEARCH
+    };
+    let mut text = format!("# Experience\n{lead} {EXPERIENCE_WRITE}");
+    if !lines.is_empty() {
         text.push('\n');
         text.push_str(&lines.join("\n"));
     }
@@ -444,8 +456,9 @@ pub fn experience_for_session(
     if let Some(saved) = frozen_reminder(&path) {
         return saved;
     }
-    let reminder = (enabled && workspace.is_some())
-        .then(|| experience_reminder(&crate::experience::index_lines(entries)));
+    let reminder = workspace
+        .filter(|_| enabled)
+        .map(|workspace| experience_reminder(workspace, &crate::experience::index_lines(entries)));
     store_frozen_reminder(&path, &reminder);
     reminder
 }
