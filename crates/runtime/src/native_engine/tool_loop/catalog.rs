@@ -1396,6 +1396,24 @@ impl ToolLoopExecutor {
                     }
                 }
             }
+            // The native definition only; dsb's text and the cached prefix of
+            // dsb sessions stay as they were.
+            if let Some(browser) = tools.iter_mut().find(|tool| {
+                tool.name == "Browser" && tool.description.contains("(native backend)")
+            }) {
+                use crate::skills::states::{self, SkillState};
+                if let Some(root) = self
+                    .search_config_path
+                    .as_deref()
+                    .and_then(crate::data_layout::data_root_of)
+                {
+                    let state =
+                        states::effective_in(&states::load(root), "dc-browser-use-docs", true);
+                    if matches!(state, SkillState::User | SkillState::NameOnly) {
+                        browser.description.push_str("\nFor selectors, failures and connecting to another browser, call `Skill({\"skill\":\"dc-browser-use-docs\"})`.");
+                    }
+                }
+            }
         }
         // The resident tools keep one alphabetical order that a rediscovery or
         // registry reordering cannot rewrite. Tools that exist only because

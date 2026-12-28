@@ -8,7 +8,7 @@
 //! operation already sent that may change the page and whose result the
 //! script did not receive makes the whole run `OutcomeUnknown`.
 
-use crate::{may_change_page, OpError, OwnedPage};
+use crate::{may_change_page, ControlledPage, OpError};
 use deepseek_code_toolscript::{
     Cancellation, CustomPrelude, ToolCallError, ToolCallHandler, ToolCallRequest, ToolScriptEngine,
     ToolScriptError, ToolScriptLimits,
@@ -28,7 +28,7 @@ pub const MAX_STEPS: u64 = 200;
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Where the page lives between scripts. `None` after `browserUse.close()`.
-pub type PageSlot = Arc<tokio::sync::Mutex<Option<OwnedPage>>>;
+pub type PageSlot = Arc<tokio::sync::Mutex<Option<ControlledPage>>>;
 
 #[derive(Debug)]
 pub struct ScriptRun {

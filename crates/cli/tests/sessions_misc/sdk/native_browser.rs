@@ -256,6 +256,10 @@ async fn live_native_browser_without_dsb() {
             tools.contains("native backend") && !tools.contains("dsb -e"),
             "Browser is not resident with the native definition"
         );
+        assert!(
+            tools.contains("dc-browser-use-docs"),
+            "the native definition points to its guide"
+        );
         assert!(requests.iter().all(|r| r["tools"] == requests[0]["tools"]));
         assert!(
             out[0].contains("run_script OK")

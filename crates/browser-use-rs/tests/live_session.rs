@@ -3,7 +3,7 @@
 //! The child role of each test is the same test binary started again with
 //! `BROWSER_USE_RS_CHILD` set; it is a no-op otherwise.
 
-use browser_use_rs::session::{self, OpenError, Paths};
+use browser_use_rs::session::{self, OpenError, Opener, Paths};
 use browser_use_rs::LaunchOptions;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -56,7 +56,10 @@ async fn child_role(role: &str, dir: &str) {
         Ok(controller) => {
             if role == "launch" {
                 let options = LaunchOptions::discover().unwrap();
-                controller.ensure_page(&options).await.unwrap();
+                controller
+                    .ensure_page(&Opener::Launch(options))
+                    .await
+                    .unwrap();
                 let pid = controller
                     .slot
                     .lock()
@@ -142,7 +145,7 @@ async fn live_host_exit_ends_its_chrome_and_a_new_owner_starts_clean() {
     let marker = profile.join("left-by-old-host");
     std::fs::write(&marker, b"x").unwrap();
     controller
-        .ensure_page(&LaunchOptions::discover().unwrap())
+        .ensure_page(&Opener::Launch(LaunchOptions::discover().unwrap()))
         .await
         .unwrap();
     assert!(

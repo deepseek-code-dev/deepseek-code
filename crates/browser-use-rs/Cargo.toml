@@ -2,7 +2,7 @@
 name = "deepseek-code-browser-use-rs"
 version.workspace = true
 edition.workspace = true
-description = "Native Browser for DeepSeek Code: QuickJS scripts drive a locally launched Chrome over CDP"
+description = "Native Browser for DeepSeek Code: QuickJS scripts drive Chrome through the native CDP driver"
 
 [lib]
 name = "browser_use_rs"
@@ -10,22 +10,14 @@ name = "browser_use_rs"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-base64 = "0.22"
-# Pinned: the native driver was validated against this exact release.
-chromiumoxide = { version = "=0.9.1", default-features = false }
-chromiumoxide_types = "=0.9.1"
-futures = "0.3"
+deepseek-code-browser-cdp = { path = "../browser-cdp" }
+deepseek-code-toolscript = { path = "../toolscript" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-url = "2"
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-deepseek-code-toolscript = { path = "../toolscript" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

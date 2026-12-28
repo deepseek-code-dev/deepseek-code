@@ -1,7 +1,7 @@
 # Native Browser (browser-use-rs) acceptance record
 
 Plan: [browser-native-cdp-plan.md](../browser-native-cdp-plan.md). Phases A → B → C → D; E and T are out of scope.
-Branch `feat/browser-use-rs`. Crate `crates/browser-use-rs` (package `deepseek-code-browser-use-rs`, lib `browser_use_rs`).
+Branch `feat/browser-use-rs`. Crates `crates/browser-cdp` (package `deepseek-code-browser-cdp`, lib `browser_cdp`: Chrome launch, remote endpoint, CDP page operations) and `crates/browser-use-rs` (package `deepseek-code-browser-use-rs`, lib `browser_use_rs`: QuickJS script layer and session ownership). Phases A–C were written as one crate and split afterwards; the paths in those sections are the pre-split ones.
 
 Environment for every live run below unless a row says otherwise:
 
@@ -122,3 +122,27 @@ Ownership (`crates/browser-use-rs/src/session.rs`): native binding `<data>/state
 | live `live_session` (`-p deepseek-code-browser-use-rs`) | 2 passed: a second process gets Busy, the lock is released when the owner is killed; a host killed with SIGKILL takes its Chrome with it, and a new owner starts with a replaced profile; close removes the profile |
 | live `sdk::native_browser::live_native_browser_without_dsb` (`-p deepseek-code-cli --test sessions_misc`, real `dcl`, scripted local model, `DEEPSEEK_CODE_BROWSER_BACKEND=native` passed to the dcl process) | 1 passed: Browser resident with the native definition and the same tool list on every request; submit (count **1**), read-back reuse, Vault reference refused before running, unknown `evaluate` → origin checked, sibling click in the same batch not executed, exact replay of the uncertain script not executed, read-only origin check, close in the next turn; a second dcl with `--disallowed-tools Browser` created no native state; dsb sentinel at `DSB_BASE_URL` received **0** requests; stub `dsb`/`java`/`npx` never ran; `node --version` and `python3 --version` ran once per dcl process from the system prompt's environment probe (`crates/runtime/src/prompt/mod.rs`), outside the Browser chain |
 | existing CLI checks: `sdk::responses_offline_browser_loads_with_binding_hint`, `sdk::responses_browser_exposes_binding_and_sends_code`, `sdk::toolscript_approval::sdk_resident_browser_reaches_toolscript_worker`; `--test diagnostics -- stable_prefix::`; `--bin dcl -- browser_shows_description_references_and_code_without_argument_values`; `cargo check -p deepseek-code-cli --all-targets`; `git diff --check` | 3 + 9 + 1 passed, check finished, diff clean (dsb default unchanged) |
+
+## After C — crate split, remote CDP endpoint, `dc-browser-use-docs`
+
+Requested on Dec 27 after phase C was pushed.
+
+**Split.** `crates/browser-cdp` holds everything that talks to Chrome (`chrome.rs` launch and process tree, `connect.rs` endpoint, `cdp.rs` driver, `page.rs` operations, `helpers.js`) and has no QuickJS or runtime dependency. `crates/browser-use-rs` keeps the script layer (`prelude.js`, `script.rs`) and ownership (`session.rs`) and re-exports `browser_cdp`. The runtime depends only on `browser-use-rs`. `OwnedPage` is now `ControlledPage`, because an attached page is not owned.
+
+**Remote / existing browser.** Set by the host only, never by the model:
+
+- `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT` — `http://host:port` or `ws://host:port/devtools/browser/<id>` of any Chrome, Edge or WebView2 started with `--remote-debugging-port`. No `https`/`wss` yet (use an SSH tunnel). An explicit port is required; userinfo is refused.
+- A non-loopback host is refused unless `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1` (CDP has no authentication; anyone who reaches the port controls that browser).
+- `/json/version` is fetched with a plain HTTP/1.1 GET (no proxy, no redirects, status 200 only, 64 KiB cap). The WebSocket address it returns must point back to the configured host; a loopback name is rewritten to the endpoint's authority (what a relayed or tunnelled browser reports), any other host is refused.
+- With an endpoint set, the native Browser launches no Chrome and needs no display. Each session opens **its own new tab** and closes only that tab; the browser keeps running. `browserUse.targets()` lists page and WebView targets (id, type, title, redacted URL, current flag); `browserUse.attach({targetId})` switches to an existing page in a separate call, and closing then only disconnects. Download behaviour is not changed on a browser we did not launch.
+
+| Test | Result |
+|---|---|
+| live `live_remote` (`-p deepseek-code-browser-cdp`): headless Chrome on loopback, reached through a TCP relay on the container's LAN address `192.0.2.2` | 2 passed: loopback endpoint without opt-in refused; with opt-in a new tab is opened, `targets()` shows the existing page, `attach` drives it and close leaves it open and the browser alive; an endpoint whose `/json/version` names a different host is refused before any WebSocket |
+| live CLI `sdk::native_browser::live_native_browser_without_dsb` with `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://192.0.2.2:9444` and `…_ALLOW_REMOTE=1` (`scripts/tcp_relay.py` → headless Chrome on `127.0.0.1:9333`) | 1 passed with the same assertions as the launch run; relay log shows **2** connections (HTTP `/json/version` + WebSocket); afterwards the remote Chrome still has its **1** original page |
+| live `live_driver` 3, `live_script` 3, `live_session` 2, `live_native_owned_page` 1, CLI launch-mode e2e 1, after the split | all passed |
+| `browser-cdp --lib` 6, `browser-use-rs --lib` 10, runtime browser set 49 (4 ignored), `skills::` 82, toolscript 51, CLI regressions 3 + 9 + 1 | all passed |
+
+Not verified: a real Windows machine and Tauri/WebView2 (no Windows host here; WebView2 speaks the same CDP over `--remote-debugging-port`, but its target list and `about:blank` tab creation were not tried). Chrome 156 binds its debugging port to loopback and ignores `--remote-debugging-address`, so a "remote" browser in practice sits behind an SSH tunnel or relay, as in the test. macOS WKWebView and Linux WebKitGTK webviews have no CDP and are not supported.
+
+**Skill.** `crates/runtime/src/skills/bundled/skills/dc-browser-use-docs/SKILL.md`, registered in `bundled_manifest.rs` and `states.rs` as a tool guide (on by default, like `dc-toolscript-docs`). When the Browser tool is the native one and the skill is visible, the catalog adds one line pointing to it. The CLI e2e asserts the skill is listed. `git diff --check` flags the one added manifest line only because that file uses CRLF line endings.

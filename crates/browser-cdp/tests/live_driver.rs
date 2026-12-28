@@ -3,15 +3,15 @@
 
 mod support;
 
-use browser_use_rs::{LaunchOptions, OpError, OwnedPage};
+use browser_cdp::{ControlledPage, LaunchOptions, OpError};
 use serde_json::json;
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(60);
 
-async fn page(dir: &std::path::Path) -> OwnedPage {
+async fn page(dir: &std::path::Path) -> ControlledPage {
     let options = LaunchOptions::discover().expect("Chrome must be available for live tests");
-    OwnedPage::launch(&options, dir.join("profile"), dir.join("shots"))
+    ControlledPage::launch(&options, dir.join("profile"), dir.join("shots"))
         .await
         .expect("launch")
 }

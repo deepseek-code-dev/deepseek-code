@@ -9,7 +9,7 @@
 //! and is never migrated, overwritten or taken over by a task number.
 
 use crate::script::PageSlot;
-use crate::{LaunchOptions, OwnedPage};
+use crate::{ControlledPage, Endpoint, LaunchOptions, PageSource, TargetChoice};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Binding {
@@ -104,6 +105,18 @@ pub enum OpenError {
     Failed(anyhow::Error),
 }
 
+/// How a session gets a page when it has none.
+#[derive(Clone, Debug)]
+pub enum Opener {
+    /// Launch a Chrome this host owns, with the session's private profile.
+    Launch(LaunchOptions),
+    /// Open a new tab in the browser at a configured CDP endpoint.
+    Attach {
+        endpoint: Endpoint,
+        timeout: Duration,
+    },
+}
+
 /// The controller of one session's native page in this process.
 pub struct NativeSession {
     pub id: i64,
@@ -177,23 +190,29 @@ impl NativeSession {
             let page = slot.take().unwrap();
             page.close().await;
             *self.lost.lock().unwrap() =
-                Some("The previous native page ended (its Chrome exited or crashed); its tabs and sign-ins are gone.".into());
+                Some("The previous native page ended (its browser exited, crashed or disconnected); what it showed is gone.".into());
         }
         false
     }
 
     /// Opens a page if none is live. Returns a note when a new page replaced
     /// one that had ended.
-    pub async fn ensure_page(&self, options: &LaunchOptions) -> Result<Option<String>> {
+    pub async fn ensure_page(&self, opener: &Opener) -> Result<Option<String>> {
         if self.has_live_page().await {
             return Ok(None);
         }
-        let page = OwnedPage::launch(
-            options,
-            self.paths.profile.clone(),
-            self.paths.screenshots.clone(),
-        )
-        .await?;
+        let source = match opener {
+            Opener::Launch(options) => PageSource::Launch {
+                options: options.clone(),
+                profile: self.paths.profile.clone(),
+            },
+            Opener::Attach { endpoint, timeout } => PageSource::Attach {
+                endpoint: endpoint.clone(),
+                target: TargetChoice::NewTab,
+                timeout: *timeout,
+            },
+        };
+        let page = ControlledPage::open(&source, self.paths.screenshots.clone()).await?;
         *self.slot.lock().await = Some(page);
         Ok(self
             .lost

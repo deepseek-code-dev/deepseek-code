@@ -60,7 +60,7 @@
   const SUPPORTED = {
     page: 'goto, title, url, evaluate, fill, click, locator, screenshot',
     locator: 'fill, click, count, textContent, waitFor',
-    browserUse: 'args, help, close, getBrowserState',
+    browserUse: 'args, help, close, getBrowserState, targets, attach',
   };
 
   function makeLocator(selector) {
@@ -138,6 +138,17 @@
         throw new BrowserError('invalid_argument', 'closeBrowser is not accepted; browserUse.close({}) closes only this task\'s page');
       }
       return op('close', {});
+    },
+    targets: () => op('targets', {}),
+    attach: (options) => {
+      const { targetId, endpoint } = optionsOf(options);
+      if (endpoint !== undefined) {
+        throw new BrowserError('invalid_argument', 'CDP endpoints are host settings; pass only targetId from browserUse.targets()');
+      }
+      if (typeof targetId !== 'string' || targetId.length === 0) {
+        throw new BrowserError('invalid_argument', 'browserUse.attach needs {targetId} from browserUse.targets()');
+      }
+      return op('attach', { targetId });
     },
     getBrowserState: (options) => {
       const { includeElements = false } = optionsOf(options);

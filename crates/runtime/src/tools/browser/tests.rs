@@ -1015,7 +1015,7 @@ async fn live_native_owned_page() -> Result<()> {
         );
         let controller = browser_use_rs::session::current(&paths).context("controller")?;
         let slot = controller.slot.lock().await;
-        slot.as_ref().and_then(browser_use_rs::OwnedPage::pid).context("pid")?
+        slot.as_ref().and_then(browser_use_rs::ControlledPage::pid).context("pid")?
     };
     // SAFETY: the test's own Chrome.
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };

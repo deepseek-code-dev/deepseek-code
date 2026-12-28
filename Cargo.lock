@@ -2550,16 +2550,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepseek-code-browser-cdp"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chromiumoxide",
+ "chromiumoxide_types",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "deepseek-code-browser-use-rs"
 version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
- "chromiumoxide",
- "chromiumoxide_types",
+ "deepseek-code-browser-cdp",
  "deepseek-code-toolscript",
- "futures",
  "libc",
  "serde",
  "serde_json",
@@ -2567,8 +2582,6 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
- "url",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@
 mod support;
 
 use browser_use_rs::script::{run, PageSlot, ScriptFailure};
-use browser_use_rs::{LaunchOptions, OwnedPage};
+use browser_use_rs::{ControlledPage, LaunchOptions};
 use deepseek_code_toolscript::Cancellation;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 async fn slot(dir: &std::path::Path) -> PageSlot {
     let options = LaunchOptions::discover().expect("Chrome must be available for live tests");
-    let page = OwnedPage::launch(&options, dir.join("profile"), dir.join("shots"))
+    let page = ControlledPage::launch(&options, dir.join("profile"), dir.join("shots"))
         .await
         .expect("launch");
     Arc::new(tokio::sync::Mutex::new(Some(page)))

@@ -56,7 +56,12 @@ fn paths(root: &Path, session: &str) -> Paths {
 /// Whether a native page could be opened here. Bounded and local: it looks
 /// for the executable and checks the user; it starts nothing.
 pub(crate) fn available() -> bool {
-    browser_use_rs::chrome::availability().is_ok()
+    match browser_use_rs::Endpoint::from_env() {
+        // Configured and valid; not contacted here.
+        Ok(Some(_)) => true,
+        Ok(None) => browser_use_rs::chrome::availability().is_ok(),
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn binding_hint(root: &Path, session: &str) -> String {
@@ -73,6 +78,7 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
         summary: Some("Run browser JavaScript in a native, sandboxed QuickJS realm that drives a visible Chrome owned by this session".into()),
         description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps. Example: await page.goto(browserUse.args.url); await page.fill('#q', browserUse.args.q); await page.click('#go'); await page.locator('#result').waitFor(); return {title: await page.title(), text: await page.locator('#result').textContent()};
 Supported: page.goto(url) (http, https, about:blank), page.title(), page.url(), page.evaluate(fn, arg) (fn runs in the page and cannot see script variables; pass one JSON arg), page.fill(css, value), page.click(css), page.locator(css) with fill, click, count, textContent, waitFor({state}), page.screenshot() (returns a saved file path), browserUse.args, browserUse.help(), browserUse.getBrowserState({includeElements:true}) (url, title and visible interactive elements with a unique CSS selector each), browserUse.close({}).
+If the host configured a CDP endpoint (another browser, possibly on a remote Windows or Linux machine), the page is a new tab there; browserUse.targets() lists that browser's pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one (close then only detaches). Addresses are host settings, never script arguments.
 Not supported here and they fail: expect, getByRole/getByLabel/getByText, clicking by element index, context, page.on, waitForEvent/popups, iframes, uploads, profiles, attach_images, Vault references, saveToVault, openLoginLink and human-check handoff. Use CSS selectors from getBrowserState instead of indexes.
 Locators must match exactly one element; actions wait up to 6.5 s (option {timeout}) for it to be visible, enabled and not covered, then send real input. Dialogs are answered by the host (alert accepted, others dismissed) and reported. At most 200 page steps per call. Set state:true to get the final URL and title. ensure_page:false never opens a page.
 Check business results. If an outcome is unknown, never replay; inspect the page first. Never close another task."#.into(),
@@ -178,6 +184,18 @@ fn validate(
     ))
 }
 
+/// How this host opens a page: a configured CDP endpoint (local or remote)
+/// gets a new tab; otherwise a Chrome this host launches.
+fn opener() -> Result<session::Opener> {
+    if let Some(endpoint) = browser_use_rs::Endpoint::from_env()? {
+        return Ok(session::Opener::Attach {
+            endpoint,
+            timeout: Duration::from_secs(30),
+        });
+    }
+    Ok(session::Opener::Launch(launch_options()?))
+}
+
 fn launch_options() -> Result<browser_use_rs::LaunchOptions> {
     let mut options = browser_use_rs::LaunchOptions::discover()?;
     options.headless = std::env::var(HEADLESS_ENV).is_ok_and(|v| v == "1");
@@ -241,7 +259,7 @@ pub(crate) async fn execute(
     };
     let mut notes = Vec::new();
     if ensure_page {
-        let options = launch_options()?;
+        let options = opener()?;
         match controller.ensure_page(&options).await {
             Ok(Some(note)) => notes.push(note),
             Ok(None) => {}
