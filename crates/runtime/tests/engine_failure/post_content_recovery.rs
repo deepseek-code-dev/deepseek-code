@@ -378,11 +378,23 @@ async fn read_full_request(socket: &mut TcpStream) -> io::Result<()> {
 
 #[tokio::test]
 async fn uncommitted_tool_call_disconnect_recovers_automatically() {
-    uncommitted_tool_call_recovers(false).await;
-    uncommitted_tool_call_recovers(true).await;
+    check_function_disconnect(false, None).await;
+    check_function_disconnect(true, None).await;
 }
 
-async fn uncommitted_tool_call_recovers(proxy_error: bool) {
+#[tokio::test]
+async fn responses_disconnect_protects_completed_calls_hosted_tools_and_text() {
+    for barrier in [
+        r#"{"type":"response.function_call_arguments.done","arguments":"{}"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","name":"Glob","call_id":"call_1","arguments":"{}"}}"#,
+        r#"{"type":"response.output_item.added","item":{"type":"web_search_call"}}"#,
+        r#"{"type":"response.output_text.delta","delta":"visible"}"#,
+    ] {
+        check_function_disconnect(false, Some(barrier)).await;
+    }
+}
+
+async fn check_function_disconnect(proxy_error: bool, barrier: Option<&'static str>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let posts = Arc::new(AtomicUsize::new(0));
@@ -404,6 +416,13 @@ async fn uncommitted_tool_call_recovers(proxy_error: bool) {
                         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Glob\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n",
                         "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"patterns\\\":[\\\"**\"}\n\n",
                     ];
+                    let extra;
+                    if let Some(barrier) = barrier {
+                        extra = format!("data: {barrier}\n\n");
+                        events.push(&extra);
+                        // A second pending call must not reopen the retry window.
+                        events.push("data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\"}\n\n");
+                    }
                     if proxy_error {
                         // The proxy stays up and reports its own upstream loss.
                         events.push("event: error\ndata: {\"type\":\"error\",\"status\":502,\"error\":{\"type\":\"server_error\",\"code\":\"websocket_error\",\"message\":\"Upstream WebSocket closed\"}}\n\n");
@@ -452,19 +471,33 @@ async fn uncommitted_tool_call_recovers(proxy_error: bool) {
                         abandoned += 1;
                     }
                 }
+                EngineEvent::ToolUseDone { .. } => panic!("interrupted tool was dispatched"),
                 _ => {}
             }
         }
         (retry_events, abandoned)
     });
 
-    let (text, _stop) = tokio::time::timeout(Duration::from_secs(15), executor.execute())
+    let (text, stop) = tokio::time::timeout(Duration::from_secs(15), executor.execute())
         .await
         .expect("recovery should finish promptly")
-        .expect("uncommitted tool-call disconnect should recover");
+        .expect("the executor should report the turn outcome");
     drop(executor);
     let (retry_events, abandoned) = collector.await.unwrap();
 
+    if let Some(barrier) = barrier {
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "{barrier}");
+        assert_eq!(stop.as_deref(), Some("stream_error"), "{barrier}");
+        let expected = if barrier.contains("visible") {
+            "visible"
+        } else {
+            ""
+        };
+        assert_eq!(text, expected);
+        assert_eq!(abandoned, 0);
+        assert!(retry_events.is_empty());
+        return;
+    }
     assert_eq!(posts.load(Ordering::SeqCst), 2);
     assert_eq!(text, "recovered after disconnect");
     assert_eq!(abandoned, 1);

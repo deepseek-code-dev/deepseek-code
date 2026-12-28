@@ -336,6 +336,7 @@ impl ToolLoopExecutor {
                 super::super::provider_runtime::resolved_transport(&self.provider).ok()
             });
             let codex = matches!(transport, Some(("openai-codex-responses", _)));
+            let responses = matches!(transport, Some((_, "openai-responses")));
             // One attempt of this model step. A stalled attempt that is replaced
             // must leave nothing behind, so the parser state belongs to the
             // attempt and is only committed here once it succeeds.
@@ -365,6 +366,7 @@ impl ToolLoopExecutor {
                 }
                 has_tool_calls = false;
                 let mut tool_started = false;
+                let mut pending_function = false;
                 assistant_content = None;
                 assistant_reasoning = None;
                 assistant_provider_content = None;
@@ -583,13 +585,18 @@ impl ToolLoopExecutor {
                                     && assistant_content.is_none()
                                     && assistant_reasoning.is_some()
                             } else {
-                                let responses_committed = has_tool_calls
-                                    && matches!(transport, Some((_, "openai-responses")));
+                                // Only plain HTTP Responses can replace an interrupted
+                                // local function before dispatch. A stall isn't a disconnect.
+                                let partial_function = responses
+                                    && pending_function
+                                    && failure.is_stream_body_disconnect();
+                                let committed_call = responses && has_tool_calls;
                                 can_recover
                                     && !http_attempts.websocket()
-                                    && !tool_started
+                                    && (!tool_started || partial_function)
+                                    && !committed_call
                                     && request_trace.openai_recovery_content_observed()
-                                    && ((!responses_committed && assistant_content.is_none())
+                                    && (assistant_content.is_none()
                                         || (failure.is_stream_body_timeout()
                                             && post_content_recovery))
                             };
@@ -662,7 +669,7 @@ impl ToolLoopExecutor {
                                     && !has_tool_calls
                                     && (codex
                                         || http_attempts.websocket()
-                                        || matches!(transport, Some((_, "openai-responses"))))
+                                        || (responses && failure.is_stream_body_disconnect()))
                                     && assistant_content.is_some()
                                     && self.response_schema.is_none())
                                     || (failure.is_continuation_reset()
@@ -716,6 +723,9 @@ impl ToolLoopExecutor {
 
                         request_trace.observe_openai(&event);
                         tool_started |= event["response_content_started"] == true;
+                        if let Some(pending) = event["response_function_pending"].as_bool() {
+                            pending_function = pending;
+                        }
                         if let Some(content) = event.get("provider_content") {
                             // Opaque provider state belongs to the account and model that issued
                             // it; record both so a later turn can decide whether to replay it.

@@ -101,10 +101,20 @@ pub struct State {
     finish: Option<String>,
     tool_index: usize,
     tool_ids: BTreeSet<String>,
-    responses_tool_started: bool,
+    responses_tool: ResponsesTool,
     /// Argument parts received for each Responses output item.
     argument_deltas: BTreeMap<u64, usize>,
     guard: tool_json::Guard,
+}
+
+/// Only unfinished local functions can be discarded before dispatch. Once a
+/// hosted tool or finished arguments appear, later deltas cannot undo that.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ResponsesTool {
+    #[default]
+    None,
+    PendingFunction,
+    Protected,
 }
 
 /// No provider sends this much of a tool's arguments in one streamed part.
@@ -299,12 +309,23 @@ impl State {
         Ok(out)
     }
 
+    fn mark_responses_tool(&mut self, tool: ResponsesTool, out: &mut Vec<Value>) {
+        if self.responses_tool == tool || self.responses_tool == ResponsesTool::Protected {
+            return;
+        }
+        let mut marker = chunk(json!({}));
+        if self.responses_tool == ResponsesTool::None {
+            marker["response_content_started"] = json!(true);
+        }
+        marker["response_function_pending"] = json!(tool == ResponsesTool::PendingFunction);
+        self.responses_tool = tool;
+        out.push(marker);
+    }
+
     fn responses(&mut self, event: Value) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let output = event["output_index"].as_u64().unwrap_or(0);
-        if event["type"] == "response.function_call_arguments.delta" {
-            *self.argument_deltas.entry(output).or_default() += 1;
-        }
+        let item = &event["item"];
         match event["type"].as_str().unwrap_or_default() {
             "response.created" => {
                 self.id = event["response"]["id"].clone();
@@ -315,23 +336,30 @@ impl State {
                 out.push(chunk(json!({"reasoning_content":event["delta"]})))
             }
             // Some proxies omit the added item and start with argument deltas.
-            "response.output_item.added"
-            | "response.function_call_arguments.delta"
-            | "response.function_call_arguments.done"
-                if !self.responses_tool_started
-                    && (event["type"] != "response.output_item.added"
-                        || event["item"]["type"]
-                            .as_str()
-                            .is_some_and(|t| t.ends_with("_call"))) =>
+            "response.function_call_arguments.delta" => {
+                *self.argument_deltas.entry(output).or_default() += 1;
+                self.mark_responses_tool(ResponsesTool::PendingFunction, &mut out);
+            }
+            "response.output_item.added" if item["type"] == "function_call" => {
+                let tool = if item["status"].is_null() || item["status"] == "in_progress" {
+                    ResponsesTool::PendingFunction
+                } else {
+                    ResponsesTool::Protected
+                };
+                self.mark_responses_tool(tool, &mut out);
+            }
+            "response.function_call_arguments.done" => {
+                self.mark_responses_tool(ResponsesTool::Protected, &mut out);
+            }
+            "response.output_item.added" | "response.output_item.done"
+                if item["type"] != "function_call"
+                    && item["type"].as_str().is_some_and(|t| t.ends_with("_call")) =>
             {
-                self.responses_tool_started = true;
-                let mut c = chunk(json!({}));
-                c["response_content_started"] = json!(true);
-                out.push(c);
+                self.mark_responses_tool(ResponsesTool::Protected, &mut out);
             }
             "response.output_item.done" => {
-                let item = &event["item"];
                 if item["type"] == "function_call" {
+                    self.responses_tool = ResponsesTool::Protected;
                     let arguments = item["arguments"]
                         .as_str()
                         .context("Responses tool call has no arguments")?
@@ -554,6 +582,23 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_pending_function_cannot_override_a_protected_tool() -> Result<()> {
+        let api = "openai-responses";
+        let delta = json!({"type":"response.function_call_arguments.delta","delta":"{"});
+        let mut state = State::default();
+        let first = state.convert(api, delta.clone())?;
+        assert_eq!(first[0]["response_content_started"], true);
+        assert_eq!(first[0]["response_function_pending"], true);
+        assert!(state.convert(api, delta.clone())?.is_empty());
+        let hosted = json!({"type":"response.output_item.added","item":{"type":"web_search_call"}});
+        let guard = state.convert(api, hosted)?;
+        assert!(guard[0].get("response_content_started").is_none());
+        assert_eq!(guard[0]["response_function_pending"], false);
+        assert!(state.convert(api, delta)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn sse_keeps_partial_events_and_distinguishes_done() -> Result<()> {
