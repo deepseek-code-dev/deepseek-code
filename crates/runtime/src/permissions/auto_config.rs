@@ -127,8 +127,8 @@ impl AutoConfig {
                 && selected.model.accepts("text") != Some(false),
             "Auto classifier requires an enabled text model"
         );
-        // Native direct adapters, plus the two Responses routes the classifier
-        // can now speak. Other catalog transports still need an explicit opt-in.
+        // Both OpenAI Responses protocols use the same bounded stream reader.
+        // Other catalog transports still need an explicit opt-in.
         let api = selected.model.api.as_deref();
         let native = selected.provider.builtin_id.is_none()
             && match selected.provider.api_format {
@@ -140,7 +140,7 @@ impl AutoConfig {
             };
         let builtin_responses = selected.provider.builtin_id.as_deref() == Some("openai")
             && selected.provider.api_format == ApiFormat::OpenAI
-            && api == Some("openai-responses");
+            && matches!(api, Some("openai-responses" | "openai-codex-responses"));
         ensure!(
             native || builtin_responses,
             "Auto classifier requires a native Anthropic or OpenAI-compatible provider, \
@@ -215,6 +215,7 @@ mod tests {
             (None, "anthropic", None),
             (None, "anthropic", Some("anthropic-messages")),
             (Some("openai"), "openai", Some("openai-responses")),
+            (Some("openai"), "openai", Some("openai-codex-responses")),
         ] {
             let current = resolved(builtin, format, api);
             assert!(
@@ -229,6 +230,7 @@ mod tests {
         for (builtin, format, api) in [
             (Some("openai"), "openai", None),
             (Some("openai"), "openai", Some("openai-completions")),
+            (None, "openai", Some("openai-codex-responses")),
             (Some("google"), "openai", Some("openai-responses")),
             (Some("amazon-bedrock"), "openai", Some("bedrock-converse-stream")),
             (None, "openai", Some("google-generative-ai")),

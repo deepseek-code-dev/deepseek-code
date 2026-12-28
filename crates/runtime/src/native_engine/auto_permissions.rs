@@ -830,6 +830,15 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_openai_responses_classifier_uses_provider_runtime() {
+        check_responses_classifier("openai-responses").await;
+    }
+
+    #[tokio::test]
+    async fn current_codex_responses_classifier_omits_session_effort() {
+        check_responses_classifier("openai-codex-responses").await;
+    }
+
+    async fn check_responses_classifier(api: &'static str) {
         crate::config::OrchestrationConfig::init_global().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -843,6 +852,13 @@ mod tests {
                     requests.fetch_add(1, Ordering::SeqCst);
                     assert!(body.get("messages").is_none());
                     assert!(body.get("tools").is_none());
+                    assert_eq!(body["model"], "classifier-fixture");
+                    assert!(body.get("reasoning").is_none());
+                    assert!(body.get("reasoning_effort").is_none());
+                    if api == "openai-codex-responses" {
+                        assert_eq!(body["input"][0]["role"], "developer");
+                        assert!(body.get("max_output_tokens").is_none());
+                    }
                     assert_eq!(body["text"]["format"]["type"], "json_schema");
                     assert_eq!(body["stream"], true);
                     let text = r#"{"decision":"allow","reason_code":"authorized"}"#;
@@ -867,7 +883,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let provider = ResolvedProvider {
+        let mut provider = ResolvedProvider {
             provider: serde_json::from_value(json!({
                 "id":"classifier","name":"Classifier","base_url":format!("{endpoint}/v1"),
                 "api_key":"fixture-only","api_format":"openai","builtin_id":"openai",
@@ -877,16 +893,20 @@ mod tests {
             model: serde_json::from_value(json!({
                 "id":"classifier-fixture","name":"Fixture","enabled":true,
                 "supports_vision":false,"supports_web_search":false,
-                "api":"openai-responses"
+                "api":api
             }))
             .unwrap(),
         };
+        provider.model.effort = Some("high".into());
         let config = AutoConfig {
             enabled: true,
             classifier: Some(crate::permissions::auto_config::ClassifierSelection::Current),
             ..Default::default()
         };
         let selected = config.resolve(&[], &provider).unwrap();
+        assert_eq!(provider.model.effort.as_deref(), Some("high"));
+        assert_eq!(selected.model.api.as_deref(), Some(api));
+        assert_eq!(selected.model.effort, None);
         let classifier = AutoClassifier::new(config, selected);
         let result = classifier
             .classify(
