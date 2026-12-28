@@ -32,8 +32,8 @@ persistent profile under `$BROWSER_USE_HOME`, `$XDG_STATE_HOME/browser-use`
 or `~/.local/state/browser-use`, named by `--session NAME`, default
 `default`). Every later call without `--endpoint` runs in that browser on the
 same tab (`--new-tab` for another), one call at a time per session (a second
-concurrent call gets `kind: "busy"`). Downloads are refused while a call is
-connected. `status` shows the session. `stop` asks Chrome to quit cleanly, so
+concurrent call gets `kind: "busy"`). Downloads go to
+`<home>/<session>-downloads`. `status` shows the session. `stop` asks Chrome to quit cleanly, so
 cookies and storage stay in the profile for the next `start`.
 
 The script is not Node.js: it runs in QuickJS with `page`, locators,
