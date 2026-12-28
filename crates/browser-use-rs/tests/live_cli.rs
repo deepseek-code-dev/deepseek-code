@@ -616,3 +616,132 @@ fn live_cli_locators_expect_keyboard_and_history() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+/// Host-granted extras: `start --extension` loads an unpacked extension whose
+/// pages a script may then open, and `--upload-dir` lets setInputFiles use
+/// files in that folder and nowhere else.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_extension_pages_and_uploads() {
+    let home = tempfile::tempdir().unwrap();
+    let uploads = tempfile::tempdir().unwrap();
+    std::fs::write(uploads.path().join("backup.txt"), "hello\n").unwrap();
+    std::fs::write(uploads.path().join("second.txt"), "two\n").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "not for the page").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, uploads.path().join("link.txt")).unwrap();
+    let extension = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extension");
+    let headless = std::env::var_os("DISPLAY").is_none();
+    let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env("BROWSER_USE_HOME", home.path())
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(code) = stdin {
+            input.write_all(code.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        eprintln!(
+            "{args:?} -> {} {text}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.status.code().unwrap(),
+            serde_json::from_str(text.trim()).unwrap_or(Value::Null),
+        )
+    };
+    let upload_dir = uploads.path().to_str().unwrap();
+    let mut start = vec![
+        "start",
+        "--extension",
+        extension,
+        "--upload-dir",
+        upload_dir,
+    ];
+    if headless {
+        start.push("--headless");
+    }
+    let (code, started) = bu(&start, None);
+    assert_eq!(code, 0);
+    let id = started["extensions"][0].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 32);
+    assert_eq!(started["uploads"], true);
+    let (code, again) = bu(&["start", "--extension", extension], None);
+    assert_eq!(
+        code, 2,
+        "a running session's grants are not changed: {again}"
+    );
+
+    // The loaded extension's own page opens; another extension's does not.
+    let options = format!("u=chrome-extension://{id}/options.html");
+    let (code, opened) = bu(
+        &["--arg", &options],
+        Some("await page.goto(browserUse.args.u); return await page.title();"),
+    );
+    assert_eq!(code, 0, "{opened}");
+    assert_eq!(opened["result"], "Ext options");
+    let (code, refused) = bu(
+        &[],
+        Some("await page.goto('chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x.html')"),
+    );
+    assert_eq!(code, 1);
+    assert_eq!(refused["failedStep"]["reason"], "invalid_url");
+
+    // Files from the upload folder reach the page, by name or as a list.
+    let (code, listed) = bu(
+        &["--arg", &options],
+        Some(
+            "await page.goto(browserUse.args.u);\n\
+             await page.locator('#restore').setInputFiles('backup.txt');\n\
+             await expect(page.locator('#out')).toHaveText('backup.txt:hello');\n\
+             await page.setInputFiles('#restore', ['backup.txt', 'second.txt']);\n\
+             return await page.locator('#out').textContent();",
+        ),
+    );
+    assert_eq!(code, 0, "{listed}");
+    assert_eq!(listed["result"], "backup.txt:hello,second.txt:two");
+
+    // Nothing outside the folder: an absolute path, `..`, or a link out of it.
+    let escapes = [
+        secret.to_str().unwrap().to_owned(),
+        format!(
+            "../{}/secret.txt",
+            outside.path().file_name().unwrap().to_str().unwrap()
+        ),
+        "link.txt".to_owned(),
+    ];
+    for name in escapes {
+        let arg = format!("f={name}");
+        let (code, reply) = bu(
+            &["--arg", &arg],
+            Some("await page.setInputFiles('#restore', browserUse.args.f)"),
+        );
+        assert_eq!(code, 1, "{name}: {reply}");
+        assert_eq!(
+            reply["failedStep"]["reason"], "outside_upload_dir",
+            "{name}"
+        );
+    }
+    let (_, after) = bu(&[], Some("return await page.locator('#out').textContent()"));
+    assert_eq!(
+        after["result"], "backup.txt:hello,second.txt:two",
+        "nothing else was set"
+    );
+
+    let (code, status) = bu(&["status"], None);
+    assert_eq!(code, 0);
+    assert_eq!(status["extensions"][0], id.as_str());
+    let (code, _) = bu(&["stop", "--delete-profile"], None);
+    assert_eq!(code, 0);
+}

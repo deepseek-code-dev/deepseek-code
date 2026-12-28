@@ -1,6 +1,6 @@
 ---
 name: dc-browser-use-docs
-description: Browser 工具使用指南。写一次完成业务的页面脚本，选择器与等待，读取页面状态和截图，处理失败、结果未知和人机验证；说明原生后端（QuickJS + CDP）与 dsb 后端的差别，以及连接本机或远程 Windows/Linux 上已有浏览器的配置。
+description: Browser 工具和 browser-use 命令使用指南。写一次完成业务的页面脚本，选择器与等待，读取页面状态和截图，处理失败、结果未知和人机验证；说明原生后端（QuickJS + CDP）与 dsb 后端的差别、连接本机或远程 Windows/Linux 上已有浏览器的配置，以及宿主开启的扩展页面和文件上传（含 ZeroOmega 代理配置案例）。
 ---
 
 # Browser
@@ -17,16 +17,16 @@ description: Browser 工具使用指南。写一次完成业务的页面脚本�
 
 | 对象 | 方法 |
 |---|---|
-| `page` | `goto(url)`（只限 http、https、about:blank）、`goBack()`、`goForward()`、`reload()`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`waitForURL(网址、通配符或正则)`、`waitForLoadState()`、`waitForTimeout(ms)`、`keyboard.press/type`、`screenshot({fullPage})`，以及按 CSS 直接操作的 `fill`、`click`、`press`、`selectOption` 等 |
+| `page` | `goto(url)`（只限 http、https、about:blank，以及宿主开启的扩展页面）、`goBack()`、`goForward()`、`reload()`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`waitForURL(网址、通配符或正则)`、`waitForLoadState()`、`waitForTimeout(ms)`、`keyboard.press/type`、`screenshot({fullPage})`，以及按 CSS 直接操作的 `fill`、`click`、`press`、`selectOption` 等 |
 | 定位 | `page.locator(css)`、`getByRole(role, {name})`、`getByText`、`getByLabel`、`getByPlaceholder`、`getByTestId`、`getByAltText`、`getByTitle`，可以链式缩小范围，可用 `nth(i)`、`first()`、`last()` |
-| locator 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(key)`、`type(text)`、`check`、`uncheck`、`selectOption(value)`、`scrollIntoViewIfNeeded`、`screenshot()` |
+| locator 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(key)`、`type(text)`、`check`、`uncheck`、`selectOption(value)`、`setInputFiles(文件名或文件名数组)`（仅限宿主开启的上传目录）、`scrollIntoViewIfNeeded`、`screenshot()` |
 | locator 读取 | `textContent`、`innerText`、`innerHTML`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`boundingBox`、`count`、`waitFor({state})`、`evaluate(fn(el, arg))` |
 | 断言 | `expect(locator)` 的 `toBeVisible`、`toBeHidden`、`toBeEnabled`、`toBeDisabled`、`toBeChecked`、`toHaveText`、`toContainText`、`toHaveValue`、`toHaveCount`、`toHaveAttribute`、`toHaveClass` 等，`expect(page)` 的 `toHaveURL`、`toHaveTitle`，都支持 `.not`，默认重试 5 秒，只观察不操作 |
 | `browserUse` | `args`、`help()`、`getBrowserState({includeElements:true})`、`close({})`、`targets()`、`attach({targetId})`、`resumeAfterVerification({timeout})` |
 
 `press` 一次按一个键：Enter、Tab、Escape、Backspace、Delete、方向键、Home、End、PageUp、PageDown、Space 或单个字符，不支持组合键。`<select>` 用 `selectOption`，按 value 或可见文字选择，`fill` 对它会立即报 `not_editable`。
 
-调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有组合键、按索引点击、`waitForResponse`、路由拦截、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、上传、命名 profile、`attach_images`、Vault 引用、`saveToVault` 和 `openLoginLink`，也不会替人完成人机验证。dsb 后端支持其中大部分，写法见 dsb 的文档。
+调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端目前没有组合键、按索引点击、`waitForResponse`、路由拦截、`context`、`page.on`、`waitForEvent`、弹出窗口、iframe、宿主未开启时的上传、命名 profile、`attach_images`、Vault 引用、`saveToVault` 和 `openLoginLink`，也不会替人完成人机验证。dsb 后端支持其中大部分，写法见 dsb 的文档。
 
 ## 选择器与等待
 
@@ -69,6 +69,14 @@ return await page.evaluate(id => document.getElementById(id).textContent, id);
 - 不要尝试点击、绕过或破解验证。告诉用户在打开的 Chrome 窗口里自己完成。
 - 用户说完成后，在新的一次调用里执行 `return await browserUse.resumeAfterVerification()`。它只等待验证消失（默认最多 120 秒，可传 `{timeout}`），不发送任何输入，通过后返回 `{cleared:true, url, title}`，然后接着做原来的事。
 - 无头浏览器没有窗口，人无法完成验证。
+
+## 扩展页面与文件上传（宿主开启）
+
+这两项只有宿主能在命令行打开，脚本不能自己打开。目前只有独立的 `browser-use` 命令支持，dcl 内置的原生后端没有开启。
+
+- `browser-use start --extension 目录` 加载未打包的扩展（可重复），返回 `extensions` 里的扩展 ID；之后脚本可以 `page.goto('chrome-extension://ID/options.html')`。别的扩展的页面一律拒绝。连用户自己的浏览器时用 `--allow-extension ID`，browser-use 不往别人的浏览器里装扩展。
+- `--upload-dir 目录`（`start`、`run`、`serve` 都可以传）后，`locator.setInputFiles('a.txt')` 或 `page.setInputFiles(css, ['a.txt', 'b.txt'])` 只能用这个目录里的文件。文件名相对这个目录；`..`、目录外的绝对路径和指向目录外的链接都报 `outside_upload_dir`，没开启时报 `uploads_off`。目标必须是 `<input type=file>`，单选框只能放一个文件。远程浏览器不能用上传，因为 Chrome 从它自己的磁盘读文件。
+- 完整案例：[ZeroOmega 安装与自动切换](references/cases/zeroomega-proxy-setup.md)。
 
 ## 连接已有的浏览器（本机或远程 Windows/Linux）
 

@@ -342,7 +342,7 @@ mod tests {
     async fn unsupported_members_fail_loudly() {
         for code in [
             "page.frameLocator('iframe')",
-            "await page.setInputFiles('#f', 'x')",
+            "await page.dragAndDrop('#a', '#b')",
             "await expect(page).toBeVisible()",
             "await expect(42).toBeVisible()",
             "context.pages()",

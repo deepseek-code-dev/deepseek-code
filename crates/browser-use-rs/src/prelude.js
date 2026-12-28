@@ -58,8 +58,8 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
-    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
+    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
+    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
     browserUse: 'args, help, close, getBrowserState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
@@ -98,6 +98,14 @@
     getByAltText: (text, options) => exactOf({ kind: 'altText', value: textArg(text, 'getByAltText') }, options),
     getByTitle: (text, options) => exactOf({ kind: 'title', value: textArg(text, 'getByTitle') }, options),
   };
+  // File names for setInputFiles: the host decides which folder they come from.
+  const filesOf = (files) => {
+    const list = Array.isArray(files) ? files : [files];
+    if (list.length === 0 || !list.every((f) => typeof f === 'string' && f.length > 0)) {
+      throw new BrowserError('invalid_argument', 'setInputFiles takes a file name or a list of file names in the folder the host allowed');
+    }
+    return list;
+  };
   // Lets expect() find the target of a locator proxy.
   const TARGETS = new WeakMap();
   const done = (promise) => promise.then(() => undefined);
@@ -129,6 +137,7 @@
       uncheck: (options) => done(call('check', { checked: false }, options)),
       setChecked: (checked, options) => done(call('check', { checked: checked === true }, options)),
       selectOption: (value, options) => call('selectOption', { value: textOf(value, 'an option value or label') }, options),
+      setInputFiles: (files, options) => done(call('setInputFiles', { files: filesOf(files) }, options)),
       count: async () => {
         const total = await op('count', { by: spec });
         if (nth === undefined) return total;
@@ -274,6 +283,7 @@
     check: (selector, options) => css(selector).check(options),
     uncheck: (selector, options) => css(selector).uncheck(options),
     selectOption: (selector, value, options) => css(selector).selectOption(value, options),
+    setInputFiles: (selector, files, options) => css(selector).setInputFiles(files, options),
     textContent: (selector, options) => css(selector).textContent(options),
     innerText: (selector, options) => css(selector).innerText(options),
     getAttribute: (selector, name, options) => css(selector).getAttribute(name, options),
@@ -306,7 +316,7 @@
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
     expect: SUPPORTED.expect.split(', '),
-    notSupported: ['context', 'page.on', 'waitForEvent', 'waitForResponse', 'route', 'frames and iframes', 'uploads', 'downloads', 'pdf', 'cookies and storage APIs', 'key combinations', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
+    notSupported: ['context', 'page.on', 'waitForEvent', 'waitForResponse', 'route', 'frames and iframes', 'uploads outside the folder the host allowed', 'downloads', 'pdf', 'cookies and storage APIs', 'key combinations', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
     humanVerification: 'goto fails with reason human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until the check is gone.',
     keys: 'press takes one key: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character',
     notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Dialogs are answered by the host and reported.',

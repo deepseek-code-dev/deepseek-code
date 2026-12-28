@@ -10,7 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use browser_use_rs::{
     connect::{ALLOW_REMOTE_ENV, ENDPOINT_ENV},
     script::{self, PageSlot, ScriptFailure},
-    Cancellation, ControlledPage, Endpoint, LaunchOptions, PageSource, TargetChoice,
+    Cancellation, ControlledPage, Endpoint, Grants, LaunchOptions, PageSource, TargetChoice,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -23,12 +23,13 @@ const USAGE: &str = r#"browser-use: run Browser JavaScript against Chrome over C
 
 USAGE
   browser-use start [--headless] [--chrome PATH] [--session NAME]
+                    [--extension DIR]... [--upload-dir DIR]
   browser-use [run] (-e CODE | --file PATH | --file - | <<'EOF' … EOF) [--arg KEY=VALUE]...
                   [--args JSON] [--session NAME] [--new-tab] [--timeout-ms N] [--state]
   browser-use stop [--session NAME] [--delete-profile]
   browser-use status [--session NAME]
   browser-use serve [--headless] [--chrome PATH] [--endpoint URL [--allow-remote] [--target ID]]
-                    [--screenshots DIR]
+                    [--screenshots DIR] [--upload-dir DIR] [--allow-extension ID]...
   browser-use run (-e CODE | --file PATH | --file -) [--arg KEY=VALUE]... [--args JSON]
                   [--endpoint URL] [--allow-remote] [--target ID | --close-tab]
                   [--timeout-ms N] [--state] [--screenshots DIR]
@@ -40,6 +41,11 @@ start   Starts a Chrome that keeps running after this command exits (managed
         session NAME, default "default"; persistent profile under
         $BROWSER_USE_HOME, $XDG_STATE_HOME/browser-use or ~/.local/state/browser-use).
         Prints {"endpoint":…,"pid":…}. If it is already running, reuses it.
+        --extension DIR loads that unpacked extension (repeatable) and lets
+        scripts open its chrome-extension:// pages; the reply lists the IDs.
+        --upload-dir DIR lets locator.setInputFiles() use files in DIR only.
+        Both hold until `stop`; run and serve also take --upload-dir, and
+        --allow-extension ID for an extension already in another browser.
 run     Without --endpoint and without DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT,
         runs in the managed session's browser and keeps using the same tab
         on every call (--new-tab for another). One run at a time per session:
@@ -106,6 +112,11 @@ struct Options {
     session: Option<String>,
     new_tab: bool,
     delete_profile: bool,
+    /// `start`: unpacked extension folders to load.
+    extensions: Vec<PathBuf>,
+    /// IDs of extensions already in the browser whose pages may be opened.
+    allow_extensions: Vec<String>,
+    upload_dir: Option<PathBuf>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
@@ -146,6 +157,16 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
             "--session" => o.session = Some(value("--session")?),
             "--new-tab" => o.new_tab = true,
             "--delete-profile" => o.delete_profile = true,
+            "--extension" => o.extensions.push(value("--extension")?.into()),
+            "--allow-extension" => {
+                let id = value("--allow-extension")?;
+                ensure!(
+                    browser_use_rs::is_extension_id(&id),
+                    "--allow-extension needs a 32-letter extension ID"
+                );
+                o.allow_extensions.push(id);
+            }
+            "--upload-dir" => o.upload_dir = Some(value("--upload-dir")?.into()),
             other => bail!("unknown option {other}"),
         }
     }
@@ -155,6 +176,31 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
         o.args.insert(key.to_owned(), Value::String(val.to_owned()));
     }
     Ok(o)
+}
+
+/// The upload folder the host named: an existing directory, made absolute.
+fn upload_dir(dir: Option<&PathBuf>) -> Result<Option<PathBuf>> {
+    dir.map(|dir| {
+        let real = dir
+            .canonicalize()
+            .with_context(|| format!("--upload-dir {} does not exist", dir.display()))?;
+        ensure!(real.is_dir(), "--upload-dir must be a folder");
+        Ok(real)
+    })
+    .transpose()
+}
+
+fn grants(o: &Options, saved: Option<&ManagedState>) -> Result<Grants> {
+    let mut extensions: Vec<String> = saved.map(|s| s.extensions.clone()).unwrap_or_default();
+    extensions.extend(o.allow_extensions.iter().cloned());
+    let upload_dir = match upload_dir(o.upload_dir.as_ref())? {
+        Some(dir) => Some(dir),
+        None => saved.and_then(|s| s.upload_dir.clone()),
+    };
+    Ok(Grants {
+        upload_dir,
+        extensions,
+    })
 }
 
 fn timeout(ms: Option<u64>) -> Result<Duration> {
@@ -196,6 +242,7 @@ struct Host {
     lost: bool,
     /// The browser came from `browser-use start`: refuse downloads while connected.
     managed: bool,
+    grants: Grants,
     _profile: Option<tempfile::TempDir>,
 }
 
@@ -255,7 +302,8 @@ impl Host {
         let mut notes = Vec::new();
         if !self.has_live_page().await && ensure_page {
             match ControlledPage::open(&self.source, self.screenshots.clone()).await {
-                Ok(page) => {
+                Ok(mut page) => {
+                    page.set_grants(self.grants.clone());
                     if self.managed {
                         if let Err(e) = page.deny_downloads().await {
                             page.detach().await;
@@ -378,8 +426,16 @@ impl Host {
 
 fn host(o: &Options) -> Result<Host> {
     let screenshots = screenshots(o)?;
+    ensure!(
+        o.extensions.is_empty() || o.command == "start",
+        "--extension is for `browser-use start`; for another browser use --allow-extension ID"
+    );
     let (source, profile) = match endpoint(o)? {
         Some(endpoint) => {
+            ensure!(
+                !(endpoint.remote && o.upload_dir.is_some()),
+                "--upload-dir needs a browser on this machine: Chrome reads the files from its own disk"
+            );
             let target = match &o.target {
                 Some(id) => TargetChoice::Existing(id.clone()),
                 None => TargetChoice::NewTab,
@@ -424,6 +480,7 @@ fn host(o: &Options) -> Result<Host> {
         uncertain: None,
         lost: false,
         managed: false,
+        grants: grants(o, None)?,
         _profile: profile,
     })
 }
@@ -555,6 +612,7 @@ async fn run(mut o: Options) -> Result<i32> {
     let mut host = host(&o)?;
     host.uncertain = state.uncertain;
     host.managed = true;
+    host.grants = grants(&o, Some(&state))?;
     let mut reply = host.execute(&request).await;
     if let Value::Object(map) = &mut reply {
         map.remove("id");
@@ -586,6 +644,11 @@ struct ManagedState {
     target_id: Option<String>,
     #[serde(default)]
     uncertain: Option<[u8; 32]>,
+    /// IDs of the extensions `start --extension` loaded.
+    #[serde(default)]
+    extensions: Vec<String>,
+    #[serde(default, rename = "uploadDir")]
+    upload_dir: Option<PathBuf>,
 }
 
 /// A named managed session's files.
@@ -688,8 +751,14 @@ async fn start(o: Options) -> Result<i32> {
     );
     let managed = Managed::new(o.session.as_deref())?;
     let _lock = managed.wait_lock()?;
+    let upload = upload_dir(o.upload_dir.as_ref())?;
     if let Some(state) = managed.load()? {
         if managed.running(&state) {
+            ensure!(
+                o.extensions.is_empty() && upload.is_none(),
+                "session {:?} is already running: `browser-use stop` it first to change its extensions or upload folder",
+                managed.name
+            );
             let reply = json!({"ok": true, "started": false, "session": managed.name, "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless});
             println!("{reply}");
             return Ok(0);
@@ -714,8 +783,24 @@ async fn start(o: Options) -> Result<i32> {
         &options.executable,
         o.headless,
         &profile,
+        !o.extensions.is_empty(),
         CONNECT_TIMEOUT,
     )?;
+    let mut loaded = Vec::new();
+    for dir in &o.extensions {
+        match browser_use_rs::load_extension(&ws, dir).await {
+            Ok(id) => loaded.push(id),
+            Err(e) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    browser_use_rs::close_browser(&ws),
+                )
+                .await;
+                browser_use_rs::chrome::stop_detached(pid, &profile);
+                return Err(e);
+            }
+        }
+    }
     let port = ws
         .strip_prefix("ws://127.0.0.1:")
         .and_then(|rest| rest.split('/').next())
@@ -727,9 +812,17 @@ async fn start(o: Options) -> Result<i32> {
         headless: o.headless,
         target_id: None,
         uncertain: None,
+        extensions: loaded,
+        upload_dir: upload,
     };
     managed.save(&state)?;
-    let reply = json!({"ok": true, "started": true, "session": managed.name, "endpoint": state.endpoint, "pid": pid, "headless": o.headless});
+    let mut reply = json!({"ok": true, "started": true, "session": managed.name, "endpoint": state.endpoint, "pid": pid, "headless": o.headless});
+    if !state.extensions.is_empty() {
+        reply["extensions"] = json!(state.extensions);
+    }
+    if state.upload_dir.is_some() {
+        reply["uploads"] = json!(true);
+    }
     println!("{reply}");
     Ok(0)
 }
@@ -777,7 +870,7 @@ async fn status(o: Options) -> Result<i32> {
     let managed = Managed::new(o.session.as_deref())?;
     let reply = match managed.load()? {
         Some(state) => {
-            json!({"session": managed.name, "running": managed.running(&state), "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless, "targetId": state.target_id, "uncertain": state.uncertain.is_some()})
+            json!({"session": managed.name, "running": managed.running(&state), "endpoint": state.endpoint, "pid": state.pid, "headless": state.headless, "targetId": state.target_id, "uncertain": state.uncertain.is_some(), "extensions": state.extensions, "uploads": state.upload_dir.is_some()})
         }
         None => json!({"session": managed.name, "running": false}),
     };

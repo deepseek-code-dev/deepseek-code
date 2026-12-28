@@ -276,7 +276,7 @@ pub(crate) async fn browser_command(
     ws_url: &str,
     method: &'static str,
     params: Value,
-) -> Result<()> {
+) -> Result<Value> {
     let config = HandlerConfig {
         ignore_https_errors: false,
         request_timeout: Duration::from_secs(10),
@@ -288,7 +288,7 @@ pub(crate) async fn browser_command(
     let pump = tokio::spawn(async move { while handler.next().await.is_some() {} });
     let result = browser.execute(Raw { method, params }).await;
     pump.abort();
-    result.map(|_| ()).map_err(Into::into)
+    result.map(|reply| reply.result).map_err(Into::into)
 }
 
 /// Which page to control after connecting.

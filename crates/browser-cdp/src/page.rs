@@ -723,14 +723,31 @@ impl Driver {
         }
     }
 
-    pub(crate) async fn goto(&self, url: &str, timeout: Duration) -> OpResult<Value> {
+    pub(crate) async fn goto(
+        &self,
+        url: &str,
+        extensions: &[String],
+        timeout: Duration,
+    ) -> OpResult<Value> {
         let parsed = url::Url::parse(url).map_err(|_| {
             OpError::not_sent(
                 "invalid_url",
                 "goto needs an absolute http(s) URL or about:blank",
             )
         })?;
-        let allowed = matches!(parsed.scheme(), "http" | "https") || url == "about:blank";
+        let extension = parsed.scheme() == "chrome-extension";
+        if extension
+            && !parsed
+                .host_str()
+                .is_some_and(|id| extensions.iter().any(|e| e == id))
+        {
+            return Err(OpError::not_sent(
+                "invalid_url",
+                "only the pages of extensions the host loaded or allowed can be opened",
+            ));
+        }
+        let allowed =
+            extension || matches!(parsed.scheme(), "http" | "https") || url == "about:blank";
         if !allowed {
             return Err(OpError::not_sent(
                 "invalid_url",
@@ -1665,6 +1682,72 @@ impl Driver {
             ));
         }
         Ok(reply["result"]["value"].clone())
+    }
+
+    /// Puts host-approved local files into one `<input type=file>`. The
+    /// paths were checked against the host's upload folder by the caller.
+    pub(crate) async fn set_input_files(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        files: &[std::path::PathBuf],
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let world = self.world().await?;
+        let element = self
+            .unique(&world, selector, nth, Instant::now() + timeout)
+            .await?;
+        let kind = self
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": element,
+                    "functionDeclaration": "function() { if (!(this instanceof HTMLInputElement) || this.type !== 'file') return 'other'; if (this.disabled) return 'disabled'; return this.multiple ? 'multiple' : 'single'; }",
+                    "returnByValue": true,
+                }),
+            )
+            .await
+            .map_err(|e| OpError::not_sent("cdp_error", bounded(&format!("{e:#}"), 200)))?;
+        match kind["result"]["value"].as_str() {
+            Some("multiple") => {}
+            Some("single") if files.len() <= 1 => {}
+            Some("single") => {
+                return Err(OpError::not_sent(
+                    "invalid_argument",
+                    format!("{selector:?} takes one file, not {}", files.len()),
+                ))
+            }
+            Some("disabled") => {
+                return Err(OpError::failed(
+                    "disabled",
+                    format!("{selector:?} is disabled"),
+                ))
+            }
+            _ => {
+                return Err(OpError::failed(
+                    "not_file_input",
+                    format!("{selector:?} is not an <input type=file>"),
+                ))
+            }
+        }
+        let paths: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let call = self.call(
+            "DOM.setFileInputFiles",
+            json!({"files": paths, "objectId": element}),
+        );
+        match tokio::time::timeout(timeout.max(Duration::from_secs(1)), call).await {
+            Ok(Ok(_)) => Ok(json!({"files": files.len()})),
+            Ok(Err(e)) => Err(OpError::OutcomeUnknown(format!(
+                "the files were sent but not confirmed: {}",
+                bounded(&format!("{e:#}"), 200)
+            ))),
+            Err(_) => Err(OpError::OutcomeUnknown(
+                "the files were sent but Chrome did not answer in time".into(),
+            )),
+        }
     }
 
     /// A screenshot of the full page or of one element's box.

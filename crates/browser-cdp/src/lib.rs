@@ -18,7 +18,7 @@ pub use page::{redact_url, OpError, Spec, ACTION_TIMEOUT, NAVIGATION_TIMEOUT, PA
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Operations a script may request. Anything else is rejected before it
@@ -39,6 +39,7 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("keyboard", true),
     ("history", true),
     ("elementEvaluate", true),
+    ("setInputFiles", true),
     ("read", false),
     ("expect", false),
     ("waitForURL", false),
@@ -59,6 +60,97 @@ pub fn may_change_page(op: &str) -> bool {
     OPERATIONS
         .iter()
         .any(|(name, changes)| *name == op && *changes)
+}
+
+/// What the host, never a script, allows beyond the defaults.
+#[derive(Clone, Debug, Default)]
+pub struct Grants {
+    /// Files inside this folder may be put into a page's file inputs.
+    pub upload_dir: Option<PathBuf>,
+    /// IDs of extensions whose `chrome-extension://` pages may be opened.
+    pub extensions: Vec<String>,
+}
+
+/// At most this many files go into one file input.
+pub const MAX_UPLOAD_FILES: usize = 32;
+
+/// Whether `id` looks like a Chrome extension ID (32 letters a-p).
+pub fn is_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+impl Grants {
+    /// The files a script named, resolved inside the upload folder. Relative
+    /// names are taken from that folder; nothing may leave it, through `..`
+    /// or a link.
+    pub fn upload_files(&self, wanted: &Value) -> Result<Vec<PathBuf>, OpError> {
+        let not_sent = |reason: &'static str, message: String| OpError::NotSent { reason, message };
+        let dir = self.upload_dir.as_ref().ok_or_else(|| {
+            not_sent(
+                "uploads_off",
+                "file uploads are off: the host has allowed no upload folder (for the browser-use command: --upload-dir DIR)".into(),
+            )
+        })?;
+        let root = dir
+            .canonicalize()
+            .map_err(|_| not_sent("uploads_off", "the upload folder is missing".into()))?;
+        let names: Vec<&str> = match wanted {
+            Value::String(name) => vec![name.as_str()],
+            Value::Array(list) => list
+                .iter()
+                .map(|v| v.as_str())
+                .collect::<Option<_>>()
+                .ok_or_else(|| {
+                    not_sent(
+                        "invalid_argument",
+                        "setInputFiles takes file names (strings)".into(),
+                    )
+                })?,
+            _ => {
+                return Err(not_sent(
+                    "invalid_argument",
+                    "setInputFiles takes a file name or a list of them".into(),
+                ))
+            }
+        };
+        if names.len() > MAX_UPLOAD_FILES {
+            return Err(not_sent(
+                "invalid_argument",
+                format!("at most {MAX_UPLOAD_FILES} files"),
+            ));
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let shown = page::bounded(name, 120);
+                let path = Path::new(name);
+                let joined = if path.is_absolute() {
+                    path.to_owned()
+                } else {
+                    root.join(path)
+                };
+                let real = joined.canonicalize().map_err(|_| {
+                    not_sent(
+                        "file_not_found",
+                        format!("{shown:?} is not a file in the upload folder"),
+                    )
+                })?;
+                if !real.starts_with(&root) {
+                    return Err(not_sent(
+                        "outside_upload_dir",
+                        format!("{shown:?} is outside the upload folder the host allowed"),
+                    ));
+                }
+                if !real.is_file() {
+                    return Err(not_sent(
+                        "file_not_found",
+                        format!("{shown:?} is not a file"),
+                    ));
+                }
+                Ok(real)
+            })
+            .collect()
+    }
 }
 
 /// How a page is started.
@@ -104,9 +196,15 @@ pub struct ControlledPage {
     driver: Option<cdp::Driver>,
     screenshots: PathBuf,
     shots: u32,
+    grants: Grants,
 }
 
 impl ControlledPage {
+    /// What the host allows this page beyond the defaults.
+    pub fn set_grants(&mut self, grants: Grants) {
+        self.grants = grants;
+    }
+
     pub async fn open(source: &PageSource, screenshots: PathBuf) -> Result<Self> {
         match source {
             PageSource::Launch { options, profile } => {
@@ -147,6 +245,7 @@ impl ControlledPage {
             driver: Some(driver),
             screenshots,
             shots: 0,
+            grants: Grants::default(),
         })
     }
 
@@ -200,6 +299,7 @@ impl ControlledPage {
             driver: Some(driver),
             screenshots,
             shots: 0,
+            grants: Grants::default(),
         })
     }
 
@@ -313,7 +413,11 @@ impl ControlledPage {
             }),
             "goto" => {
                 driver
-                    .goto(text("url")?, timeout(NAVIGATION_TIMEOUT)?)
+                    .goto(
+                        text("url")?,
+                        &self.grants.extensions,
+                        timeout(NAVIGATION_TIMEOUT)?,
+                    )
                     .await
             }
             "title" => driver.read("document.title").await,
@@ -362,6 +466,12 @@ impl ControlledPage {
                     .await
             }
             "hover" => driver.hover(&spec()?, nth, timeout(ACTION_TIMEOUT)?).await,
+            "setInputFiles" => {
+                let files = self.grants.upload_files(&args["files"])?;
+                driver
+                    .set_input_files(&spec()?, nth, &files, timeout(ACTION_TIMEOUT)?)
+                    .await
+            }
             "dblclick" => {
                 driver
                     .click_count(&spec()?, nth, timeout(ACTION_TIMEOUT)?, 2)
@@ -480,10 +590,115 @@ impl ControlledPage {
 /// Asks a Chrome to quit cleanly (it writes cookies and storage to its
 /// profile first). The caller still ends the process if it does not exit.
 pub async fn close_browser(ws_url: &str) -> Result<()> {
-    cdp::browser_command(ws_url, "Browser.close", json!({})).await
+    cdp::browser_command(ws_url, "Browser.close", json!({}))
+        .await
+        .map(|_| ())
+}
+
+/// Loads the unpacked extension in `dir` into a browser this host started
+/// with extensions allowed, and returns its ID. Host configuration only.
+pub async fn load_extension(ws_url: &str, dir: &Path) -> Result<String> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("the extension folder {} does not exist", dir.display()))?;
+    anyhow::ensure!(
+        dir.join("manifest.json").is_file(),
+        "{} has no manifest.json; pass the unpacked extension's folder",
+        dir.display()
+    );
+    let path = dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("the extension folder's path is not UTF-8"))?;
+    let reply = cdp::browser_command(ws_url, "Extensions.loadUnpacked", json!({"path": path}))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Chrome did not load the extension in {}: {e:#}",
+                dir.display()
+            )
+        })?;
+    let id = reply["id"].as_str().unwrap_or_default();
+    anyhow::ensure!(is_extension_id(id), "Chrome returned no extension ID");
+    Ok(id.to_owned())
 }
 
 /// Bounded JSON for errors that reach a script or a result.
 pub fn op_error_json(error: &OpError) -> Value {
     json!({"reason": error.reason(), "message": error.to_string()})
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    fn reason(result: Result<Vec<PathBuf>, OpError>) -> &'static str {
+        result.unwrap_err().reason()
+    }
+
+    #[test]
+    fn uploads_stay_inside_the_host_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "a").unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/b.txt"), "b").unwrap();
+        std::fs::write(outside.path().join("s.txt"), "s").unwrap();
+        let none = Grants::default();
+        assert_eq!(reason(none.upload_files(&json!("a.txt"))), "uploads_off");
+        let grants = Grants {
+            upload_dir: Some(root.path().to_owned()),
+            extensions: vec![],
+        };
+        let real = root.path().canonicalize().unwrap();
+        assert_eq!(
+            grants.upload_files(&json!(["a.txt", "sub/b.txt"])).unwrap(),
+            vec![real.join("a.txt"), real.join("sub/b.txt")]
+        );
+        let absolute = real.join("a.txt");
+        assert_eq!(
+            grants
+                .upload_files(&json!(absolute.to_str().unwrap()))
+                .unwrap(),
+            vec![absolute]
+        );
+        let escape = format!(
+            "../{}/s.txt",
+            outside.path().file_name().unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            reason(grants.upload_files(&json!(escape))),
+            "outside_upload_dir"
+        );
+        let other = outside.path().join("s.txt");
+        assert_eq!(
+            reason(grants.upload_files(&json!(other.to_str().unwrap()))),
+            "outside_upload_dir"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, root.path().join("link.txt")).unwrap();
+            assert_eq!(
+                reason(grants.upload_files(&json!("link.txt"))),
+                "outside_upload_dir"
+            );
+        }
+        assert_eq!(
+            reason(grants.upload_files(&json!("missing.txt"))),
+            "file_not_found"
+        );
+        assert_eq!(reason(grants.upload_files(&json!("sub"))), "file_not_found");
+        assert_eq!(reason(grants.upload_files(&json!([1]))), "invalid_argument");
+        let many: Vec<&str> = vec!["a.txt"; MAX_UPLOAD_FILES + 1];
+        assert_eq!(
+            reason(grants.upload_files(&json!(many))),
+            "invalid_argument"
+        );
+    }
+
+    #[test]
+    fn extension_ids_are_32_letters_a_to_p() {
+        assert!(is_extension_id("nidmcfeadaipnblkkddjmlnjjmhffkea"));
+        assert!(!is_extension_id("nidmcfeadaipnblkkddjmlnjjmhffkez"));
+        assert!(!is_extension_id("abc"));
+    }
 }

@@ -148,6 +148,27 @@ no input, until the check is gone (default 120 s) and returns
 - **Screenshots:** `page.screenshot()`, `page.screenshot({fullPage: true})`,
   `locator.screenshot()`; the host picks the file.
 
+## Extensions and uploads (host only)
+
+Both are off unless the host turns them on; a script cannot.
+
+- `browser-use start --extension DIR` (repeatable) starts Chrome with
+  extension loading allowed, loads each unpacked extension over CDP
+  (`Extensions.loadUnpacked`, which also works where branded Chrome ignores
+  `--load-extension`) and prints their IDs as `extensions`. Scripts may then
+  open `chrome-extension://ID/...` pages of those IDs only. For a browser
+  someone else runs, pass `--allow-extension ID` to `run` or `serve`;
+  browser-use does not install extensions there. The grant lasts until
+  `stop`; a running session refuses new extensions or a new upload folder.
+- `--upload-dir DIR` (`start`, `run`, `serve`) lets
+  `locator.setInputFiles(name | [names])` and `page.setInputFiles(css, …)`
+  put files from that folder into an `<input type=file>`. Names are relative
+  to the folder; `..`, absolute paths outside it and links that lead out of
+  it fail with `outside_upload_dir`, and without a folder the reason is
+  `uploads_off`. At most 32 files; a single-file input takes one. Uploads
+  need a browser on this machine, so a remote endpoint refuses the flag.
+- The dc-browser-use-docs skill has a worked case (ZeroOmega proxy setup).
+
 ## Endpoints and safety
 
 - `http://host:port` or `ws://host:port/devtools/browser/<id>`; no `https` or
@@ -161,8 +182,9 @@ no input, until the check is gone (default 120 s) and returns
 - Screenshots go to `--screenshots DIR` (default
   `$TMPDIR/browser-use-<pid>`), which is kept after exit so the caller can
   read them.
-- Vault references, uploads, popups, iframes, `expect`, role locators and
-  key combinations are not supported (see `browser-use api`).
+- Vault references, popups, iframes and key combinations are not
+  supported, and uploads only come from the host's `--upload-dir` (see
+  `browser-use api`).
 
 ## Live tests
 
@@ -174,5 +196,7 @@ cargo test -p deepseek-code-browser-use-rs --test live_cli -- --include-ignored
 `DISPLAY` is set), `live_cli_run_attaches_and_leaves_its_tab` (a headless
 Chrome started by the test) and `live_cli_managed_session_controls_and_human_check`
 (`start`, heredoc calls on one tab, `press`, `selectOption`, `nth`, the
-human-verification handoff, `busy`, `stop`). Run as a non-root user with
+human-verification handoff, `busy`, `stop`) and
+`live_cli_extension_pages_and_uploads` (`start --extension --upload-dir`, an
+extension's own page, `setInputFiles` and the refused escapes). Run as a non-root user with
 `DEEPSEEK_CODE_BROWSER_CHROME` set.

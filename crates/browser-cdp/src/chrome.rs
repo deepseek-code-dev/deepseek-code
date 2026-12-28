@@ -278,6 +278,7 @@ pub fn launch_detached(
     executable: &Path,
     headless: bool,
     profile: &Path,
+    allow_extensions: bool,
     timeout: Duration,
 ) -> Result<(u32, String)> {
     use std::os::unix::fs::PermissionsExt;
@@ -288,8 +289,14 @@ pub fn launch_detached(
     let port_file = profile.join("DevToolsActivePort");
     let _ = std::fs::remove_file(&port_file);
     let mut command = std::process::Command::new(executable);
+    // Extensions only when the host asked for them: then Chrome lets the
+    // launching host load unpacked ones over CDP (Extensions.loadUnpacked).
     command
-        .args(ARGS)
+        .args(
+            ARGS.iter()
+                .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
+        )
+        .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(headless.then_some("--headless=new"))
         .arg("about:blank")
