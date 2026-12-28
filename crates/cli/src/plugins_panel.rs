@@ -92,8 +92,8 @@ pub(crate) struct SkillRow {
     pub name: String,
     pub source: String,
     pub state: SkillState,
-    /// Explains a built-in tool: turning it off needs a stored state.
-    pub guide: bool,
+    /// Only bundled tool guides are managed globally.
+    pub bundled: bool,
     pub listing_tokens: u64,
     pub usage: Usage,
 }
@@ -235,7 +235,7 @@ impl PanelCache {
                     |command| command.path.as_path(),
                 );
                 SkillRow {
-                    guide,
+                    bundled: is_bundled,
                     source: source_label(&name, path, &session.workspace, &paths.data_dir),
                     state,
                     listing_tokens,
@@ -980,6 +980,9 @@ async fn set_mcp_state(
 /// The muted line under a skill: state, source, listing cost and last use.
 fn skill_detail(skill: &SkillRow, now: DateTime<Utc>, usage_deferred: bool) -> String {
     let mut parts = Vec::new();
+    if states::is_tool_guide(&skill.name, skill.bundled) {
+        parts.push("global tool guide".to_owned());
+    }
     // The default state stays implicit, so `user` there is the source.
     if skill.state != SkillState::User {
         parts.push(skill.state.label().to_owned());
@@ -1424,7 +1427,7 @@ async fn error_rows(scope: Scope, paths: &RuntimePaths, session: &Session) -> Ve
     rows
 }
 
-/// The four states behind Enter on a skill, with the current one marked.
+/// The five states behind Enter on a skill, with the current one marked.
 fn pick_skill_state(name: &str, current: SkillState) -> std::io::Result<Option<SkillState>> {
     let choices = [
         (SkillState::Off, "Not listed and cannot be invoked".to_owned()),
@@ -1655,6 +1658,11 @@ fn picker_hint(scope: Scope, tab: usize) -> (&'static str, &'static [Key]) {
             TOOL_HINT,
             &[Key::Left, Key::Right, Key::Space, Key::Tab],
         )
+    } else if matches!((scope, tab), (Scope::Skills, 0) | (Scope::Tools, 1)) {
+        (
+            "Type to search · Enter to set state · Space to toggle with empty search · ←/→ tabs · Esc to close",
+            &[Key::Left, Key::Right, Key::Space],
+        )
     } else {
         (INSTALLED_HINT, &[Key::Left, Key::Right, Key::Space])
     }
@@ -1782,72 +1790,48 @@ pub(crate) async fn run(
             Target::Header => {}
             Target::ToggleDisabled => show_disabled = !show_disabled,
             Target::Skill(name) => {
-                let current = cache
-                    .model
-                    .skills
-                    .iter()
-                    .find(|skill| skill.name == name)
-                    .map_or(SkillState::User, |skill| skill.state);
-                let guide = cache
-                    .model
-                    .skills
-                    .iter()
-                    .any(|skill| skill.name == name && skill.guide);
-                let currently_enabled: Vec<String> = cache
-                    .model
-                    .skills
-                    .iter()
-                    .filter(|skill| skill.state != SkillState::Off)
-                    .map(|skill| skill.name.clone())
-                    .collect();
-                match key {
-                    Some(Key::Space) => {
-                        let next = space_state(current);
-                        deepseek_code_core::modes::set_mode_skill_enabled(
-                            &paths.data_dir,
-                            &session.workspace,
-                            &name,
-                            next != SkillState::Off,
-                            &currently_enabled,
-                        )?;
-                        if next != SkillState::Off || guide {
-                            states::set(&paths.data_dir, &name, next)?;
-                        }
-                        changed = true;
-                        let with_usage = cache.skills_usage_applied;
-                        cache.load_skills(paths, session, with_usage)?;
-                        if cache.plugins_loaded {
-                            let plugin_usage = cache.plugins_usage_applied;
-                            cache
-                                .load_plugins(paths, session, scope, plugin_usage)
-                                .await?;
-                        }
-                    }
+                use deepseek_code_core::modes;
+                let Some(skill) = cache.model.skills.iter().find(|s| s.name == name) else {
+                    continue;
+                };
+                let next = match key {
+                    Some(Key::Space) => space_state(skill.state),
                     None => {
-                        if let Some(state) = pick_skill_state(&name, current)? {
-                            deepseek_code_core::modes::set_mode_skill_enabled(
-                                &paths.data_dir,
-                                &session.workspace,
-                                &name,
-                                state != SkillState::Off,
-                                &currently_enabled,
-                            )?;
-                            if state != SkillState::Off || guide {
-                                states::set(&paths.data_dir, &name, state)?;
-                            }
-                            changed = true;
-                            let with_usage = cache.skills_usage_applied;
-                            cache.load_skills(paths, session, with_usage)?;
-                            if cache.plugins_loaded {
-                                let plugin_usage = cache.plugins_usage_applied;
-                                cache
-                                    .load_plugins(paths, session, scope, plugin_usage)
-                                    .await?;
-                            }
-                        }
+                        let picked = pick_skill_state(&name, skill.state)?;
                         frame.reflow();
+                        let Some(state) = picked else { continue };
+                        state
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if states::is_tool_guide(&name, skill.bundled) {
+                    states::set(&paths.data_dir, &name, next)?;
+                } else {
+                    let mode = modes::active_mode_id_for_workspace(
+                        &paths.data_dir,
+                        Some(&session.workspace),
+                    );
+                    let state = (key.is_none() || next == SkillState::Off).then_some(next);
+                    if let Err(error) = modes::set_mode_skill_state(
+                        &paths.data_dir,
+                        &mode,
+                        &name,
+                        skill.bundled,
+                        state,
+                    ) {
+                        notice = Some(format!("{error:#}"));
+                        continue;
+                    }
+                    notice = Some(format!("Updated {name} in {mode} mode"));
+                }
+                changed = true;
+                let with_usage = cache.skills_usage_applied;
+                cache.load_skills(paths, session, with_usage)?;
+                if cache.plugins_loaded {
+                    let plugin_usage = cache.plugins_usage_applied;
+                    cache
+                        .load_plugins(paths, session, scope, plugin_usage)
+                        .await?;
                 }
             }
             Target::Plugin(id) => {
@@ -1993,7 +1977,7 @@ mod tests {
         usage: Usage,
     ) -> SkillRow {
         SkillRow {
-            guide: false,
+            bundled: false,
             name: name.to_owned(),
             source: source.to_owned(),
             state,
@@ -2721,7 +2705,7 @@ mod tests {
 
         let mut code_mode = deepseek_code_core::modes::ModeConfig::default_code();
         code_mode.skills =
-            deepseek_code_core::modes::ResourceFilter::selected(["skill-creator".into()]);
+            deepseek_code_core::modes::SkillFilter::selected(["skill-creator".into()]);
         deepseek_code_core::modes::upsert_mode(&paths.data_dir, code_mode).unwrap();
         deepseek_code_core::modes::set_workspace_mode(&paths.data_dir, &workspace, "code").unwrap();
 
@@ -2766,12 +2750,12 @@ mod tests {
         assert_eq!(helper.state, SkillState::Off);
         assert_eq!(helper.source, "project");
 
-        deepseek_code_core::modes::set_mode_skill_enabled(
+        deepseek_code_core::modes::set_mode_skill_state(
             &paths.data_dir,
-            &workspace,
+            "code",
             "deepseek-browser-use",
-            true,
-            &["skill-creator".into()],
+            false,
+            None,
         )
         .unwrap();
         let reloaded = load(&paths, &session, Scope::Skills).await.unwrap();

@@ -426,8 +426,18 @@ pub async fn state_command(
     workspace: &std::path::Path,
     skill: Option<&str>,
     state: Option<&str>,
+    mode: Option<&str>,
 ) -> anyhow::Result<String> {
+    use deepseek_code_core::modes;
     use deepseek_code_core::skills::{discovery, states};
+    let mode = mode
+        .map(|query| {
+            modes::load(&paths.data_dir)
+                .find(query)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("Unknown mode {query:?}"))
+        })
+        .transpose()?;
     SkillsManager::with_path(paths.data_dir.join("skills")).ensure_installed()?;
     let stored = states::load(&paths.data_dir);
     let installed = discovery::installed_bundled_skills(&paths.data_dir);
@@ -438,9 +448,20 @@ pub async fn state_command(
             |command| discovery::is_bundled_path(&command.path, &paths.data_dir),
         )
     };
-    let line = |name: &str| {
-        let value = states::effective_in(&stored, name, is_bundled(name));
-        format!("{name}  {}", value.label())
+    let line = |name: &str, mode: Option<&modes::ModeConfig>| {
+        let bundled = is_bundled(name);
+        let global = states::effective_in(&stored, name, bundled).label();
+        match mode {
+            Some(mode) => {
+                let value = modes::effective_skill_state(mode, &stored, name, bundled);
+                format!(
+                    "{name}  {}  (mode: {}, global: {global})",
+                    value.label(),
+                    mode.id
+                )
+            }
+            None => format!("{name}  {global}"),
+        }
     };
     match (skill, state) {
         (None, _) => {
@@ -455,7 +476,7 @@ pub async fn state_command(
             );
             Ok(names
                 .iter()
-                .map(|name| line(name))
+                .map(|name| line(name, mode.as_ref()))
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
@@ -469,8 +490,20 @@ pub async fn state_command(
                     })?
                     .contains_key(name);
             anyhow::ensure!(known, "Unknown skill {name}");
-            let Some(label) = state else { return Ok(line(name)); };
+            let Some(label) = state else {
+                return Ok(line(name, mode.as_ref()));
+            };
             let update: states::SkillState = label.parse()?;
+            if let Some(mode) = mode {
+                let saved = modes::set_mode_skill_state(
+                    &paths.data_dir,
+                    &mode.id,
+                    name,
+                    is_bundled(name),
+                    Some(update),
+                )?;
+                return Ok(line(name, Some(&saved)));
+            }
             states::set(&paths.data_dir, name, update)?;
             Ok(format!("{name}  {}", update.label()))
         }
@@ -699,7 +732,7 @@ mod tests {
         let paths = RuntimePaths::new(temp.path().join("data")).unwrap();
 
         // No states file yet: bundled built-in skills are off by default.
-        let shown = state_command(&paths, &workspace, Some("translate-zh-en"), None)
+        let shown = state_command(&paths, &workspace, Some("translate-zh-en"), None, None)
             .await
             .unwrap();
         assert_eq!(shown, "translate-zh-en  off");
@@ -710,10 +743,11 @@ mod tests {
             &workspace,
             Some("translate-zh-en"),
             Some("user-only"),
+            None,
         )
         .await
         .unwrap();
-        let shown = state_command(&paths, &workspace, Some("translate-zh-en"), None)
+        let shown = state_command(&paths, &workspace, Some("translate-zh-en"), None, None)
             .await
             .unwrap();
         assert_eq!(shown, "translate-zh-en  user-only");
@@ -734,41 +768,42 @@ mod tests {
         .unwrap();
         let paths = RuntimePaths::new(data).unwrap();
 
-        let set = state_command(&paths, &workspace, Some("demo"), Some("user-only"))
+        let set = state_command(&paths, &workspace, Some("demo"), Some("user-only"), None)
             .await
             .unwrap();
         assert!(set.contains("demo") && set.contains("user-only"), "{set}");
 
-        let listing = state_command(&paths, &workspace, None, None).await.unwrap();
+        let listing = state_command(&paths, &workspace, None, None, None)
+            .await
+            .unwrap();
         assert!(
             listing.lines().any(|line| line == "demo  user-only"),
             "{listing}"
         );
 
-        let error = state_command(&paths, &workspace, Some("demo"), Some("bogus"))
+        let error = state_command(&paths, &workspace, Some("demo"), Some("bogus"), None)
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("name-only"), "{error}");
 
-        let error = state_command(&paths, &workspace, Some("nope"), Some("off"))
+        let error = state_command(&paths, &workspace, Some("nope"), Some("off"), None)
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("Unknown skill nope"), "{error}");
 
-        state_command(&paths, &workspace, Some("demo"), Some("off"))
+        state_command(&paths, &workspace, Some("demo"), Some("off"), None)
             .await
             .unwrap();
-        let listing = state_command(&paths, &workspace, None, None).await.unwrap();
-        assert!(
-            listing.lines().any(|line| line == "demo  off"),
-            "{listing}"
-        );
+        let listing = state_command(&paths, &workspace, None, None, None)
+            .await
+            .unwrap();
+        assert!(listing.lines().any(|line| line == "demo  off"), "{listing}");
         let commands = load_for_workspace(&paths, &workspace).await.unwrap();
         assert!(!commands.contains_key("/demo"));
 
-        state_command(&paths, &workspace, Some("demo"), Some("user-only"))
+        state_command(&paths, &workspace, Some("demo"), Some("user-only"), None)
             .await
             .unwrap();
         let commands = load_for_workspace(&paths, &workspace).await.unwrap();

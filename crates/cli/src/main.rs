@@ -1251,15 +1251,23 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             use skill_commands::listing;
             let workspace = std::env::current_dir()?;
-            if let SkillsCommands::State { skill, state } = action {
-                println!("{}", skill_commands::state_command(
-                    &paths, &workspace, skill.as_deref(), state.as_deref(),
-                ).await?);
+            if let SkillsCommands::State(args) = action {
+                println!(
+                    "{}",
+                    skill_commands::state_command(
+                        &paths,
+                        &workspace,
+                        args.skill.as_deref(),
+                        args.state.as_deref(),
+                        args.mode.as_deref(),
+                    )
+                    .await?
+                );
                 return Ok(());
             }
             let mut entries = listing::load(&paths, &workspace).await?;
             match action {
-                SkillsCommands::ImportLegacy { .. } | SkillsCommands::State { .. } => unreachable!(),
+                SkillsCommands::ImportLegacy { .. } | SkillsCommands::State(_) => unreachable!(),
                 SkillsCommands::List | SkillsCommands::Search { .. } => {
                     if let SkillsCommands::Search { query } = action {
                         let query = query.to_lowercase();
@@ -2661,16 +2669,21 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             let words: Vec<&str> = line.trim().split_whitespace().collect();
             if words.first() == Some(&"/skills") && words.get(1) == Some(&"state") {
-                if words.len() > 4 {
-                    command_eprintln!("Usage: /skills state [NAME [STATE]]");
-                    continue;
-                }
-                let skill = words.get(2).copied();
-                let state = words.get(3).copied();
-                match skill_commands::state_command(&paths, &session.workspace, skill, state).await {
+                use clap::Parser;
+                let args = match args::SkillStateArgs::try_parse_from(&words[1..]) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        command_eprintln!("{error}");
+                        continue;
+                    }
+                };
+                let skill = args.skill.as_deref();
+                let state = args.state.as_deref();
+                match skill_commands::state_command(&paths, &session.workspace, skill, state, args.mode.as_deref()).await {
                     Ok(text) => {
                         if let Some(state) = state {
                             match reload_skill_commands(&paths, &session.workspace, &mut skills, &mut input).await {
+                                Ok(count) if args.mode.is_some() => command_eprintln!("Reloaded: {count} skill commands · {text}"),
                                 Ok(count) => command_eprintln!("Reloaded: {count} skill commands · {} is now {state}.", skill.unwrap_or_default()),
                                 Err(error) => command_eprintln!("Error: {error:#}"),
                             }

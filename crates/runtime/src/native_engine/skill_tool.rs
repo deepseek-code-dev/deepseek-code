@@ -832,14 +832,16 @@ mod tests {
             "---\nenabled: [private\n---\nBody",
         )
         .unwrap();
-        crate::modes::set_mode_skill_enabled(
-            &root,
-            &workspace,
-            "project-docs",
-            false,
-            &["manual-fixture".into()],
-        )
-        .unwrap();
+        for name in ["project-docs", "data-fixture"] {
+            crate::modes::set_mode_skill_state(
+                &root,
+                "code",
+                name,
+                name == "project-docs",
+                Some(crate::skills::states::SkillState::Off),
+            )
+            .unwrap();
+        }
         let result = executor
             .execute_skill_tool(
                 &json!({"skills":["project-docs", "data-fixture", "broken", "missing"]}),

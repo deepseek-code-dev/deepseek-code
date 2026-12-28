@@ -22,7 +22,7 @@ fn default_mode_id() -> String {
     DEFAULT_MODE_ID.to_owned()
 }
 
-/// Which tools, MCP servers or skills a mode enables.
+/// Which tools or MCP servers a mode enables.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ResourceFilter {
@@ -89,6 +89,107 @@ impl ResourceFilter {
     }
 }
 
+/// Skills can follow global defaults with exceptions. Keep this separate from
+/// tool and MCP allowlists so those never interpret an exclusion as `all`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum SkillPolicy {
+    #[default]
+    All,
+    Selected {
+        #[serde(default)]
+        items: BTreeSet<String>,
+    },
+    Excluded {
+        #[serde(default)]
+        items: BTreeSet<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFilter {
+    #[serde(flatten)]
+    pub policy: SkillPolicy,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    states: BTreeMap<String, SkillState>,
+}
+
+impl SkillFilter {
+    pub fn selected(items: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            policy: SkillPolicy::Selected {
+                items: items.into_iter().collect(),
+            },
+            ..Self::default()
+        }
+    }
+
+    fn normalize(&mut self) {
+        let items = match &mut self.policy {
+            SkillPolicy::All => return,
+            SkillPolicy::Selected { items } | SkillPolicy::Excluded { items } => items,
+        };
+        *items = items
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if matches!(&self.policy, SkillPolicy::Excluded { items } if items.is_empty()) {
+            self.policy = SkillPolicy::All;
+        }
+    }
+
+    pub fn effective(&self, name: &str, global: SkillState, locked: bool) -> SkillState {
+        if locked {
+            return global;
+        }
+        match &self.policy {
+            SkillPolicy::Selected { items } if !items.contains(name) => return SkillState::Off,
+            SkillPolicy::Excluded { items } if items.contains(name) => return SkillState::Off,
+            _ => {}
+        }
+        self.states.get(name).copied().unwrap_or_else(|| {
+            if global == SkillState::Off && matches!(self.policy, SkillPolicy::Selected { .. }) {
+                SkillState::User
+            } else {
+                global
+            }
+        })
+    }
+
+    /// A checkbox changes membership, not the user's chosen invocation style.
+    pub fn toggle(&mut self, name: &str, enabled: bool, global: SkillState) {
+        match &mut self.policy {
+            SkillPolicy::All if !enabled => {
+                self.policy = SkillPolicy::Excluded {
+                    items: BTreeSet::from([name.to_owned()]),
+                };
+            }
+            SkillPolicy::All => {}
+            SkillPolicy::Excluded { items } => {
+                if enabled {
+                    items.remove(name);
+                    if items.is_empty() {
+                        self.policy = SkillPolicy::All;
+                    }
+                } else {
+                    items.insert(name.to_owned());
+                }
+            }
+            SkillPolicy::Selected { items } => {
+                if enabled {
+                    items.insert(name.to_owned());
+                } else {
+                    items.remove(name);
+                }
+            }
+        }
+        if enabled && self.effective(name, global, false) == SkillState::Off {
+            self.states.insert(name.to_owned(), SkillState::User);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeConfig {
     pub id: String,
@@ -98,7 +199,7 @@ pub struct ModeConfig {
     #[serde(default)]
     pub mcp_servers: ResourceFilter,
     #[serde(default)]
-    pub skills: ResourceFilter,
+    pub skills: SkillFilter,
     /// Built-in tools and the user's own tools, by exact name. MCP tools follow
     /// `mcp_servers`.
     #[serde(default)]
@@ -112,7 +213,7 @@ impl ModeConfig {
             name: "Code".to_owned(),
             description: "Default coding mode".to_owned(),
             mcp_servers: ResourceFilter::All,
-            skills: ResourceFilter::All,
+            skills: SkillFilter::default(),
             tools: ResourceFilter::All,
         }
     }
@@ -124,7 +225,7 @@ impl ModeConfig {
             name: name.to_owned(),
             description: description.to_owned(),
             mcp_servers: ResourceFilter::selected([]),
-            skills: ResourceFilter::selected([]),
+            skills: SkillFilter::selected([]),
             tools: ResourceFilter::selected(tools.iter().map(|tool| (*tool).to_owned())),
         }
     }
@@ -481,35 +582,46 @@ pub fn set_mode_mcp_enabled(
     Ok(updated)
 }
 
-/// Enable or disable one skill strictly within `workspace`'s active mode
-/// (without affecting other modes).
-pub fn set_mode_skill_enabled(
+/// Change one named mode without switching workspaces or writing global states.
+/// `None` restores the previous invocation style when toggling a checkbox on.
+pub fn set_mode_skill_state(
     data_dir: &Path,
-    workspace: &Path,
-    skill_name: &str,
-    enabled: bool,
-    currently_enabled_skills: &[String],
+    query: &str,
+    name: &str,
+    bundled: bool,
+    state: Option<SkillState>,
 ) -> Result<ModeConfig> {
     let mut store = load(data_dir);
-    let active_id = store.active_id_for_workspace(Some(workspace)).to_owned();
-    let mode = store
+    let mut mode = store
+        .find(query)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Unknown mode {query:?}"))?;
+    let stored = skill_states::load(data_dir);
+    let global = skill_states::effective_in(&stored, name, bundled);
+    let enabled = state != Some(SkillState::Off);
+    ensure!(
+        !skill_states::is_tool_guide(name, bundled),
+        "{name} is a global tool guide; use /skills state {name} STATE without --mode"
+    );
+    ensure!(
+        !enabled || skill_states::stored_in(&stored, name, bundled) != Some(SkillState::Off),
+        "{name} is off globally; use /skills state {name} user without --mode first"
+    );
+    mode.skills.toggle(name, enabled, global);
+    if let Some(state) = state.filter(|_| enabled) {
+        mode.skills.states.remove(name);
+        if mode.skills.effective(name, global, false) != state {
+            mode.skills.states.insert(name.to_owned(), state);
+        }
+    }
+    let saved = store
         .modes
         .iter_mut()
-        .find(|m| m.id == active_id)
-        .expect("ModesStore always contains active mode");
-    let mut selected: BTreeSet<String> = match &mode.skills {
-        ResourceFilter::All => currently_enabled_skills.iter().cloned().collect(),
-        ResourceFilter::Selected { items } => items.iter().cloned().collect(),
-    };
-    if enabled {
-        selected.insert(skill_name.to_owned());
-    } else {
-        selected.remove(skill_name);
-    }
-    mode.skills = ResourceFilter::selected(selected);
-    let updated = mode.clone();
+        .find(|m| m.id == mode.id)
+        .expect("matched mode");
+    saved.skills = mode.skills.clone();
     save(data_dir, &store)?;
-    Ok(updated)
+    Ok(mode)
 }
 
 /// Add a tool to, or remove it from, the tool list of `workspace`'s active
@@ -653,21 +765,10 @@ pub fn effective_skill_state(
     name: &str,
     bundled: bool,
 ) -> SkillState {
-    match &mode.skills {
-        ResourceFilter::All => skill_states::effective_in(stored, name, bundled),
-        ResourceFilter::Selected { .. } => {
-            if mode.skills.allows_exact(name) {
-                match skill_states::effective_in(stored, name, bundled) {
-                    SkillState::Off => SkillState::User,
-                    state => state,
-                }
-            } else if skill_states::is_tool_guide(name, bundled) {
-                skill_states::effective_in(stored, name, bundled)
-            } else {
-                SkillState::Off
-            }
-        }
-    }
+    let global = skill_states::effective_in(stored, name, bundled);
+    let locked = skill_states::is_tool_guide(name, bundled)
+        || skill_states::stored_in(stored, name, bundled) == Some(SkillState::Off);
+    mode.skills.effective(name, global, locked)
 }
 
 #[cfg(test)]
@@ -684,7 +785,7 @@ mod tests {
         assert_eq!(store.active().id, "code");
         assert!(store.active().is_builtin());
         assert!(store.active().mcp_servers.is_all());
-        assert!(store.active().skills.is_all());
+        assert_eq!(store.active().skills, SkillFilter::default());
         assert!(store.active().tools.is_all());
         assert!(store.active().tool_guidance().is_none());
     }
@@ -699,7 +800,7 @@ mod tests {
                 name: "Research Mode".into(),
                 description: "Docs and web only".into(),
                 mcp_servers: ResourceFilter::selected(["github".into()]),
-                skills: ResourceFilter::selected(["deep-research".into(), "docx".into()]),
+                skills: SkillFilter::selected(["deep-research".into(), "docx".into()]),
                 tools: ResourceFilter::All,
             },
         )
@@ -728,7 +829,7 @@ mod tests {
             name: "Focus".into(),
             description: String::new(),
             mcp_servers: ResourceFilter::selected(["my.server".into()]),
-            skills: ResourceFilter::selected(["docx".into()]),
+            skills: SkillFilter::selected(["docx".into()]),
             tools: ResourceFilter::All,
         };
         let mut mcp_stored = BTreeMap::new();
@@ -746,16 +847,85 @@ mod tests {
         );
 
         let mut skill_stored = BTreeMap::new();
+        assert_eq!(
+            effective_skill_state(&mode, &skill_stored, "docx", true),
+            SkillState::User
+        );
         skill_stored.insert("docx".into(), SkillState::Off);
         skill_stored.insert("simplify".into(), SkillState::User);
         assert_eq!(
             effective_skill_state(&mode, &skill_stored, "docx", true),
-            SkillState::User
+            SkillState::Off
         );
         assert_eq!(
             effective_skill_state(&mode, &skill_stored, "simplify", false),
             SkillState::Off
         );
+    }
+
+    #[test]
+    fn skill_exceptions_follow_new_skills_and_preserve_invocation_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let change = |state| set_mode_skill_state(data, "Code", "demo", false, state).unwrap();
+        change(Some(SkillState::UserOnly));
+        change(Some(SkillState::Off));
+        let code = active_mode(data);
+        let stored = skill_states::load(data);
+        assert!(stored.is_empty());
+        assert_eq!(
+            serde_json::to_value(&code.skills).unwrap(),
+            serde_json::json!({
+                "type": "excluded", "items": ["demo"], "states": {"demo": "user-only"}
+            })
+        );
+        assert_eq!(
+            effective_skill_state(&code, &stored, "demo", false),
+            SkillState::Off
+        );
+        assert_eq!(
+            effective_skill_state(&code, &stored, "later", false),
+            SkillState::User
+        );
+        assert_eq!(
+            effective_skill_state(&code, &stored, "docx", true),
+            SkillState::Off
+        );
+        change(None);
+        let code = active_mode(data);
+        assert_eq!(code.skills.policy, SkillPolicy::All);
+        assert_eq!(
+            effective_skill_state(&code, &stored, "demo", false),
+            SkillState::UserOnly
+        );
+        change(Some(SkillState::User));
+        assert_eq!(active_mode(data).skills, SkillFilter::default());
+    }
+
+    #[test]
+    fn mode_writes_respect_global_off_and_do_not_switch_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let update = |name, state| set_mode_skill_state(data, "pi", name, true, Some(state));
+        update("docx", SkillState::Always).unwrap();
+        let before = load(data);
+        let pi = before.get("pi").unwrap();
+        assert_eq!(
+            effective_skill_state(pi, &BTreeMap::new(), "docx", true),
+            SkillState::Always
+        );
+        skill_states::set(data, "docx", SkillState::Off).unwrap();
+        skill_states::set(data, "dc-im-larksuite-bot-docs", SkillState::Off).unwrap();
+        assert_eq!(
+            effective_skill_state(pi, &skill_states::load(data), "docx", true),
+            SkillState::Off
+        );
+        for name in ["docx", "dc-im-larksuite-docs", "dc-vault"] {
+            assert!(update(name, SkillState::User).is_err());
+        }
+        assert_eq!(before, load(data));
+        assert_eq!(before.active(), &ModeConfig::default_code());
+        assert!(before.workspace_modes.is_empty());
     }
 
     #[test]
@@ -790,7 +960,7 @@ mod tests {
                 name: "Focused".into(),
                 description: String::new(),
                 mcp_servers: ResourceFilter::selected(["gh".into()]),
-                skills: ResourceFilter::selected(["alpha".into()]),
+                skills: SkillFilter::selected(["alpha".into()]),
                 tools: ResourceFilter::All,
             },
         )
@@ -831,7 +1001,7 @@ mod tests {
                 name: "Research".into(),
                 description: String::new(),
                 mcp_servers: ResourceFilter::selected(["gh".into()]),
-                skills: ResourceFilter::selected(["alpha".into()]),
+                skills: SkillFilter::selected(["alpha".into()]),
                 tools: ResourceFilter::All,
             },
         )
@@ -870,7 +1040,7 @@ mod tests {
                 name: "Android".into(),
                 description: "Android dev".into(),
                 mcp_servers: ResourceFilter::selected(["mobile-mcp".into()]),
-                skills: ResourceFilter::selected(["android-skill".into()]),
+                skills: SkillFilter::selected(["android-skill".into()]),
                 tools: ResourceFilter::All,
             },
         )
@@ -886,14 +1056,7 @@ mod tests {
             &["mobile-mcp".into(), "github".into()],
         )
         .unwrap();
-        set_mode_skill_enabled(
-            &data,
-            &proj_code,
-            "android-skill",
-            false,
-            &["android-skill".into(), "codegraph".into()],
-        )
-        .unwrap();
+        set_mode_skill_state(&data, "code", "android-skill", false, Some(SkillState::Off)).unwrap();
 
         let code_mode = active_mode_for_workspace(&data, Some(&proj_code));
         let android_mode = active_mode_for_workspace(&data, Some(&proj_android));
@@ -938,7 +1101,8 @@ mod tests {
             pi.tools.selected_items().unwrap(),
             ["Bash", "Edit", "Read", "Write"]
         );
-        assert!(!pi.mcp_servers.allows_mcp_server("gh") && !pi.skills.allows_exact("docx"));
+        assert!(!pi.mcp_servers.allows_mcp_server("gh"));
+        assert_eq!(pi.skills, SkillFilter::selected([]));
 
         let workspace = dir.path().join("project");
         std::fs::create_dir_all(&workspace).unwrap();

@@ -754,6 +754,12 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 
 11. 用 `/check` 触发宿主展开，然后让模型请求 `{"skills":["check",{"skill":"dep","mode":"recall"}]}`。确认正文只出现一次，依赖独立返回，CLI 标题为 `Skill(check, dep [recall])`。再给召回项加 `args`，确认报错定位 `skills[1].args`，不回显参数且整批没有执行。另测普通请求和不同参数不被错误去重。
 
+### N.1 模式内的技能开关
+
+1. 用独立数据目录启动默认 Code，`/skills` 中用方向键选中 `agent-mail`，空搜索框下按空格关闭（搜索后用 Enter 选择 `off`）。`/skills state agent-mail --mode code` 应显示 `off`、全局 `user`，`config/modes.json` 的 skills 为 `excluded`，只排除这一项。在数据目录新增一个个人技能，重启后确认新技能仍可调用。
+2. `/mode` 编辑 Code，Skills 页搜索并勾回 `agent-mail`，Ctrl+S 后应恢复 `all`。用 `/skills state agent-mail user-only --mode code` 验证只允许用户调用；切换到旧 `selected` 模式时原白名单应保留。`dcl skills state agent-mail --mode code` 不切换工作区。
+3. 全局执行 `dcl skills state agent-mail off`，即使某个模式白名单已选中，仍应返回 `off`。模式内尝试打开应提示先解除全局关闭，且其他模式和全局配置不变。内置工具指南仍只用全局设置管理。
+
 ### N0. 项目 alias
 
 1. 在一个 Git 项目里输入 `/alias`，面板顶部显示项目根目录。`Ctrl+A` 新增，名称填 `pull`，提示词用 `Ctrl+J` 换行，`Enter` 保存。确认文件是数据目录的 `alias/<项目目录名>/pull.md`。

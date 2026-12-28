@@ -205,19 +205,29 @@ pub fn effective_in(
     name: &str,
     bundled: bool,
 ) -> SkillState {
-    if let Some(&state) = states.get(name) {
-        return state;
-    }
-    if !bundled {
-        return default_state(name);
-    }
-    // Honor an existing choice after the rename without registering a second skill.
-    if name == "dc-im-larksuite-docs" {
-        if let Some(&state) = states.get("dc-im-larksuite-bot-docs") {
-            return state;
+    stored_in(states, name, bundled).unwrap_or_else(|| {
+        if bundled {
+            bundled_default_state(name)
+        } else {
+            default_state(name)
         }
-    }
-    bundled_default_state(name)
+    })
+}
+
+/// Unlike a built-in default of `off`, an explicit `off` binds every mode.
+pub fn stored_in(
+    states: &BTreeMap<String, SkillState>,
+    name: &str,
+    bundled: bool,
+) -> Option<SkillState> {
+    states.get(name).copied().or_else(|| {
+        // Honor an existing choice after the rename without registering a second skill.
+        if bundled && name == "dc-im-larksuite-docs" {
+            states.get("dc-im-larksuite-bot-docs").copied()
+        } else {
+            None
+        }
+    })
 }
 
 pub fn get(data_dir: &Path, name: &str) -> SkillState {
@@ -340,7 +350,7 @@ mod tests {
     fn tool_guides_load_in_every_mode_without_a_listing() {
         let root = PathBuf::from("/data/skills/bundled");
         let mut mode = crate::modes::ModeConfig::default_code();
-        mode.skills = crate::modes::ResourceFilter::selected(["dc-docs".into()]);
+        mode.skills = crate::modes::SkillFilter::selected(["dc-docs".into()]);
         let apply = |states: &[(&str, SkillState)]| {
             let mut commands: BTreeMap<_, _> = ["dc-docs", "dc-vault", "project-docs"]
                 .into_iter()

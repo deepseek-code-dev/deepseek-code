@@ -1231,7 +1231,7 @@ pub enum SkillsCommands {
     },
     List,
     /// Show or set a skill's state: off, user, name-only, user-only or always.
-    State { skill: Option<String>, state: Option<String> },
+    State(SkillStateArgs),
     Search {
         query: String,
     },
@@ -1243,6 +1243,17 @@ pub enum SkillsCommands {
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
+}
+
+/// Show or set a skill's state: off, user, name-only, user-only or always.
+#[derive(Debug, Parser)]
+#[command(name = "/skills state")]
+pub struct SkillStateArgs {
+    pub skill: Option<String>,
+    pub state: Option<String>,
+    /// Read or change only this mode (ID or name). Global off takes precedence.
+    #[arg(long)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1444,6 +1455,7 @@ mod tests {
         use clap::Parser;
         let help = super::Cli::try_parse_from(["dcl", "skills", "state", "--help"]).unwrap_err().to_string();
         let (_, slash) = deepseek_code_core::cli_commands::COMMANDS.iter().find(|(cmd, _)| *cmd == "/skills").unwrap();
+        assert!(help.contains("--mode") && slash.contains("--mode"));
         for state in ["off", "user", "name-only", "user-only", "always"] {
             assert!(help.split("Usage:").next().unwrap().contains(state) && slash.contains(state), "{help} {slash}");
         }

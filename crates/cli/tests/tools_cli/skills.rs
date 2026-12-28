@@ -902,6 +902,48 @@ fn run_skills(data: &std::path::Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn skills_state_mode_edits_are_scoped_and_do_not_freeze_discovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let state = |args: &[&str], success: bool| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dcl"))
+            .args(["--data-dir", data.to_str().unwrap(), "skills", "state"])
+            .args(args)
+            .env_remove("DEEPSEEK_CODE_DATA_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{args:?}: {output:?}");
+        String::from_utf8(if success {
+            output.stdout
+        } else {
+            output.stderr
+        })
+        .unwrap()
+    };
+    let mail = "agent-mail";
+    assert!(
+        state(&[mail, "off", "--mode", "code"], true).contains("off  (mode: code, global: user)")
+    );
+    assert_eq!(state(&[mail], true).trim(), "agent-mail  user");
+    let personal = data.join("skills/later-fixture");
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(personal.join("SKILL.md"), "Personal fixture").unwrap();
+    let row = |name| run_skills(&data, &["search", name])[0].clone();
+    assert_eq!(row(mail)["modeEnabled"], false);
+    assert_eq!(row("later-fixture")["modelInvocable"], true);
+    state(&["--mode=code", mail, "user-only"], true);
+    let item = row(mail);
+    assert_eq!(item["userInvocable"], true);
+    assert_eq!(item["modelInvocable"], false);
+    assert!(state(&["--mode", "code"], true).contains("agent-mail  user-only"));
+    assert!(state(&[mail, "--mode", "pi"], true).contains("off  (mode: pi"));
+    assert!(state(&[mail, "user", "--mode", "missing"], false).contains("Unknown mode"));
+    state(&[mail, "off"], true);
+    assert!(state(&[mail, "user", "--mode", "code"], false).contains("off globally"));
+    assert_eq!(row(mail)["modeEnabled"], false);
+}
+
+#[test]
 fn skills_list_distinguishes_installed_state_from_mode_and_model_access() {
     use deepseek_code_core::{modes, skills::states};
 
@@ -911,14 +953,9 @@ fn skills_list_distinguishes_installed_state_from_mode_and_model_access() {
     std::fs::create_dir_all(&personal).unwrap();
     std::fs::write(personal.join("SKILL.md"), "Personal fixture").unwrap();
     states::set(&data, "skill-creator", states::SkillState::UserOnly).unwrap();
-    modes::set_mode_skill_enabled(
-        &data,
-        &std::env::current_dir().unwrap(),
-        "project-docs",
-        false,
-        &["skill-creator".into(), "task-template".into()],
-    )
-    .unwrap();
+    let mut code = modes::ModeConfig::default_code();
+    code.skills = modes::SkillFilter::selected(["skill-creator".into(), "task-template".into()]);
+    modes::upsert_mode(&data, code).unwrap();
     let list = run_skills(&data, &["list"]);
     let row = |name: &str| {
         list.as_array()

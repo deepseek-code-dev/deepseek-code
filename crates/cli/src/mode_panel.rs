@@ -9,7 +9,9 @@ use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use deepseek_code_core::{
     mcp::states::{self as mcp_states, McpState},
-    modes::{self, ModeConfig, ModesStore, ResourceFilter, DEFAULT_MODE_ID},
+    modes::{
+        self, ModeConfig, ModesStore, ResourceFilter, SkillFilter, SkillPolicy, DEFAULT_MODE_ID,
+    },
     runtime::RuntimePaths,
     services::customization,
     skills::states::{self as skill_states, SkillState},
@@ -33,6 +35,7 @@ pub(crate) struct SkillOption {
     pub name: String,
     pub source: String,
     pub state: SkillState,
+    pub locked: bool,
 }
 
 /// A built-in tool, or one the user added.
@@ -63,6 +66,7 @@ struct Choice {
     detail: String,
     /// Checked while the mode follows the global settings.
     on_globally: bool,
+    locked: bool,
 }
 
 impl ResourceCatalog {
@@ -85,6 +89,7 @@ impl ResourceCatalog {
                         name: server.name.clone(),
                         detail: format!("{} \u{b7} {status}", server.id),
                         on_globally: server.enabled && server.state != McpState::Off,
+                        locked: false,
                     }
                 })
                 .collect(),
@@ -94,8 +99,14 @@ impl ResourceCatalog {
                 .map(|skill| Choice {
                     key: skill.name.clone(),
                     name: skill.name.clone(),
-                    detail: format!("{} \u{b7} {}", skill.source, skill.state.label()),
+                    detail: format!(
+                        "{} · global: {}{}",
+                        skill.source,
+                        skill.state.label(),
+                        if skill.locked { " (global only)" } else { "" }
+                    ),
                     on_globally: skill.state != SkillState::Off,
+                    locked: skill.locked,
                 })
                 .collect(),
             EditorTab::Tools => self
@@ -110,6 +121,7 @@ impl ResourceCatalog {
                         crate::tool_settings::summary(tool.loading)
                     ),
                     on_globally: tool.is_on(),
+                    locked: false,
                 })
                 .collect(),
         }
@@ -119,9 +131,11 @@ impl ResourceCatalog {
 /// The edit state of one checklist tab.
 #[derive(Clone, Debug, Default)]
 struct Checklist {
-    /// Follow the global settings instead of `selected`.
+    /// Follow global settings, possibly with skill exceptions.
     all: bool,
     selected: BTreeSet<String>,
+    /// Keep the actual policy, including names absent from this workspace.
+    skills: Option<SkillFilter>,
     filter: String,
     cursor: usize,
 }
@@ -136,8 +150,26 @@ impl Checklist {
         list
     }
 
+    fn from_skills(filter: &SkillFilter, catalog: &ResourceCatalog) -> Self {
+        let selected = catalog
+            .skills
+            .iter()
+            .filter(|s| filter.effective(&s.name, s.state, s.locked) != SkillState::Off)
+            .map(|s| s.name.clone())
+            .collect();
+        Self {
+            all: !matches!(filter.policy, SkillPolicy::Selected { .. }),
+            selected,
+            skills: Some(filter.clone()),
+            ..Self::default()
+        }
+    }
+
     fn inherit(&mut self, choices: &[Choice]) {
         self.all = true;
+        if self.skills.is_some() {
+            self.skills = Some(SkillFilter::default());
+        }
         self.selected = choices
             .iter()
             .filter(|choice| choice.on_globally)
@@ -170,6 +202,27 @@ impl Checklist {
         self.cursor = 0;
     }
 
+    fn set_checked(&mut self, choice: &Choice, checked: bool) {
+        if choice.locked {
+            return;
+        }
+        if let Some(filter) = &mut self.skills {
+            let global = if choice.on_globally {
+                SkillState::User
+            } else {
+                SkillState::Off
+            };
+            filter.toggle(&choice.key, checked, global);
+        } else {
+            self.all = false;
+        }
+        if checked {
+            self.selected.insert(choice.key.clone());
+        } else {
+            self.selected.remove(&choice.key);
+        }
+    }
+
     fn handle_key(&mut self, choices: &[Choice], code: KeyCode, control: bool) {
         let visible = self.visible(choices);
         let last = visible.len().saturating_sub(1);
@@ -178,24 +231,15 @@ impl Checklist {
             KeyCode::Down => self.cursor = (self.cursor + 1).min(last),
             KeyCode::Char(' ') => {
                 if let Some(choice) = visible.get(self.cursor.min(last)) {
-                    self.all = false;
-                    if !self.selected.remove(&choice.key) {
-                        self.selected.insert(choice.key.clone());
-                    }
+                    self.set_checked(choice, !self.selected.contains(&choice.key));
                 }
             }
             KeyCode::Char('a' | 'A') if control => {
-                self.all = false;
-                let keys = visible.iter().map(|choice| choice.key.clone());
-                if visible
+                let checked = visible
                     .iter()
-                    .all(|choice| self.selected.contains(&choice.key))
-                {
-                    for key in keys {
-                        self.selected.remove(&key);
-                    }
-                } else {
-                    self.selected.extend(keys);
+                    .any(|c| !c.locked && !self.selected.contains(&c.key));
+                for choice in visible {
+                    self.set_checked(choice, checked);
                 }
             }
             KeyCode::Char('r' | 'R') if control => self.inherit(choices),
@@ -313,7 +357,7 @@ impl EditorState {
             id: String::new(),
             description: String::new(),
             mcp: Checklist::default(),
-            skills: Checklist::default(),
+            skills: Checklist::from_skills(&SkillFilter::selected([]), catalog),
             tools: Checklist::from_filter(
                 &ResourceFilter::All,
                 &catalog.choices(EditorTab::Tools),
@@ -334,7 +378,7 @@ impl EditorState {
             id: mode.id.clone(),
             description: mode.description.clone(),
             mcp: list(&mode.mcp_servers, EditorTab::Mcp),
-            skills: list(&mode.skills, EditorTab::Skills),
+            skills: Checklist::from_skills(&mode.skills, catalog),
             tools: list(&mode.tools, EditorTab::Tools),
             notice: None,
         }
@@ -384,7 +428,7 @@ impl EditorState {
             name: self.name.trim().to_owned(),
             description: self.description.trim().to_owned(),
             mcp_servers: self.mcp.to_filter(),
-            skills: self.skills.to_filter(),
+            skills: self.skills.skills.clone().expect("Skills tab has a policy"),
             tools: self.tools.to_filter(),
         }
     }
@@ -553,16 +597,17 @@ pub(crate) fn search_box_lines(query: &str, width: usize) -> (Vec<DisplayLine>, 
 
 /// `1/2 MCPs · 5/39 skills · 4/60 tools`: what the mode turns on, of everything.
 fn resource_summary(mode: &ModeConfig, catalog: &ResourceCatalog) -> String {
-    [
-        (&mode.mcp_servers, EditorTab::Mcp, "MCPs"),
-        (&mode.skills, EditorTab::Skills, "skills"),
-        (&mode.tools, EditorTab::Tools, "tools"),
-    ]
-    .map(|(filter, tab, unit)| {
+    let count = |filter: &ResourceFilter, tab, unit: &str| {
         let choices = catalog.choices(tab);
         let enabled = Checklist::from_filter(filter, &choices).selected.len();
         format!("{enabled}/{} {unit}", choices.len())
-    })
+    };
+    let skills = Checklist::from_skills(&mode.skills, catalog);
+    [
+        count(&mode.mcp_servers, EditorTab::Mcp, "MCPs"),
+        format!("{}/{} skills", skills.selected.len(), catalog.skills.len()),
+        count(&mode.tools, EditorTab::Tools, "tools"),
+    ]
     .join(" \u{b7} ")
 }
 
@@ -828,7 +873,9 @@ fn render_editor_checklist(
         EditorTab::Skills => ("skills", "skill", "No skills found."),
         EditorTab::Details | EditorTab::Tools => ("tools", "tool", "No tools found."),
     };
-    let policy = if list.all {
+    let policy = if list.all && tab == EditorTab::Skills {
+        "  mode: inherit globally enabled skills with exceptions (Ctrl+R reset)".to_owned()
+    } else if list.all {
         format!("  mode: inherit all globally enabled {what} (Space toggles into custom list)")
     } else {
         format!("  mode: custom {one} allowlist (Ctrl+R inherit all)")
@@ -1167,7 +1214,7 @@ fn handle_editor_key(
                 !draft.name.is_empty()
                     || !draft.description.is_empty()
                     || !editor.mcp.selected.is_empty()
-                    || !editor.skills.selected.is_empty()
+                    || draft.skills != SkillFilter::selected([])
             } else {
                 editor
                     .original_id
@@ -1330,11 +1377,15 @@ pub(crate) async fn load_catalog(
         .map(|(name, cmd)| {
             let is_bundled = cmd.path.starts_with(&bundled);
             let state = skill_states::effective_in(&stored_skill_states, &name, is_bundled);
+            let locked = skill_states::is_tool_guide(&name, is_bundled)
+                || skill_states::stored_in(&stored_skill_states, &name, is_bundled)
+                    == Some(SkillState::Off);
             let source = skill_source_label(&name, &cmd.path, workspace, &paths.data_dir);
             SkillOption {
                 name,
                 source,
                 state,
+                locked,
             }
         })
         .collect();
@@ -1505,11 +1556,13 @@ mod tests {
                     name: "deep-research".into(),
                     source: "built-in".into(),
                     state: SkillState::User,
+                    locked: false,
                 },
                 SkillOption {
                     name: "docx".into(),
                     source: "built-in".into(),
                     state: SkillState::Off,
+                    locked: false,
                 },
             ],
             tools: ["Bash", "Grep", "ListDir"]
@@ -1573,7 +1626,7 @@ mod tests {
             research.mcp_servers,
             ResourceFilter::selected(["gh".into()])
         );
-        assert_eq!(research.skills, ResourceFilter::selected(["docx".into()]));
+        assert_eq!(research.skills, SkillFilter::selected(["docx".into()]));
         assert_eq!(research.tools, ResourceFilter::selected(["Bash".into()]));
     }
 
@@ -1622,6 +1675,31 @@ mod tests {
     }
 
     #[test]
+    fn editing_inherited_skills_keeps_unseen_exclusions_and_skips_global_off() {
+        let mut catalog = test_catalog();
+        catalog.skills[1].locked = true;
+        let mut mode = ModeConfig::default_code();
+        mode.skills
+            .toggle("another-project", false, SkillState::User);
+        let mut editor = EditorState::for_edit(&mode, &catalog);
+        let choices = catalog.choices(EditorTab::Skills);
+        assert_eq!(editor.to_mode_config(), mode);
+        editor
+            .skills
+            .handle_key(&choices, KeyCode::Char(' '), false);
+        assert_eq!(
+            editor.to_mode_config().skills.policy,
+            SkillPolicy::Excluded {
+                items: BTreeSet::from(["another-project".into(), "deep-research".into()]),
+            }
+        );
+        editor.skills.handle_key(&choices, KeyCode::Char('a'), true);
+        assert_eq!(editor.to_mode_config(), mode);
+        editor.skills.handle_key(&choices, KeyCode::Char('r'), true);
+        assert_eq!(editor.to_mode_config().skills, SkillFilter::default());
+    }
+
+    #[test]
     fn esc_after_unsaved_toggle_warns_and_uppercase_ctrl_s_saves() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
@@ -1651,7 +1729,10 @@ mod tests {
             "Esc should warn when discarding unsaved mode edits: {:?}",
             state.notice
         );
-        assert_eq!(modes::load(&paths.data_dir).get("code").unwrap().skills, ResourceFilter::All);
+        assert_eq!(
+            modes::load(&paths.data_dir).get("code").unwrap().skills,
+            SkillFilter::default()
+        );
 
         // Edit again, toggle "docx", and save with uppercase Ctrl+S (CapsLock).
         handle_key(&paths, &mut state, KeyCode::Tab, KeyModifiers::NONE);
@@ -1662,9 +1743,11 @@ mod tests {
         handle_key(&paths, &mut state, KeyCode::Char('S'), KeyModifiers::CONTROL);
 
         assert!(matches!(state.view, View::Overview));
+        let code = modes::active_mode(&paths.data_dir);
+        assert_eq!(code.skills.policy, SkillPolicy::All);
         assert_eq!(
-            modes::load(&paths.data_dir).get("code").unwrap().skills,
-            ResourceFilter::selected(["deep-research".into(), "docx".into()])
+            code.skills.effective("docx", SkillState::Off, false),
+            SkillState::User
         );
     }
 }
