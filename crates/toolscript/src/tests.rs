@@ -1621,3 +1621,77 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
     assert_eq!(outcome.value["rawCryptoHidden"], json!("undefined"));
     assert!(outcome.logs.contains("compat ok"));
 }
+
+const MINIMAL_PRELUDE: &str = r#"(() => {
+  const call = __toolscript_host_call;
+  const parse = JSON.parse;
+  const args = parse(__toolscript_args);
+  for (const name of ['__toolscript_host_call', '__toolscript_log', '__toolscript_sleep', '__toolscript_args', '__toolscript_config']) {
+    delete globalThis[name];
+  }
+  globalThis.host = Object.freeze({ args, op: async (name, value) => parse(await call(name, value)) });
+})();"#;
+
+fn custom_engine(handler: Arc<RecordingHandler>, source: &str) -> ToolScriptEngine {
+    ToolScriptEngine::new(handler).with_prelude(CustomPrelude {
+        name: "custom-prelude.js".into(),
+        source: source.into(),
+    })
+}
+
+#[test]
+fn custom_prelude_exposes_no_toolscript_or_node_api() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let engine = custom_engine(handler.clone(), MINIMAL_PRELUDE);
+    let outcome = block_on(engine.run(
+        r#"const seen = {};
+        for (const name of ['tools', 'require', 'fs', 'path', 'process', 'Buffer', 'console', 'log', 'args', 'setTimeout',
+          '__toolscript_host_call', '__toolscript_fs_op', '__toolscript_crypto_hash', '__toolscript_sleep', '__toolscript_args']) {
+          seen[name] = typeof globalThis[name];
+        }
+        const reply = await host.op('ping', { text: host.args.text });
+        return { seen, reply };"#,
+        &json!({"text": "中文 'x'"}),
+        &Cancellation::new(),
+    ))
+    .unwrap();
+    for (name, kind) in outcome.value["seen"].as_object().unwrap() {
+        assert_eq!(kind, "undefined", "{name} must not be reachable");
+    }
+    assert_eq!(outcome.value["reply"]["ok"], true);
+    assert_eq!(outcome.value["reply"]["value"]["text"], "中文 'x'");
+    assert_eq!(handler.records()[0].name, "ping");
+}
+
+#[test]
+fn custom_prelude_that_leaves_a_bridge_is_refused() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let engine = custom_engine(handler.clone(), "globalThis.kept = 1;");
+    let error = block_on(engine.run("return 1", &json!({}), &Cancellation::new())).unwrap_err();
+    assert!(matches!(error, ToolScriptError::Engine { ref message } if message.contains("__toolscript_host_call")));
+    assert!(handler.records().is_empty());
+}
+
+#[test]
+fn custom_prelude_keeps_function_source_for_page_code() {
+    let handler = Arc::new(RecordingHandler::new(Mode::Echo));
+    let engine = custom_engine(handler, MINIMAL_PRELUDE);
+    let outcome = block_on(engine.run(
+        r#"function plain(a) { return a + 1; }
+        const arrow = (id) => document.getElementById(id).textContent;
+        const asyncArrow = async (x) => { await 0; return x; };
+        return [plain, arrow, asyncArrow, async function named() {}].map(f => Function.prototype.toString.call(f));"#,
+        &json!({}),
+        &Cancellation::new(),
+    ))
+    .unwrap();
+    assert_eq!(
+        outcome.value,
+        json!([
+            "function plain(a) { return a + 1; }",
+            "(id) => document.getElementById(id).textContent",
+            "async (x) => { await 0; return x; }",
+            "async function named() {}"
+        ])
+    );
+}

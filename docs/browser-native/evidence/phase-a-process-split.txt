@@ -1,0 +1,15 @@
+== executed programs (side, path, result): count
+9 ('chrome', '/opt/cft/chrome-linux64/chrome', 'ok')
+6 ('chrome', '/opt/cft/chrome-linux64/chrome_crashpad_handler', 'ok')
+3 ('chrome', '/proc/self/exe', 'ok')
+1 ('controller', '/work/deepseek-code/target/debug/build/deepseek-code-browser-use-rs/02f2d7ec4f8a7162/out/live_driver-02f2d7ec4f8a7162', 'ok')
+== connections (side, address): count
+21 ('chrome', '/run/dbus/system_bus_socket')
+6 ('chrome', '/var/run/nscd/socket')
+16 ('chrome', '127.0.0.1')
+3 ('chrome', '142.250.98.84')
+6 ('chrome', '142.251.107.84')
+3 ('chrome', '172.253.147.101')
+6 ('chrome', '173.194.216.100')
+141 ('chrome', '203.0.113.53')
+3 ('controller', '127.0.0.1')

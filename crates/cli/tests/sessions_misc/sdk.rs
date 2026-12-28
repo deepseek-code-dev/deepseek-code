@@ -8,6 +8,8 @@ mod prompt_suggestion;
 mod http_scopes;
 #[path = "sdk/toolscript_approval.rs"]
 mod toolscript_approval;
+#[path = "sdk/native_browser.rs"]
+mod native_browser;
 #[path = "sdk/interrupt_usage.rs"]
 mod interrupt_usage;
 #[path = "sdk/recovery_interrupt.rs"]

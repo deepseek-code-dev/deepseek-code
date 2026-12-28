@@ -101,8 +101,9 @@ const USER_ONLY_BY_DEFAULT: [&str; 2] = ["translate-zh-en", "translate-en-zh"];
 /// Built-in skills that explain a built-in tool. The tool, its load reminder
 /// or the system prompt names them, so they need no line in the skill list,
 /// and a mode that leaves them out still lets the model load them.
-const TOOL_GUIDES: [&str; 5] = [
+const TOOL_GUIDES: [&str; 6] = [
     "computer-use",
+    "dc-browser-use-docs",
     "dc-lsp-docs",
     "dc-toolscript-docs",
     "dc-vault",
@@ -136,6 +137,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         "skill-creator"
         | "cft-docs"
         | "computer-use"
+        | "dc-browser-use-docs"
         | "dc-docs"
         | "dc-im-dingtalk-docs"
         | "dc-im-feishu-docs"
@@ -479,6 +481,7 @@ mod tests {
         for name in [
             "skill-creator",
             "cft-docs",
+            "dc-browser-use-docs",
             "dc-docs",
             "dc-im-dingtalk-docs",
             "dc-im-feishu-docs",

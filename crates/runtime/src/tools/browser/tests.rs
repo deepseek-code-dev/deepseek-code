@@ -925,6 +925,115 @@ async fn live_owned_blank_page() -> Result<()> {
     result
 }
 
+/// A one-page local site that counts submissions on the server.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn native_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let page = if line.starts_with("POST") {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!("已收到：{}", String::from_utf8_lossy(&body))
+            } else {
+                "<!doctype html><meta charset=utf-8><title>native</title><textarea id=name></textarea>\
+                 <button id=go onclick=\"fetch('/s',{method:'POST',body:document.getElementById('name').value}).then(r=>r.text()).then(t=>{const p=document.createElement('p');p.id='receipt';p.textContent=t;document.body.append(p)})\">go</button>".into()
+            };
+            let mut stream = stream;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        }
+    });
+    (base, count)
+}
+
+/// The native backend against a real Chrome: start, reuse across calls,
+/// Busy, recovery check, crash, reopen and close. Needs a non-root user, a
+/// display (Xvfb counts) and Chrome (DEEPSEEK_CODE_BROWSER_CHROME or PATH).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_native_owned_page() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (base, submissions) = native_site();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-native", &input, false).await }
+    };
+    let first = run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#go'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()",
+        "args":{"url":format!("{base}/form"),"v":"中文 \"q\"\nline"},"state":true})).await?;
+    println!("{first}");
+    let first = first.as_str().unwrap();
+    ensure!(first.contains("run_script OK") && first.contains("已收到：中文"), "first call");
+    ensure!(first.contains("\"title\":\"native\"") && first.contains("/form"), "state:true shows URL and title");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "one submission");
+    // Reuse: the same page, read-only, no reload and no second submission.
+    let second = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
+    ensure!(second.as_str().unwrap().contains("已收到：中文"), "page reused: {second}");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "still one submission");
+    // A concurrent call of the same session is Busy and sends nothing.
+    let slow = run(json!({"code":"await page.locator('#never').waitFor({timeout: 1500}).catch(() => {}); return 1","ensure_page":false}));
+    let racing = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        run(json!({"code":"await page.click('#go'); return 2","ensure_page":false})).await
+    };
+    let (slow, racing) = tokio::join!(slow, racing);
+    slow?;
+    let busy = racing.unwrap_err();
+    ensure!(classify_failure(&busy) == Some(BrowserFailure::Busy), "{busy:#}");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "busy call sent nothing");
+    // An unknown outcome carries a native target, and the fixed check reads the live page.
+    let unknown = run(json!({"code":"await page.evaluate(() => new Promise(() => {}))","ensure_page":false,"timeout_ms":1500})).await.unwrap_err();
+    ensure!(classify_failure(&unknown) == Some(BrowserFailure::OutcomeUnknown), "{unknown:#}");
+    let target = unknown_target(&unknown).cloned().context("native target")?;
+    ensure!(native::check_origin(tmp.path(), "live-native", &target).await == OriginCheck::Checked, "origin check");
+    // A crashed Chrome: the binding stays, the page is gone, ensure_page:false opens nothing.
+    let pid = {
+        let paths = browser_use_rs::session::Paths::new(
+            &crate::data_layout::DataLayout::from_root(tmp.path()).state_dir("browser-native"),
+            &crate::data_layout::DataLayout::from_root(tmp.path()).cache_dir("tool-outputs").join("browser-native"),
+            "live-native",
+        );
+        let controller = browser_use_rs::session::current(&paths).context("controller")?;
+        let slot = controller.slot.lock().await;
+        slot.as_ref().and_then(browser_use_rs::ControlledPage::pid).context("pid")?
+    };
+    // SAFETY: the test's own Chrome.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    ensure!(native::check_origin(tmp.path(), "live-native", &target).await == OriginCheck::Closed, "closed after crash");
+    let none = run(json!({"code":"return await page.url()","ensure_page":false})).await.unwrap_err();
+    ensure!(format!("{none:#}").contains("no_page"), "{none:#}");
+    ensure!(native::binding_hint(tmp.path(), "live-native").contains("bound (task_id="), "binding kept");
+    // ensure_page opens a fresh page and says so; nothing is replayed.
+    let reopened = run(json!({"code":"return await page.url()"})).await?;
+    println!("{reopened}");
+    ensure!(reopened.as_str().unwrap().contains("about:blank"), "fresh page");
+    ensure!(submissions.load(Ordering::SeqCst) == 1, "no replay after reopen");
+    let closed = run(json!({"code":"await browserUse.close({}); return 'closed'","ensure_page":false})).await?;
+    ensure!(closed.as_str().unwrap().contains("result: closed"), "closed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_session_shell_uses_the_browser_task_before_and_after_binding() -> Result<()> {
     let (b, calls) = mock().await;
@@ -968,5 +1077,163 @@ async fn every_session_shell_exports_the_browser_task() -> Result<()> {
         let out = crate::tools::background_shell::scope(owner, run).await?;
         assert!(out.to_string().contains(&format!("task={task}")), "{shell}: {out}");
     }
+    Ok(())
+}
+
+/// PSS and swap (KiB) of one process, from smaps_rollup.
+#[cfg(target_os = "linux")]
+fn pss_kib(pid: u32) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+    };
+    Some((field("Pss:")?, field("Swap:").unwrap_or(0)))
+}
+
+/// Summed PSS and swap (KiB) and process count of a process group.
+#[cfg(target_os = "linux")]
+fn group_pss_kib(pgid: u32) -> (u64, u64, usize) {
+    let mut total = (0, 0, 0);
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else { continue };
+        if rest.split_whitespace().nth(2).and_then(|g| g.parse::<u32>().ok()) != Some(pgid) {
+            continue;
+        }
+        if let Some((pss, swap)) = pss_kib(pid) {
+            total = (total.0 + pss, total.1 + swap, total.2 + 1);
+        }
+    }
+    total
+}
+
+/// Native latency and memory samples for the acceptance record (phase D).
+/// Writes raw samples and a summary to BROWSER_NATIVE_BENCH_OUT. Same entry
+/// as an approved Browser call (`native::execute`), local page, real Chrome.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "benchmark: needs a real Chrome and a display"]
+async fn bench_native_latency_and_memory() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+    let out = std::env::var("BROWSER_NATIVE_BENCH_OUT").context("BROWSER_NATIVE_BENCH_OUT")?;
+    let cold_runs: usize = std::env::var("BENCH_COLD").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
+    let warm_rounds: usize = std::env::var("BENCH_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let (base, submissions) = native_site();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let me = std::process::id();
+    let run = |session: String, input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, &session, &input, false).await }
+    };
+    let chrome_pid = |session: &str| {
+        let layout = crate::data_layout::DataLayout::from_root(&root);
+        let paths = browser_use_rs::session::Paths::new(
+            &layout.state_dir("browser-native"),
+            &layout.cache_dir("tool-outputs").join("browser-native"),
+            session,
+        );
+        browser_use_rs::session::current(&paths)
+    };
+    let form_url = format!("{base}/form");
+    // Warm the process itself (allocator, TLS, runtime) without any Browser use.
+    let _ = run("bench-help".into(), json!({"code":"return browserUse.help()","ensure_page":false})).await?;
+    let before = pss_kib(me).context("self pss")?;
+
+    // Cold: a new session each time; from dispatch to the first title.
+    let mut cold = Vec::new();
+    for i in 0..cold_runs {
+        let session = format!("bench-cold-{i}");
+        let start = Instant::now();
+        let result = run(session.clone(), json!({"code":"await page.goto(browserUse.args.url); return await page.title()","args":{"url":form_url}})).await;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let ok = result.as_ref().is_ok_and(|v| v.to_string().contains("result: native"));
+        cold.push(json!({"ms": ms, "ok": ok}));
+        run(session, json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    }
+
+    // Warm: one session, warmed up, then the four operations alternated.
+    let warm = "bench-warm".to_string();
+    run(warm.clone(), json!({"code":"await page.goto(browserUse.args.url); return await page.title()","args":{"url":form_url}})).await?;
+    let pid = {
+        let controller = chrome_pid(&warm).context("controller")?;
+        let slot = controller.slot.lock().await;
+        slot.as_ref().and_then(browser_use_rs::ControlledPage::pid).context("pid")?
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let idle_self = pss_kib(me).context("self pss")?;
+    let idle_chrome = group_pss_kib(pid);
+    let ops: [(&str, Value, &str); 4] = [
+        ("empty", json!({"code":"return 1","ensure_page":false}), "result: 1"),
+        ("title", json!({"code":"return await page.title()","ensure_page":false}), "result: native"),
+        ("form", json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#go'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()","args":{"url":form_url,"v":"bench"},"ensure_page":false}), "已收到：bench"),
+        ("screenshot", json!({"code":"return await page.screenshot()","ensure_page":false}), ".png"),
+    ];
+    for _ in 0..3 {
+        for (_, input, _) in &ops {
+            run(warm.clone(), input.clone()).await?;
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak_self = Arc::new(AtomicU64::new(0));
+    let peak_chrome = Arc::new(AtomicU64::new(0));
+    let sampler = {
+        let (stop, peak_self, peak_chrome) = (stop.clone(), peak_self.clone(), peak_chrome.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                if let Some((pss, _)) = pss_kib(me) {
+                    peak_self.fetch_max(pss, Ordering::SeqCst);
+                }
+                peak_chrome.fetch_max(group_pss_kib(pid).0, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
+    let forms_before = submissions.load(Ordering::SeqCst);
+    let mut warm_samples: std::collections::BTreeMap<&str, Vec<Value>> = Default::default();
+    for _ in 0..warm_rounds {
+        for (name, input, expect) in &ops {
+            let start = Instant::now();
+            let result = run(warm.clone(), input.clone()).await;
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let ok = result.as_ref().is_ok_and(|v| v.to_string().contains(expect));
+            warm_samples.entry(name).or_default().push(json!({"ms": ms, "ok": ok}));
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    sampler.join().ok();
+    let forms = submissions.load(Ordering::SeqCst) - forms_before;
+    let after_close = {
+        run(warm.clone(), json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        pss_kib(me)
+    };
+    let stats = |samples: &[Value]| {
+        let mut ms: Vec<f64> = samples.iter().filter(|s| s["ok"] == true).filter_map(|s| s["ms"].as_f64()).collect();
+        ms.sort_by(f64::total_cmp);
+        let pick = |q: f64| if ms.is_empty() { None } else { Some(ms[((ms.len() - 1) as f64 * q).round() as usize]) };
+        json!({"n": samples.len(), "ok": ms.len(), "p50_ms": pick(0.5), "p95_ms": pick(0.95), "min_ms": ms.first(), "max_ms": ms.last()})
+    };
+    let report = json!({
+        "chrome": std::env::var("DEEPSEEK_CODE_BROWSER_CHROME").ok(),
+        "headless": std::env::var(native::HEADLESS_ENV).ok(),
+        "cold": {"summary": stats(&cold), "samples": cold},
+        "warm": warm_samples.iter().map(|(k, v)| (k.to_string(), json!({"summary": stats(v), "samples": v}))).collect::<serde_json::Map<_, _>>(),
+        "form_submissions_in_warm_rounds": forms,
+        "memory_kib": {
+            "self_before_browser": {"pss": before.0, "swap": before.1},
+            "self_idle_with_page": {"pss": idle_self.0, "swap": idle_self.1},
+            "self_peak_sampled": peak_self.load(Ordering::SeqCst),
+            "self_after_close": after_close.map(|(pss, swap)| json!({"pss": pss, "swap": swap})),
+            "chrome_idle": {"pss": idle_chrome.0, "swap": idle_chrome.1, "processes": idle_chrome.2},
+            "chrome_peak_sampled": peak_chrome.load(Ordering::SeqCst),
+        },
+    });
+    std::fs::write(&out, serde_json::to_string_pretty(&report)?)?;
+    ensure!(forms == warm_rounds, "one submission per form round: {forms}");
     Ok(())
 }

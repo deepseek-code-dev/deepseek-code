@@ -1023,7 +1023,7 @@ impl ToolLoopExecutor {
             base = base.with_mode(&mode);
         }
         Ok((
-            base.with_browser_available(self.browser.is_some())
+            base.with_browser_available(self.browser.is_some() || self.native_browser)
                 .with_edit_profile(self.edit_tool_profile),
             script_only,
         ))
@@ -1394,6 +1394,24 @@ impl ToolLoopExecutor {
                         states::effective_in(&states::load(root), "dc-toolscript-docs", true);
                     if matches!(state, SkillState::User | SkillState::NameOnly) {
                         script.description.push_str("\nFor worked examples, call `Skill({\"skill\":\"dc-toolscript-docs\"})` outside the script.");
+                    }
+                }
+            }
+            // The native definition only; dsb's text and the cached prefix of
+            // dsb sessions stay as they were.
+            if let Some(browser) = tools.iter_mut().find(|tool| {
+                tool.name == "Browser" && tool.description.contains("(native backend)")
+            }) {
+                use crate::skills::states::{self, SkillState};
+                if let Some(root) = self
+                    .search_config_path
+                    .as_deref()
+                    .and_then(crate::data_layout::data_root_of)
+                {
+                    let state =
+                        states::effective_in(&states::load(root), "dc-browser-use-docs", true);
+                    if matches!(state, SkillState::User | SkillState::NameOnly) {
+                        browser.description.push_str("\nFor selectors, failures and connecting to another browser, call `Skill({\"skill\":\"dc-browser-use-docs\"})`.");
                     }
                 }
             }

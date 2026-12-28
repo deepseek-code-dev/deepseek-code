@@ -1,0 +1,618 @@
+//! The standalone `browser-use` command against a real Chrome: `serve` keeps
+//! one page between requests and refuses an exact replay of an uncertain
+//! script; `run` attaches to a running browser and leaves its tab for the
+//! next call. Ignored by default; needs Chrome (DEEPSEEK_CODE_BROWSER_CHROME
+//! or PATH) as a non-root user. `serve` is headful when DISPLAY is set.
+
+mod support;
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const BIN: &str = env!("CARGO_BIN_EXE_browser-use");
+
+const SUBMIT: &str = "await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#submit'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()";
+
+/// Chrome processes whose command line names a `browser-use` profile.
+fn leftover_chrome() -> usize {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains("browser-use-profile-"))
+        })
+        .count()
+}
+
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_serve_keeps_one_page_and_blocks_replay() {
+    let site = support::site::start();
+    let shots = tempfile::tempdir().unwrap();
+    let mut command = Command::new(BIN);
+    command.arg("serve").arg("--screenshots").arg(shots.path());
+    if std::env::var_os("DISPLAY").is_none() {
+        command.arg("--headless");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready: Value = serde_json::from_str(&stdout.next().unwrap().unwrap()).unwrap();
+    assert_eq!(ready["event"], "ready");
+    let mut send = |request: Value| -> Value {
+        writeln!(stdin, "{request}").unwrap();
+        let line = stdout.next().unwrap().unwrap();
+        eprintln!("{line}");
+        serde_json::from_str(&line).unwrap()
+    };
+    let value = "中文 \"q\" 'x' `y` ${z}\nline";
+
+    // One script does the whole job; the receipt and the server agree.
+    let first = send(
+        json!({"id": 1, "code": SUBMIT, "args": {"url": site.url("/form"), "v": value}, "state": true}),
+    );
+    assert_eq!(first["id"], 1);
+    assert_eq!(first["ok"], true, "{first}");
+    assert!(
+        first["result"].as_str().unwrap().contains("中文"),
+        "{first}"
+    );
+    assert_eq!(first["state"]["title"], "表单测试");
+    assert_eq!(site.count(), 1);
+    let target = first["targetId"].as_str().unwrap().to_owned();
+
+    // The next request sees the same page, without a reload.
+    let second = send(
+        json!({"id": 2, "code": "console.log('read'); return {receipt: await page.locator('#receipt').textContent(), shot: await page.screenshot()}", "ensure_page": false}),
+    );
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["targetId"], target.as_str());
+    assert_eq!(second["logs"], json!(["read"]));
+    assert_eq!(second["result"]["receipt"], first["result"]);
+    let shot = second["result"]["shot"]["path"].as_str().unwrap();
+    assert!(
+        std::path::Path::new(shot).starts_with(shots.path()),
+        "{shot}"
+    );
+    assert!(std::fs::metadata(shot).unwrap().len() > 1000);
+    assert_eq!(site.count(), 1);
+
+    // Known failures and refusals.
+    let unsupported = send(json!({"id": 3, "code": "return await page.getByRole('button')"}));
+    assert_eq!(unsupported["kind"], "failed", "{unsupported}");
+    let bad = send(json!({"id": 4, "code": "return 1", "args": [1]}));
+    assert_eq!(bad["kind"], "not_run");
+    let garbage = send(json!("not an object"));
+    assert_eq!(garbage["kind"], "not_run");
+
+    // An unknown outcome; the exact same script is then refused, not replayed.
+    let uncertain = json!({"id": 5, "code": "await page.click('#submit'); await page.evaluate(() => new Promise(() => {}))", "ensure_page": false, "timeout_ms": 1500});
+    let unknown = send(uncertain.clone());
+    assert_eq!(unknown["kind"], "outcome_unknown", "{unknown}");
+    assert_eq!(site.count(), 2, "the click before the hang was sent once");
+    let replay = send(uncertain);
+    assert_eq!(replay["kind"], "replay_blocked", "{replay}");
+    assert_eq!(site.count(), 2, "the replay sent nothing");
+    let check = send(
+        json!({"id": 6, "code": "return await page.evaluate(() => location.origin)", "ensure_page": false}),
+    );
+    assert_eq!(check["ok"], true);
+    assert_eq!(site.count(), 2);
+
+    // EOF ends the command and the Chrome it launched.
+    drop(stdin);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "serve did not exit");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(leftover_chrome(), 0, "no browser-use Chrome left");
+}
+
+/// A browser someone else started, with its own page.
+struct Running {
+    child: std::process::Child,
+    port: u16,
+    _profile: tempfile::TempDir,
+}
+
+impl Running {
+    fn start() -> Self {
+        let profile = tempfile::tempdir().unwrap();
+        let chrome = std::env::var("DEEPSEEK_CODE_BROWSER_CHROME")
+            .expect("set DEEPSEEK_CODE_BROWSER_CHROME");
+        let child = Command::new(chrome)
+            .args([
+                "--headless=new",
+                "--remote-debugging-port=0",
+                "--no-first-run",
+                "about:blank",
+            ])
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let file = profile.path().join("DevToolsActivePort");
+        for _ in 0..200 {
+            if let Some(port) = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|t| t.lines().next()?.parse().ok())
+            {
+                return Self {
+                    child,
+                    port,
+                    _profile: profile,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("Chrome did not start");
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn cli(args: &[&str]) -> (i32, Value) {
+    let out = Command::new(BIN)
+        .args(args)
+        .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    eprintln!(
+        "{args:?} -> {} {text}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        out.status.code().unwrap(),
+        serde_json::from_str(text.trim()).unwrap_or(Value::Null),
+    )
+}
+
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_run_attaches_and_leaves_its_tab() {
+    let site = support::site::start();
+    let mut browser = Running::start();
+    let endpoint = format!("http://127.0.0.1:{}", browser.port);
+    let url = format!("url={}", site.url("/form"));
+    let pages = |endpoint: &str| {
+        cli(&["targets", "--endpoint", endpoint])
+            .1
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(pages(&endpoint), 1);
+
+    // First call: a new tab, left open, named in the reply.
+    let (code, first) = cli(&[
+        "run",
+        "--endpoint",
+        &endpoint,
+        "-e",
+        "await page.goto(browserUse.args.url); return await page.title()",
+        "--arg",
+        &url,
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(first["result"], "表单测试");
+    let target = first["targetId"].as_str().unwrap().to_owned();
+    assert_eq!(pages(&endpoint), 2, "the tab stays for the next call");
+
+    // Second call: the same tab, by its id.
+    let (code, second) = cli(&["run", "--endpoint", &endpoint, "--target", &target, "--args", r#"{"v":"第二次"}"#, "-e", "await page.fill('#name', browserUse.args.v); await page.click('#submit'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()"]);
+    assert_eq!(code, 0);
+    assert!(second["result"].as_str().unwrap().contains("第二次"));
+    assert_eq!(site.count(), 1);
+
+    // An unknown outcome exits with 3; the page is still there.
+    let (code, unknown) = cli(&[
+        "run",
+        "--endpoint",
+        &endpoint,
+        "--target",
+        &target,
+        "--timeout-ms",
+        "1500",
+        "-e",
+        "await page.evaluate(() => new Promise(() => {}))",
+    ]);
+    assert_eq!(code, 3, "{unknown}");
+    assert_eq!(unknown["kind"], "outcome_unknown");
+    let (code, url_now) = cli(&[
+        "run",
+        "--endpoint",
+        &endpoint,
+        "--target",
+        &target,
+        "-e",
+        "return await page.url()",
+    ]);
+    assert_eq!(code, 0);
+    assert!(url_now["result"].as_str().unwrap().ends_with("/form"));
+
+    // --close-tab closes only a tab this call opened.
+    assert_eq!(
+        cli(&[
+            "run",
+            "--endpoint",
+            &endpoint,
+            "--target",
+            &target,
+            "--close-tab",
+            "-e",
+            "return 1"
+        ])
+        .0,
+        2
+    );
+    let (code, once) = cli(&[
+        "run",
+        "--endpoint",
+        &endpoint,
+        "--close-tab",
+        "-e",
+        "return 1",
+    ]);
+    assert_eq!(code, 0);
+    assert!(once.get("targetId").is_none());
+    assert_eq!(pages(&endpoint), 2);
+
+    // A failed script exits with 1; an unknown target is refused.
+    assert_eq!(
+        cli(&[
+            "run",
+            "--endpoint",
+            &endpoint,
+            "--target",
+            &target,
+            "-e",
+            "return await page.click('#nothing', {timeout: 300})"
+        ])
+        .0,
+        1
+    );
+    assert_eq!(
+        cli(&[
+            "run",
+            "--endpoint",
+            &endpoint,
+            "--target",
+            "0000",
+            "-e",
+            "return 1"
+        ])
+        .0,
+        1
+    );
+
+    // Without --allow-remote a non-loopback endpoint is refused before connecting.
+    let lan = {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("203.0.113.1:9").unwrap();
+        socket.local_addr().unwrap().ip().to_string()
+    };
+    assert_eq!(
+        cli(&[
+            "run",
+            "--endpoint",
+            &format!("http://{lan}:{}", browser.port),
+            "-e",
+            "return 1"
+        ])
+        .0,
+        2
+    );
+    assert!(
+        browser.child.try_wait().unwrap().is_none(),
+        "the browser keeps running"
+    );
+}
+
+/// `browser-use start`, heredoc runs on the same tab, the new controls, the
+/// human-verification handoff, one run at a time, and `stop`.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_managed_session_controls_and_human_check() {
+    let site = support::site::start();
+    let home = tempfile::tempdir().unwrap();
+    let headless = std::env::var_os("DISPLAY").is_none();
+    let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env("BROWSER_USE_HOME", home.path())
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(code) = stdin {
+            input.write_all(code.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        eprintln!(
+            "{args:?} -> {} {text}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            out.status.code().unwrap(),
+            serde_json::from_str(text.trim()).unwrap_or(Value::Null),
+        )
+    };
+    let mut start = vec!["start"];
+    if headless {
+        start.push("--headless");
+    }
+    let (code, started) = bu(&start, None);
+    assert_eq!(code, 0);
+    assert_eq!(started["started"], true);
+    let (_, again) = bu(&start, None);
+    assert_eq!(again["started"], false, "a running session is reused");
+    assert_eq!(again["pid"], started["pid"]);
+
+    // Code on stdin, no endpoint: the managed browser, its first blank page.
+    let url = format!("u={}", site.url("/controls"));
+    let (code, first) = bu(
+        &["--arg", &url],
+        Some("await page.goto(browserUse.args.u);\nreturn await page.title();\n"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(first["result"], "controls");
+    let tab = first["targetId"].as_str().unwrap().to_owned();
+    let (_, pages) = bu(&["targets"], None);
+    assert_eq!(
+        pages.as_array().unwrap().len(),
+        1,
+        "the start page was reused: {pages}"
+    );
+
+    // The next call continues on the same tab with the new controls.
+    let (code, controls) = bu(
+        &[
+            "-e",
+            r#"
+        const byLabel = await page.selectOption('#size', 'Medium');
+        const title = await page.title();
+        let disabled; try { await page.selectOption('#size', 'l'); } catch (e) { disabled = e.reason; }
+        let missing; try { await page.locator('#size').selectOption('XL'); } catch (e) { missing = e.reason; }
+        let typed; try { await page.fill('#size', 'm'); } catch (e) { typed = e.reason; }
+        await page.fill('#q', '查询');
+        await page.locator('#q').press('Enter');
+        return {byLabel, title, disabled, missing, typed, searched: await page.title(),
+          first: await page.locator('.item').first().textContent(),
+          second: await page.locator('.item').nth(1).textContent(),
+          last: await page.locator('.item').last().textContent(),
+          none: await page.locator('.item').nth(7).count()};
+    "#,
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{controls}");
+    assert_eq!(controls["targetId"], tab.as_str());
+    assert_eq!(
+        controls["result"],
+        json!({"byLabel": "m", "title": "size m", "disabled": "disabled", "missing": "no_option", "typed": "not_editable",
+               "searched": "searched 查询", "first": "one", "second": "two", "last": "three", "none": 0})
+    );
+    let (code, bad_key) = bu(&["-e", "await page.press('#q', 'Control+A')"], None);
+    assert_eq!(code, 1);
+    assert!(bad_key["error"]
+        .as_str()
+        .unwrap()
+        .contains("press does not know"));
+
+    // A human check stops the script; nothing is clicked; resume waits for it to clear.
+    let url = format!("u={}", site.url("/challenge"));
+    let (code, check) = bu(
+        &[
+            "--arg",
+            &url,
+            "-e",
+            "await page.goto(browserUse.args.u); return 'past'",
+        ],
+        None,
+    );
+    assert_eq!(code, 4, "{check}");
+    assert_eq!(check["kind"], "human_verification");
+    assert!(check["handoff"]
+        .as_str()
+        .unwrap()
+        .contains("never clicks or solves"));
+    let (code, resumed) = bu(
+        &[
+            "-e",
+            "return await browserUse.resumeAfterVerification({timeout: 10000})",
+        ],
+        None,
+    );
+    assert_eq!(code, 0);
+    assert_eq!(resumed["result"]["cleared"], true);
+    assert_eq!(resumed["result"]["title"], "welcome");
+    let url = format!("u={}", site.url("/widget"));
+    assert_eq!(
+        bu(
+            &["--arg", &url, "-e", "await page.goto(browserUse.args.u)"],
+            None
+        )
+        .0,
+        4
+    );
+    let (code, state) = bu(
+        &[
+            "-e",
+            "return (await browserUse.getBrowserState()).humanVerification.kind",
+        ],
+        None,
+    );
+    assert_eq!((code, state["result"].clone()), (0, json!("cloudflare")));
+    assert_eq!(
+        bu(
+            &[
+                "-e",
+                "return await browserUse.resumeAfterVerification({timeout: 800})"
+            ],
+            None
+        )
+        .0,
+        4
+    );
+    assert_eq!(site.count(), 0);
+
+    // One run at a time per session.
+    let slow = Command::new(BIN)
+        .args([
+            "-e",
+            "await page.evaluate(() => new Promise(r => setTimeout(r, 2500))); return 'slow'",
+        ])
+        .env("BROWSER_USE_HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let (code, busy) = bu(&["-e", "return 1"], None);
+    assert_eq!((code, busy["kind"].clone()), (1, json!("busy")));
+    assert!(slow.wait_with_output().unwrap().status.success());
+
+    let (_, status) = bu(&["status"], None);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["targetId"], tab.as_str());
+    let (code, stopped) = bu(&["stop", "--delete-profile"], None);
+    assert_eq!((code, stopped["stopped"].clone()), (0, json!(true)));
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, status) = bu(&["status"], None);
+    assert_eq!(status["running"], false);
+    let profile = home.path().join("default-profile");
+    assert!(!profile.exists(), "profile removed");
+    let left = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            std::fs::read(e.path().join("cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&*profile.to_string_lossy()))
+        })
+        .count();
+    assert_eq!(left, 0, "managed Chrome ended");
+}
+
+/// The locator, assertion, keyboard and history surface added for parity
+/// with dsb scripts, through `serve`.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_locators_expect_keyboard_and_history() {
+    let site = support::site::start();
+    let shots = tempfile::tempdir().unwrap();
+    let mut command = Command::new(BIN);
+    command.arg("serve").arg("--screenshots").arg(shots.path());
+    if std::env::var_os("DISPLAY").is_none() {
+        command.arg("--headless");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdout.next().unwrap().unwrap();
+    let mut send = |code: &str| -> Value {
+        writeln!(stdin, "{}", json!({"code": code, "args": {"s": site.base}})).unwrap();
+        let line = stdout.next().unwrap().unwrap();
+        eprintln!("{line}");
+        serde_json::from_str(&line).unwrap()
+    };
+    let reply = send(
+        r#"
+        const r = {};
+        await page.goto(browserUse.args.s + '/parity');
+        await page.getByLabel('Email address').fill('a@b.c');
+        r.email = await page.getByPlaceholder('you@example').inputValue();
+        await page.getByRole('checkbox', {name: 'Newsletter'}).check();
+        r.checked = await page.getByLabel('Newsletter').isChecked();
+        await page.getByTestId('save-btn').click();
+        await expect(page.locator('#status')).toHaveText('Saved!');
+        await expect(page.getByRole('button', {name: 'Delete'})).toBeDisabled();
+        await expect(page.getByRole('button', {name: 'Save'})).toHaveClass(/primary/);
+        await expect(page.getByRole('heading', {name: 'Settings'})).toBeVisible();
+        await expect(page).toHaveTitle('parity');
+        await expect(page.getByText('Sub item')).toBeHidden();
+        await page.locator('#menu').hover();
+        await expect(page.getByText('Sub item')).toBeVisible({timeout: 2000});
+        await page.locator('#dbl').dblclick();
+        r.dbl = await page.locator('#dbl').innerText();
+        await page.locator('#keys').type('abc');
+        r.keys = await page.locator('#kc').textContent();
+        await page.keyboard.press('Enter');
+        r.enter = await page.title();
+        r.close = await page.getByRole('button', {name: 'Close dialog'}).getAttribute('aria-label');
+        r.logo = await page.getByAltText('Company logo').count();
+        r.help = await page.getByTitle('Help text').innerText();
+        r.cherry = await page.getByText('Cherry', {exact: true}).textContent();
+        await expect(page.getByRole('listitem')).toHaveCount(3);
+        r.cart = await page.getByRole('region', {name: 'Cart'}).getByRole('button', {name: 'Remove'}).count();
+        try { await page.getByRole('button', {name: 'Remove'}).click({timeout: 300}); } catch (e) { r.strict = e.reason; }
+        try { await expect(page.locator('#status')).toHaveText('Nope', {timeout: 300}); } catch (e) { r.failed = e.reason; }
+        await expect(page.locator('#status')).not.toHaveText('Nope');
+        r.evalEl = await page.locator('h1').evaluate((el, suffix) => el.tagName + suffix, '!');
+        r.html = (await page.content()).includes('<h1>Settings</h1>');
+        await page.getByLabel('Newsletter').uncheck();
+        r.unchecked = await page.getByLabel('Newsletter').isChecked();
+        await page.getByLabel('Email address').clear();
+        await expect(page.getByLabel('Email address')).toBeEmpty();
+        r.full = (await page.screenshot({fullPage: true})).height > 0;
+        r.element = (await page.locator('h1').screenshot()).height < 100;
+        await page.getByRole('link', {name: 'Order form'}).click();
+        await page.waitForURL('**/form');
+        // Back restores the page from the back/forward cache, title as the script left it.
+        await page.goBack();
+        r.back = await page.title();
+        await page.goForward();
+        await page.reload();
+        await page.waitForLoadState();
+        r.forward = await page.title();
+        try { await page.waitForURL(/never/, {timeout: 300}); } catch (e) { r.waitFail = e.reason; }
+        return r;
+    "#,
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({"email": "a@b.c", "checked": true, "dbl": "double", "keys": "3", "enter": "typed abc",
+               "close": "Close dialog", "logo": 1, "help": "?", "cherry": "Cherry", "cart": 1,
+               "strict": "several_matches", "failed": "assertion_failed", "evalEl": "H1!", "html": true,
+               "unchecked": false, "full": true, "element": true, "back": "typed abc", "forward": "表单测试",
+               "waitFail": "timeout"})
+    );
+    assert_eq!(site.count(), 0);
+    let unsupported = send("await page.keyboard.press('Control+A')");
+    assert_eq!(unsupported["kind"], "failed");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

@@ -1,0 +1,405 @@
+//! Finding, launching and stopping the Chrome that a native Browser owns.
+//!
+//! The host, never the model, chooses the executable. Chrome runs with its
+//! sandbox, a fresh private profile and a debugging port picked by Chrome on
+//! the loopback interface. The WebSocket address comes from the
+//! `DevToolsActivePort` file inside that private profile, so no HTTP discovery,
+//! proxy or redirect is involved and no other Chrome can be picked up.
+
+use anyhow::{bail, ensure, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+/// Trusted host setting that names the Chrome executable. Never read from
+/// model input, page content or project files.
+pub const CHROME_ENV: &str = "DEEPSEEK_CODE_BROWSER_CHROME";
+
+/// Switches that keep a private automation profile quiet and predictable.
+/// Never `--no-sandbox`, never a fixed debugging port, never a remote address.
+const ARGS: &[&str] = &[
+    "--remote-debugging-port=0",
+    "--remote-debugging-address=127.0.0.1",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-breakpad",
+    "--disable-client-side-phishing-detection",
+    "--disable-domain-reliability",
+    "--disable-crash-reporter",
+    "--metrics-recording-only",
+    "--no-pings",
+    "--disable-search-engine-choice-screen",
+    "--no-service-autorun",
+    "--disable-features=Translate,OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,PrivacySandboxSettings4,SafeBrowsingRealTimeUrlLookup",
+    "--safebrowsing-disable-auto-update",
+    "--window-size=1280,900",
+];
+
+/// Executable names searched on `PATH` when the host names none.
+const NAMES: &[&str] = &[
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+];
+
+/// Locates Chrome without starting it. Only the host's environment and fixed
+/// system locations count.
+pub fn find_executable() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os(CHROME_ENV).filter(|p| !p.is_empty()) {
+        let path = PathBuf::from(path);
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "{CHROME_ENV} must name an existing Chrome executable by absolute path"
+        );
+        return Ok(path);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths).filter(|d| d.is_absolute()) {
+            for name in NAMES {
+                candidates.push(dir.join(if cfg!(windows) {
+                    format!("{name}.exe")
+                } else {
+                    (*name).to_owned()
+                }));
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into());
+        candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium".into());
+    }
+    if cfg!(windows) {
+        for key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(key) {
+                candidates.push(PathBuf::from(root).join("Google/Chrome/Application/chrome.exe"));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .context("No Chrome or Chromium found. Install Chrome, or have the host set DEEPSEEK_CODE_BROWSER_CHROME")
+}
+
+/// Whether the native Browser can run here, without starting anything.
+pub fn availability() -> Result<PathBuf> {
+    #[cfg(unix)]
+    ensure!(
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() } != 0,
+        "Chrome cannot start its sandbox as root, and the native Browser never adds --no-sandbox. Run dcl as a normal user"
+    );
+    find_executable()
+}
+
+/// One running Chrome and the private profile it owns.
+pub struct ChromeProcess {
+    child: std::process::Child,
+    profile: Option<PathBuf>,
+    pub(crate) ws_url: String,
+    pub(crate) pid: u32,
+}
+
+/// Chrome is started from one thread that lives as long as the process, so
+/// Linux's parent-death signal ends Chrome when dcl itself ends, even if it
+/// is killed. (The signal follows the thread that forked, not the process.)
+fn spawn(mut command: std::process::Command) -> std::io::Result<std::process::Child> {
+    type Job = (
+        std::process::Command,
+        std::sync::mpsc::Sender<std::io::Result<std::process::Child>>,
+    );
+    static LAUNCHER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> =
+        std::sync::OnceLock::new();
+    let sender = LAUNCHER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("browser-launcher".into())
+            .spawn(move || {
+                for (mut command, reply) in rx {
+                    let _ = reply.send(command.spawn());
+                }
+            })
+            .expect("browser launcher thread");
+        std::sync::Mutex::new(tx)
+    });
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl and getppid are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    let (reply, answer) = std::sync::mpsc::channel();
+    sender
+        .lock()
+        .unwrap()
+        .send((command, reply))
+        .map_err(|_| std::io::Error::other("launcher stopped"))?;
+    answer
+        .recv()
+        .map_err(|_| std::io::Error::other("launcher stopped"))?
+}
+
+impl ChromeProcess {
+    /// Starts a visible (or, for explicit tests, headless) Chrome with a fresh
+    /// profile at `profile`. Anything already there is ours and is removed.
+    pub async fn launch(
+        executable: &Path,
+        headless: bool,
+        profile: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self> {
+        availability()?;
+        if profile.exists() {
+            std::fs::remove_dir_all(&profile)
+                .context("Cannot remove the previous native Browser profile")?;
+        }
+        std::fs::create_dir_all(&profile).context("Cannot create a private Chrome profile")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut command = std::process::Command::new(executable);
+        command
+            .args(ARGS)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args(headless.then_some("--headless=new"))
+            .arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child =
+            spawn(command).with_context(|| format!("Cannot start {}", executable.display()))?;
+        let pid = child.id();
+        let mut process = Self {
+            child,
+            profile: Some(profile),
+            ws_url: String::new(),
+            pid,
+        };
+        match process.wait_for_port(deadline).await {
+            Ok(url) => process.ws_url = url,
+            Err(error) => {
+                process.shutdown().await;
+                return Err(error);
+            }
+        }
+        Ok(process)
+    }
+
+    async fn wait_for_port(&mut self, deadline: Instant) -> Result<String> {
+        let file = self.profile.as_ref().unwrap().join("DevToolsActivePort");
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                bail!("Chrome exited during startup ({status}). On Linux check that its sandbox can start and that a display is available");
+            }
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                if let Some(url) = parse_active_port(&text) {
+                    return Ok(url);
+                }
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Chrome did not open its debugging port in time"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Ends the whole process group and removes the private profile.
+    pub async fn shutdown(mut self) {
+        self.kill_group();
+        for _ in 0..100 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(profile) = self.profile.take() {
+            // Chrome's helpers can still hold files for a moment after the main process exits.
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: the group was created for this child alone by `process_group(0)`.
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for ChromeProcess {
+    fn drop(&mut self) {
+        if self.profile.is_some() {
+            self.kill_group();
+            let _ = self.child.try_wait();
+        }
+    }
+}
+
+/// Starts a Chrome that outlives this process (for `browser-use start`): its
+/// own session, no death signal, the given persistent profile. Returns its
+/// pid (also its process group) and loopback WebSocket address. Never as
+/// root, never without the sandbox. End it with [`stop_detached`].
+#[cfg(unix)]
+pub fn launch_detached(
+    executable: &Path,
+    headless: bool,
+    profile: &Path,
+    timeout: Duration,
+) -> Result<(u32, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    availability()?;
+    std::fs::create_dir_all(profile).context("Cannot create the Chrome profile")?;
+    std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700))?;
+    let port_file = profile.join("DevToolsActivePort");
+    let _ = std::fs::remove_file(&port_file);
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(ARGS)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(headless.then_some("--headless=new"))
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and only detaches the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("Cannot start {}", executable.display()))?;
+    let pid = child.id();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("Chrome exited during startup ({status}). On Linux check that its sandbox can start and that a display is available");
+        }
+        if let Some(url) = std::fs::read_to_string(&port_file)
+            .ok()
+            .and_then(|t| parse_active_port(&t))
+        {
+            return Ok((pid, url));
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: the group was created for this child alone by setsid.
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            let _ = child.wait();
+            bail!("Chrome did not open its debugging port in time");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Whether `pid` is a Chrome using `profile` (guards against a reused pid).
+#[cfg(target_os = "linux")]
+pub fn is_detached_chrome(pid: u32, profile: &Path) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+        let text = String::from_utf8_lossy(&c);
+        text.contains(&format!("--user-data-dir={}", profile.display()))
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn is_detached_chrome(pid: u32, _profile: &Path) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// Ends a Chrome from [`launch_detached`]: asks it to quit, then kills its
+/// whole process group. Only when it is still that Chrome.
+#[cfg(unix)]
+pub fn stop_detached(pid: u32, profile: &Path) {
+    if !is_detached_chrome(pid, profile) {
+        return;
+    }
+    // SAFETY: the group belongs to the Chrome this command started (checked above).
+    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    for _ in 0..60 {
+        if !is_detached_chrome(pid, profile) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+}
+
+/// `DevToolsActivePort` holds the port and the browser target path. Only a
+/// loopback WebSocket address built from those two lines is accepted.
+pub(crate) fn parse_active_port(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    let port: u16 = lines.next()?.trim().parse().ok().filter(|p| *p != 0)?;
+    let path = lines.next()?.trim();
+    let valid = path.starts_with("/devtools/browser/")
+        && path[18..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && path.len() > 18;
+    valid.then(|| format!("ws://127.0.0.1:{port}{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_port_accepts_only_a_loopback_browser_target() {
+        assert_eq!(
+            parse_active_port("41234\n/devtools/browser/0b5e-9f\n").as_deref(),
+            Some("ws://127.0.0.1:41234/devtools/browser/0b5e-9f")
+        );
+        assert!(parse_active_port("0\n/devtools/browser/ab\n").is_none());
+        assert!(parse_active_port("80\n/devtools/page/ab\n").is_none());
+        assert!(parse_active_port("80\n/devtools/browser/@evil.test/x\n").is_none());
+        assert!(parse_active_port("80\n").is_none());
+    }
+
+    #[test]
+    fn launch_arguments_keep_the_sandbox_and_a_loopback_port() {
+        assert!(!ARGS
+            .iter()
+            .any(|a| a.contains("no-sandbox") || a.contains("remote-allow-origins")));
+        assert!(ARGS.contains(&"--remote-debugging-port=0"));
+        assert!(ARGS.contains(&"--remote-debugging-address=127.0.0.1"));
+    }
+}

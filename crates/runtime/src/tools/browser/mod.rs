@@ -4,6 +4,26 @@ mod handoff;
 mod http;
 mod images;
 mod login;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) mod native;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) mod native {
+    //! The native Browser is not built for mobile targets.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum Kind {
+        Dsb,
+        Native,
+    }
+    pub(crate) fn selected() -> anyhow::Result<Kind> {
+        match std::env::var("DEEPSEEK_CODE_BROWSER_BACKEND").ok().as_deref().map(str::trim) {
+            None | Some("") | Some("dsb") => Ok(Kind::Dsb),
+            _ => anyhow::bail!("The native Browser is not available on this platform; no script sent"),
+        }
+    }
+    pub(crate) fn is_selected() -> bool {
+        false
+    }
+}
 mod output;
 mod save;
 #[cfg(test)]
@@ -38,6 +58,27 @@ struct BrowserError {
     kind: Option<BrowserFailure>,
     message: String,
     target: Option<BrowserTarget>,
+}
+
+/// A backend that can take the fixed look at a page after an uncertain action.
+pub(crate) trait CheckOrigin {
+    fn check_origin<'a>(
+        &'a self,
+        root: &'a Path,
+        session: &'a str,
+        target: &'a BrowserTarget,
+    ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a;
+}
+
+impl CheckOrigin for Backend {
+    fn check_origin<'a>(
+        &'a self,
+        root: &'a Path,
+        session: &'a str,
+        target: &'a BrowserTarget,
+    ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a {
+        Backend::check_origin(self, root, session, target)
+    }
 }
 
 /// What the fixed look at a page after an uncertain action found.
@@ -214,6 +255,10 @@ fn sign_in_state(reply: &Value) -> Option<String> {
 }
 
 pub(crate) fn definition() -> ToolDefinition {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if native::is_selected() {
+        return native::definition();
+    }
     ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run dsb JavaScript directly (like dsb -e); automatically start the local backend and reuse or open a visible page".into()),
@@ -258,6 +303,10 @@ fn host_task(get: impl Fn(&str) -> Option<String>) -> Option<String> {
 /// Variables that make `dsb` in a session's shell use the same task as the
 /// Browser tool. Empty when the host bound a task itself.
 pub(crate) fn shell_env(root: &Path, session: &str) -> Vec<(&'static str, String)> {
+    // A native page has no dsb task, so a shell `dsb` must not be pointed at one.
+    if native::is_selected() {
+        return Vec::new();
+    }
     let get = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
     if host_task(get).is_some() {
         return Vec::new();
@@ -273,6 +322,10 @@ fn bound(id: i64) -> String {
 }
 
 pub(crate) fn binding_hint(root: &Path, session: &str, backend: Option<&Backend>) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if native::is_selected() {
+        return native::binding_hint(root, session);
+    }
     let current = backend
         .cloned()
         .map_or_else(Backend::discover, Ok)

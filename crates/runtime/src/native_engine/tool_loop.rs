@@ -329,6 +329,10 @@ pub struct ToolLoopExecutor {
     permission_manager: Option<Arc<PermissionManager>>,
     file_memory: Option<crate::services::memory_files::FileMemory>,
     browser: Option<crate::tools::browser::Backend>,
+    /// This executor serves a ToolScript job; a native page is not reachable from it.
+    browser_in_job: bool,
+    /// The host chose the native Browser and it can run here.
+    native_browser: bool,
     /// Last Browser hint seen in this turn and the boundary it belongs to.
     browser_binding: Option<(Option<String>, String)>,
     edit_tool_profile: crate::services::customization::EditToolProfile,

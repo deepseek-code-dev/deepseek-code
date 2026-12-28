@@ -200,6 +200,7 @@ pub(crate) const FILES: &[(&str, &str, &[u8])] = &[
     ("dataviz", "SKILL.md", include_bytes!("bundled/skills/dataviz/SKILL.md")),
     ("dataviz", "references/checklist.md", include_bytes!("bundled/skills/dataviz/references/checklist.md")),
     ("dataviz", "scripts/check_contrast.py", include_bytes!("bundled/skills/dataviz/scripts/check_contrast.py")),
+    ("dc-browser-use-docs", "SKILL.md", include_bytes!("bundled/skills/dc-browser-use-docs/SKILL.md")),
     ("dc-docs", "SKILL.md", include_bytes!("bundled/skills/dc-docs/SKILL.md")),
     ("dc-docs", "agents/openai.yaml", include_bytes!("bundled/skills/dc-docs/agents/openai.yaml")),
     ("dc-docs", "references/pty-harness.md", include_bytes!("bundled/skills/dc-docs/references/pty-harness.md")),

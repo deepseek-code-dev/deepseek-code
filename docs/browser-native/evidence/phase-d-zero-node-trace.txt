@@ -1,0 +1,87 @@
+# Phase D zero-Node trace: real dcl (sessions_misc sdk::native_browser::live_native_browser_without_dsb), launch mode
+# strace -f -e trace=execve,execveat,connect,clone,clone3,vfork,fork, from before the test harness starts until it exits (two dcl processes: Browser allowed, Browser disallowed)
+## split_strace.py (programs executed and connections, by side)
+== executed programs (side, path, result): count
+3 ('chrome', '/opt/cft/chrome-linux64/chrome', 'ok')
+2 ('chrome', '/opt/cft/chrome-linux64/chrome_crashpad_handler', 'ok')
+1 ('chrome', '/proc/self/exe', 'ok')
+1 ('controller', '/nix/var/nix/profiles/default/bin/env', 'failed')
+1 ('controller', '/nix/var/nix/profiles/default/bin/setpriv', 'failed')
+1 ('controller', '/opt/gradle/bin/env', 'failed')
+1 ('controller', '/opt/gradle/bin/setpriv', 'failed')
+1 ('controller', '/opt/maven/bin/env', 'failed')
+1 ('controller', '/opt/maven/bin/setpriv', 'failed')
+1 ('controller', '/opt/node22/bin/env', 'failed')
+1 ('controller', '/opt/node22/bin/setpriv', 'failed')
+1 ('controller', '/opt/rbenv/bin/env', 'failed')
+1 ('controller', '/opt/rbenv/bin/setpriv', 'failed')
+1 ('controller', '/root/.bun/bin/env', 'failed')
+1 ('controller', '/root/.bun/bin/setpriv', 'failed')
+1 ('controller', '/root/.cargo/bin/env', 'failed')
+1 ('controller', '/root/.cargo/bin/setpriv', 'failed')
+1 ('controller', '<guard>/env', 'failed')
+1 ('controller', '<guard>/setpriv', 'failed')
+1 ('controller', '<guard>/refuse/env', 'failed')
+1 ('controller', '<guard>/refuse/setpriv', 'failed')
+1 ('controller', '/root/.local/bin/env', 'failed')
+1 ('controller', '/root/.local/bin/setpriv', 'failed')
+5 ('controller', '<tmp>/stub-bin/git', 'failed')
+2 ('controller', '<tmp>/stub-bin/node', 'ok')
+2 ('controller', '<tmp>/stub-bin/python3', 'ok')
+2 ('controller', '<tmp>/stub-bin/uname', 'failed')
+6 ('controller', '<tmp>/stub-bin/which', 'failed')
+2 ('controller', '/usr/bin/env', 'ok')
+5 ('controller', '/usr/bin/git', 'ok')
+1 ('controller', '/usr/bin/setpriv', 'ok')
+2 ('controller', '/usr/bin/uname', 'ok')
+6 ('controller', '/usr/bin/which', 'ok')
+1 ('controller', '/usr/local/bin/env', 'failed')
+1 ('controller', '/usr/local/bin/setpriv', 'failed')
+1 ('controller', '/usr/local/go/bin/env', 'failed')
+1 ('controller', '/usr/local/go/bin/setpriv', 'failed')
+1 ('controller', '/usr/local/sbin/env', 'failed')
+1 ('controller', '/usr/local/sbin/setpriv', 'failed')
+1 ('controller', '/usr/sbin/env', 'failed')
+1 ('controller', '/usr/sbin/setpriv', 'failed')
+1 ('controller', '/work/deepseek-code/target/debug/build/deepseek-code-cli/7fc1c8d0ab39aad6/out/sessions_misc-7fc1c8d0ab39aad6', 'ok')
+2 ('controller', '/work/deepseek-code/target/debug/dcl', 'ok')
+1 ('controller', '/work/run-as-chromeuser.sh', 'ok')
+== connections (side, address): count
+7 ('chrome', '/run/dbus/system_bus_socket')
+2 ('chrome', '/var/run/nscd/socket')
+3 ('chrome', '127.0.0.1')
+3 ('chrome', '142.251.107.139')
+3 ('chrome', '173.194.44.84')
+42 ('chrome', '203.0.113.53')
+4 ('controller', '/var/run/nscd/socket')
+5 ('controller', '127.0.0.1')
+## tree_connects.py (inet connects by process tree)
+3 chrome 127.0.0.1 40763
+2 chrome 142.251.107.139 80
+1 chrome 142.251.107.139 443
+1 chrome 173.194.44.84 80
+2 chrome 173.194.44.84 443
+42 chrome 203.0.113.53 53
+2 dcl 127.0.0.1 38189
+2 dcl 127.0.0.1 42005
+1 dcl 127.0.0.1 42993
+
+# Same test, attach mode through DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://192.0.2.2:9444 with HTTP(S)_PROXY/ALL_PROXY=http://127.0.0.1:9 and NO_PROXY=127.0.0.1,localhost (loopback model fixture only)
+2 dcl 127.0.0.1 40613
+2 dcl 127.0.0.1 44895
+2 dcl 192.0.2.2 9444
+## programs executed by the dcl tree (attach mode)
+      1 /usr/bin/env ["env", "-i", "PATH=/usr/bin:/bin", "HOME=/tmp/ct/home", "TMPDIR=/tmp/ct", "DISPLAY=:99", "LANG=C.UTF-8", "DEEPSEEK_CODE_BROWSER_CHROME=/opt/cft/ch
+      1 /usr/bin/env ["env", "RUST_MIN_STACK=16777216", "HTTP_PROXY=http://127.0.0.1:9", "HTTPS_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9", "http_proxy=h
+      2 /usr/bin/git ["git", "--no-optional-locks", "rev-parse", "--is-inside-work-tree"]
+      3 /usr/bin/git ["git", "rev-parse", "--abbrev-ref", "HEAD"]
+      1 /usr/bin/setpriv ["setpriv", "--reuid=chromeuser", "--regid=chromeuser", "--init-groups", "env", "-i", "PATH=/usr/bin:/bin", "HOME=/tmp/ct/home", "TMPDIR=/tmp/c
+      2 /usr/bin/uname ["uname", "-sr"]
+      2 /usr/bin/which ["which", "fish"]
+      2 /usr/bin/which ["which", "pwsh"]
+      2 /usr/bin/which ["which", "zsh"]
+      1 /work/deepseek-code/target/debug/build/deepseek-code-cli/7fc1c8d0ab39aad6/out/sessions_misc-7fc1c8d0ab39aad6 ["/work/deepseek-code/target/debug/build/deepseek-c
+      2 /work/deepseek-code/target/debug/dcl ["/work/deepseek-code/target/debug/dcl", "--data-dir", "<tmp>/data", "--path", "<tmp>", "--output-format", "stream-json", "
+      1 /work/run-as-chromeuser.sh ["/work/run-as-chromeuser.sh", "env", "RUST_MIN_STACK=16777216", "HTTP_PROXY=http://127.0.0.1:9", "HTTPS_PROXY=http://127.0.0.1:9", "
+      2 <tmp>/stub-bin/node ["node", "--version"]
+      2 <tmp>/stub-bin/python3 ["<tmp>/stub-bin/python3", "--version"]
