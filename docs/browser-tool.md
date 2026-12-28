@@ -162,3 +162,100 @@ Expect `ToolLoad(Browser)`, a Browser header showing the URL script, then
 `Browser(Read page title,return await page.title())`, with the same task ID
 for both results. Close that ID on the private endpoint before
 stopping the idle test backend and fixture.
+
+## Native backend (browser-use-rs)
+
+The same `Browser` tool can run without dsb, Java or Node: the model's
+JavaScript runs in a restricted QuickJS realm inside `dcl`
+(`crates/browser-use-rs`), and Rust drives Chrome over CDP
+(`crates/browser-cdp`, chromiumoxide). Acceptance record:
+[browser-native/acceptance.md](browser-native/acceptance.md).
+
+**Enable it** from the host only, before starting `dcl`:
+
+```sh
+DEEPSEEK_CODE_BROWSER_BACKEND=native dcl
+```
+
+Unset, empty or `dsb` keeps dsb; any other value is refused. The model,
+pages and project scripts cannot change it, and a native failure never falls
+back to dsb. In native mode nothing reads `~/.dsb`, probes dsb or exports
+`DSB_TASK_ID` to shells.
+
+Chrome comes from `DEEPSEEK_CODE_BROWSER_CHROME` or PATH (`google-chrome`,
+`chromium`, …). It must not run as root: the native backend never passes
+`--no-sandbox`. It is headful, so it needs `DISPLAY` or `WAYLAND_DISPLAY`.
+To use another browser instead (Chrome, Edge or WebView2 started with
+`--remote-debugging-port`, local or on a remote Windows or Linux machine):
+
+```sh
+DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222 \
+DEEPSEEK_CODE_BROWSER_BACKEND=native dcl
+```
+
+A non-loopback endpoint also needs `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1`;
+CDP has no authentication, so prefer an SSH tunnel
+(`ssh -N -L 9222:127.0.0.1:9222 user@host`). `https`/`wss` endpoints are not
+supported yet. Each session then opens and closes its own tab; the browser
+keeps running.
+
+**Example** (one call):
+
+```js
+await page.goto(browserUse.args.url);
+await page.fill('#name', browserUse.args.name);
+await page.click('#submit');
+await page.locator('#receipt').waitFor();
+return {title: await page.title(), receipt: await page.locator('#receipt').textContent()};
+```
+
+**Supported:** `page.goto` (http, https, about:blank), `title`, `url`,
+`evaluate(fn, arg)`, `fill`, `click`, `screenshot` (saved file path),
+`locator(css)` with `fill`, `click`, `count`, `textContent`,
+`waitFor({state})`; `browserUse.args`, `help()`, `getBrowserState`,
+`close`, and with an endpoint `targets()` and `attach({targetId})`.
+`console.log` output is returned. Limits: 1 MiB source, 200 page steps,
+64 MiB VM memory, 6.5 s per action, `timeout_ms` 1..900000.
+
+**Not supported (fail with a clear error):** `expect`, role/label/text
+locators, index clicks, `context`, `page.on`, popups and `waitForEvent`,
+iframes, uploads, profiles, `attach_images`, `sensitive:true`, Vault
+references, `saveToVault`, `openLoginLink`, human-check hand-off, and
+Browser calls from a ToolScript worker process. Vault references are
+refused before any page opens.
+
+**Failures:** an action that may have reached the page and whose result is
+unknown (crash, disconnect, timeout after dispatch, any `evaluate`) is
+reported as outcome unknown; the same batch's next calls and an exact
+replay are blocked. Check with
+`{"code":"return await page.evaluate(() => location.origin)","ensure_page":false}`
+and the business receipt, never by running it again.
+
+**Data lifecycle:** per session, under the data directory:
+`state/browser-native/<sha256>.json` (binding), `<sha256>.lock`
+(cross-process owner lock, released by the OS), `<sha256>-profile` (Chrome
+profile, replaced on the next launch, removed by `browserUse.close`), and
+screenshots under `cache/tool-outputs/browser-native/`. The dsb binding
+`state/browser-bindings` is not read, changed or migrated. Chrome ends with
+`dcl`, including on SIGKILL. An attached browser keeps its own profile and
+pages.
+
+**Switching back:** leave the native session, then start a new session with
+`DEEPSEEK_CODE_BROWSER_BACKEND` unset (or `dsb`). Nothing is migrated and no
+earlier action is replayed; the native files can be deleted when no `dcl`
+uses them.
+
+**Live verification** (needs Chrome as a non-root user and a display):
+
+```sh
+cargo test --locked -p deepseek-code-browser-cdp -- --include-ignored
+cargo test --locked -p deepseek-code-browser-use-rs -- --include-ignored
+cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_native_owned_page -- --ignored --exact --nocapture
+cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::native_browser::live_native_browser_without_dsb -- --ignored --exact --nocapture
+```
+
+Each must run its tests (not 0 filtered). The CLI test runs the built `dcl`
+with the backend set on that process, a dsb sentinel and failing `dsb`,
+`java`, `node`, `npx` and `python` stubs on PATH; it checks that the
+sentinel gets no request. Set `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT` (and
+`…_ALLOW_REMOTE=1`) to run the same test against another browser.

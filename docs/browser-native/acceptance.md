@@ -146,3 +146,14 @@ Requested on Dec 27 after phase C was pushed.
 Not verified: a real Windows machine and Tauri/WebView2 (no Windows host here; WebView2 speaks the same CDP over `--remote-debugging-port`, but its target list and `about:blank` tab creation were not tried). Chrome 156 binds its debugging port to loopback and ignores `--remote-debugging-address`, so a "remote" browser in practice sits behind an SSH tunnel or relay, as in the test. macOS WKWebView and Linux WebKitGTK webviews have no CDP and are not supported.
 
 **Skill.** `crates/runtime/src/skills/bundled/skills/dc-browser-use-docs/SKILL.md`, registered in `bundled_manifest.rs` and `states.rs` as a tool guide (on by default, like `dc-toolscript-docs`). When the Browser tool is the native one and the skill is visible, the catalog adds one line pointing to it. The CLI e2e asserts the skill is listed. `git diff --check` flags the one added manifest line only because that file uses CRLF line endings.
+
+## Phase D — zero-Node trace (N1)
+
+`strace -f -e trace=execve,execveat,connect,clone,clone3,vfork,fork` around the whole CLI test `sdk::native_browser::live_native_browser_without_dsb`, from before the test harness starts until it exits. The test runs the built `dcl` twice (Browser allowed: resident Browser, submit, reuse, Vault refusal, unknown outcome, sibling and replay blocked, read-only check, close; Browser disallowed: denied path) with failing `dsb`/`java`/`node`/`npx`/`python`/`python3` stubs first on PATH and a counting dsb sentinel as `DSB_BASE_URL`. Summary in `evidence/phase-d-zero-node-trace.txt` (made with `scripts/split_strace.py` and `scripts/tree_connects.py`).
+
+| Run | Programs the dcl tree executed | dcl-tree connections | Result |
+|---|---|---|---|
+| launch mode | `git` ×5, `which zsh/fish/pwsh` ×6, `uname -sr` ×2, stub `node --version` ×2, stub `python3 --version` ×2 (system prompt environment probe, once per dcl), Chrome from `/opt/cft` (3 chrome + 2 crashpad + 1 network-service re-exec) | loopback only: model fixture per dcl and Chrome's DevTools port; sentinel **0** requests | passed |
+| attach mode, `HTTP(S)_PROXY`/`ALL_PROXY=http://127.0.0.1:9`, `NO_PROXY=127.0.0.1,localhost` | same probe programs; **no** Chrome started | model fixture on loopback; CDP **directly** to `192.0.2.2:9444` (2: `/json/version` + WebSocket), none to the proxy port | passed |
+
+No `java`, `dsb`, `npx` or real `node`/`python` ran anywhere in either trace. Chrome's own process tree contacted Google hosts (and DNS) as recorded in phase A; that is Chrome's background traffic, not the controller. Not traced separately: compaction/resume and on-demand (`ToolLoad`) paths; the in-process ToolScript path is covered by unit tests, not by this trace.
