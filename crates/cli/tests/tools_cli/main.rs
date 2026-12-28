@@ -22,6 +22,7 @@ mod skills;
 mod final_reply;
 mod standalone;
 mod turn_reminder_replay;
+mod watch;
 
 #[path = "../../../runtime/tests/support/executable.rs"]
 mod test_executable;

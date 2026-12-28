@@ -13,6 +13,11 @@ pub mod mcp;
 pub use deepseek_code_foundation::streaming;
 #[cfg(feature = "desktop")]
 pub mod task;
+// The standalone watch host shares the five-field parser, not Desktop's executor.
+#[cfg(not(feature = "desktop"))]
+pub(crate) mod task {
+    pub mod cron;
+}
 pub mod skills;
 pub mod git;
 #[cfg(feature = "desktop")]

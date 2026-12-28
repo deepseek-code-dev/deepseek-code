@@ -205,11 +205,20 @@ impl Session {
         if !self.waiting_for_continue() {
             return Ok(false);
         }
-        let (_, typed) = self.store.db.last_inputs(&self.id)?;
-        if typed <= self.inputs_before_wait.load(std::sync::atomic::Ordering::Relaxed)
-            || crate::observe::execution_lease_active(self)?
-        {
+        let (last, typed) = self.store.db.last_inputs(&self.id)?;
+        let before = self.inputs_before_wait.load(std::sync::atomic::Ordering::Relaxed);
+        if last <= before || crate::observe::execution_lease_active(self)? {
             return Ok(true);
+        }
+        if typed <= before {
+            // Only a newly admitted, explicitly configured trigger can end this wait.
+            // Do not promote scheduled input to typed user authority.
+            let Some(item) = self.store.db.next_desktop_input(&self.id)? else { return Ok(true); };
+            if item.id <= before || !item.request_id.starts_with("watch:")
+                || !deepseek_code_core::services::watch::Watches::new(&self.paths)
+                    .wakes_idle(self.selected_session()?.incarnation(), &item)? {
+                return Ok(true);
+            }
         }
         self.allow_automatic_wake();
         Ok(false)

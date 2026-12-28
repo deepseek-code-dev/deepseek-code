@@ -1961,6 +1961,24 @@ mod worker_config_tests {
             .unwrap());
         assert_eq!(requests.lock().unwrap().len(), 4);
         fresh.close().await.unwrap();
+        // An explicit watch can wake a restored, idle session without impersonating typed input.
+        use deepseek_code_core::services::{input_queue::QueueMode, watch::{Config, Source, Watches}};
+        let mut idle = Session::open(&cli, &paths, selection(), Some(&fresh.id)).await.unwrap();
+        assert!(idle.waiting_for_continue());
+        let watches = Watches::new(&paths);
+        watches.create(&store.db, Config {
+            name: "probe".into(), source: Source::Webhook, session: idle.id.clone(),
+            prompt: "WATCH_CHECK_ONLY".into(), mode: QueueMode::NextTurn,
+            resume_closed: false, merge_seconds: 0, interval: 60,
+        }).unwrap();
+        watches.emit("probe", "untrusted-event").unwrap();
+        let (_, wakes) = watches.dispatch(&store.db, chrono::Utc::now().timestamp()).unwrap();
+        assert!(wakes.is_empty());
+        assert!(wake_for_notifications(&cli, &mut idle, &mut None).await.unwrap());
+        assert_eq!(requests.lock().unwrap().len(), 5);
+        assert!(requests.lock().unwrap()[4]["messages"].to_string().contains("WATCH_CHECK_ONLY"));
+        assert!(!wake_for_notifications(&cli, &mut idle, &mut None).await.unwrap());
+        idle.close().await.unwrap();
         server.abort();
     }
 

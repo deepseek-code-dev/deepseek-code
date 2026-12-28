@@ -131,6 +131,7 @@ mod task_commands;
 mod terminal;
 mod tool_settings;
 mod voice;
+mod watch;
 mod worker_binding;
 use deepseek_code_core::db::session_store::GlobalSetting;
 use deepseek_code_core::native_engine::session_binding::store as binding_store;
@@ -878,6 +879,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         Some(Commands::Cron { action }) => {
             return migration::cron(&paths, &std::env::current_dir()?, action).await
         }
+        Some(Commands::Watch { action }) => return watch::run(&paths, action).await,
         Some(Commands::WorkflowRun {
             script,
             run_dir,
@@ -1687,6 +1689,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
         } else {
             None
         };
+        if let Some(request) = &cli.watch_request {
+            let item = queued.as_ref().context("No watch input ready")?;
+            anyhow::ensure!(&item.request_id == request, "Queue head changed before watch resume");
+            anyhow::ensure!(!deepseek_code_core::services::input_queue::is_paused(&session.store.db, &session.id)?, "Queue paused");
+            deepseek_code_core::services::watch::Watches::new(&paths)
+                .authorize(session.selected_session()?.incarnation(), item)?;
+        }
         session.activate_coordination(prepared).await;
         if !single {
             terminal::presentation::Presentation::load(&paths)?.apply();
@@ -1809,7 +1818,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
             // A one-shot run keeps its process alive while owned managed work
             // is still running: its completion notification starts the next
             // turn. SDK runs have their own frame pump and handle this inside.
-            if !sdk_stream && ran_turn {
+            // Watch consent covers one receipt, not the rest of the session's queue.
+            if !sdk_stream && ran_turn && cli.watch_request.is_none() {
                 if resume_queue { session.allow_automatic_wake(); }
                 Box::pin(background_commands::wait_for_managed_background(cli, &mut session)).await?;
             }

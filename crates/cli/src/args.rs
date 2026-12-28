@@ -189,6 +189,8 @@ pub struct Cli {
     pub disallowed_tools: Vec<String>,
     #[arg(short = 'r', long, global = true)]
     pub resume: Option<String>,
+    #[arg(long, hide = true, requires = "resume")]
+    pub watch_request: Option<String>,
     /// Continue the most recently updated conversation in this project.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_session: bool,
@@ -509,6 +511,11 @@ pub enum Commands {
     Cron {
         #[command(subcommand)]
         action: crate::migration::CronCommands,
+    },
+    /// Manage durable event triggers for existing sessions.
+    Watch {
+        #[command(subcommand)]
+        action: crate::watch::Action,
     },
     /// Explicit maintenance commands for session task storage.
     Tasks {

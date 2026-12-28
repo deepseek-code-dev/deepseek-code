@@ -120,7 +120,22 @@ impl SessionDb {
         let recipient = self
             .stores
             .open_recorded(&watch.target, &watch.incarnation)?;
-        recipient.read(|r| {
+        recipient.delivery_outcome(&watch.delivery)
+    }
+
+    pub(crate) fn watch_receipt(&self, id: i64, request: &str) -> Result<(String, Option<String>)> {
+        let item = self.stores.global().read(|c| admission(c, id, self.id()))?;
+        ensure!(item.request == request, "Watch delivery changed");
+        let outcome = match item.state.as_str() {
+            "cancelled" => Some("cancelled".to_string()),
+            "handoff" => self.delivery_outcome(&item.delivery)?.map(|(_, status)| status),
+            _ => None,
+        };
+        Ok((item.state, outcome))
+    }
+
+    fn delivery_outcome(&self, delivery: &str) -> Result<Option<(String, String)>> {
+        self.read(|r| {
             // A queued turn, an in-turn message and a steer attached to a tool
             // have different receipts. Never infer ownership from latest_turn.
             Ok(r.0.query_row(
@@ -131,7 +146,7 @@ impl SessionDb {
                  LEFT JOIN deepseek_code_message_turns mt ON mt.message_id=c.message_id
                  JOIN deepseek_code_execution_turns t ON t.id=CASE WHEN g.delivery_id IS NOT NULL THEN g.turn_id
                      WHEN d.kind='tool' THEN mt.turn_id ELSE json_extract(m.value,'$.sessionSendTurn') END
-                 WHERE d.delivery_id=?1 AND t.status<>'running'", [&watch.delivery],
+                 WHERE d.delivery_id=?1 AND t.status<>'running'", [delivery],
                 |row| Ok((row.get(0)?,row.get(1)?)),
             ).optional()?)
         })

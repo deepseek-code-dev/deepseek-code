@@ -87,6 +87,22 @@ fn bypasses<'a>(file: &str, source: &'a str) -> Vec<&'a str> {
             }
             continue;
         }
+        if file == "watch.rs" && name == "resume" {
+            // The prompt and its origin are read from the authorized queue head.
+            // Only the two IDs and fixed options may cross this private boundary.
+            let argv = launch.split_whitespace().collect::<String>();
+            if constructors.find_iter(body).count() != 1
+                || !argv.starts_with("executable::private()?)")
+                || calls.find_iter(launch).count() != 3
+                || !argv.contains(concat!(
+                    r#".arg("--data-dir").arg(paths.data_dir)"#,
+                    r#".args(["--resume",&wake.session,"--print","--no-interactive","--watch-request",&wake.request,])"#
+                ))
+            {
+                hits.push(name);
+            }
+            continue;
+        }
         if file == "im_commands.rs" && matches!(name, "restart_daemon" | "relaunch_im_run") {
             // These two launchers pass only the IM subcommand and option/value
             // pairs. A missing, replaced, or extra positional tail needs review.
@@ -213,6 +229,7 @@ fn reviewed_self_lookup(file: &str, function: &str) -> bool {
             | ("dc-server.rs", "default_web_dir")
             | ("cua_commands.rs", "run_helper")
             | ("im_commands.rs", "restart_daemon" | "relaunch_im_run")
+            | ("watch.rs", "resume")
             // Internal brush roles run shell commands and bundled utilities.
             | ("mod.rs", "tool_bash_async")
             | ("brush_shell.rs", "execute" | "dispatch_applet")
@@ -332,6 +349,18 @@ fn dcl_prompt_launches_require_the_origin_builder() {
             include_str!("../../../cli/src/im_commands.rs"),
             r#"cmd.args(["im", "run"]);"#,
             r#"cmd.args(["im", "run"]).arg(task);"#,
+        ),
+        (
+            "watch.rs",
+            include_str!("../../../cli/src/watch.rs"),
+            "&wake.request,",
+            r#"&wake.request, "--", task,"#,
+        ),
+        (
+            "watch.rs",
+            include_str!("../../../cli/src/watch.rs"),
+            ".arg(paths.data_dir)",
+            ".arg(paths.data_dir).arg(task)",
         ),
         (
             "cua_commands.rs",
