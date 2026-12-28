@@ -115,6 +115,8 @@ async fn two_sources_copy_the_agent_to_a_host_without_dcl_at_the_same_time() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let [here, bin, host] = ["here", "bin", "host"].map(|name| root.join(name));
+    // Both relays must find the same private socket even beyond sun_path.
+    let host = host.join("long-home-".repeat(12));
     let project = host.join("app");
     for directory in [&here, &bin, &project] {
         fs::create_dir_all(directory).unwrap();

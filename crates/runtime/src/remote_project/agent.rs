@@ -93,15 +93,25 @@ pub fn run_from_args(source: Option<&'static str>) -> Option<std::process::ExitC
     }
     let serve = option.is_some_and(|arg| arg == "--serve");
     let run = || -> Result<()> {
+        let executable = std::env::current_exe()?;
+        let directory = directory(&executable)?;
+        let mut socket = directory.join("agent.sock");
+        // Both roles have a dedicated process. Before starting any threads we
+        // can use a relative address without moving the socket out of its private
+        // build directory or depending on a fixed platform-specific path limit.
+        if std::os::unix::net::SocketAddr::from_pathname(&socket).is_err() {
+            std::env::set_current_dir(&directory).context("Entering the agent directory")?;
+            socket = PathBuf::from("agent.sock");
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(16 * 1024 * 1024)
             .enable_all()
             .build()?;
         let result = runtime.block_on(async {
             if serve {
-                agent().await
+                agent(&directory, &socket).await
             } else {
-                relay().await
+                relay(&executable, &directory, &socket).await
             }
         });
         // A blocked read of the standard input must not keep the process.
@@ -132,15 +142,12 @@ fn directory(executable: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
-async fn relay() -> Result<()> {
-    let executable = std::env::current_exe()?;
-    let directory = directory(&executable)?;
-    let socket = directory.join("agent.sock");
-    let stream = match UnixStream::connect(&socket).await {
+async fn relay(executable: &Path, directory: &Path, socket: &Path) -> Result<()> {
+    let stream = match UnixStream::connect(socket).await {
         Ok(stream) => stream,
         Err(_) => {
             let log = std::fs::File::create(directory.join("agent.log"))?;
-            let mut command = std::process::Command::new(&executable);
+            let mut command = std::process::Command::new(executable);
             command
                 .args(["remote-agent", "--serve"])
                 .current_dir("/")
@@ -160,7 +167,7 @@ async fn relay() -> Result<()> {
             let mut child = command.spawn().context("Starting the remote agent")?;
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                if let Ok(stream) = UnixStream::connect(&socket).await {
+                if let Ok(stream) = UnixStream::connect(socket).await {
                     break stream;
                 }
                 // A second starter exits at once and leaves the first one.
@@ -223,8 +230,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-async fn agent() -> Result<()> {
-    let directory = directory(&std::env::current_exe()?)?;
+async fn agent(directory: &Path, socket: &Path) -> Result<()> {
     let lease = std::fs::File::create(directory.join("agent.lock"))?;
     if lease.try_lock().is_err() {
         // Another relay started the agent at the same moment.
@@ -239,10 +245,9 @@ async fn agent() -> Result<()> {
         std::env::remove_var(name);
     }
     let _ = crate::config::OrchestrationConfig::init_global();
-    let socket = directory.join("agent.sock");
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).context("Opening the agent socket")?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket).context("Opening the agent socket")?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     let agent = Arc::new(Agent {
         instance: uuid::Uuid::new_v4().to_string(),
         data,
@@ -268,7 +273,7 @@ async fn agent() -> Result<()> {
                 if agent.busy() {
                     idle_since = Instant::now();
                 } else if idle_since.elapsed() >= IDLE {
-                    let _ = std::fs::remove_file(&socket);
+                    let _ = std::fs::remove_file(socket);
                     return Ok(());
                 }
             }
