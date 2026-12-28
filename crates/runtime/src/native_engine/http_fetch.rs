@@ -154,7 +154,7 @@ impl ToolLoopExecutor {
                 _ = self.event_tx.closed() => Err(anyhow!("Approval host disconnected")),
             }
         };
-        let answer = if self.durable_user_input {
+        let answer = if self.durable_user_input || self.durable_approvals {
             wait.await?
         } else {
             timeout(Duration::from_secs(300), wait)

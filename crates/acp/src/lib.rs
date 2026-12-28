@@ -359,6 +359,7 @@ impl<E: Engine> Server<E> {
             model: session.model.lock().await.clone(),
             effort: None,
             permission_mode: self.options.permission_mode.clone(),
+            durable_approvals: false,
             sandbox: None,
             content: json!(text),
             app_input: None,

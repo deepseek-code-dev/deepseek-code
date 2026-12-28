@@ -123,6 +123,8 @@ struct Thread<S> {
     default_model: Option<String>,
     /// The effort reported when the client chose none, found the same way.
     default_effort: Option<String>,
+    /// Serialize client settings while the worker acknowledges a live mode change.
+    settings: tokio::sync::Mutex<()>,
     state: Mutex<ThreadState>,
     worker: S,
 }
@@ -672,10 +674,11 @@ impl<E: Engine> Server<E> {
             created_at: now_secs(),
             default_model: models.default,
             default_effort: models.default_effort,
+            settings: Default::default(),
             state: Mutex::new(state),
             worker: Default::default(),
         });
-        let response = self.thread_response(&thread, Vec::new(), None);
+        let response = self.thread_response(&thread, Vec::new(), None).await;
         self.notify(
             method::THREAD_STARTED,
             json!({"thread": response["thread"]}),
@@ -752,7 +755,7 @@ impl<E: Engine> Server<E> {
                 return Err(invalid(format!("invalid gitInfo.{key}")));
             }
         }
-        let (thread, _) = self.thread_or_load(&id, &Value::Null).await?;
+        let (thread, _) = self.thread_or_load(&id, &Value::Null, false).await?;
         let target = thread.clone();
         self.blocking(move |engine| {
             let mut state = target.state.lock().unwrap();
@@ -771,20 +774,89 @@ impl<E: Engine> Server<E> {
         Ok(json!({"thread": self.thread_value(&thread, Vec::new(), None)}))
     }
 
+    /// An active child owns the policy. Do not publish a mode it rejected, or
+    /// hold the state lock while waiting for its answer (interrupt must work).
+    async fn apply_loaded_settings(
+        &self,
+        thread: &Thread<E::Session>,
+        params: &Value,
+        default_effort: Option<&str>,
+        starting_turn: bool,
+    ) -> Result<(), (i64, String)> {
+        let _guard = thread.settings.lock().await;
+        let (turn_id, ack) = {
+            let mut state = thread.state.lock().unwrap();
+            let apply = |state: &mut ThreadState| {
+                apply_settings(state, params, &thread.cwd, default_effort);
+                state.subscribed = true;
+            };
+            let Some(active) = &state.active else {
+                apply(&mut state);
+                return Ok(());
+            };
+            if starting_turn {
+                return Err(invalid("thread already has an active turn"));
+            }
+            for key in ["sandboxPolicy", "sandbox"] {
+                if !params[key].is_null()
+                    && sandbox_mode(&sandbox_policy(&params[key], &thread.cwd))
+                        != state.sandbox_mode
+                {
+                    return Err(invalid("cannot change the sandbox during an active turn"));
+                }
+            }
+            let mode = params["permissionMode"]
+                .as_str()
+                .and_then(known_mode)
+                .or_else(|| {
+                    (!params["approvalPolicy"].is_null())
+                        .then(|| permission_mode(&params["approvalPolicy"], &state.sandbox))
+                });
+            let Some(mode) = mode.filter(|mode| {
+                self.options.permission_mode.is_none() && *mode != self.effective_mode(&state)
+            }) else {
+                apply(&mut state);
+                return Ok(());
+            };
+            let (reply, ack) = oneshot::channel();
+            active
+                .control
+                .send(Control::SetPermissionMode {
+                    mode: mode.into(),
+                    reply,
+                })
+                .map_err(|_| invalid("turn ended before permission mode change"))?;
+            (active.turn_id.clone(), ack)
+        };
+        ack.await
+            .map_err(|_| invalid("turn ended before permission mode confirmation"))?
+            .map_err(internal)?;
+        let mut state = thread.state.lock().unwrap();
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.turn_id != turn_id)
+        {
+            return Err(invalid("turn changed before permission mode confirmation"));
+        }
+        apply_settings(&mut state, params, &thread.cwd, default_effort);
+        state.subscribed = true;
+        Ok(())
+    }
+
     /// A loaded thread, or the saved session loaded with `params` applied.
     async fn thread_or_load(
         &self,
         id: &str,
         params: &Value,
+        starting_turn: bool,
     ) -> Result<(Arc<Thread<E::Session>>, Option<Vec<Value>>), (i64, String)> {
         self.check_permission_mode(params)?;
         let default_effort = self.default_effort(params).await?;
         if let Some(thread) = self.loaded(id) {
             self.check_instance(&thread).await?;
-            let mut state = thread.state.lock().unwrap();
-            apply_settings(&mut state, params, &thread.cwd, default_effort.as_deref());
-            state.subscribed = true;
-            drop(state);
+            self.apply_loaded_settings(&thread, params, default_effort.as_deref(), starting_turn)
+                .await?;
             self.subscribe(id);
             return Ok((thread, None));
         }
@@ -814,6 +886,7 @@ impl<E: Engine> Server<E> {
                     created_at: secs(&row.created_at),
                     default_model: saved_model,
                     default_effort: row.effort,
+                    settings: Default::default(),
                     state: Mutex::new(state),
                     worker: Default::default(),
                 })
@@ -826,7 +899,7 @@ impl<E: Engine> Server<E> {
 
     async fn thread_resume(&self, params: &Value) -> RpcResult {
         let id = thread_id(params)?;
-        let (thread, messages) = self.thread_or_load(&id, params).await?;
+        let (thread, messages) = self.thread_or_load(&id, params, false).await?;
         let turns = if params["excludeTurns"].as_bool().unwrap_or(false) {
             Vec::new()
         } else {
@@ -840,7 +913,7 @@ impl<E: Engine> Server<E> {
             };
             self.turns(&thread, &messages)
         };
-        let mut response = self.thread_response(&thread, turns, None);
+        let mut response = self.thread_response(&thread, turns, None).await;
         response["collaborationMode"] = Value::Null;
         response["turnsBackwardsCursor"] = Value::Null;
         response["itemsBackwardsCursor"] = Value::Null;
@@ -882,6 +955,7 @@ impl<E: Engine> Server<E> {
             created_at: now_secs(),
             default_model: saved_model,
             default_effort: row.effort,
+            settings: Default::default(),
             state: Mutex::new(state),
             worker: Default::default(),
         });
@@ -893,7 +967,7 @@ impl<E: Engine> Server<E> {
                 .map(|(_, messages)| self.turns(&thread, &messages))
                 .unwrap_or_default()
         };
-        let response = self.thread_response(&thread, turns, Some(&source));
+        let response = self.thread_response(&thread, turns, Some(&source)).await;
         self.notify(
             method::THREAD_STARTED,
             json!({"thread": response["thread"]}),
@@ -1178,10 +1252,21 @@ impl<E: Engine> Server<E> {
         Ok(json!({"thread": self.row_thread(&row, Vec::new())}))
     }
 
+    async fn add_auto_status(&self, settings: &mut Value) {
+        if settings["permissionMode"] == "auto" {
+            if let Ok(Some(configured)) = self
+                .blocking(|engine| Ok(engine.auto_classifier_configured()))
+                .await
+            {
+                settings["autoClassifierConfigured"] = json!(configured);
+            }
+        }
+    }
+
     async fn thread_settings_update(&self, params: &Value) -> RpcResult {
         let id = thread_id(params)?;
-        let (thread, _) = self.thread_or_load(&id, params).await?;
-        let settings = {
+        let (thread, _) = self.thread_or_load(&id, params, false).await?;
+        let mut settings = {
             let state = thread.state.lock().unwrap();
             json!({
                 "approvalPolicy": state.approval,
@@ -1193,6 +1278,7 @@ impl<E: Engine> Server<E> {
                 "permissionMode": self.effective_mode(&state),
             })
         };
+        self.add_auto_status(&mut settings).await;
         self.notify(
             method::THREAD_SETTINGS_UPDATED,
             json!({"threadId": id, "threadSettings": settings}),
@@ -1224,28 +1310,32 @@ impl<E: Engine> Server<E> {
     }
 
     /// The fields shared by the start, resume and fork responses.
-    fn thread_response(
+    async fn thread_response(
         &self,
         thread: &Thread<E::Session>,
         turns: Vec<Value>,
         forked_from: Option<&str>,
     ) -> Value {
         let value = self.thread_value(thread, turns, forked_from);
-        let state = thread.state.lock().unwrap();
-        json!({
-            "thread": value,
-            "model": state.model.clone().or_else(|| thread.default_model.clone()).unwrap_or_default(),
-            "modelProvider": "deepseek-code",
-            "serviceTier": null,
-            "disabledPluginIds": [],
-            "cwd": thread.cwd,
-            "instructionSources": [],
-            "approvalPolicy": state.approval,
-            "approvalsReviewer": "user",
-            "sandbox": state.sandbox,
-            "reasoningEffort": thread.effort(&state),
-            "permissionMode": self.effective_mode(&state),
-        })
+        let mut response = {
+            let state = thread.state.lock().unwrap();
+            json!({
+                "thread": value,
+                "model": state.model.clone().or_else(|| thread.default_model.clone()).unwrap_or_default(),
+                "modelProvider": "deepseek-code",
+                "serviceTier": null,
+                "disabledPluginIds": [],
+                "cwd": thread.cwd,
+                "instructionSources": [],
+                "approvalPolicy": state.approval,
+                "approvalsReviewer": "user",
+                "sandbox": state.sandbox,
+                "reasoningEffort": thread.effort(&state),
+                "permissionMode": self.effective_mode(&state),
+            })
+        };
+        self.add_auto_status(&mut response).await;
+        response
     }
 
     async fn accept_turn(
@@ -1258,7 +1348,7 @@ impl<E: Engine> Server<E> {
         if content_text(&content).trim().is_empty() && !content.is_array() {
             return Err(invalid("input must not be empty"));
         }
-        let (thread, _) = self.thread_or_load(&id, params).await?;
+        let (thread, _) = self.thread_or_load(&id, params, true).await?;
         let mut turn = self
             .begin_turn(&thread, input, content, None)
             .ok_or_else(|| invalid("thread already has an active turn"))?;
@@ -1368,6 +1458,7 @@ impl<E: Engine> Server<E> {
             model,
             effort,
             permission_mode: Some(mode),
+            durable_approvals: true,
             sandbox,
             content,
             app_input: None,
@@ -1459,7 +1550,7 @@ impl<E: Engine> Server<E> {
     ) -> Result<(Arc<Thread<E::Session>>, Option<Goal>), (i64, String)> {
         self.goals_supported()?;
         let (thread, _) = self
-            .thread_or_load(&thread_id(params)?, &Value::Null)
+            .thread_or_load(&thread_id(params)?, &Value::Null, false)
             .await?;
         loop {
             let goal = self.read_goal(&thread).await?;
@@ -1648,6 +1739,7 @@ impl<E: Engine> Server<E> {
             });
         }
         let declined = Arc::new(Mutex::new(HashSet::new()));
+        let mut approvals = tokio::task::JoinSet::new();
         let (events_tx, mut events) = mpsc::unbounded_channel();
         let run = self
             .engine
@@ -1656,13 +1748,16 @@ impl<E: Engine> Server<E> {
         let outcome = loop {
             tokio::select! {
                 biased;
-                Some(event) = events.recv() => self.forward(&thread, &mut projector, event, &declined),
+                Some(event) = events.recv() => self.forward(&thread, &mut projector, event, &declined, &mut approvals),
+                Some(_) = approvals.join_next(), if !approvals.is_empty() => {},
                 outcome = &mut run => break outcome,
             }
         };
         while let Ok(event) = events.try_recv() {
-            self.forward(&thread, &mut projector, event, &declined);
+            self.forward(&thread, &mut projector, event, &declined, &mut approvals);
         }
+        // Retire withdrawn requests before idle/completed, never in the next turn.
+        while approvals.join_next().await.is_some() {}
         projector.declined = declined.lock().unwrap().clone();
         let outcome = outcome.and_then(|stop| {
             if let Some(delivery) = &claim {
@@ -1739,6 +1834,7 @@ impl<E: Engine> Server<E> {
         projector: &mut Projector,
         event: TurnEvent,
         declined: &Arc<Mutex<HashSet<String>>>,
+        approvals: &mut tokio::task::JoinSet<()>,
     ) {
         projector.declined = declined.lock().unwrap().clone();
         let notes = match event {
@@ -1766,17 +1862,11 @@ impl<E: Engine> Server<E> {
                 let server = self.clone();
                 let thread = thread.clone();
                 let declined = declined.clone();
-                tokio::spawn(async move {
+                approvals.spawn(async move {
                     let mut reply = reply;
-                    let request_id = server.next_id.fetch_add(1, Ordering::Relaxed);
-                    let decision = tokio::select! {
-                        decision = server.ask(&thread, request_id, method, params) => decision,
-                        // The turn ended before the client answered.
-                        _ = reply.closed() => {
-                            server.routes.lock().unwrap().pending.remove(&request_id);
-                            server.notify(method::REQUEST_RESOLVED, json!({"threadId": thread.id, "requestId": request_id}));
-                            return;
-                        }
+                    let Some(decision) = server.ask(&thread, method, params, &mut reply).await
+                    else {
+                        return;
                     };
                     let verdict = match decision.as_str() {
                         "accept" => Verdict::Once,
@@ -1801,15 +1891,19 @@ impl<E: Engine> Server<E> {
         }
     }
 
-    /// Sends one approval request and waits for the client's decision; any
-    /// failure counts as a decline.
+    /// A withdrawn request is not a user decline. Both paths clear waiting
+    /// state and close the same prompt on all subscribed clients.
     async fn ask(
         &self,
         thread: &Thread<E::Session>,
-        request_id: i64,
         method: &'static str,
         params: Value,
-    ) -> String {
+        reply: &mut oneshot::Sender<Verdict>,
+    ) -> Option<String> {
+        if reply.is_closed() {
+            return None;
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.set_waiting(thread, 1);
         self.request_approval(
@@ -1818,16 +1912,22 @@ impl<E: Engine> Server<E> {
             json!(Request::new(request_id, method, params)),
             tx,
         );
-        let decision = rx
-            .await
-            .ok()
-            .and_then(|response| response["result"]["decision"].as_str().map(str::to_owned));
+        let decision = tokio::select! {
+            biased;
+            _ = reply.closed() => {
+                self.routes.lock().unwrap().pending.remove(&request_id);
+                None
+            }
+            response = rx => Some(response.ok()
+                .and_then(|response| response["result"]["decision"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "decline".to_owned())),
+        };
         self.set_waiting(thread, -1);
         self.notify(
             method::REQUEST_RESOLVED,
             json!({"threadId": thread.id, "requestId": request_id}),
         );
-        decision.unwrap_or_else(|| "decline".to_owned())
+        decision
     }
 
     fn set_waiting(&self, thread: &Thread<E::Session>, change: isize) {

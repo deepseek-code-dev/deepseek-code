@@ -19,6 +19,9 @@ impl Engine for Fake {
         while let Some(command) = control.recv().await {
             match command {
                 Control::Cancel => return Ok(Stop::Cancelled),
+                Control::SetPermissionMode { reply, .. } => {
+                    let _ = reply.send(Err(anyhow::anyhow!("unsupported")));
+                }
                 Control::Steer(value, _) => {
                     let _ = events.send(TurnEvent::Text(value.to_string()));
                 }
@@ -37,6 +40,7 @@ async fn main() -> Result<()> {
         model: None,
         effort: None,
         permission_mode: None,
+        durable_approvals: false,
         sandbox: None,
         content: json!("hello"),
         app_input: None,

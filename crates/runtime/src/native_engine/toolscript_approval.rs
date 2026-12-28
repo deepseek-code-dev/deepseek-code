@@ -203,6 +203,7 @@ impl ToolLoopExecutor {
         host.super_agent_member = self.super_agent_member;
         host.super_agent = self.super_agent.clone();
         host.durable_user_input = self.durable_user_input;
+        host.durable_approvals = self.durable_approvals;
         host.approval_origin = Some(ToolScriptOrigin {
             parent_tool_use_id: parent.into(),
             task_id: directory

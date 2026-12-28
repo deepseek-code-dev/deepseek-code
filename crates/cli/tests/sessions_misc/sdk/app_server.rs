@@ -774,6 +774,68 @@ async fn app_server_session_approval_is_remembered_and_on_request_uses_auto_mode
 }
 
 #[tokio::test]
+async fn app_server_live_mode_change_withdraws_pending_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::ShellApproval).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let mut app = AppServer::start(root.path());
+    app.initialize().await;
+    let thread = app
+        .start_thread(&cwd, json!({"permissionMode":"ask"}))
+        .await;
+    let turn = app.start_turn(&thread, "run it").await;
+    let request = app.message().await;
+    assert_eq!(request["method"], "item/commandExecution/requestApproval");
+    let file = Path::new(&cwd).join("approval-shell.txt");
+    assert!(!file.exists());
+    #[cfg(target_os = "linux")]
+    let worker = children(&app);
+    app.error(
+        "thread/settings/update",
+        json!({"threadId":thread,"permissionMode":"unknown"}),
+    )
+    .await;
+    assert!(!file.exists());
+    app.take_notes();
+    app.call(
+        "thread/settings/update",
+        json!({"threadId":thread,"permissionMode":"bypass"}),
+    )
+    .await;
+    let settings = app.until("thread/settings/updated").await;
+    assert_eq!(
+        settings["params"]["threadSettings"]["permissionMode"],
+        "bypass"
+    );
+    let resolved = app.until("serverRequest/resolved").await;
+    assert_eq!(resolved["params"]["requestId"], request["id"]);
+    app.send(json!({"id":request["id"],"result":{"decision":"decline"}}))
+        .await;
+    let done = app.until("turn/completed").await;
+    assert_eq!(done["params"]["turn"]["id"], turn);
+    assert_eq!(done["params"]["turn"]["status"], "completed");
+    let notes = app.take_notes();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n["method"] == "serverRequest/resolved")
+            .count(),
+        1
+    );
+    assert!(notes.iter().any(|n| n["method"] == "thread/status/changed"
+        && n["params"]["status"]["activeFlags"] == json!([])));
+    assert_eq!(
+        completed(&notes, "commandExecution")[0]["status"],
+        "completed"
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "should-not-run");
+    #[cfg(target_os = "linux")]
+    assert_eq!(children(&app), worker);
+    app.close().await;
+}
+
+#[tokio::test]
 async fn app_server_interrupt_during_approval_records_an_interrupted_turn() {
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(false, Mode::Approval).await;
@@ -807,6 +869,12 @@ async fn app_server_interrupt_during_approval_records_an_interrupted_turn() {
     );
     assert_eq!(done["params"]["turn"]["id"], turn);
     assert_eq!(done["params"]["turn"]["status"], "interrupted");
+    assert_eq!(
+        note(&app.notes, "serverRequest/resolved")["params"]["requestId"],
+        request["id"]
+    );
+    app.send(json!({"id":request["id"],"result":{"decision":"accept"}}))
+        .await;
     assert!(
         !Path::new(&cwd).join("approval.txt").exists(),
         "an interrupted Write ran"
@@ -1305,6 +1373,7 @@ async fn app_server_offers_efforts_and_modes_and_applies_the_chosen_ones() {
     let thread = started["thread"]["id"].as_str().unwrap().to_owned();
     assert_eq!(started["reasoningEffort"], "medium");
     assert_eq!(started["permissionMode"], "auto");
+    assert_eq!(started["autoClassifierConfigured"], false);
     app.turn(&thread, "one").await;
     assert_eq!(sent_effort(&server), "medium");
 
@@ -1318,6 +1387,7 @@ async fn app_server_offers_efforts_and_modes_and_applies_the_chosen_ones() {
     let settings = note(&app.take_notes(), "thread/settings/updated").clone();
     let settings = &settings["params"]["threadSettings"];
     assert_eq!(settings["permissionMode"], "plan", "{settings}");
+    assert!(settings.get("autoClassifierConfigured").is_none());
     assert_eq!(settings["effort"], "high");
     app.turn(&thread, "two").await;
     assert_eq!(sent_effort(&server), "high");

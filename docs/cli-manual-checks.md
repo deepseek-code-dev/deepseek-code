@@ -507,6 +507,12 @@ provider mock 直接驱动公开 executor，覆盖 Anthropic、Chat Completions�
 
 真实模型冒烟：`DCL_APP_ARGS="--data-dir <临时目录>" python3 -u scripts/app_server_smoke.py target/debug/dcl <目录> "用Write工具创建 hello.txt，内容为 hi；然后用Bash工具执行 cat hello.txt，最后简短回复" "上一轮你创建了哪个文件？一句话回答"`，确认 fileChange 审批、命令条目、流式回复、第二轮记得上一轮，以及重启后 `thread/turns/list` 的条目；加 `APP_APPROVAL=never APP_INTERRUPT=8` 并让模型执行 `sleep 30`，确认几秒内该轮为 `interrupted`、命令条目为 failed。
 
+HAPI 共享 app-server 手工验收（临时项目、本地模拟模型）：
+
+1. 未配置分类器时选择 Auto，应显示一次降级提示。重复同步设置不重复提示。`SSH({"action":"list"})` 默认无需审批；加显式确认或拒绝规则后仍受限。
+2. 在 Ask 模式让 Bash 向临时文件追加一次内容。出现审批卡后锁屏或断网超过 300 秒，保持共享服务和回合运行。重连应看到原请求，文件尚未写入；批准只追加一次。
+3. 新一轮等待时切换到 Bypass，核对同一子进程生效、原审批卡消失。另起一轮在 Ask 中中断，检查只撤回对应卡片，迟到的批准不写文件，聊天和其他会话仍可用。
+
 ### H10. 运行中替换或移除 dcl
 
 1. `thread/start` 或 ACP `session/new` 后将另一份副本 rename 到原路径，首轮必须成功。检查 app-server 新建的 `dcl -p` 使用新文件的 inode。移除且不补回时，新线程和 ACP 的错误要提示 dcl 可能已更新或移除，需要恢复安装并重启宿主；其他已热身的线程仍能继续。ACP 还覆盖文件不可执行和进程提前退出。
@@ -1088,6 +1094,7 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 - `experience::tests` 验证 frontmatter 解析、64 KiB/8 KiB 上限、根与一级子目录扫描、三级目录不扫描、同名跨根去重、确定性排序、`- 相对路径 | 名称: 描述` 行格式、正文不进入索引、凭据启发式跳过，以及 `experience.enabled` 默认 true 与持久化。
   - `forget_*` 与 `prune_*` 断言 `.experience.json` 和 `<session>.experience.names.json` 纳入会话删除与 30 天清理。
 - 手工终端：在含 `.agents/experience/` 的临时工作区连本地 mock，确认首条消息顺序、`/config` 开关、恢复同一会话和压缩后只有一份块。Windows 与 Desktop WebView 未在本机验证。
+- 分别在根经验目录缺失、为空、仅子项目有记录的工作区新建会话，检查发给模型的首条消息。目录缺失时明确跳过该路径，不主动创建目录；空目录提示暂无条目；子项目记录仍可见。
 
 ### I43. 内置资源监控（CLI 与 Desktop 接入）
 

@@ -385,6 +385,8 @@ pub struct ToolLoopExecutor {
     pending_user_skill: Option<Value>,
     manual_skill_active: bool,
     durable_user_input: bool,
+    /// App-server owns tool approvals, but not question or MCP elicitation deadlines.
+    durable_approvals: bool,
     turn_delivery: std::sync::Weak<std::sync::Mutex<crate::db::session_store::DeliveryOwner>>,
     require_pending_peer_message: bool,
     require_hook_wake: bool,

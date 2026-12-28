@@ -742,6 +742,7 @@ impl ToolLoopExecutor {
         entry.executor.answer_waiters = self.answer_waiters.clone();
         entry.executor.permission_mailbox = self.permission_mailbox.clone();
         entry.executor.permission_host_available = self.permission_host_available;
+        entry.executor.durable_approvals = self.durable_approvals;
         entry.executor.require_pending_peer_message = automatic;
         entry.executor.stop_hook_active = false;
         if let Some(manager) = &entry.executor.permission_manager {
@@ -1806,6 +1807,7 @@ impl ToolLoopExecutor {
         .with_answer_waiters(self.answer_waiters.clone())
         .with_permission_mailbox(self.permission_mailbox.clone())
         .with_permission_host(self.permission_host_available)
+        .with_durable_approvals(self.durable_approvals)
         .with_bundled_resources(self.bundled_resources.clone())
         .with_search_config_path(self.search_config_path.clone().unwrap());
         child = child.with_response_schema(schema)?;

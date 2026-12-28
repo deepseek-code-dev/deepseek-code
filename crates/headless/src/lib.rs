@@ -46,6 +46,11 @@ pub trait Engine: Send + Sync + 'static {
         Models::default()
     }
 
+    /// Configuration only, not a health check. None for hosts without Auto.
+    fn auto_classifier_configured(&self) -> Option<bool> {
+        None
+    }
+
     // Optional app-server storage operations.
     fn create_thread(&self, _id: &str, _cwd: &Path) -> Result<Option<String>> {
         Ok(None)
@@ -265,6 +270,8 @@ pub struct TurnRequest {
     /// `None` keeps the conversation's own effort; `default` clears it.
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
+    /// The host keeps manual tool approvals alive until answered or withdrawn.
+    pub durable_approvals: bool,
     pub sandbox: Option<String>,
     /// SDK user message content: a string or text/`image_url` blocks.
     pub content: Value,
@@ -311,6 +318,11 @@ pub enum Control {
     Cancel,
     /// Add a user message to the running turn.
     Steer(Value, Option<Value>),
+    /// Confirm only after the running engine has applied the new policy.
+    SetPermissionMode {
+        mode: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

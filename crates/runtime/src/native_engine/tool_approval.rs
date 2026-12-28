@@ -640,6 +640,13 @@ impl ToolLoopExecutor {
                             granted_by_mode = true;
                             break Ok(PermissionResponse::Allow { updated_input: None, commit: None, note: None });
                         }
+                        // A reply for the previous mode cannot pass the policy
+                        // check below. Don't leave that prompt open indefinitely.
+                        if self.durable_approvals && self.permission_manager.as_ref().is_some_and(|manager| {
+                            Some(manager.mode_snapshot()) != reviewed_policy.map(|policy| policy.mode)
+                        }) {
+                            break Err(anyhow!("Permission mode changed during review; request approval again"));
+                        }
                     },
                     answer = &mut text_rx, if !text_done => {
                         text_done = true;
@@ -649,7 +656,7 @@ impl ToolLoopExecutor {
                 }
             }
         };
-        let response = if self.durable_user_input {
+        let response = if self.durable_user_input || self.durable_approvals {
             response.await?
         } else {
             timeout(Duration::from_secs(300), response)

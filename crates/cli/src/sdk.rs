@@ -719,7 +719,9 @@ pub async fn run(
     let transport = Arc::new(crate::sdk_mcp::Transport::default());
     let mcp_cleanup = crate::sdk_mcp::Cleanup { runtime:session.sdk_mcp.clone(), transport:transport.clone() };
     session.sdk_mcp_transport = Some(transport);
+    session.engine.set_durable_approvals(cli.durable_approvals);
     let result = Box::pin(run_inner(cli, session, initial, source)).await;
+    session.engine.set_durable_approvals(false);
     if result.is_err() {
         session.engine.cancel_turn(&session.id).await;
     }

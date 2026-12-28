@@ -121,6 +121,9 @@ pub struct Cli {
     /// Route tool approvals to the SDK host; only `stdio` is supported.
     #[arg(long, global = true, value_parser = ["stdio"])]
     pub permission_prompt_tool: Option<String>,
+    /// The app-server owns pending approvals for the lifetime of the turn.
+    #[arg(long, hide = true, requires = "permission_prompt_tool")]
+    pub durable_approvals: bool,
     /// Maximum turns for each submitted user message, counting the ones that
     /// continue automatically for a goal or finished background work (default: unlimited).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..), global = true)]

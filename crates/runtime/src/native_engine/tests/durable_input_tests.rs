@@ -245,7 +245,15 @@ fn reminder_follows_the_last_delivery_without_leaking_across_cuts() {
 #[tokio::test(start_paused = true)]
 async fn durable_permission_survives_detach_delay_and_cancels_without_execution() {
     crate::config::OrchestrationConfig::init_global().unwrap();
-    for outcome in ["approve", "disconnect", "shutdown", "ordinary-timeout"] {
+    for outcome in [
+        "approve",
+        "app-approve",
+        "app-deny",
+        "app-mode-changed",
+        "disconnect",
+        "shutdown",
+        "ordinary-timeout",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let provider = ResolvedProvider {
             provider: serde_json::from_value(json!({"id":"fixture","name":"fixture","base_url":"http://127.0.0.1:1","api_key":"unused","api_format":"openai","models":[],"enabled":true})).unwrap(),
@@ -261,7 +269,15 @@ async fn durable_permission_survives_detach_delay_and_cancels_without_execution(
             root.path().to_string_lossy().into_owned(),
             ReasoningMode::Standard,
         );
-        executor.durable_user_input = outcome != "ordinary-timeout";
+        executor.durable_user_input = matches!(outcome, "approve" | "disconnect" | "shutdown");
+        let permissions = std::sync::Arc::new(crate::permissions::PermissionManager::new(
+            std::sync::Arc::new(crate::permissions::AuditLogger::new(64)),
+        ));
+        if outcome == "app-mode-changed" {
+            permissions.set_mode(crate::permissions::PermissionMode::AskPermissions);
+            executor = executor.with_permission_manager(permissions.clone());
+        }
+        let mut executor = executor.with_durable_approvals(outcome.starts_with("app-"));
         let waiters = executor.get_answer_waiters();
         let task = tokio::spawn(async move {
             executor
@@ -286,11 +302,11 @@ async fn durable_permission_survives_detach_delay_and_cancels_without_execution(
         }
         assert!(
             !task.is_finished(),
-            "Detached worker must still await this exact request"
+            "{outcome} must still await this exact request"
         );
         let sender = waiters.lock().await.remove(&request_id).unwrap();
         match outcome {
-            "approve" => {
+            "approve" | "app-approve" => {
                 sender.send("yes".into()).unwrap();
                 let (_, output, failed) = task.await.unwrap();
                 assert!(!failed, "{output}");
@@ -303,6 +319,20 @@ async fn durable_permission_survives_detach_delay_and_cancels_without_execution(
                     "Approval cannot be delivered twice"
                 );
             }
+            "app-deny" => {
+                sender.send("no".into()).unwrap();
+                assert!(task.await.unwrap().2);
+            }
+            "app-mode-changed" => {
+                permissions.set_mode(crate::permissions::PermissionMode::DontAsk);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let (_, _, failed) = tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(failed);
+                assert!(sender.send("yes".into()).is_err());
+            }
             "disconnect" => {
                 drop(sender);
                 assert!(task.await.unwrap().2);
@@ -314,7 +344,7 @@ async fn durable_permission_survives_detach_delay_and_cancels_without_execution(
             }
             _ => unreachable!(),
         }
-        if outcome != "approve" {
+        if !matches!(outcome, "approve" | "app-approve") {
             assert!(!root.path().join("approval.txt").exists());
         }
     }

@@ -382,6 +382,7 @@ pub struct QueryEngine {
     runtime_agents: std::sync::RwLock<HashMap<String, super::runtime_agents::Catalog>>,
     auto_manual_interactive: std::sync::atomic::AtomicBool,
     permission_host_available: std::sync::atomic::AtomicBool,
+    durable_approvals: std::sync::atomic::AtomicBool,
     local_goal_frontend: std::sync::atomic::AtomicBool,
     vault_frontend: std::sync::atomic::AtomicBool,
     vault_waits_for_user: std::sync::atomic::AtomicBool,
@@ -850,6 +851,7 @@ impl QueryEngine {
         Self {
             auto_manual_interactive: std::sync::atomic::AtomicBool::new(false),
             permission_host_available: std::sync::atomic::AtomicBool::new(true),
+            durable_approvals: std::sync::atomic::AtomicBool::new(false),
             local_goal_frontend: std::sync::atomic::AtomicBool::new(false),
             vault_frontend: std::sync::atomic::AtomicBool::new(false),
             vault_waits_for_user: std::sync::atomic::AtomicBool::new(false),
@@ -918,6 +920,11 @@ impl QueryEngine {
     pub fn set_permission_host_available(&self, available: bool) {
         self.permission_host_available
             .store(available, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_durable_approvals(&self, enabled: bool) {
+        self.durable_approvals
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn permission_manager(&self) -> &Arc<crate::permissions::PermissionManager> {
@@ -2290,6 +2297,10 @@ impl QueryEngine {
         )
         .with_permission_host(
             self.permission_host_available
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .with_durable_approvals(
+            self.durable_approvals
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
         .with_local_goal_frontend(

@@ -262,6 +262,14 @@ impl Engine for DclEngine {
         }
     }
 
+    fn auto_classifier_configured(&self) -> Option<bool> {
+        let context = crate::services::context(&self.0).ok()?;
+        Some(
+            deepseek_code_core::permissions::auto_config::load(&context)
+                .is_ok_and(|config| config.enabled && config.classifier.is_some()),
+        )
+    }
+
     fn projects(&self) -> Result<Vec<Project>> {
         Ok(self
             .0
@@ -450,6 +458,7 @@ struct Launch {
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<String>,
+    durable_approvals: bool,
     sandbox: Option<String>,
 }
 
@@ -480,6 +489,9 @@ impl Process {
             ])
             .args(["--permission-prompt-tool", "stdio", "-C"])
             .arg(&launch.cwd);
+        if launch.durable_approvals {
+            command.arg("--durable-approvals");
+        }
         if let Some(mode) = &launch.sandbox {
             command.args(["--sandbox", mode]);
         }
@@ -623,6 +635,7 @@ impl Worker {
             model: request.model,
             effort: request.effort,
             permission_mode: request.permission_mode,
+            durable_approvals: request.durable_approvals,
             sandbox: request.sandbox,
         };
         let reusable = match slot.as_mut() {
@@ -696,7 +709,9 @@ async fn turn(
         .map_err(broken)?;
 
     // Approvals are answered while the turn keeps streaming and stays cancellable.
-    let (answers_tx, mut answers) = mpsc::unbounded_channel::<(Value, Value, Verdict)>();
+    let mut answers = tokio::task::JoinSet::<(String, Verdict)>::new();
+    let mut approvals = HashMap::<String, (Value, tokio::task::AbortHandle)>::new();
+    let mut mode_changes = HashMap::<String, (String, oneshot::Sender<Result<()>>)>::new();
     let mut control_open = true;
     // dcl drops a message it has not started yet, unsaved; a stop asked for
     // before then waits for the turn to start, so the message is recorded
@@ -712,10 +727,21 @@ async fn turn(
             command = control.recv(), if control_open && cancel_asked.is_none() => match command {
                 Some(Control::Cancel) => {
                     cancel_asked = Some(Instant::now());
+                    answers.abort_all();
+                    approvals.clear();
                     if started {
                         interrupt(stdin).await.map_err(broken)?;
                         interrupted = cancel_asked;
                     }
+                }
+                Some(Control::SetPermissionMode { mode, reply }) => {
+                    let id = format!("mode-{}", uuid::Uuid::new_v4());
+                    write_frame(stdin, &json!({"type":"control_request","request_id":id,
+                        "request":{"subtype":"set_permission_mode","mode":mode}})).await.map_err(broken)?;
+                    // A result racing the acknowledgement must not leave a reusable
+                    // child whose actual mode differs from its launch settings.
+                    process.launch.permission_mode = None;
+                    mode_changes.insert(id, (mode, reply));
                 }
                 Some(Control::Steer(content, identity)) => {
                     let mut input = user_frame(content, None);
@@ -734,7 +760,9 @@ async fn turn(
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 return Err(broken(anyhow::anyhow!("dcl did not stop the turn in time")));
             }
-            Some((request_id, request, verdict)) = answers.recv() => {
+            Some(answer) = answers.join_next(), if !answers.is_empty() => {
+                let Ok((request_id, verdict)) = answer else { continue };
+                let Some((request, _)) = approvals.remove(&request_id) else { continue };
                 let behavior = permission_response(&request, verdict);
                 write_frame(stdin, &json!({"type":"control_response","response":{
                     "subtype":"success","request_id":request_id,"response":behavior}})).await.map_err(broken)?;
@@ -780,7 +808,29 @@ async fn turn(
                             output: frame["output"].as_str().unwrap_or("").to_owned(),
                         });
                     }
-                    "control_request" if frame["request"]["subtype"] == "can_use_tool" => {
+                    "control_response" => {
+                        let response = &frame["response"];
+                        let id = response["request_id"].as_str().unwrap_or_default();
+                        if let Some((mode, reply)) = mode_changes.remove(id) {
+                            let result = if response["subtype"] == "success" {
+                                process.launch.permission_mode = Some(mode);
+                                Ok(())
+                            } else {
+                                Err(anyhow::anyhow!("{}", response["error"].as_str().unwrap_or("Permission mode change failed")))
+                            };
+                            let _ = reply.send(result);
+                        }
+                    }
+                    "control_cancel_request" => {
+                        // The engine resolved this prompt independently (e.g. a
+                        // mode switch or hook). Withdraw just this approval.
+                        let id = frame["request_id"].as_str().unwrap_or_default();
+                        if let Some((_, task)) = approvals.remove(id) {
+                            task.abort();
+                        }
+                    }
+                    "control_request" if frame["request"]["subtype"] == "can_use_tool" && cancel_asked.is_none() => {
+                        let Some(id) = frame["request_id"].as_str() else { continue };
                         let request = &frame["request"];
                         let (reply, verdict) = oneshot::channel();
                         let _ = events.send(TurnEvent::Permission {
@@ -789,19 +839,11 @@ async fn turn(
                             input: request["input"].clone(),
                             reply,
                         });
-                        let answers = answers_tx.clone();
-                        let request_id = frame["request_id"].clone();
-                        let request = request.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                // A dropped reply counts as a rejection.
-                                verdict = verdict => {
-                                    let _ = answers.send((request_id, request, verdict.unwrap_or(Verdict::Deny)));
-                                }
-                                // The turn ended first; dropping `verdict` tells the caller.
-                                _ = answers.closed() => {}
-                            }
+                        let request_id = id.to_owned();
+                        let task = answers.spawn(async move {
+                            (request_id, verdict.await.unwrap_or(Verdict::Deny))
                         });
+                        approvals.insert(id.to_owned(), (request.clone(), task));
                     }
                     "result" => {
                         if cancel_asked.is_some() {

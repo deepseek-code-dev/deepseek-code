@@ -143,6 +143,7 @@ impl ToolLoopExecutor {
             pending_user_skill: None,
             manual_skill_active: false,
             durable_user_input: false,
+            durable_approvals: false,
             turn_delivery: Default::default(),
             require_pending_peer_message: false,
             require_hook_wake: false,
@@ -471,6 +472,11 @@ impl ToolLoopExecutor {
 
     pub fn with_permission_host(mut self, available: bool) -> Self {
         self.permission_host_available = available;
+        self
+    }
+
+    pub(crate) fn with_durable_approvals(mut self, enabled: bool) -> Self {
+        self.durable_approvals = enabled;
         self
     }
 

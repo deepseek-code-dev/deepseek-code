@@ -350,6 +350,48 @@ async fn listen(root: &Path, name: &str) -> (Child, std::path::PathBuf) {
 }
 
 #[tokio::test]
+async fn shared_approval_survives_last_client_disconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(false, Mode::ShellApproval).await;
+    write_provider(root.path(), &server.url);
+    let cwd = project(root.path());
+    let (mut child, path) = listen(root.path(), "approval").await;
+    let mut peer = Peer::connect(&path).await;
+    let started = peer
+        .call("thread/start", json!({"cwd":cwd,"permissionMode":"ask"}))
+        .await;
+    let thread = started["thread"]["id"].as_str().unwrap();
+    let turn = peer
+        .call("turn/start", input(thread, "phone", "run it"))
+        .await;
+    let approval = |msg: &Value| msg["method"] == "item/commandExecution/requestApproval";
+    let request = peer.receive(approval).await;
+    drop(peer);
+
+    let mut peer = Peer::connect(&path).await;
+    peer.send(json!({"method":"thread/resume","id":"resume","params":{"threadId":thread}}))
+        .await;
+    assert_eq!(peer.receive(approval).await, request);
+    let resumed = peer.receive(|msg| msg["id"] == "resume").await;
+    assert_eq!(
+        resumed["result"]["thread"]["status"]["activeFlags"],
+        json!(["waitingOnApproval"])
+    );
+    let file = Path::new(&cwd).join("approval-shell.txt");
+    assert!(!file.exists());
+    peer.send(json!({"id":request["id"],"result":{"decision":"accept"}}))
+        .await;
+    peer.done(&turn["turn"]["id"]).await;
+    assert_eq!(
+        note(&peer.notes, "serverRequest/resolved")["params"]["requestId"],
+        request["id"]
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "should-not-run");
+    drop(peer);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_export_and_delete_include_cold_queue_and_shared_identity() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");

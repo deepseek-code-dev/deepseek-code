@@ -225,13 +225,18 @@ mod tests {
     impl Engine for Approve {
         type Session = ();
 
+        fn auto_classifier_configured(&self) -> Option<bool> {
+            Some(false)
+        }
+
         async fn turn(
             &self,
             _: &(),
-            _: headless::TurnRequest,
+            request: headless::TurnRequest,
             events: headless::Events,
-            _: headless::Controls,
+            mut controls: headless::Controls,
         ) -> Result<Stop> {
+            assert!(request.durable_approvals);
             let (reply, verdict) = oneshot::channel();
             events
                 .send(TurnEvent::Permission {
@@ -241,6 +246,13 @@ mod tests {
                     reply,
                 })
                 .unwrap();
+            if request.permission_mode.as_deref() == Some("ask") {
+                let Some(Control::SetPermissionMode { mode, reply }) = controls.recv().await else {
+                    panic!("missing mode change");
+                };
+                assert_eq!(mode, "bypass");
+                reply.send(Err(anyhow::anyhow!("worker refused"))).unwrap();
+            }
             assert_eq!(verdict.await?, Verdict::Once);
             events.send(TurnEvent::Text("approved".into())).unwrap();
             Ok(Stop::EndTurn)
@@ -288,6 +300,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_live_mode_change_keeps_the_original_approval_and_mode() {
+        let server = SharedServer::new(Approve, Options::default());
+        let mut peer = Peer::connect(server.clone());
+        peer.send(json!({"id":1,"method":"thread/start","params":{"permissionMode":"ask"}}))
+            .await;
+        let id = peer.until("thread/started").await["params"]["thread"]["id"].clone();
+        assert_eq!(peer.next().await["result"]["permissionMode"], "ask");
+        peer.send(json!({"id":2,"method":"turn/start","params":{"threadId":id,"input":[{"type":"text","text":"pwd"}]}})).await;
+        let method = "item/commandExecution/requestApproval";
+        let approval = peer.until(method).await;
+        peer.send(json!({"id":3,"method":"thread/settings/update","params":{"threadId":id,"permissionMode":"bypass"}})).await;
+        assert_eq!(peer.next().await["error"]["message"], "worker refused");
+        drop(peer);
+        let mut peer = Peer::connect(server);
+        peer.send(json!({"id":4,"method":"thread/resume","params":{"threadId":id}}))
+            .await;
+        assert_eq!(peer.until(method).await, approval);
+        let result = peer.next().await;
+        assert_eq!(result["result"]["permissionMode"], "ask");
+        assert_eq!(
+            result["result"]["thread"]["status"]["activeFlags"],
+            json!(["waitingOnApproval"])
+        );
+        peer.send(json!({"id":approval["id"],"result":{"decision":"accept"}}))
+            .await;
+        assert_eq!(
+            peer.until("serverRequest/resolved").await["params"]["requestId"],
+            approval["id"]
+        );
+        peer.until("turn/completed").await;
+    }
+
+    #[tokio::test]
     async fn subscriptions_isolate_replies_and_replay_pending_approval_after_disconnect() {
         let server = SharedServer::new(Approve, Options::default());
         let mut a = Peer::connect(server.clone());
@@ -295,7 +340,9 @@ mod tests {
         a.send(json!({"id":1,"method":"thread/start","params":{}}))
             .await;
         let id = a.until("thread/started").await["params"]["thread"]["id"].clone();
-        assert_eq!(a.next().await["result"]["thread"]["id"], id);
+        let started = a.next().await;
+        assert_eq!(started["result"]["thread"]["id"], id);
+        assert_eq!(started["result"]["autoClassifierConfigured"], false);
         b.send(json!({"id":1,"method":"thread/loaded/list","params":{}}))
             .await;
         assert_eq!(b.next().await["result"]["data"], json!([id]));
