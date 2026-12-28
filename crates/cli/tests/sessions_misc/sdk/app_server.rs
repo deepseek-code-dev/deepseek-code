@@ -854,6 +854,7 @@ async fn app_server_interrupt_during_approval_records_an_interrupted_turn() {
         "{request}"
     );
     let occurrence = request["params"]["itemId"].as_str().unwrap().to_owned();
+    app.take_notes();
     let asked = std::time::Instant::now();
     assert_eq!(
         app.call("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
@@ -869,6 +870,13 @@ async fn app_server_interrupt_during_approval_records_an_interrupted_turn() {
     );
     assert_eq!(done["params"]["turn"]["id"], turn);
     assert_eq!(done["params"]["turn"]["status"], "interrupted");
+    let statuses: Vec<_> = app
+        .notes
+        .iter()
+        .filter(|n| n["method"] == "thread/status/changed")
+        .map(|n| &n["params"]["status"]["type"])
+        .collect();
+    assert_eq!(statuses, ["idle"]);
     assert_eq!(
         note(&app.notes, "serverRequest/resolved")["params"]["requestId"],
         request["id"]

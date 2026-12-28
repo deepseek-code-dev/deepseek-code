@@ -188,6 +188,14 @@ struct Active {
     turn_id: String,
     started_at: i64,
     control: mpsc::UnboundedSender<Control>,
+    interrupting: bool,
+}
+
+impl Active {
+    fn interrupt(&mut self) {
+        self.interrupting = true;
+        let _ = self.control.send(Control::Cancel);
+    }
 }
 
 struct Runtime<E: Engine> {
@@ -284,8 +292,8 @@ async fn read<E: Engine>(server: Arc<Server<E>>, input: impl AsyncRead) -> Resul
     server.disconnected.store(true, Ordering::Release);
     server.routes.lock().unwrap().pending.clear();
     for thread in server.threads.lock().unwrap().values() {
-        if let Some(active) = &thread.state.lock().unwrap().active {
-            let _ = active.control.send(Control::Cancel);
+        if let Some(active) = &mut thread.state.lock().unwrap().active {
+            active.interrupt();
         }
     }
     result
@@ -1398,15 +1406,17 @@ impl<E: Engine> Server<E> {
             }
             // This turn goes first; the goal is checked after it.
             state.checking = None;
-            // EOF can precede registration when the last line was buffered.
-            if self.disconnected.load(Ordering::Acquire) {
-                let _ = control_tx.send(Control::Cancel);
-            }
-            state.active = Some(Active {
+            let mut active = Active {
                 turn_id: turn_id.clone(),
                 started_at,
                 control: control_tx,
-            });
+                interrupting: false,
+            };
+            // EOF can precede registration when the last line was buffered.
+            if self.disconnected.load(Ordering::Acquire) {
+                active.interrupt();
+            }
+            state.active = Some(active);
         }
         Some(NewTurn {
             thread: thread.clone(),
@@ -1878,8 +1888,8 @@ impl<E: Engine> Server<E> {
                     }
                     let _ = reply.send(verdict);
                     if decision == "cancel" {
-                        if let Some(active) = &thread.state.lock().unwrap().active {
-                            let _ = active.control.send(Control::Cancel);
+                        if let Some(active) = &mut thread.state.lock().unwrap().active {
+                            active.interrupt();
                         }
                     }
                 });
@@ -1933,10 +1943,16 @@ impl<E: Engine> Server<E> {
     fn set_waiting(&self, thread: &Thread<E::Session>, change: isize) {
         let status = {
             let mut state = thread.state.lock().unwrap();
-            if state.active.is_none() {
+            state.waiting = state.waiting.saturating_add_signed(change);
+            // Resolve the request, but don't announce a return to active work
+            // when the next status is idle. A live mode change still resumes.
+            if state
+                .active
+                .as_ref()
+                .is_none_or(|active| active.interrupting)
+            {
                 return;
             }
-            state.waiting = state.waiting.saturating_add_signed(change);
             status_value(&state)
         };
         self.notify(
@@ -1986,14 +2002,14 @@ impl<E: Engine> Server<E> {
         let thread = self
             .loaded(&id)
             .ok_or_else(|| invalid("no active turn to interrupt"))?;
-        let state = thread.state.lock().unwrap();
+        let mut state = thread.state.lock().unwrap();
         let active = state
             .active
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| invalid("no active turn to interrupt"))?;
         // A turn id read from history differs from the live one; the thread
         // has only one running turn either way.
-        let _ = active.control.send(Control::Cancel);
+        active.interrupt();
         Ok(json!({}))
     }
 }
