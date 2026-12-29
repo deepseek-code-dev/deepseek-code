@@ -408,7 +408,7 @@ const Sidebar = ({ overlay = false, isCollapsed, toggleSidebar, refreshTrigger, 
         )}
 
         {/* Account */}
-        <div className={`mt-auto flex-shrink-0 ${isCollapsed ? 'px-1.5 py-2' : 'p-2'}`}>
+        <div className={`mt-auto flex-shrink-0 md:border-t md:border-deepseek-border ${isCollapsed ? 'px-1.5 py-2' : 'p-2'}`}>
           <button
             ref={userBtnRef}
             type="button"

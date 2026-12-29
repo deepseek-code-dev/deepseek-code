@@ -1007,6 +1007,98 @@ html.dark .glass-panel {
 }
 .chat-composer textarea:focus { outline: none; box-shadow: none; }
 
+/* Keep the desktop rail distinct from the document and the phone drawer. */
+.desktop-shell {
+  --bg-deepseek-sidebar: #F3F5F9;
+  --rail-highlight: #FFFFFF;
+}
+.dark .desktop-shell {
+  --bg-deepseek-sidebar: #101218;
+  --rail-highlight: #202530;
+}
+.desktop-shell .sidebar-actions {
+  padding: 0 2px 14px;
+  border-bottom: 1px solid var(--border-deepseek);
+}
+.desktop-shell .sidebar-actions > button {
+  height: 36px;
+  border-radius: var(--radius-md);
+  font-weight: 500;
+  font-size: 13.5px;
+}
+.desktop-shell .sidebar-actions > .sidebar-new-chat {
+  background: var(--rail-highlight);
+  box-shadow: inset 0 0 0 1px var(--border-subtle), var(--shadow-xs);
+  margin-bottom: 4px;
+  color: var(--text-deepseek-main);
+  font-weight: 600;
+}
+.desktop-shell .sidebar-new-chat svg { color: var(--accent-text); }
+.desktop-shell .sidebar-actions > .sidebar-new-chat:hover { background: var(--accent-subtle); }
+.desktop-shell .sidebar-scroll {
+  overscroll-behavior: contain;
+  mask-image: linear-gradient(to bottom, black calc(100% - 8px), transparent);
+  padding-bottom: 8px;
+}
+.greeting-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  max-width: 100%;
+}
+.greeting-mark > svg {
+  width: min(148px, 26cqw);
+  color: color-mix(in srgb, var(--chat-focus) 38%, var(--chat-canvas));
+  mask-image: linear-gradient(to right, transparent, black 76%);
+}
+.greeting-mark > svg:last-child { transform: rotate(180deg); }
+.desktop-shell .chat-greeting { align-items: center; gap: 14px; text-align: center; }
+.desktop-shell .chat-greeting h1 { font-size: clamp(26px, 3.2cqw, 36px); }
+.desktop-shell .composer-bench {
+  padding: 0;
+  background: transparent;
+}
+.desktop-shell .composer-bench [data-project-workspace] { padding: 0 4px 8px; }
+.desktop-shell .chat-composer {
+  border-color: color-mix(in srgb, var(--border-strong) 70%, var(--border-deepseek));
+  box-shadow: var(--shadow-md);
+  transition: border-color var(--duration-fast), box-shadow var(--duration-normal);
+}
+.desktop-shell .chat-composer:focus-within {
+  border-color: color-mix(in srgb, var(--chat-focus) 64%, var(--border-strong));
+  box-shadow: var(--shadow-md), 0 0 0 3px var(--accent-subtle);
+}
+.desktop-shell .chat-landing-column .composer-toolbar { padding: 8px 12px 12px; }
+.desktop-shell .composer-toolbar > div:first-child > button:first-child {
+  background: var(--bg-deepseek-hover);
+  border-radius: 50%;
+}
+.desktop-shell .composer-toolbar > div:first-child > button:first-child:hover {
+  background: var(--bg-deepseek-btn-hover);
+}
+
+/* A workspace can become narrow even on a large screen when Files is open. */
+@container (min-width: 680px) {
+  .desktop-shell .prompt-suggestions {
+    margin-top: 24px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 16px;
+  }
+  .desktop-shell .prompt-suggestions > button {
+    grid-column: auto;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 1px 12px;
+    height: auto;
+    padding: 10px 14px;
+    border-radius: var(--radius-lg);
+  }
+  .desktop-shell .suggestion-icon { grid-row: 1 / 3; color: var(--text-deepseek-secondary); }
+  .desktop-shell .suggestion-name { font-size: 14px; font-weight: 560; }
+  .desktop-shell .suggestion-detail { grid-column: 2; font-size: 12.5px; color: var(--text-deepseek-secondary); }
+  .desktop-shell .suggestion-insert { display: block; grid-area: 1 / 3 / 3 / 4; }
+}
+
 @media (max-width: 767px) {
   .composer-toolbar { padding: 4px 8px 8px; gap: 4px; }
   /* One row: long names are shortened before the send button would wrap. */

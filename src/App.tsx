@@ -420,7 +420,10 @@ const Layout = () => {
         <button type="button" aria-label={t('shell.back')} onClick={leavePage} className={titleButtonClass}><ArrowLeft size={20} strokeWidth={1.75} /></button>
       )}
       {!narrowScreen && <>
-        {sidebarHeader && <WindowDragRegion />}
+        {sidebarHeader && <>
+          {!isMac && <span className="pointer-events-none select-none truncate pl-1 text-[14px] font-semibold tracking-tight text-deepseek-text">DeepSeek Code</span>}
+          <WindowDragRegion />
+        </>}
         <Tooltip position="bottom" content={t('shell.back')}><button type="button" aria-label={t('shell.back')} disabled={!canGoBack} onClick={handleNavBack} className={titleButtonClass}><ArrowLeft size={16} strokeWidth={1.75} /></button></Tooltip>
         <Tooltip position="bottom" content={t('shell.forward')}><button type="button" aria-label={t('shell.forward')} disabled={!canGoForward} onClick={handleNavForward} className={titleButtonClass}><ArrowRight size={16} strokeWidth={1.75} /></button></Tooltip>
       </>}
@@ -429,7 +432,7 @@ const Layout = () => {
 
   return (
     <>
-      <div className={`safe-area relative flex w-full h-dvh overflow-hidden font-sans antialiased ${narrowScreen ? 'bg-deepseek-bg' : 'bg-deepseek-sidebar'}`} style={{ zoom: zoomLevel }}>
+      <div className={`safe-area relative flex w-full h-dvh overflow-hidden font-sans antialiased ${narrowScreen ? 'bg-deepseek-bg' : 'desktop-shell bg-deepseek-sidebar'}`} style={{ zoom: zoomLevel }}>
         {showZoomIndicator && (
           <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[300] flex items-center gap-2 rounded-lg bg-deepseek-tooltipBg px-3 py-2 text-[13px] font-medium tabular-nums text-deepseek-tooltipText shadow-elev-lg animate-fade-in">
             <ZoomIn size={14} />
@@ -457,7 +460,7 @@ const Layout = () => {
             {!sidebarHeader && navigation}
             {narrowScreen && !(isChatMode && rightSidebarAllowed) && <div ref={setTitleSlot} className="pointer-events-none absolute inset-x-24 top-0 flex h-11 items-center justify-center gap-2" />}
           </AppTitleBar>
-          <div className={`flex-1 flex overflow-hidden relative bg-deepseek-bg border-deepseek-border ${narrowScreen ? '' : 'mb-2 mr-2 rounded-xl border shadow-xs'}`} ref={contentContainerRef}>
+          <div className={`flex-1 flex overflow-hidden relative bg-deepseek-bg border-deepseek-border ${narrowScreen ? '' : 'mb-2 mr-2 rounded-2xl border shadow-sm'}`} ref={contentContainerRef}>
             <div className={`flex-1 flex-col h-full min-w-0 ${rightSidebar.fullView ? 'hidden' : 'flex'}`}><TitleBarSlot.Provider value={titleSlot}>
               <SearchStartupReminder />
               {showUpgrade ? (

@@ -72,8 +72,8 @@ export default function SidebarNavigation({ collapsed, onNewChat, onSearch, onPa
   ];
   const rowClass = `flex h-8 w-full items-center gap-2.5 rounded-md text-left text-[13px] text-deepseek-navActive transition-colors hover:bg-deepseek-hover hover:text-deepseek-text ${collapsed ? 'justify-center px-0' : 'px-2'}`;
   const menuItemClass = 'flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] text-deepseek-text transition-colors hover:bg-deepseek-hover focus-visible:bg-deepseek-hover focus-visible:outline-none';
-  return <nav aria-label={t('sidebar.mainNavigation')} className="space-y-0.5 mb-2">
-    <button type="button" aria-label={t('sidebar.newChat')} title={collapsed ? t('sidebar.newChat') : undefined} onClick={onNewChat} className={rowClass}>
+  return <nav aria-label={t('sidebar.mainNavigation')} className="sidebar-actions space-y-0.5 mb-2">
+    <button type="button" aria-label={t('sidebar.newChat')} title={collapsed ? t('sidebar.newChat') : undefined} onClick={onNewChat} className={`sidebar-new-chat ${rowClass}`}>
       <SquarePen size={16} className="shrink-0" />{!collapsed && t('sidebar.newChat')}
     </button>
     <button type="button" aria-label={t('sidebar.search')} title={collapsed ? `${t('sidebar.search')} (${SEARCH_SHORTCUT_LABEL})` : undefined} onClick={onSearch} className={rowClass}>

@@ -101,6 +101,16 @@ import SessionUsageBar from '../features/usage/SessionUsageBar';
 import { useConversationViewStore } from '../stores/useConversationViewStore';
 import { hasNativeDesktop } from '../services/bridgeConnection';
 
+function BranchLines() {
+  return <svg viewBox="0 0 148 48" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+    <path d="M0 24h148M40 6h36c21 0 22 18 42 18M22 42h32c21 0 22-18 42-18" />
+    <g fill="var(--chat-canvas)">
+      <circle cx="76" cy="6" r="3" /><circle cx="122" cy="24" r="3" />
+      <circle cx="54" cy="42" r="3" /><circle cx="35" cy="24" r="3" />
+    </g>
+  </svg>;
+}
+
 interface MainContentProps {
   onNewChat: () => void; // Callback to tell sidebar to refresh
   resetKey?: number;
@@ -1962,8 +1972,12 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
 
   const emptyConversation = !!activeId && readyConversationId === activeId && messages.length === 0 && !loading;
   const welcome = (
-    <div className="flex w-full min-w-0 shrink-0 flex-col items-start gap-5 px-3">
-      <InTitleBar fallback={<div className="h-9 w-9 shrink-0"><DeepSeekCodeLogo color="var(--bg-deepseek-accent)" /></div>}>
+    <div className="chat-greeting flex w-full min-w-0 shrink-0 flex-col items-start gap-5 px-3">
+      <InTitleBar fallback={<div className="greeting-mark" aria-hidden="true">
+        {isCodeMode && <BranchLines />}
+        <div className="h-14 w-14 shrink-0"><DeepSeekCodeLogo /></div>
+        {isCodeMode && <BranchLines />}
+      </div>}>
         <span className="h-6 w-6 shrink-0"><DeepSeekCodeLogo color="var(--bg-deepseek-accent)" /></span>
         <span className="truncate text-[17px] font-semibold text-deepseek-text">DeepSeek Code</span>
       </InTitleBar>

@@ -84,6 +84,16 @@ describe('home and composer controls with the English interface', () => {
     expect(screen.getByRole('button', { name: en.chat.send })).toHaveAttribute('aria-label', en.chat.send);
   });
 
+  it('previews a starter task in the focused composer without sending it', () => {
+    useWorkspaceModeStore.getState().setMode('code');
+    const onNewChat = vi.fn();
+    render(<MemoryRouter><MainContent onNewChat={onNewChat} /></MemoryRouter>);
+    fireEvent.click(screen.getByRole('button', { name: /Explain this codebase/ }));
+    expect(screen.getByRole('textbox')).toHaveFocus();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toContain('overview of this codebase');
+    expect(onNewChat).not.toHaveBeenCalled();
+  });
+
   it('keeps keyboard focus in the replacement composer after the first Enter', async () => {
     Element.prototype.scrollTo = vi.fn();
     render(<MemoryRouter><MainContent onNewChat={vi.fn()} /></MemoryRouter>);
