@@ -1,0 +1,268 @@
+{
+  "orders_placed": 0,
+  "probes": {
+    "ambiguous_lists_candidates": false,
+    "cross_site_frame_fill": {
+      "detail": "run_script FAILED\nTask binding: bound (task_id=1634135363601862); omit task_id to reuse it. Binding alone does not guarantee an open page.\nBrowserError [cross_origin_frame]: \"#identity\" shows a page from another site that runs in its own process; open its address with page.goto, or use browserUse.ta",
+      "ok": false
+    },
+    "failure_hides_url_secrets": true,
+    "missing_element_is_not_unknown": true,
+    "plain_success_bytes": 145,
+    "shadow_dom_click": {
+      "detail": "run_script FAILED\nTask binding: bound (task_id=1634135363601862); omit task_id to reuse it. Binding alone does not guarantee an open page.\nBrowserError [not_found]: no element matches \"role=button[name=\\\"Apply\\\"]\"; the page may already have moved on (waited 6500 ms; nothing was clicked or typed)\nfai",
+      "ok": false
+    },
+    "state_hides_readonly_api_key": true,
+    "state_hides_typed_values": true,
+    "state_hides_url_secrets": true,
+    "state_keeps_business_query": false,
+    "state_shows_readonly_price": false
+  },
+  "scenarios": {
+    "A sign-in (account, password)": {
+      "bytes": 1690,
+      "calls": 3,
+      "each": [
+        {
+          "bytes": 403,
+          "call": 1,
+          "ms": 3667,
+          "ok": true
+        },
+        {
+          "bytes": 411,
+          "call": 2,
+          "ms": 119,
+          "ok": true
+        },
+        {
+          "bytes": 876,
+          "call": 3,
+          "ms": 1058,
+          "ok": true
+        }
+      ],
+      "failures": 0,
+      "ms": 4845
+    },
+    "B multi-step sign-in through a 6-digit code": {
+      "bytes": 1873,
+      "calls": 4,
+      "each": [
+        {
+          "bytes": 403,
+          "call": 1,
+          "ms": 491,
+          "ok": true
+        },
+        {
+          "bytes": 411,
+          "call": 2,
+          "ms": 76,
+          "ok": true
+        },
+        {
+          "bytes": 876,
+          "call": 3,
+          "ms": 1063,
+          "ok": true
+        },
+        {
+          "bytes": 183,
+          "call": 4,
+          "ms": 1087,
+          "ok": true
+        }
+      ],
+      "failures": 0,
+      "ms": 2718
+    },
+    "C contact form with a validation error": {
+      "bytes": 1066,
+      "calls": 3,
+      "each": [
+        {
+          "bytes": 664,
+          "call": 1,
+          "ms": 506,
+          "ok": true
+        },
+        {
+          "bytes": 229,
+          "call": 2,
+          "ms": 630,
+          "ok": true
+        },
+        {
+          "bytes": 173,
+          "call": 3,
+          "ms": 180,
+          "ok": true
+        }
+      ],
+      "failures": 0,
+      "ms": 1317
+    },
+    "D checkout facts and the confirm button": {
+      "bytes": 2049,
+      "calls": 3,
+      "each": [
+        {
+          "bytes": 1284,
+          "call": 1,
+          "ms": 548,
+          "ok": true
+        },
+        {
+          "bytes": 621,
+          "call": 2,
+          "ms": 9,
+          "ok": true
+        },
+        {
+          "bytes": 144,
+          "call": 3,
+          "ms": 13,
+          "ok": true
+        }
+      ],
+      "failures": 0,
+      "ms": 570
+    },
+    "E list, detail and back, 21 pages": {
+      "bytes": 3179,
+      "calls": 21,
+      "each": [
+        {
+          "bytes": 149,
+          "call": 1,
+          "ms": 453,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 2,
+          "ms": 101,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 3,
+          "ms": 42,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 4,
+          "ms": 43,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 5,
+          "ms": 27,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 6,
+          "ms": 38,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 7,
+          "ms": 29,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 8,
+          "ms": 41,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 9,
+          "ms": 29,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 10,
+          "ms": 40,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 11,
+          "ms": 27,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 12,
+          "ms": 40,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 13,
+          "ms": 28,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 14,
+          "ms": 39,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 15,
+          "ms": 31,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 16,
+          "ms": 43,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 17,
+          "ms": 29,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 18,
+          "ms": 42,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 19,
+          "ms": 27,
+          "ok": true
+        },
+        {
+          "bytes": 154,
+          "call": 20,
+          "ms": 49,
+          "ok": true
+        },
+        {
+          "bytes": 149,
+          "call": 21,
+          "ms": 31,
+          "ok": true
+        }
+      ],
+      "failures": 0,
+      "ms": 1240
+    }
+  }
+}

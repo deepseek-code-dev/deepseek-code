@@ -1,0 +1,26 @@
+<!doctype html><meta charset=utf-8><title>Contact form</title>
+<main>
+<h1>Contact us</h1>
+<form id=contact onsubmit="return false">
+  <label for=name>Full name</label><input id=name name=name required>
+  <label for=email>Email</label><input id=email name=email type=email placeholder="you@example.com" required>
+  <label for=topic>Topic</label>
+  <select id=topic name=topic><option value="">Choose…</option><option value=sales>Sales</option><option value=support>Support</option></select>
+  <label><input type=checkbox id=copy name=copy> Send me a copy</label>
+  <label for=message>Message</label><textarea id=message name=message></textarea>
+  <p id=error role=alert hidden></p>
+  <button id=send type=submit>Send</button>
+</form>
+<p id=receipt role=status></p>
+</main>
+<script>
+document.getElementById('contact').addEventListener('submit', async () => {
+  const f = document.getElementById('contact');
+  const error = document.getElementById('error');
+  if (!f.email.value.includes('@')) { error.hidden = false; error.textContent = 'Enter a valid email address'; f.email.setAttribute('aria-invalid', 'true'); return; }
+  error.hidden = true; f.email.removeAttribute('aria-invalid');
+  const body = JSON.stringify({name: f.name.value, email: f.email.value, topic: f.topic.value, copy: f.copy.checked, message: f.message.value});
+  const reply = await fetch('/api/submit', {method: 'POST', body});
+  document.getElementById('receipt').textContent = 'Thanks, ' + f.name.value + '. ' + (await reply.text()).length + ' bytes received.';
+});
+</script>

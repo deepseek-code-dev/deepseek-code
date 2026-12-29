@@ -103,6 +103,7 @@ winnow-args = { version = "0.6", features = ["derive", "help-text"] }
 uucore = { version = "0.12", default-features = false, features = ["i18n-collator"] }
 
 [dev-dependencies]
+deepseek-code-browser-fixtures = { path = "../browser-fixtures" }
 deepseek-code-provider-client = { path = "../provider-client", features = ["test-support"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 deepseek-code-ocr-protocol = { path = "../ocr-protocol" }

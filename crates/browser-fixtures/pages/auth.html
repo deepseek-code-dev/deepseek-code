@@ -1,0 +1,26 @@
+<!doctype html><meta charset=utf-8><title>Identity</title>
+<main id=app></main>
+<script>
+// The identity provider's own frame, on another site. On success it tells the
+// parent page, which must still create its own session.
+const app = document.getElementById('app');
+async function send(step, value) {
+  const r = await fetch('/api/auth', {method: 'POST', body: JSON.stringify({step, value})});
+  return {status: r.status, data: await r.json()};
+}
+function error(text) { const p = document.createElement('p'); p.setAttribute('role', 'alert'); p.textContent = text; app.querySelector('form').prepend(p); }
+function account() {
+  app.innerHTML = `<form onsubmit="return false"><label for=account>Account</label><input id=account><button id=next>Continue</button></form>`;
+  document.getElementById('next').onclick = async () => { const r = await send('account', document.getElementById('account').value); r.status === 200 ? password() : error(r.data.error); };
+}
+function password() {
+  app.innerHTML = `<form onsubmit="return false"><label for=password>Password</label><input id=password type=password><button id=signin>Sign in</button></form>`;
+  document.getElementById('signin').onclick = async () => {
+    const r = await send('password', document.getElementById('password').value);
+    if (r.status !== 200) return error(r.data.error);
+    app.innerHTML = `<p role=status>Identity confirmed</p>`;
+    parent.postMessage({identity: 'ok'}, '*');
+  };
+}
+account();
+</script>

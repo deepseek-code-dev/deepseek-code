@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Place order</title>
+<button id=place>Place order</button><p id=out role=status>idle</p>
+<script>
+// The server takes the order and then drops the connection, so the page
+// cannot tell whether the order went through.
+document.getElementById('place').onclick = async () => {
+  try { await fetch('/api/order?drop=1', {method: 'POST', body: 'order-1'}); document.getElementById('out').textContent = 'placed'; }
+  catch (e) { document.getElementById('out').textContent = 'network error'; }
+};
+</script>

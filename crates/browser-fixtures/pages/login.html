@@ -1,0 +1,56 @@
+<!doctype html><meta charset=utf-8><title>Sign in</title>
+<main id=app></main>
+<script>
+// A multi-step sign-in: account, then password, then a one-time code. Each
+// step replaces the form, as single-page sign-ins do. ?otp=single uses one
+// code box, the default six boxes. ?delay=MS slows each server answer.
+const params = new URLSearchParams(location.search);
+const single = params.get('otp') === 'single';
+const delay = params.get('delay') || '0';
+const app = document.getElementById('app');
+let failures = 0;
+async function send(step, value) {
+  const r = await fetch('/api/login?delay=' + delay, {method: 'POST', body: JSON.stringify({step, value})});
+  return {status: r.status, data: await r.json()};
+}
+function error(text) {
+  const p = document.createElement('p'); p.setAttribute('role', 'alert'); p.className = 'error'; p.textContent = text;
+  app.querySelector('form').prepend(p);
+}
+function account() {
+  document.title = 'Sign in';
+  app.innerHTML = `<h1>Sign in</h1><form id=f onsubmit="return false"><label for=account>Email or phone</label><input id=account autocomplete=username><button id=next>Continue</button></form>`;
+  document.getElementById('next').onclick = async () => {
+    const r = await send('account', document.getElementById('account').value);
+    if (r.status === 200) password(); else error(r.data.error);
+  };
+}
+function password() {
+  document.title = 'Enter your password';
+  app.innerHTML = `<h1>Welcome</h1><form id=f onsubmit="return false"><label for=password>Password</label><input id=password type=password autocomplete=current-password><button id=signin>Sign in</button></form>`;
+  document.getElementById('signin').onclick = async () => {
+    if (failures >= 3) return;
+    const r = await send('password', document.getElementById('password').value);
+    if (r.status === 200) code();
+    else if (++failures >= 3) error('Too many attempts. Try again later.');
+    else error(r.data.error);
+  };
+}
+function code() {
+  document.title = 'Two-step verification';
+  const boxes = single
+    ? `<label for=otp>Verification code</label><input id=otp inputmode=numeric autocomplete=one-time-code maxlength=6>`
+    : `<fieldset><legend>Enter the 6-digit code we sent to your phone</legend>${[1,2,3,4,5,6].map(i => `<input class=digit aria-label="Digit ${i}" inputmode=numeric maxlength=1>`).join('')}</fieldset>`;
+  app.innerHTML = `<h1>Two-step verification</h1><form id=f onsubmit="return false">${boxes}<button id=verify>Verify</button></form>`;
+  document.getElementById('verify').onclick = async () => {
+    const value = single ? document.getElementById('otp').value : [...document.querySelectorAll('.digit')].map(i => i.value).join('');
+    const r = await send('code', value);
+    if (r.status === 200) done(); else error(r.data.error);
+  };
+}
+function done() {
+  document.title = 'Account';
+  app.innerHTML = `<h1>Your account</h1><p role=status id=who>Signed in as alice</p><nav><a href="/list">Orders</a></nav>`;
+}
+account();
+</script>

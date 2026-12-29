@@ -1,0 +1,5 @@
+<!doctype html><meta charset=utf-8><title>Connect account</title>
+<button id=connect onclick="window.open('{{OTHER}}/oauth', 'oauth', 'width=480,height=520')">Connect with Example ID</button>
+<button id=tab onclick="window.open('/list')">Open orders in a tab</button>
+<p id=link role=status>not connected</p>
+<script>addEventListener('message', e => { if (e.data?.oauth) document.getElementById('link').textContent = 'connected: ' + e.data.oauth; });</script>

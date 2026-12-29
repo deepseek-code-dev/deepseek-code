@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Nested frames</title>
+<h1>Outer</h1>
+<iframe id=a title="Frame A" src="/frame-a" style="width:500px;height:260px"></iframe>
+<div id=slot></div>
+<button id=replace>Replace dynamic frame</button>
+<script>
+// A frame added later, then replaced by another document.
+setTimeout(() => { document.getElementById('slot').innerHTML = '<iframe id=dyn title="Dynamic" src="{{OTHER}}/frame-b?v=1" style="height:120px"></iframe>'; }, 500);
+document.getElementById('replace').onclick = () => { document.getElementById('slot').innerHTML = '<iframe id=dyn title="Dynamic" src="{{OTHER}}/frame-b?v=2" style="height:120px"></iframe>'; };
+</script>

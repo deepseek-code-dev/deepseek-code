@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Authorize application</title>
+<h1>Allow access?</h1><button id=allow>Allow</button><button id=deny>Deny</button>
+<script>
+document.getElementById('allow').onclick = () => { opener?.postMessage({oauth: 'allowed'}, '*'); window.close(); };
+document.getElementById('deny').onclick = () => { opener?.postMessage({oauth: 'denied'}, '*'); window.close(); };
+</script>

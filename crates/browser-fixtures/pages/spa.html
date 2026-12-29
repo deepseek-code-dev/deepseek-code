@@ -1,0 +1,26 @@
+<!doctype html><meta charset=utf-8><title>App</title>
+<nav><a href="#/list">List</a> <a href="#/settings/proxy">Settings</a></nav>
+<main id=view></main>
+<script>
+// A hash-routed app that rebuilds its view: element identity changes on
+// every render, even where the markup looks the same.
+let items = ['Alpha', 'Beta', 'Gamma'];
+function render() {
+  const route = location.hash || '#/list';
+  const view = document.getElementById('view');
+  if (route.startsWith('#/detail/')) {
+    const i = Number(route.split('/')[2]);
+    document.title = 'Detail ' + items[i];
+    view.innerHTML = `<h1>${items[i]}</h1><button id=back onclick="history.back()">Back</button><button id=delete onclick="del(${i})">Delete</button>`;
+  } else if (route.startsWith('#/settings')) {
+    document.title = 'Settings';
+    view.innerHTML = '<h1>Proxy settings</h1><label for=host>Proxy host</label><input id=host><button id=savep>Save</button>';
+  } else {
+    document.title = 'List';
+    view.innerHTML = '<h1>Items</h1><ul>' + items.map((t, i) => `<li><a href="#/detail/${i}">${t}</a></li>`).join('') + '</ul><button id=refresh onclick="render()">Refresh</button><button id=shuffle onclick="items.reverse(); render()">Reverse</button>';
+  }
+}
+function del(i) { items.splice(i, 1); location.hash = '#/list'; }
+addEventListener('hashchange', render);
+render();
+</script>

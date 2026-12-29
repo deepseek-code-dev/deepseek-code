@@ -1,0 +1,25 @@
+<!doctype html><meta charset=utf-8><title>Store sign in</title>
+<header><h1>Store</h1></header>
+<main>
+<p id=state role=status>Signed out</p>
+<iframe id=identity title="Sign in with your account" src="{{OTHER}}/auth" style="width:420px;height:220px;border:1px solid #ccc"></iframe>
+</main>
+<script>
+// The outer application: after the identity frame confirms, it creates its
+// own session. ?fail=1 makes that callback fail, so the identity step is done
+// while the application sign-in is not.
+const fail = new URLSearchParams(location.search).get('fail') === '1';
+addEventListener('message', async e => {
+  if (e.data?.identity !== 'ok') return;
+  const state = document.getElementById('state');
+  state.textContent = 'Finishing sign-in…';
+  const r = await fetch('/api/callback' + (fail ? '?fail=1' : ''), {method: 'POST', body: '{}'});
+  if (r.ok) { state.textContent = 'Signed in as alice'; document.getElementById('identity').remove(); }
+  else {
+    state.textContent = 'Signed out';
+    const p = document.createElement('p'); p.setAttribute('role', 'alert'); p.id = 'failure';
+    p.textContent = 'We could not sign you in (error ' + r.status + '). Try again later.';
+    document.querySelector('main').prepend(p);
+  }
+});
+</script>

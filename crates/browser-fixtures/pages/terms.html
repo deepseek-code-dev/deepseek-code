@@ -1,0 +1,4 @@
+<!doctype html><meta charset=utf-8><title>Terms</title>
+<label><input type=checkbox id=agree> I agree to the terms</label>
+<p id=terms-state role=status>not agreed</p>
+<script>document.getElementById('agree').onchange = e => { document.getElementById('terms-state').textContent = e.target.checked ? 'agreed' : 'not agreed'; };</script>

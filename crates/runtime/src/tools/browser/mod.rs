@@ -28,6 +28,8 @@ mod output;
 mod save;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod scenarios;
 
 use super::ToolDefinition;
 use anyhow::{ensure, Context, Result};

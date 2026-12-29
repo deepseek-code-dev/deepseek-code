@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Sign in</title>
+<main id=app><form onsubmit="return false"><label for=account>Account</label><input id=account><button id=next>Continue</button></form></main>
+<script>
+// After Continue, the page moves after ?after=MS to the state named by
+// ?to=password|code|failed|done|navfail. Tests use it to prove that waits
+// return as soon as any outcome shows, not after a fixed time.
+const p = new URLSearchParams(location.search);
+const to = p.get('to') || 'password', after = Number(p.get('after') || 300);
+document.getElementById('next').onclick = () => setTimeout(() => {
+  const app = document.getElementById('app');
+  if (to === 'password') app.innerHTML = '<label for=pw>Password</label><input id=pw type=password><button>Sign in</button>';
+  else if (to === 'code') app.innerHTML = '<label for=otp>Verification code</label><input id=otp autocomplete=one-time-code>';
+  else if (to === 'failed') app.innerHTML = '<p role=alert>Sign-in failed. Check your details.</p>';
+  else if (to === 'done') { document.title = 'Home'; app.innerHTML = '<h1>Home</h1><p role=status>Signed in</p>'; }
+  else location.href = '/missing-page';
+}, after);
+</script>

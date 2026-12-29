@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Dialogs</title>
+<button id=alert onclick="alert('Saved'); document.getElementById('out').textContent='alerted'">Alert</button>
+<button id=confirm onclick="document.getElementById('out').textContent = 'confirm ' + confirm('Delete the item?')">Delete</button>
+<button id=prompt onclick="document.getElementById('out').textContent = 'prompt ' + prompt('Your name?', 'guest')">Rename</button>
+<button id=leave onclick="addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; }); document.getElementById('out').textContent='armed'">Arm leave warning</button>
+<div role=dialog aria-modal=true aria-label="Cookie choices" id=modal><p>We use cookies.</p><button id=reject onclick="this.parentNode.remove()">Reject all</button><button id=accept onclick="this.parentNode.remove()">Accept all</button></div>
+<p id=out role=status>idle</p>

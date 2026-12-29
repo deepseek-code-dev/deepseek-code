@@ -1,0 +1,34 @@
+<!doctype html><meta charset=utf-8><title>Membership</title>
+<style>dialog{width:420px} .covered{position:relative}</style>
+<header><h1>Membership</h1><nav><a href="/list">Orders</a> <a href="/form">Help</a></nav></header>
+<main>
+<section aria-label=Billing><h2>Billing</h2><button class=continue onclick="document.getElementById('note').textContent='billing'">Continue</button></section>
+<section aria-label=Shipping><h2>Shipping</h2><button class=continue onclick="document.getElementById('note').textContent='shipping'">Continue</button></section>
+<p id=note></p>
+<label for=apikey>Your API key</label><input id=apikey readonly value="sk-live-FIXTURESECRET123">
+<iframe id=terms title=Terms src="{{OTHER}}/terms" style="width:360px;height:90px"></iframe>
+<price-tag></price-tag>
+</main>
+<dialog id=confirm aria-labelledby=dtitle>
+  <h2 id=dtitle>Confirm purchase</h2>
+  <label for=plan>Membership</label><input id=plan readonly value="Annual">
+  <label for=price>Price</label><input id=price readonly value="$99.00">
+  <label for=period>Period</label><input id=period readonly value="1 year">
+  <label for=coupon>Coupon</label><input id=coupon disabled value="WINTER">
+  <label><input type=checkbox id=renew> Auto-renew</label>
+  <label for=seats>Seats</label><select id=seats><option>1</option><option selected>2</option><option>3</option></select>
+  <p id=total>Total: $198.00</p>
+  <button id=cancel onclick="document.getElementById('confirm').close()">Cancel</button>
+  <button id=buy onclick="buy()">Continue</button>
+  <p id=receipt role=status></p>
+</dialog>
+<script>
+customElements.define('price-tag', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<span>Tax: $9.90</span> <button>Details</button>'; }
+});
+document.getElementById('confirm').showModal();
+async function buy() {
+  const r = await fetch('/api/order', {method: 'POST', body: JSON.stringify({plan: 'Annual', seats: document.getElementById('seats').value, renew: document.getElementById('renew').checked})});
+  document.getElementById('receipt').textContent = r.ok ? 'Order placed' : 'Order failed';
+}
+</script>

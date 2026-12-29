@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Frame B</title>
+<p id=where>Cross-site frame <span id=v></span></p>
+<label for=b-input>Name in B</label><input id=b-input>
+<button id=b-go>Go in B</button><p id=b-out role=status>idle</p>
+<script>
+document.getElementById('v').textContent = new URLSearchParams(location.search).get('v') || '';
+document.getElementById('b-go').onclick = () => { document.getElementById('b-out').textContent = 'B got ' + document.getElementById('b-input').value; };
+</script>

@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Orders</title>
+<h1>Orders</h1>
+<table><caption>Recent orders</caption><thead><tr><th>Order</th><th>Status</th><th>Total</th></tr></thead>
+<tbody><tr><td><a href="/list?order=1001">#1001</a></td><td>Shipped</td><td>$42.00</td></tr>
+<tr><td><a href="/list?order=1002">#1002</a></td><td>Processing</td><td>$18.50</td></tr></tbody></table>
+<p id=selected></p>
+<script>const o = new URLSearchParams(location.search).get('order'); if (o) { document.title = 'Order ' + o; document.getElementById('selected').textContent = 'Order #' + o; }</script>

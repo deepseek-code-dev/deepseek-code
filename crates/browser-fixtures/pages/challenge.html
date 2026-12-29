@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Just a moment...</title>
+<h1>Verify you are human</h1><p>Complete the check to continue.</p>
+<div class=cf-turnstile style="width:300px;height:65px;background:#eee"></div>
+<script>
+// The check clears itself after ?after=MS, standing in for a person.
+const after = Number(new URLSearchParams(location.search).get('after') || 0);
+if (after) setTimeout(() => { document.title = 'Welcome'; document.body.innerHTML = '<h1>Welcome</h1>'; }, after);
+</script>

@@ -2561,6 +2561,7 @@ dependencies = [
  "base64 0.22.1",
  "chromiumoxide",
  "chromiumoxide_types",
+ "deepseek-code-browser-fixtures",
  "futures",
  "libc",
  "regex",
@@ -2577,6 +2578,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepseek-code-browser-fixtures"
+version = "1.0.0"
+
+[[package]]
 name = "deepseek-code-browser-use-rs"
 version = "1.0.0"
 dependencies = [
@@ -2584,6 +2589,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "deepseek-code-browser-cdp",
+ "deepseek-code-browser-fixtures",
  "deepseek-code-toolscript",
  "libc",
  "serde",
@@ -2970,6 +2976,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cron",
+ "deepseek-code-browser-fixtures",
  "deepseek-code-browser-use-rs",
  "deepseek-code-computer-control",
  "deepseek-code-computer-use",

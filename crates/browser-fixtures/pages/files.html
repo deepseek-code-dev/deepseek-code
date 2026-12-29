@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><title>Files</title>
+<label for=one>One file</label><input id=one type=file>
+<label for=many>Several files</label><input id=many type=file multiple>
+<p id=picked role=status>none</p>
+<a id=download href="/report.txt">Download report</a>
+<script>
+for (const id of ['one', 'many']) document.getElementById(id).addEventListener('change', async e => {
+  const out = []; for (const f of e.target.files) out.push(f.name + ':' + f.size);
+  document.getElementById('picked').textContent = out.join(',');
+});
+</script>

@@ -1,0 +1,22 @@
+<!doctype html><meta charset=utf-8><title>Shadow components</title>
+<h1>Components</h1>
+<x-card></x-card>
+<x-closed></x-closed>
+<p id=out role=status>idle</p>
+<script>
+customElements.define('x-inner', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<button id=deep>Deep action</button>';
+    this.shadowRoot.getElementById('deep').onclick = () => { document.getElementById('out').textContent = 'deep clicked'; }; }
+});
+customElements.define('x-card', class extends HTMLElement {
+  constructor() {
+    super();
+    const root = this.attachShadow({mode: 'open'});
+    root.innerHTML = '<label for=coupon>Coupon code</label><input id=coupon placeholder="CODE"><label><input type=checkbox id=gift> Gift</label><button id=apply>Apply</button><x-inner></x-inner><iframe id=sframe title="Shadow frame" srcdoc="<button id=inframe>In frame</button>" style="height:50px"></iframe>';
+    root.getElementById('apply').onclick = () => { document.getElementById('out').textContent = 'applied ' + root.getElementById('coupon').value; };
+  }
+});
+customElements.define('x-closed', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({mode: 'closed'}).innerHTML = '<button>Hidden inside</button>'; }
+});
+</script>

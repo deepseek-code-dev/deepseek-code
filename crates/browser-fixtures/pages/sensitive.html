@@ -1,0 +1,12 @@
+<!doctype html><meta charset=utf-8><title>Callback</title>
+<h1>Finishing sign-in</h1>
+<p>Search results for <span id=q></span>, page <span id=pg></span></p>
+<button id=broken onclick="throw new Error('callback failed at ' + location.href)">Retry</button>
+<a id=self href="">This page</a>
+<script>
+const p = new URLSearchParams(location.search);
+document.getElementById('q').textContent = p.get('q') || '';
+document.getElementById('pg').textContent = p.get('page') || '';
+document.getElementById('self').href = location.href;
+console.log('loaded ' + location.href);
+</script>

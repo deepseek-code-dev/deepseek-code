@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Profile check</title>
+<p id=visits></p><p id=cookie></p>
+<script>
+const n = Number(localStorage.getItem('visits') || 0) + 1;
+localStorage.setItem('visits', String(n));
+document.getElementById('visits').textContent = 'visits ' + n;
+document.getElementById('cookie').textContent = document.cookie.includes('fixture=persisted') ? 'cookie persisted' : 'no cookie';
+</script>
