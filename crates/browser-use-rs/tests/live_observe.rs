@@ -93,6 +93,84 @@ async fn live_observe_wait_for_any_returns_the_first_outcome() {
 
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
+async fn live_visible_login_locators_filter_before_resolution() {
+    let site = browser_fixtures::start();
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot(dir.path()).await;
+    let out = script(
+        &slot,
+        r#"await page.goto(browserUse.args.url);
+        if (!(await page.url()).startsWith(browserUse.args.origin)) throw Error('wrong site');
+        await page.evaluate(() => {
+          document.body.innerHTML = `<div role=dialog hidden><input type=password></div>
+            <div role=dialog id=box><input type=password hidden><input type=password id=shown>
+              <input type=password style="visibility:hidden"><a hidden id="literal:visible" data-x="a,:visible">hidden</a>
+              <div id=host></div></div>`;
+          document.querySelector('#host').attachShadow({mode:'open'}).innerHTML = '<button hidden>no</button><button>yes</button>';
+        });
+        const box = page.locator('[role=dialog]:visible');
+        const field = box.locator('input[type=password]:visible');
+        await field.fill('test');
+        await expect(field).toHaveCount(1);
+        await expect(page.locator('button:visible')).toHaveText('yes');
+        await page.waitForAny([{selector: 'input:visible'}]);
+        return [await field.getAttribute('id'), await page.locator('input').count(),
+          await page.locator('input:visible, a').count(), await page.locator('a:visible').count(),
+          await page.locator('#literal\\:visible').count(), await page.locator('[data-x="a,:visible"]').count(),
+          await page.locator(':is(input,a):visible').first().getAttribute('id')];"#,
+        json!({"url": site.url("/login"), "origin": site.url("/")}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, json!(["shown", 4, 2, 0, 1, 1, "shown"]));
+    let bad = script(
+        &slot,
+        "return await page.locator('[:visible').count()",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad.to_string().contains("invalid_selector"), "{bad}");
+    close(slot).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_browser_rejection_is_not_a_bad_password() {
+    let site = browser_fixtures::start();
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot(dir.path()).await;
+    let out = script(
+        &slot,
+        r#"await page.goto(browserUse.args.url);
+        await page.evaluate(() => {
+          document.title = 'Console';
+          document.body.innerHTML = '<h1>Couldn’t sign you in</h1><div hidden>This browser or app may not be secure.</div>';
+        });
+        const before = await browserUse.signInState();
+        await page.evaluate(() => { document.querySelector('div').hidden = false; });
+        const {matched} = await page.waitForAny([{type:'verification-code'}, {type:'error'}, {type:'password'}], {timeout:1500});
+        const after = await browserUse.signInState();
+        await page.evaluate(() => { document.body.innerHTML = '<p role=alert>无法登录。此浏览器或应用可能不安全。</p>'; });
+        return [before, matched, after, await browserUse.signInState()];"#,
+        json!({"url": site.url("/login")}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out,
+        json!([
+            "sign_in_form_not_detected",
+            "error",
+            "browser_rejected",
+            "browser_rejected"
+        ])
+    );
+    close(slot).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
 async fn live_observe_click_and_diff() {
     let site = browser_fixtures::start();
     let dir = tempfile::tempdir().unwrap();

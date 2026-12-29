@@ -1084,6 +1084,7 @@ async fn sign_in_note(controller: &session::NativeSession) -> String {
         .and_then(|v| v["state"].as_str().map(str::to_owned));
     match state.as_deref() {
         Some("human_verification_required") => "Sign-in state: human_verification_required. Tell the user to complete it in the browser window, then call browserUse.resumeAfterVerification() in a new call.".into(),
+        Some("browser_rejected") => "Sign-in state: browser_rejected. Do not retry credentials. Ask the user to sign in manually in a supported regular browser without remote debugging.".into(),
         Some(word) => format!("Sign-in state: {word}."),
         None => "Sign-in state: unknown. Look at the page in a separate call without Vault args.".into(),
     }

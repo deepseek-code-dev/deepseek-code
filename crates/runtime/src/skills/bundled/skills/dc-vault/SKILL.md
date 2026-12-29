@@ -19,32 +19,37 @@ In the Bash tool's default Brush shell, use the `dc-vault` builtin. These querie
 3. Verify the login page and exact trusted HTTPS origin. Choose the actual username/email and password fields. Write the Browser script yourself, passing references **only** in `args`, e.g. `{"username":"vault://site/username","password":"vault://site/password"}`. Recheck the origin in the script before filling. Adapt the selectors of this example after one call that lists the form fields:
 
    ```js
-   if (!page.url().startsWith("https://example.com/")) throw Error("wrong site");
+   if (!(await page.url()).startsWith("https://example.com/")) throw Error("wrong site");
    await page.locator("#username").fill(browserUse.args.username);
    await page.locator("#password").fill(browserUse.args.password);
    await page.locator("button[type=submit]").click();
    ```
 
-   Keep the slash after the host. Fill every field that is usable now in one script. A field can exist but be covered or belong to a later step, so use `:visible` and, when a dialog is open, search inside it: the page behind it often has a button with the same name.
+   `page.url()` is asynchronous. Keep the slash after the host and check again after navigation. Fill every field that is usable now in one script. A trailing `:visible` filters hidden elements, not covered ones. When a dialog is open, search inside it: the page behind it often has a button with the same name.
 
    When the password comes after the account, still pass both references and write one script that stops if the site asks for a code instead:
 
    ```js
-   const box = page.locator("[role=dialog]:visible").last();
+   const checkOrigin = async () => {
+     if (!(await page.url()).startsWith("https://example.com/")) throw Error("wrong site");
+   };
+   await checkOrigin();
    await page.locator("input[autocomplete~=username]:visible").fill(browserUse.args.username);
    await page.getByRole("button", {name: "Continue", exact: true}).click();
-   const password = box.locator("input[type=password]:visible");
-   const code = box.locator("input[autocomplete=one-time-code]:visible");
-   await password.or(code).first().waitFor({timeout: 15000});
-   if (await password.isVisible()) {
-     await password.fill(browserUse.args.password);
+   const {matched} = await page.waitForAny([
+     {type: "human-verification"}, {type: "error"}, {type: "verification-code"}, {type: "password"}
+   ], {timeout: 15000});
+   if (matched === "password") {
+     await checkOrigin();
+     const box = page.locator("[role=dialog]:visible");
+     await box.locator("input[type=password]:visible").fill(browserUse.args.password);
      await box.getByRole("button", {name: "Continue", exact: true}).click();
    }
    ```
 
    Use a short non-secret `description`. The runtime resolves the references; do not log, capture or return the arguments, form values or page state.
    Sign in through the Browser tool, not a shell command: in a shell such as `U=vault://site/username some-command --arg "email=$U"` the shell expands `$U` before `dc-vault` sets it, so the form receives an empty value. To keep the sign-in for later, pass `profile: "NAME"` in the Browser call (next to `code`, never inside it); a profile with extensions refuses Vault values until the user trusts them (`VAULT_EXTENSIONS`). Before submitting, `browserUse.signInState()` tells which step the page asks for, in fixed words.
-4. Read the result. A Vault call returns only the status, a fixed `Page now:` line saying what the page asks for next and, on failure, the line and step that failed. Act on that line; do not look at the same page again unless it leaves the next step open. Fix the failed line instead of probing the arguments. If the failure came after the submit click, the page may have moved on. Do not retry an uncertain submission. At the end, confirm the signed-in account with a non-secret indicator.
+4. Read the result. A Vault call returns only the status, a fixed `Sign-in state:` line and, on failure, the failed step when available. For `browser_rejected`, stop. Ask the user to sign in manually in a supported regular browser without remote debugging. Do not retry credentials or change security settings. Otherwise act on the state; do not look at the same page again unless it leaves the next step open. Fix the failed line instead of probing the arguments. Do not retry an uncertain submission. At the end, confirm the signed-in account with a non-secret indicator.
 5. Handle a verification code yourself where you can:
    - **By email:** if the user let you use that mailbox, or it is already signed in in this browser, get the code there. Do not switch to another method such as a password while the site waits for an emailed code: that can trigger a further check you cannot pass. Open the mailbox with `browserUse.newTab(url)` so the sign-in page stays as it is (`browserUse.targets()` and `browserUse.attach({targetId})` go back to it), open the newest message, check that the sender, the site and the time match this attempt, then enter the code or click the link. If it has expired, request one new message.
    - **By text message, authenticator app or security key:** ask the user once. For a code, ask them to send it here in the chat.

@@ -108,12 +108,50 @@
     walk(el);
     return out;
   };
+  // Only a trailing :visible on a selector branch is ours. Leave strings,
+  // escapes, attribute values and nested CSS functions to the browser.
+  const visibleBranches = (selector) => {
+    const plain = [], filtered = [];
+    let start = 0, depth = 0, quote = '', suffix = -1;
+    for (let i = 0; i <= selector.length; i++) {
+      const ch = selector[i];
+      if (ch === '\\') { i++; continue; }
+      if (quote) { if (ch === quote) quote = ''; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (selector.startsWith('/*', i)) {
+        const end = selector.indexOf('*/', i + 2);
+        if (end < 0) return null;
+        i = end + 1;
+        continue;
+      }
+      if (ch === '(' || ch === '[') depth++;
+      if (ch === ')' || ch === ']') depth--;
+      if (depth) continue;
+      if (selector.startsWith(':visible', i)) suffix = i;
+      if (ch !== ',' && i < selector.length) continue;
+      if (suffix >= start && !selector.slice(suffix + 8, i).trim()) {
+        // :is(*) also works for bare :visible or a descendant like div :visible.
+        filtered.push(selector.slice(start, suffix) + ':is(*)');
+      } else plain.push(selector.slice(start, i));
+      start = i + 1;
+    }
+    if (start !== selector.length + 1 || !filtered.length) return null;
+    return { all: [...plain, ...filtered].join(','), plain: plain.join(',') };
+  };
   // CSS matches inside each open shadow root as well as in `root`.
   const css = (root, selector) => {
+    const branches = selector.includes(':visible') && visibleBranches(selector);
     const scopes = [root, ...(root.shadowRoot ? [root.shadowRoot] : []), ...deep(root).filter((el) => el.shadowRoot).map((el) => el.shadowRoot)];
     const seen = new Set();
     const out = [];
-    for (const scope of scopes) for (const el of scope.querySelectorAll(selector)) if (!seen.has(el)) { seen.add(el); out.push(el); }
+    for (const scope of scopes) {
+      const plain = branches && branches.plain ? new Set(scope.querySelectorAll(branches.plain)) : null;
+      for (const el of scope.querySelectorAll(branches ? branches.all : selector)) {
+        if (seen.has(el) || (branches && !plain?.has(el) && !visible(el))) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    }
     return out;
   };
   let find;
@@ -322,15 +360,18 @@
   anyOf(conds, ms) {
     const self = this;
     const seen = (spec) => find(spec).some(visible);
+    // Reuse the same DOM walk for code and error checks within one observation.
+    let flags;
+    const signIn = () => flags ??= self.signIn();
     const check = (c) => {
       switch (c.type) {
         case 'password': return css(document, 'input[type=password]').some(visible);
-        case 'verification-code': return !!self.signIn().code;
+        case 'verification-code': return !!signIn().code;
         case 'error': {
-          const f = self.signIn();
+          const f = signIn();
           let native = false;
           try { native = css(document, 'input,select,textarea').some((el) => el.matches(':user-invalid')); } catch (e) { native = false; }
-          return native || !!(f.rejected || f.failed || f.limited) || css(document, '[role=alert],[aria-invalid=true]').some((el) => visible(el) && (el.getAttribute('aria-invalid') === 'true' || norm(el.textContent)));
+          return native || !!(f.rejected || f.failed || f.limited || f.browserRejected) || css(document, '[role=alert],[aria-invalid=true]').some((el) => visible(el) && (el.getAttribute('aria-invalid') === 'true' || norm(el.textContent)));
         }
         case 'human-verification': return !!self.verification();
         case 'dialog': { let m = null; try { m = document.querySelector('dialog:modal'); } catch (e) { m = null; } return !!m || css(document, '[aria-modal=true],[role=dialog],[role=alertdialog]').some(visible); }
@@ -346,17 +387,23 @@
       if (c.testId) return seen({ kind: 'testId', value: c.testId });
       return false;
     };
-    const first = () => { for (let i = 0; i < conds.length; i++) { try { if (check(conds[i])) return i; } catch (e) { if (String(e).includes('valid selector')) throw e; } } return -1; };
+    const first = () => {
+      flags = undefined;
+      for (let i = 0; i < conds.length; i++) {
+        try { if (check(conds[i])) return i; } catch (e) { if (String(e).includes('valid selector')) throw e; }
+      }
+      return null;
+    };
     return new Promise((resolve) => {
       let done = false;
       let timer = null;
       let pending = null;
       const tick = setInterval(() => { if (!pending) look(); }, 250);
       const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); clearInterval(tick); resolve(value); };
-      const look = () => { pending = null; const i = first(); if (i >= 0) finish({ matched: i }); };
+      const look = () => { pending = null; const i = first(); if (i !== null) finish({ matched: i }); };
       const observer = new MutationObserver(() => { if (!pending) pending = setTimeout(look, 30); });
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-      timer = setTimeout(() => finish({ matched: first() >= 0 ? first() : null }), Math.max(0, ms));
+      timer = setTimeout(() => finish({ matched: first() }), Math.max(0, ms));
       look();
     });
   },
@@ -469,14 +516,19 @@
     // a contact form's email field is not one.
     const context = has((document.title + ' ' + near + ' ' + texts('button,[role=button],a') + ' ' + roots.flatMap((r) => [...r.querySelectorAll('input[type=submit],input[type=button]')]).map((b) => b.value).join(' ')).toLowerCase(),
       /sign ?in|log ?in|login|sign ?on|identity|authenticat|continue with|登录|登入|身份|帐号|账号/);
+    const failure = /could not sign you in|couldn['’]t sign you in|sign[- ]?in failed|authentication failed|unable to sign in|login failed|登录失败|无法登录/;
+    const failed = has(alerts, failure);
+    // Some providers put the reason in a plain div below the sign-in error.
+    const unsupported = /this browser or app may not be secure|(?:此|这个)浏览器或应用可能不安全/i;
     const flags = {
       password, code, account: account && context,
+      browserRejected: has(alerts, unsupported) || ((failed || has(near, failure)) && has(norm(document.body?.innerText), unsupported)),
       rejected: has(alerts, /incorrect|wrong|invalid|not (correct|recognized|valid)|doesn['’]t match|didn['’]t match|invalid-field|密码错误|不正确|错误/),
       // "Try again later" alone also ends ordinary failures, so it counts
       // as a rate limit only when nothing says the sign-in failed.
       limited: has(alerts + ' ' + near, /too many|rate limit|temporarily (locked|blocked)|次数过多/)
-        || (has(alerts + ' ' + near, /try again later|稍后再试/) && !has(alerts, /could not sign you in|couldn['’]t sign you in|sign[- ]?in failed|authentication failed|unable to sign in|login failed|登录失败/)),
-      failed: has(alerts, /could not sign you in|couldn['’]t sign you in|sign[- ]?in failed|authentication failed|unable to sign in|login failed|登录失败/),
+        || (has(alerts + ' ' + near, /try again later|稍后再试/) && !failed),
+      failed,
       email: code && has(near, /e-?mail|inbox|邮箱|邮件/),
       sms: code && has(near, /\bsms\b|text message|phone|mobile|短信|手机/),
       app: code && has(near, /authenticator|auth app|authentication app|验证器/),

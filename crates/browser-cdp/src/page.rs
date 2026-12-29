@@ -1221,6 +1221,9 @@ pub(crate) fn sign_in_word(flags: &Value, human: bool) -> &'static str {
     if on("limited") {
         return "rate_limited";
     }
+    if on("browserRejected") {
+        return "browser_rejected";
+    }
     if on("rejected") && on("code") {
         return "verification_rejected";
     }
@@ -2229,6 +2232,18 @@ mod tests {
         assert_eq!(w(json!({"password": true, "rejected": true})), "credentials_rejected");
         assert_eq!(w(json!({"password": true, "limited": true})), "rate_limited");
         assert_eq!(w(json!({"failed": true})), "authentication_failed");
+        assert_eq!(
+            w(json!({"failed": true, "browserRejected": true})),
+            "browser_rejected"
+        );
+        assert_eq!(
+            w(json!({"limited": true, "browserRejected": true})),
+            "rate_limited"
+        );
+        assert_eq!(
+            sign_in_word(&json!({"browserRejected": true}), true),
+            "human_verification_required"
+        );
         assert_eq!(w(json!({"device": true})), "device_approval_required");
         assert_eq!(w(json!({"unreached": 1})), "unknown");
         assert_eq!(w(json!({"loading": true})), "redirecting");

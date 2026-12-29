@@ -178,11 +178,19 @@ and the business receipt, never by running it again.
 ## Vault
 
 `vault://name/field` values in `args` reach the page only; that call's
-result, logs, messages and dialogs are withheld, and a fixed `Page now:`
+result, logs, messages and dialogs are withheld, and a fixed `Sign-in state:`
 line says what the page asks for next. `browserUse.signInState()` returns
 one fixed word for the sign-in step. Vault values need the user's own
 foreground turn: ToolScript, subagents, background jobs and
 `host:"remote"` never get them.
+
+Check `(await page.url()).startsWith('https://example.com/')` with the trusted
+origin before filling, including after a redirect. A trailing `:visible` in a
+CSS locator filters hidden matches before strict resolution or `nth()`. It
+does not test whether another element covers the target. Use `waitForAny`
+for password, verification and error branches. `browser_rejected` means the
+provider refused this browser. Stop trying credentials and have the user
+sign in manually in a supported browser without remote debugging.
 
 ### Protected login links
 
