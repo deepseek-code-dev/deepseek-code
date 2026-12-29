@@ -26,6 +26,14 @@ it('lists every file, lazily opens diffs, filters and closes the sidebar', async
   fireEvent.click(screen.getByRole('button', { name: 'Close' }));
   expect(close).toHaveBeenCalledOnce();
 });
+it('opens changes full width without a redundant expand button on phones', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  try {
+    render(<GitChangesPanel id="session" data={null} error="" onClose={vi.fn()} onRefresh={vi.fn()} />);
+    expect(screen.getByRole('complementary')).toHaveClass('absolute', 'inset-0');
+    expect(screen.queryByRole('button', { name: 'Toggle expanded panel' })).toBeNull();
+  } finally { vi.unstubAllGlobals(); }
+});
 it('numbers added and removed lines independently', () => {
   expect(parsePatch('@@ -5,2 +9,2 @@\n-old\n+new\n same\n').slice(1)).toEqual([
     { text: '-old', kind: 'removed', oldLine: '5', newLine: '' },

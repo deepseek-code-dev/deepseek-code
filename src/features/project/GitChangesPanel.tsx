@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, File, Maximize2, Minimize2, RefreshCw, Search, X } from 'lucide-react';
 import { getConversationDiff, type ChangedFile, type FileDiff, type RepositoryChanges } from '../../api/git';
 import { useI18n } from '../../hooks/useI18n';
+import { useNarrowScreen } from '../../hooks/useNarrowScreen';
 
 export function parsePatch(patch: string) {
   let oldLine = 0, newLine = 0, inHunk = false;
@@ -52,14 +53,15 @@ export default function GitChangesPanel({ id, data, error, onClose, onRefresh }:
   const { t } = useI18n();
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState(false);
+  const narrow = useNarrowScreen();
   useEffect(() => { const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); }; document.addEventListener('keydown', escape); return () => document.removeEventListener('keydown', escape); }, [onClose]);
   const files = data?.files.filter(file => file.path.toLowerCase().includes(search.toLowerCase())) || [];
-  return <aside aria-label={t('sessionGit.viewChanges')} className={`${expanded ? 'absolute inset-0 z-40' : 'relative w-[55%] min-w-[280px] max-w-full shrink-0'} flex h-full min-h-0 flex-col border-l border-deepseek-border bg-deepseek-bg text-deepseek-text`}>
+  return <aside aria-label={t('sessionGit.viewChanges')} className={`${narrow || expanded ? 'absolute inset-0 z-40' : 'relative w-[55%] min-w-[280px] max-w-full shrink-0'} flex h-full min-h-0 flex-col md:border-l border-deepseek-border bg-deepseek-bg text-deepseek-text max-md:[&_button]:min-w-11`}>
     <div className="flex min-w-0 items-center gap-2 border-b border-deepseek-border px-3 py-3 text-[13px]">
       <span className="max-w-40 truncate" title={data?.branch || 'HEAD'}>{data?.branch || 'HEAD'}</span><span className="text-deepseek-textSecondary">→</span><span>{t('sessionGit.workingTree')}</span>
       <span className="ml-auto text-deepseek-textSecondary">{data?.files.length ?? 0}</span>
       <button type="button" aria-label={t('sessionGit.refreshChanges')} title={t('sessionGit.refreshChanges')} onClick={onRefresh} className="rounded p-1.5 hover:bg-deepseek-hover"><RefreshCw size={15} /></button>
-      <button type="button" aria-label={t('sessionGit.expand')} onClick={() => setExpanded(!expanded)} className="rounded p-1.5 hover:bg-deepseek-hover">{expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
+      {!narrow && <button type="button" aria-label={t('sessionGit.expand')} onClick={() => setExpanded(!expanded)} className="rounded p-1.5 hover:bg-deepseek-hover">{expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>}
       <button type="button" aria-label={t('common.close')} onClick={onClose} className="rounded p-1.5 hover:bg-deepseek-hover"><X size={16} /></button>
     </div>
     <div className="flex items-center gap-2 border-b border-deepseek-border px-4 py-2"><Search size={14} className="text-deepseek-textSecondary" /><input aria-label={t('sessionGit.searchFiles')} placeholder={t('sessionGit.searchFiles')} value={search} onChange={event => setSearch(event.target.value)} className="min-w-0 flex-1 bg-transparent text-[13px] outline-none" /><span className="text-xs font-mono text-green-600">+{data?.added ?? 0}</span><span className="text-xs font-mono text-rose-500">−{data?.removed ?? 0}</span></div>

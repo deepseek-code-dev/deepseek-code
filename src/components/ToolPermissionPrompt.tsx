@@ -53,7 +53,7 @@ export default function ToolPermissionPrompt({ request, workspace, onRespond, on
       })()
     : '';
   const showInterpreterDetails = interpreter && (env.length > 0 || request.input?.cwd || request.input?.interpreter || request.input?.conda || request.input?.save_name || request.input?.timeout != null || request.input?.run_in_background === true);
-  return <div className="fixed inset-0 z-[200] flex items-center justify-center bg-[var(--bg-overlay)] p-4">
+  return <div className="phone-sheet fixed inset-0 z-[200] flex items-center justify-center bg-[var(--bg-overlay)] p-4">
     <div role="dialog" aria-modal="true" aria-label={t('toolPermission.dialog')} className="w-[640px] max-w-full max-h-[80vh] overflow-auto rounded-xl border border-deepseek-border bg-deepseek-input p-5 shadow-elev-xl">
       <h3 className="mb-2 text-[15px] font-semibold text-deepseek-text">{shell ? t('toolPermission.bash') : python ? t('toolPermission.python') : node ? t('toolPermission.node') : http ? t('toolPermission.http') : request.tool_name}</h3>
       {request.toolscript && <p className="mb-2 text-sm text-deepseek-textSecondary">{t('toolPermission.fromToolScript', { parent: request.toolscript.parent_tool_use_id })}</p>}
@@ -76,7 +76,7 @@ export default function ToolPermissionPrompt({ request, workspace, onRespond, on
         {request.input?.run_in_background === true && <div><dt className="inline font-semibold">{t('toolPermission.background')} </dt><dd className="inline">yes</dd></div>}
       </dl>}
       {error && <p role="alert" className="mb-3 text-sm text-red-500">{error}</p>}
-      <div className="flex flex-wrap justify-end gap-2">
+      <div className="flex flex-wrap justify-end gap-2 max-md:grid max-md:grid-cols-2 max-md:[&_button]:m-0 max-md:[&_button]:h-auto max-md:[&_button]:whitespace-normal max-md:[&_button]:py-2">
         {onCancel && <button disabled={pending} onClick={() => void respond('cancel')} className="btn btn-ghost mr-auto">{t('toolPermission.cancelTurn')}</button>}
         <button disabled={pending} onClick={() => void respond('deny')} className="btn btn-secondary">{t('toolPermission.deny')}</button>
         {shell && request.allow_session === true && <button disabled={pending} onClick={() => void respond('allow_session')} className="btn btn-secondary">{t('toolPermission.allowSession')}</button>}

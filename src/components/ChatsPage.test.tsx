@@ -1,4 +1,6 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useStreamingStore } from '../stores/useStreamingStore';
+import PhoneNavigation from './PhoneNavigation';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import ChatsPage, { formatRelativeTime } from './ChatsPage';
@@ -28,6 +30,20 @@ describe('ChatsPage', () => {
     ] as never);
     vi.mocked(deleteConversation).mockResolvedValue(undefined as never);
     vi.mocked(updateConversation).mockResolvedValue({} as never);
+  });
+
+  it('lists only running conversations and removes completed ones from the phone badge and list', async () => {
+    useStreamingStore.getState().addStreaming('b');
+    render(<MemoryRouter initialEntries={['/chats?running=1']}><ChatsPage /><PhoneNavigation onNewChat={vi.fn()} /></MemoryRouter>);
+    expect(await screen.findByText('Bug triage')).toBeVisible();
+    expect(screen.queryByText('Release notes')).toBeNull();
+    const nav = within(screen.getByRole('navigation'));
+    expect(nav.getByRole('button', { name: /Running/ })).toHaveTextContent('1');
+    act(() => useStreamingStore.getState().removeStreaming('b'));
+    expect(screen.getByText('No active sessions')).toBeVisible();
+    expect(nav.getByRole('button', { name: 'Running' })).toHaveAttribute('aria-current', 'page');
+    fireEvent.click(nav.getByRole('button', { name: 'Chats' }));
+    expect(screen.getByText('Release notes')).toBeVisible();
   });
 
   it('asks for confirmation before deleting a chat from its menu', async () => {

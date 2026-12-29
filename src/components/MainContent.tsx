@@ -2218,6 +2218,13 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
                 }}
               />
               {slashSuggestions(composerRef)}
+              {planMode && <p role="status" className="md:hidden px-3 py-1 text-[13px] font-medium text-warning">{t('permissionMode.plan_mode')}</p>}
+              {activeTasks.size > 0 && <details className="md:hidden text-[13px] text-deepseek-textSecondary">
+                <summary className="cursor-pointer px-3 py-3 font-medium text-accent-text">{t('sidebar.running')} ({activeTasks.size})</summary>
+                <ul className="max-h-[18dvh] overflow-y-auto px-3 pb-2">
+                  {Array.from(activeTasks, ([id, task]) => <li key={id} className="break-words py-1">{task.description || task.name || id} {task.last_tool_name}</li>)}
+                </ul>
+              </details>}
               {activeId && <QueueDock key={activeId} session={activeId} executing={loading} />}
               <div
                 className="chat-composer border flex flex-col font-sans"
@@ -2355,7 +2362,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
       {/* Plan mode banner */}
       {planMode && (
         <div className="safe-area fixed top-0 left-0 right-0 z-[100] flex items-center justify-center pointer-events-none" style={{ paddingLeft: 'var(--sidebar-width, 260px)' }}>
-          <div className="mt-2 px-4 py-1.5 bg-amber-500/90 text-white text-[13px] font-medium rounded-full shadow-lg pointer-events-auto flex items-center gap-2">
+          <div className="mt-2 px-4 py-1.5 bg-amber-500/90 text-white text-[13px] font-medium rounded-full shadow-lg pointer-events-auto hidden md:flex items-center gap-2">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             Plan Mode — DeepSeek Code is planning, not executing
           </div>
@@ -2364,7 +2371,7 @@ const MainContent = ({ onNewChat, resetKey, onOpenDocument, onArtifactsUpdate, o
 
       {/* Active tasks progress */}
       {activeTasks.size > 0 && (
-        <div className="fixed bottom-[140px] right-6 z-[90] flex flex-col gap-1.5 max-w-[320px]">
+        <div className="fixed bottom-[140px] right-6 z-[90] hidden md:flex flex-col gap-1.5 max-w-[320px]">
           {Array.from(activeTasks.entries()).map(([taskId, task]) => (
             <div key={taskId} className="bg-deepseek-bg border border-deepseek-border rounded-lg px-3 py-2 shadow-lg flex items-center gap-2 text-[12px] text-deepseek-textSecondary animate-pulse">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="animate-spin flex-shrink-0"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>

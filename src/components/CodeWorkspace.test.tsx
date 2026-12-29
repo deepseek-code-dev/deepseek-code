@@ -37,6 +37,21 @@ it('browses the only project lazily and saves edits with Ctrl+S', async () => {
   expect(await screen.findByText('Saved')).toBeInTheDocument();
 });
 
+it('switches between tree and editor on phones without losing unsaved edits', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  try {
+    renderPage();
+    fireEvent.click(await screen.findByText('README.md'));
+    const editor = await screen.findByRole('textbox', { name: 'README.md' });
+    fireEvent.change(editor, { target: { value: 'draft' } });
+    expect(screen.queryByRole('tree')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Show or hide explorer' }));
+    expect(screen.getByRole('tree')).toBeVisible();
+    fireEvent.click(screen.getByRole('treeitem', { name: /README/ }));
+    expect(editor).toHaveValue('draft');
+  } finally { vi.unstubAllGlobals(); }
+});
+
 it('keeps binary or truncated files read-only', async () => {
   vi.mocked(readWorkspaceFile).mockResolvedValue({ rootId: 'r1', relativePath: 'README.md', path: '/work/repo/README.md', content: null, size: 5, binary: true, truncated: false, notice: null });
   renderPage();

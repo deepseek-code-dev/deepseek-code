@@ -127,11 +127,11 @@ export default function PermissionDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50"
+      className="phone-sheet fixed inset-0 z-[100] flex items-center justify-center bg-black/50"
       onClick={handleOverlayClick}
     >
       <div
-        className="bg-deepseek-input rounded-2xl shadow-xl w-[460px] animate-fade-in border border-deepseek-border"
+        className="bg-deepseek-input rounded-2xl shadow-xl w-[460px] animate-fade-in border border-deepseek-border max-md:overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between p-5 pb-3">
@@ -192,7 +192,7 @@ export default function PermissionDialog({
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 max-md:flex-col max-md:items-stretch">
             <button
               onClick={handleApprove}
               className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-[13px] font-medium text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors"

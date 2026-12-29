@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import PageTitle from './PageTitle';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useStreamingStore } from '../stores/useStreamingStore';
 import { createPortal } from 'react-dom';
 import { Search, Plus, MoreHorizontal, Pencil, Trash2, X, Minus, Check, FolderInput, MessageSquare } from 'lucide-react';
 import { getConversations, deleteConversation, updateConversation, getProjects, Project } from '../api';
@@ -33,6 +34,9 @@ function Checkbox({ state }: { state: 'on' | 'off' | 'mixed' }) {
 const ChatsPage = () => {
   const { t, locale } = useI18n();
   const workspaceMode = useWorkspaceModeStore(s => s.mode);
+  const [params] = useSearchParams();
+  const running = params.get('running') === '1';
+  const streaming = useStreamingStore(s => s.streamingIds);
   const navigate = useNavigate();
   const [chats, setChats] = useState<any[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -125,7 +129,7 @@ const ChatsPage = () => {
     setSelectedChatIds(next);
   };
 
-  const modeChats = chats.filter(chat => (conversationWorkspaceMode(chat) === 'code') === (workspaceMode === 'code'));
+  const modeChats = chats.filter(chat => running ? streaming.has(chat.id) : (conversationWorkspaceMode(chat) === 'code') === (workspaceMode === 'code'));
   const filteredChats = modeChats.filter(chat =>
     (chat.title || t('chatsPage.untitled')).toLowerCase().includes(searchQuery.toLowerCase())
   );
@@ -168,9 +172,9 @@ const ChatsPage = () => {
 
   return (
     <div className="flex-1 h-full bg-deepseek-bg overflow-y-auto">
-      <div className="max-w-[800px] mx-auto px-4 py-8 md:px-8 md:py-12">
-        <div className="flex items-center justify-between mb-6">
-          <PageTitle>{t('chatsPage.title')}</PageTitle>
+      <div className="max-w-[800px] mx-auto px-4 py-3 md:px-8 md:py-12">
+        <div className="flex items-center justify-between mb-3 md:mb-6">
+          <PageTitle>{t(running ? 'sidebar.running' : 'chatsPage.title')}</PageTitle>
           <button onClick={() => navigate('/')} className="btn btn-primary">
             <Plus size={15} strokeWidth={2.25} />
             {t('chatsPage.newChat')}
@@ -190,13 +194,13 @@ const ChatsPage = () => {
         </div>
 
         {isSelectionMode ? (
-          <div className="mb-2 flex h-9 items-center justify-between animate-fade-in">
-            <div className="flex items-center gap-3">
+          <div className="mb-2 flex md:h-9 items-center justify-between animate-fade-in">
+            <div className="flex flex-wrap items-center gap-x-3">
               <button onClick={handleSelectAll} aria-label={t('chatsPage.selectAll')} className="flex h-7 w-7 items-center justify-center rounded-md hover:bg-deepseek-hover">
                 <Checkbox state={selectionState} />
               </button>
               <span className="text-[13px] text-deepseek-textSecondary">{t('chatsPage.selected', { count: selectedChatIds.size })}</span>
-              <div className="ml-1 flex items-center gap-1">
+              <div className="ml-1 flex flex-wrap items-center gap-1">
                 <button
                   ref={projectBtnRef}
                   disabled={!selectedChatIds.size}
@@ -221,7 +225,7 @@ const ChatsPage = () => {
         ) : (
           <div className="mb-2 flex h-9 items-center justify-between text-[13px] text-deepseek-textSecondary">
             <span>{modeChats.length === 1 ? t('chatsPage.countOne') : t('chatsPage.count', { count: modeChats.length })}</span>
-            {modeChats.length > 0 && <button onClick={toggleSelectionMode} className="rounded-md px-2 py-1 font-medium text-accent-text hover:bg-accent-subtle">{t('chatsPage.select')}</button>}
+            {!running && modeChats.length > 0 && <button onClick={toggleSelectionMode} className="rounded-md px-2 py-1 font-medium text-accent-text hover:bg-accent-subtle">{t('chatsPage.select')}</button>}
           </div>
         )}
         {notice && <div role="status" className="mb-3 rounded-lg border border-deepseek-border bg-deepseek-sidebar px-3 py-2 text-[13px] text-deepseek-textSecondary">{notice}</div>}
@@ -247,7 +251,7 @@ const ChatsPage = () => {
           ) : filteredChats.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-12 text-center text-[13px] text-deepseek-textSecondary">
               <MessageSquare size={22} className="text-deepseek-textTertiary" />
-              {modeChats.length === 0 ? t('chatsPage.empty') : t('chatsPage.noMatch')}
+              {modeChats.length === 0 ? t(running ? 'settings.noSessions' : 'chatsPage.empty') : t('chatsPage.noMatch')}
             </div>
           ) : (
             <ul className="divide-y divide-deepseek-border">
@@ -263,6 +267,7 @@ const ChatsPage = () => {
                       type="button"
                       aria-label={chat.title || t('chatsPage.untitled')}
                       aria-pressed={isSelected}
+                      hidden={running}
                       className={`shrink-0 transition-opacity ${isSelectionMode ? 'opacity-100' : 'w-0 overflow-hidden opacity-0 group-hover:w-auto group-hover:opacity-100'}`}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -272,17 +277,18 @@ const ChatsPage = () => {
                     >
                       <Checkbox state={isSelected ? 'on' : 'off'} />
                     </button>
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-1" role={running ? 'link' : undefined} tabIndex={running ? 0 : undefined}
+                      onKeyDown={event => { if (running && event.key === 'Enter') navigate(`/chat/${chat.id}`); }}>
                       <div className="truncate text-[14px] font-medium text-deepseek-text">{chat.title || t('chatsPage.untitled')}</div>
                       <div className="mt-0.5 text-[12px] text-deepseek-textTertiary">
                         {t('chatsPage.updated', { time: formatRelativeTime(chat.updated_at || chat.created_at, locale) })}
                       </div>
                     </div>
-                    {!isSelectionMode && (
+                    {!running && !isSelectionMode && (
                       <button
                         aria-label={t('chatsPage.more')}
                         onClick={(e) => handleMenuClick(e, chat)}
-                        className={`shrink-0 rounded-md p-1.5 text-deepseek-textSecondary transition-all hover:bg-deepseek-btnHover hover:text-deepseek-text ${activeMenuId === chat.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'}`}
+                        className={`shrink-0 rounded-md p-1.5 max-md:w-11 text-deepseek-textSecondary transition-all hover:bg-deepseek-btnHover hover:text-deepseek-text ${activeMenuId === chat.id ? 'opacity-100' : 'md:opacity-0 group-hover:opacity-100 focus-visible:opacity-100'}`}
                       >
                         <MoreHorizontal size={16} />
                       </button>

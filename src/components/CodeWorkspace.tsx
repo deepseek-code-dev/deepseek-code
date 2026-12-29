@@ -7,6 +7,7 @@ import { WorkspaceTree } from '../features/rightSidebar/RightSidebarFilesTab';
 import { useWorkspaceRoots } from '../features/rightSidebar/files/useWorkspaceScope';
 import { useProjectStore } from '../stores/useProjectStore';
 import { useI18n } from '../hooks/useI18n';
+import { useNarrowScreen } from '../hooks/useNarrowScreen';
 import { getErrorMessage } from '../utils/errorHelpers';
 
 interface CodeTab {
@@ -36,6 +37,9 @@ const CodeWorkspace: React.FC = () => {
   const [tabs, setTabs] = useState<CodeTab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [showExplorer, setShowExplorer] = useState(true);
+  const narrow = useNarrowScreen();
+  const [phoneTree, setPhoneTree] = useState(false);
+  const treeVisible = narrow ? phoneTree || !activeId : showExplorer;
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
 
@@ -60,6 +64,7 @@ const CodeWorkspace: React.FC = () => {
   const dirty = (tab: CodeTab) => tab.status === 'ready' && tab.content !== tab.original;
 
   const openFile = useCallback((root: WorkspaceRoot, relativePath: string) => {
+    setPhoneTree(false);
     const id = `${root.rootId}:${relativePath}`;
     setActiveId(id);
     setTabs(prev => {
@@ -134,17 +139,17 @@ const CodeWorkspace: React.FC = () => {
 
   return (
     <div className="flex h-full flex-1 flex-col bg-deepseek-bg text-deepseek-text">
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-deepseek-border px-3">
-        <button onClick={() => setShowExplorer(v => !v)} aria-label={t('codeWorkspace.toggleExplorer')} title={t('codeWorkspace.toggleExplorer')} className="rounded-md p-1.5 text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text">
-          {showExplorer ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
+      <div className="flex shrink-0 items-center gap-2 border-b border-deepseek-border px-3 max-md:flex-wrap max-md:gap-y-0 md:h-11">
+        <button onClick={() => narrow ? setPhoneTree(!phoneTree) : setShowExplorer(!showExplorer)} disabled={narrow && !activeId} aria-expanded={treeVisible} aria-label={t('codeWorkspace.toggleExplorer')} title={t('codeWorkspace.toggleExplorer')} className="rounded-md p-1.5 text-deepseek-textSecondary hover:bg-deepseek-hover hover:text-deepseek-text max-md:w-11 disabled:opacity-40">
+          {treeVisible ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
         </button>
-        <select aria-label={t('codeWorkspace.project')} value={projectId} onChange={e => setProjectId(e.target.value)} className="field-control h-8 w-auto min-w-[200px] max-w-[320px] text-[13px]">
+        <select aria-label={t('codeWorkspace.project')} value={projectId} onChange={e => setProjectId(e.target.value)} className="field-control h-8 w-auto min-w-0 flex-1 md:min-w-[200px] md:max-w-[320px] md:flex-none text-[13px]">
           {!projectId && <option value="">{t('codeWorkspace.chooseProject')}</option>}
           {(projects || []).map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
         </select>
-        <div className="flex-1" />
-        {status && <span role="status" className={`text-[12px] ${status.tone === 'error' ? 'text-danger' : 'text-success'}`}>{status.text}</span>}
-        {active && dirty(active) && <span className="text-[12px] text-deepseek-textSecondary">{t('codeWorkspace.unsaved')}</span>}
+        <div className="hidden md:block flex-1" />
+        {status && <span role="status" className={`text-[12px] break-words max-md:order-last max-md:basis-full ${status.tone === 'error' ? 'text-danger' : 'text-success'}`}>{status.text}</span>}
+        {active && dirty(active) && <span className="text-[12px] text-deepseek-textSecondary max-md:sr-only">{t('codeWorkspace.unsaved')}</span>}
         <button onClick={() => void save()} disabled={!active || !dirty(active) || saving} title={t('codeWorkspace.saveShortcut')}
           className="btn btn-primary btn-sm">
           {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}{saving ? t('codeWorkspace.saving') : t('codeWorkspace.save')}
@@ -152,17 +157,17 @@ const CodeWorkspace: React.FC = () => {
       </div>
 
       <div className="flex min-h-0 flex-1">
-        {showExplorer && <aside className="w-[260px] shrink-0 overflow-auto border-r border-deepseek-border bg-deepseek-sidebar">{renderExplorer()}</aside>}
+        {(narrow || showExplorer) && <aside hidden={!treeVisible} className="w-full md:w-[260px] shrink-0 overflow-auto md:border-r border-deepseek-border bg-deepseek-sidebar">{renderExplorer()}</aside>}
 
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className={`${narrow && treeVisible ? 'hidden' : 'flex'} min-w-0 flex-1 flex-col`}>
           {tabs.length > 0 && <div role="tablist" className="flex shrink-0 overflow-x-auto border-b border-deepseek-border bg-deepseek-sidebar">
             {tabs.map(tab => <div key={tab.id} role="tab" aria-selected={tab.id === activeId} title={tab.path} onClick={() => setActiveId(tab.id)}
-              className={`group flex h-9 shrink-0 cursor-pointer items-center gap-1.5 border-r border-deepseek-border px-3 text-[12px] ${tab.id === activeId ? 'bg-deepseek-bg text-deepseek-text shadow-[inset_0_-2px_0_var(--bg-deepseek-accent)]' : 'text-deepseek-textSecondary hover:text-deepseek-text'}`}>
+              className={`group flex h-11 md:h-9 shrink-0 cursor-pointer items-center gap-1.5 border-r border-deepseek-border px-3 text-[12px] ${tab.id === activeId ? 'bg-deepseek-bg text-deepseek-text shadow-[inset_0_-2px_0_var(--bg-deepseek-accent)]' : 'text-deepseek-textSecondary hover:text-deepseek-text'}`}>
               <FileText size={12} className="shrink-0" />
               <span className="max-w-[160px] truncate">{tab.name}</span>
               {dirty(tab) && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />}
               <button aria-label={t('codeWorkspace.close', { name: tab.name })} onClick={e => { e.stopPropagation(); closeTab(tab); }}
-                className="rounded p-0.5 text-deepseek-textTertiary opacity-0 hover:bg-deepseek-hover hover:text-deepseek-text group-hover:opacity-100 focus-visible:opacity-100"><X size={11} /></button>
+                className="rounded p-0.5 text-deepseek-textTertiary max-md:px-3 md:opacity-0 hover:bg-deepseek-hover hover:text-deepseek-text group-hover:opacity-100 focus-visible:opacity-100"><X size={12} /></button>
             </div>)}
           </div>}
 

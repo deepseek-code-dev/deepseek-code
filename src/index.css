@@ -746,6 +746,39 @@ html[data-chat-font] .chat-font-scope input {
 
 /* Mobile base styles */
 @media (max-width: 767px) {
+  html[data-keyboard] .phone-navigation { display: none; }
+  .phone-sheet {
+    align-items: flex-end;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .phone-sheet > div {
+    width: 100%;
+    border-radius: 20px 20px 0 0;
+    max-height: min(88dvh, 100%);
+    overflow-wrap: anywhere;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+  }
+  [role="treeitem"] { min-height: 44px; }
+  .composer-actions > div > button[aria-haspopup="dialog"] {
+    max-width: 106px;
+    padding-inline: 6px;
+  }
+  .composer-actions button[data-permission="bypass_permissions"] {
+    background-color: var(--warning-subtle);
+    color: var(--warning);
+  }
+  @media (max-width: 400px) {
+    .composer-actions > div > button[aria-haspopup="dialog"] {
+      justify-content: center;
+      min-width: 44px;
+    }
+    .composer-actions > div > button[aria-haspopup="dialog"]:not([data-permission="bypass_permissions"]) > span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      clip-path: inset(50%);
+    }
+  }
   .chat-scroll {
     -webkit-overflow-scrolling: touch;
   }

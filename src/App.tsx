@@ -29,6 +29,7 @@ import AdminRedemption from './components/admin/AdminRedemption';
 import AdminModels from './components/admin/AdminModels';
 import AdminAnnouncements from './components/admin/AdminAnnouncements';
 import ChatsPage from './components/ChatsPage';
+import PhoneNavigation from './components/PhoneNavigation';
 import CustomizePage from './components/CustomizePage';
 import ProjectsPage from './components/ProjectsPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -464,7 +465,7 @@ const Layout = () => {
               ) : location.pathname === '/settings' ? (
                 <SettingsPage onCreateWithDeepSeek={handleCreateSkillWithDeepSeek} />
               ) : location.pathname === '/chats' ? (
-                <ChatsPage />
+                <ChatsPage key={location.search} />
               ) : location.pathname === '/customize' ? (
                 <CustomizePage onCreateWithDeepSeek={handleCreateSkillWithDeepSeek} />
               ) : location.pathname === '/projects' ? (
@@ -504,6 +505,7 @@ const Layout = () => {
               onCloseSidebar={rightSidebar.close}
             />
           </div>
+          {narrowScreen && !showUpgrade && !rightSidebar.visible && !showArtifacts && !documentPanelDoc && <PhoneNavigation onNewChat={handleNewChat} />}
         </div>
       </div>
       {activeAnnouncement && (

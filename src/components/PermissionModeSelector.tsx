@@ -208,6 +208,8 @@ export default function PermissionModeSelector({ className = '', value, onChange
       <div className={`relative ${className}`} ref={dropdownRef}>
         <button
           ref={buttonRef}
+          data-permission={permissionMode}
+          title={t(`permissionMode.${currentMode.value}`)}
           aria-expanded={isOpen}
           aria-haspopup="dialog"
           onClick={() => setIsOpen(!isOpen)}

@@ -248,7 +248,7 @@ const ProjectsPage = () => {
   if (currentProject) {
     return (
       <div className="flex-1 h-full bg-deepseek-bg overflow-y-auto">
-        <div className="max-w-[800px] mx-auto px-8 py-12">
+        <div className="max-w-[800px] mx-auto px-4 py-3 md:px-8 md:py-12 [overflow-wrap:anywhere]">
           {projectError && <p role="alert" className="my-3 text-sm text-red-500">{projectError}</p>}
           {projectToTrust && <TrustProjectDialog project={projectToTrust} onClose={() => setProjectToTrust(null)} onTrusted={project => { setProjectToTrust(null); loadProject(project.id); }} />}
           <div className="flex items-start justify-between mb-4 gap-4">
@@ -348,7 +348,7 @@ const ProjectsPage = () => {
                           <ChevronDown size={14} className="text-deepseek-textSecondary -rotate-90" />
                         </button>
                         {showSkillsSubmenu && (
-                          <div className="absolute left-full bottom-0 ml-1 w-[200px] bg-deepseek-input border border-deepseek-border rounded-xl shadow-[0_4px_16px_rgba(0,0,0,0.12)] py-1.5 z-50 max-h-[300px] overflow-y-auto" onMouseLeave={() => setShowSkillsSubmenu(false)}>
+                          <div className="absolute md:left-full left-0 bottom-0 ml-1 w-[200px] bg-deepseek-input border border-deepseek-border rounded-xl shadow-[0_4px_16px_rgba(0,0,0,0.12)] py-1.5 z-50 max-h-[300px] overflow-y-auto" onMouseLeave={() => setShowSkillsSubmenu(false)}>
                             {enabledSkills.length > 0 ? enabledSkills.map(skill => (
                               <button key={skill.id} onClick={() => {
                                 setShowPlusMenu(false); setShowSkillsSubmenu(false);
@@ -367,7 +367,7 @@ const ProjectsPage = () => {
                     </div>
                   )}
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex min-w-0 items-center gap-3">
                   <ModelSelector
                     currentModelString={currentModelString}
                     models={selectorModels}
@@ -575,8 +575,8 @@ const ProjectsPage = () => {
 
   return (
     <div className="flex-1 h-full bg-deepseek-bg overflow-y-auto">
-      <div className="max-w-[800px] mx-auto px-8 py-12">
-        <div className="flex items-center justify-between mb-8">
+      <div className="max-w-[800px] mx-auto px-4 py-3 md:px-8 md:py-12">
+        <div className="flex items-center justify-between mb-3 md:mb-8">
           <PageTitle>{t('projects.title')}</PageTitle>
           <button
             onClick={() => setIsCreating(true)}
@@ -659,7 +659,8 @@ const ProjectsPage = () => {
                   <div className="relative" onClick={(e) => e.stopPropagation()}>
                     <button
                       onClick={(e) => { e.stopPropagation(); setActiveMenu(activeMenu === p.id ? null : p.id); }}
-                      className={`p-1 text-[#A1A1AA] hover:text-deepseek-text hover:bg-black/5 dark:hover:bg-white/5 rounded-[6px] transition-all ${activeMenu === p.id ? 'opacity-100 bg-black/5 dark:bg-white/5' : 'opacity-0 group-hover:opacity-100'}`}
+                      aria-label={t('chatsPage.more')}
+                      className={`p-1 max-md:w-11 text-deepseek-textSecondary hover:text-deepseek-text hover:bg-black/5 dark:hover:bg-white/5 rounded-[6px] transition-all ${activeMenu === p.id ? 'opacity-100 bg-black/5 dark:bg-white/5' : 'md:opacity-0 group-hover:opacity-100'}`}
                     >
                       <MoreVertical size={18} />
                     </button>
