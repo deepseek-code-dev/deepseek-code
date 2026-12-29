@@ -21,12 +21,22 @@ pub(super) struct Choice {
     pub(super) checked: Option<Vec<bool>>,
 }
 impl Choice {
+    pub(super) fn free_answer(&self) -> bool {
+        self.option_previews.is_some() && self.selected + 1 == self.options.len()
+    }
+
     /// A paste into the free-text option is data, never a sequence of menu keys.
     pub(super) fn paste_answer(&mut self, text: &str) -> bool {
-        if self.option_previews.is_none() || self.selected + 1 != self.options.len() {
+        if !self.free_answer() {
             return false;
         }
-        self.amend.get_or_insert_with(String::new).push_str(text);
+        // tmux paste-buffer sends CR even for a bracketed multiline paste.
+        let answer = self.amend.get_or_insert_with(String::new);
+        if text.contains('\r') {
+            answer.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        } else {
+            answer.push_str(text);
+        }
         true
     }
 
@@ -100,6 +110,19 @@ impl State {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let count = choice.options.len();
         let plan = choice.plan_footer.is_some();
+        if choice.free_answer() {
+            if crate::images::is_image_paste_key(key)
+                || (key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT)
+            {
+                if let Some(text) = crate::images::answer_clipboard() {
+                    choice.paste_answer(&text);
+                }
+                return true;
+            }
+            if key.code == KeyCode::Char('/') && key.modifiers == KeyModifiers::SHIFT {
+                key.code = KeyCode::Char('?');
+            }
+        }
         if plan && control && key.code == KeyCode::Char('g') {
             // ctrl+g: the caller opens the plan file in an editor.
             if let Some(answer) = self.answer.take() {
@@ -123,7 +146,8 @@ impl State {
                     self.choice = None;
                     self.restore_draft();
                 }
-                KeyCode::Enter if plan && text.trim().is_empty() => {}
+                KeyCode::Enter
+                    if (plan || choice.option_previews.is_some()) && text.trim().is_empty() => {}
                 KeyCode::Esc | KeyCode::Tab => choice.amend = None,
                 KeyCode::Enter => self.answer_choice(),
                 KeyCode::Backspace => {
@@ -206,10 +230,21 @@ impl State {
                 _ => {}
             }
         }
+        // The number of the free-text row enters the editor, never submits
+        // its number as an answer. Once focused, digits are ordinary text.
+        if question
+            && !control
+            && !choice.free_answer()
+            && matches!(key.code, KeyCode::Char(ch @ '1'..='9') if ch as usize - '0' as usize == count)
+        {
+            choice.selected = count - 1;
+            choice.amend = Some(String::new());
+            return true;
+        }
         // multiSelect: space or a number toggles an option, enter submits.
-        if let (Some(checked), None, false) = (choice.checked.as_mut(), choice.amend.as_ref(), control) {
+        if let Some(checked) = choice.checked.as_mut().filter(|_| !control && choice.selected + 1 < count) {
             match key.code {
-                KeyCode::Char(' ') if choice.selected + 1 < count => {
+                KeyCode::Char(' ') => {
                     checked[choice.selected] = !checked[choice.selected];
                     return true;
                 }
@@ -219,7 +254,7 @@ impl State {
                     choice.selected = index;
                     return true;
                 }
-                KeyCode::Enter if choice.selected + 1 < count => {
+                KeyCode::Enter => {
                     self.answer_choice();
                     return true;
                 }

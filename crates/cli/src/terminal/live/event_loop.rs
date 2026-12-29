@@ -532,7 +532,9 @@ pub(super) fn run(
                 }
                 continue;
             }
-            if crate::terminal::shortcuts::requested_in_input(&event, state.draft.chars.is_empty()) {
+            if !state.choice.as_ref().is_some_and(Choice::free_answer)
+                && crate::terminal::shortcuts::requested_in_input(&event, state.draft.chars.is_empty())
+            {
                 selection.clear()?;
                 let background = screen.covered_rows();
                 crate::terminal::shortcuts::show(crate::terminal::shortcuts::Context::Running, &background, &mut || input_reader.next(Duration::from_millis(25)))?;

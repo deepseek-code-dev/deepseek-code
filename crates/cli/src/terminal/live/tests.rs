@@ -1581,6 +1581,40 @@ fn menu_questions_answer_with_arrows_numbers_and_esc_as_no() {
     assert!(plain.iter().position(|row| row.contains("Proceed?")) > plain.iter().position(|row| row.contains("more lines")));
 }
 #[test]
+fn free_answer_number_starts_editing_and_question_marks_are_text() {
+    use crossterm::event::KeyEvent;
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for multi in [false, true] {
+        let mut state = State::new("ask".into());
+        let (reply, mut received) = oneshot::channel();
+        state.question(reply);
+        state.choice = Some(Choice {
+            expanded: false,
+            preview_offset: 0,
+            preview: Vec::new(),
+            question: "Which robot?".into(),
+            options: vec!["A".into(), "B".into(), "Type something else".into()],
+            selected: 0,
+            amend: None,
+            plan_footer: None,
+            option_previews: Some(vec![Vec::new(); 3]),
+            checked: multi.then(|| vec![true, false, false]),
+        });
+        assert!(state.choice_key(key(KeyCode::Char('3'))));
+        assert!(state.choice.as_ref().unwrap().free_answer());
+        assert!(state.choice_key(key(KeyCode::Enter)));
+        assert!(received.try_recv().is_err());
+        assert!(state.choice_key(key(KeyCode::Char('?'))));
+        assert!(state.choice.as_mut().unwrap().paste_answer("中文\r\n2?\r3"));
+        assert!(state.choice_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::SHIFT)));
+        assert!(received.try_recv().is_err());
+        assert!(state.choice_key(key(KeyCode::Enter)));
+        let prefix = if multi { "m:1" } else { "3" };
+        assert_eq!(received.try_recv().unwrap(), format!("{prefix}\n?中文\n2?\n3?"));
+    }
+}
+
+#[test]
 fn question_menu_wraps_the_prompt_choices_and_pasted_answer() {
     let mut choice = Choice {
         expanded: false,

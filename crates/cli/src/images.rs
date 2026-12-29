@@ -53,6 +53,35 @@ pub fn paste() -> Option<Pasted> {
     text.filter(|text| !text.is_empty()).map(|text| Pasted::Text(text.replace("\r\n", "\n")))
 }
 
+/// Text only: an answer must not create an image attachment. Over SSH the
+/// terminal sends pasted text itself; never read another desktop's clipboard.
+pub(crate) fn answer_clipboard() -> Option<String> {
+    #[cfg(windows)]
+    let text = native_clipboard::text()?;
+    #[cfg(not(windows))]
+    let text = {
+        let bytes = if std::env::var_os("TMUX").is_some() {
+            run("tmux", &["save-buffer", "-"])
+        } else if ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            None
+        } else if cfg!(target_os = "macos") {
+            run("pbpaste", &[])
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            run("wl-paste", &["--no-newline", "--type", "text"])
+        } else if std::env::var_os("DISPLAY").is_some() {
+            run("xclip", &["-selection", "clipboard", "-o"])
+                .or_else(|| run("xsel", &["--clipboard", "--output"]))
+        } else {
+            None
+        }?;
+        String::from_utf8(bytes).ok()?
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 /// The image file a paste consists of, as a terminal drops a dragged file:
 /// a path, possibly quoted or with backslash-escaped spaces.
 pub fn pasted_path(text: &str) -> Option<PathBuf> {

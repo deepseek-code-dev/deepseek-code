@@ -5,16 +5,18 @@ description: Check the live terminal paste path when typing works in a custom an
 
 ## Symptom
 
-With the free-text answer focused in an AskUserQuestion menu, pasted text did not appear in the answer. The question stayed open.
+With the free-text answer focused in an AskUserQuestion menu, pasted text did not appear in the answer. Typing `?` could open the shortcut list instead. Selecting the last row by number could submit the number before editing.
 
 ## Cause
 
-The terminal delivers a paste as `Event::Paste`, not a sequence of key presses. The live event loop routed the paste to the main prompt draft behind the menu instead of the active question editor.
+Bracketed pastes arrive as `Event::Paste`, but some terminals forward Ctrl+V as a key instead. The live event loop checked the main prompt's shortcuts before giving the focused answer a chance to handle input. The digit handler treated the last row like an ordinary option.
 
 ## Fix
 
-Route paste events to the focused free-text answer before handling the main prompt. Keep submission separate from pasting so the user can review a combined selection and typed answer.
+Give the focused free-text row priority over main-prompt shortcuts. Enter editing on its number, accept bracketed paste and text-only clipboard keys, normalize tmux CR and CRLF to LF and submit only on Enter. Do not read the SSH host's graphical clipboard.
 
 ## Verification
 
 In a 76-column Linux tmux session running the debug CLI with a local model fixture, select a multi-select option, paste text containing a comma into the free-text answer, and verify it appears before submitting. Confirm the transcript preserves both the selection and pasted text and that the queued Bash call waits for the last question to be resolved.
+
+In tmux, press `5` after four options, type `?`, use Ctrl+V with a Chinese tmux buffer, then paste multiple lines. The local model fixture received `?中文, 123?ABC?\n456` exactly after Enter. `free_answer_number_starts_editing_and_question_marks_are_text` checks both single and multiple selection, empty Enter and Shift+/.
