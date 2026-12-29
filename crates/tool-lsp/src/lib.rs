@@ -290,6 +290,14 @@ pub async fn status(workspace: &str) -> Result<Value> {
     )
 }
 
+fn is_rust_analyzer(input: &Value) -> bool {
+    let command = input["server"].as_str().unwrap_or_default();
+    let name = std::path::Path::new(command)
+        .file_name()
+        .and_then(|s| s.to_str());
+    input["language_id"] == "rust" && matches!(name, Some("rust-analyzer" | "rust-analyzer.exe"))
+}
+
 fn apply_configuration(runtime: &Runtime, input: &mut Value, cwd: &str) -> Result<()> {
     let extension = std::path::Path::new(input["path"].as_str().unwrap_or(""))
         .extension()
@@ -335,17 +343,10 @@ fn apply_configuration(runtime: &Runtime, input: &mut Value, cwd: &str) -> Resul
         }
         // A plugin can select rust-analyzer before default discovery runs.
         // Respect explicit options and do not send them to other Rust servers.
-        if input["language_id"] == "rust" && input.get("initialization_options").is_none() {
-            let command = input["server"].as_str().unwrap_or_default();
-            let name = std::path::Path::new(command)
-                .file_name()
-                .and_then(|s| s.to_str());
-            if matches!(name, Some("rust-analyzer" | "rust-analyzer.exe")) {
-                if let Some(options) =
-                    servers::by_id("rust").and_then(servers::initialization_options)
-                {
-                    input["initialization_options"] = options;
-                }
+        if is_rust_analyzer(input) && input.get("initialization_options").is_none() {
+            if let Some(options) = servers::by_id("rust").and_then(servers::initialization_options)
+            {
+                input["initialization_options"] = options;
             }
         }
     }

@@ -151,6 +151,24 @@ pub fn project_summary(cwd: &str) -> Option<String> {
     crate::servers::project_summary(std::path::Path::new(cwd), &configured)
 }
 
+// A Rust file opened outside the session is otherwise just a syntax tree, even
+// after rust-analyzer finishes indexing. Only change the advertised workspace,
+// not command resolution, process cwd, or ownership of the pooled server.
+pub(super) fn analysis_root<'a>(
+    input: &Value,
+    root: &'a std::path::Path,
+    file: &'a std::path::Path,
+) -> &'a std::path::Path {
+    if file.starts_with(root) || input.get("workspace_folder").is_some() || !is_rust_analyzer(input)
+    {
+        return root;
+    }
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("Cargo.toml").is_file() || dir.join("rust-project.json").is_file())
+        .unwrap_or(root)
+}
+
 pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> Result<Value> {
     // The rest of the total deadline is left for asking again.
     let seconds = input["timeout_secs"].as_u64().unwrap_or(30);
@@ -167,8 +185,7 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
     let uri =
         reqwest::Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Invalid document URI"))?;
     let root = std::path::Path::new(cwd).canonicalize()?;
-    let root_uri = reqwest::Url::from_directory_path(&root)
-        .map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?;
+    let workspace = analysis_root(&input, &root, &path);
     let method = match input["operation"]
         .as_str()
         .context("operation is required")?
@@ -186,7 +203,7 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
         _ => bail!("Unknown LSP operation"),
     };
     let key = serde_json::to_string(
-        &json!({"root":root,"server":executable,"args":input["args"],"env":input["env"],"settings":input["settings"],"initialization_options":input["initialization_options"],"workspace_folder":input["workspace_folder"],"startupTimeout":input["startupTimeout"],"maxRestarts":input["maxRestarts"],"generation":input["_lsp_generation"]}),
+        &json!({"root":root,"analysis_root":workspace,"server":executable,"args":input["args"],"env":input["env"],"settings":input["settings"],"initialization_options":input["initialization_options"],"workspace_folder":input["workspace_folder"],"startupTimeout":input["startupTimeout"],"maxRestarts":input["maxRestarts"],"generation":input["_lsp_generation"]}),
     )?;
     let recovery = runtime
         .recovery
@@ -232,10 +249,10 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
                 server
             } else {
                 *failures = failures.saturating_add(1);
-                start_with_recovery(&input, &root, &root_uri, &mut failures, max_restarts).await?
+                start_with_recovery(&input, &root, workspace, &mut failures, max_restarts).await?
             }
         }
-        _ => start_with_recovery(&input, &root, &root_uri, &mut failures, max_restarts).await?,
+        _ => start_with_recovery(&input, &root, workspace, &mut failures, max_restarts).await?,
     };
     let activity = Arc::new(Activity {
         root,
@@ -255,10 +272,11 @@ pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> 
     // Symbols of one file come from its syntax and need no index.
     let mut waited = method == "textDocument/documentSymbol";
     let result = loop {
+        let was_busy = server.state.busy;
         let result = query(&mut server, &input, method, &uri, &text, retry).await;
         // An answer given while the server still indexes misses results. Ask
         // again once it is done, or keep this one when time runs short.
-        if !waited && result.is_ok() && server.state.indexing() {
+        if !waited && result.is_ok() && (was_busy || server.state.indexing()) {
             waited = true;
             if settled(&mut server, settle_by).await? {
                 continue;
@@ -454,14 +472,14 @@ async fn query(
 async fn start_with_recovery(
     input: &Value,
     root: &std::path::Path,
-    root_uri: &reqwest::Url,
+    workspace: &std::path::Path,
     failures: &mut u64,
     max_restarts: u64,
 ) -> Result<Server> {
     if *failures > max_restarts {
         bail!("Language server exceeded maxRestarts ({max_restarts}) after {failures} consecutive failed starts/crashes; change its configuration or restart the application before retrying");
     }
-    match start_server(input, root, root_uri).await {
+    match start_server(input, root, workspace).await {
         Ok(server) => {
             *failures = 0;
             Ok(server)
@@ -476,7 +494,7 @@ async fn start_with_recovery(
 async fn start_server(
     input: &Value,
     root: &std::path::Path,
-    root_uri: &reqwest::Url,
+    workspace: &std::path::Path,
 ) -> Result<Server> {
     let workspace_override = input
         .get("workspace_folder")
@@ -494,15 +512,10 @@ async fn start_server(
             .canonicalize()?)
         })
         .transpose()?;
-    let workspace_uri = workspace_override
-        .as_ref()
-        .map(|path| {
-            reqwest::Url::from_directory_path(path)
-                .map_err(|_| anyhow::anyhow!("Invalid LSP workspaceFolder URI"))
-        })
-        .transpose()?;
+    let workspace = workspace_override.as_deref().unwrap_or(workspace);
+    let root_uri = reqwest::Url::from_directory_path(workspace)
+        .map_err(|_| anyhow::anyhow!("Invalid LSP workspaceFolder URI"))?;
     let root = workspace_override.as_deref().unwrap_or(root);
-    let root_uri = workspace_uri.as_ref().unwrap_or(root_uri);
     let requested = input["server"].as_str().context("server is required")?;
     // A known server missing from PATH may still be a managed install.
     let resolved = crate::servers::resolve_command(requested, root);
@@ -558,12 +571,17 @@ async fn start_server(
     let mut reader = BufReader::new(child.stdout.take().context("Missing server stdout")?);
     let mut state = ClientState {
         settings: input.get("settings").cloned().unwrap_or(json!({})),
-        workspace_folders: json!([{"uri":root_uri.as_str(),"name":root.file_name().and_then(|n|n.to_str()).unwrap_or("workspace")}]),
+        workspace_folders: json!([{"uri":root_uri.as_str(),"name":workspace.file_name().and_then(|n|n.to_str()).unwrap_or("workspace")}]),
         ..Default::default()
     };
     let initialize = async {
         send(&mut writer,&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":std::process::id(),"rootUri":root_uri.as_str(),"clientInfo":{"name":"deepseek-code"},"initializationOptions":input.get("initialization_options").cloned().unwrap_or(json!({})),"capabilities":{"window":{"workDoneProgress":true},"experimental":{"serverStatusNotification":true},"general":{"positionEncodings":["utf-16"]},"textDocument":{"diagnostic":{},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{}},"workspace":{"applyEdit":false,"configuration":true,"workspaceFolders":true}},"workspaceFolders":state.workspace_folders}})).await?;
         let initialized = response(&mut reader, &mut writer, 1, &mut state).await?;
+        // A semantic response can precede the first serverStatus notification.
+        if initialized["serverInfo"]["name"] == "rust-analyzer" {
+            state.busy = true;
+            state.observed_indexing.store(true, Ordering::Relaxed);
+        }
         if let Some(encoding) = initialized["capabilities"]["positionEncoding"].as_str() {
             if encoding != "utf-16" {
                 bail!("Language server selected unsupported position encoding: {encoding}");
