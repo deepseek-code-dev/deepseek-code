@@ -3208,6 +3208,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "deepseek-code-web"
+version = "1.0.0"
+dependencies = [
+ "deepseek-code-core",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

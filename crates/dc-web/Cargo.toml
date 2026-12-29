@@ -1,0 +1,13 @@
+[package]
+name = "deepseek-code-web"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+deepseek-code-core = { path = "../core" }
+js-sys = "0.3.99"
+wasm-bindgen = "=0.2.122"
+wasm-bindgen-futures = "0.4.72"
