@@ -16,6 +16,40 @@ pub(crate) mod bash_credentials;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
 
+/// Fixed REPL operations only. The worker never accepts JavaScript or CDP URLs here.
+#[derive(Serialize, Deserialize)]
+pub enum BrowserCommand {
+    Status,
+    Connect(String),
+    Disconnect,
+    Display(String),
+    Close,
+}
+
+impl BrowserCommand {
+    pub async fn run(&self, root: &Path, session: &str) -> Result<String> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            use serde_json::json;
+            browser::native::selected()?;
+            let input = match self {
+                Self::Status => return Ok(browser::binding_hint(root, session)),
+                Self::Connect(name) => json!({"session": name, "code":"return 1"}),
+                Self::Display(display) => json!({"display": display, "code":"return 1"}),
+                Self::Disconnect => json!({"ensure_page":false, "code":"await browserUse.detach()"}),
+                Self::Close => json!({"ensure_page":false, "code":"await browserUse.close({})"}),
+            };
+            browser::native::execute(root, session, &input, false, None).await?;
+            Ok(browser::binding_hint(root, session))
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = (root, session);
+            anyhow::bail!("The native Browser is not available on this platform")
+        }
+    }
+}
+
 /// `dcl browser profiles`: persistent Browser profiles and whether each is in use.
 pub fn browser_profiles(data_root: &std::path::Path, json: bool) -> anyhow::Result<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

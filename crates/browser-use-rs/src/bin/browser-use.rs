@@ -10,6 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use browser_use_rs::MAX_UPLOAD_BYTES;
 use browser_use_rs::{
     connect::{ALLOW_REMOTE_ENV, ENDPOINT_ENV},
+    managed::{Managed, ManagedState},
     script::{self, PageSlot, ScriptFailure},
     session,
     Cancellation, ControlledPage, Endpoint, Grants, LaunchOptions, PageSource, TargetChoice,
@@ -42,7 +43,9 @@ USAGE
   browser-use upload --stdin --name NAME | --delete NAME
   browser-use uploads [--session NAME]
   browser-use snapshot [--session NAME] [--output json]
-  browser-use profiles | extensions [--session NAME] | doctor [--session NAME]
+  browser-use profiles [--compact]
+  browser-use extensions [--session NAME]
+  browser-use doctor [--session NAME] [--compact]
   browser-use api
   browser-use --version
 
@@ -54,10 +57,9 @@ DEEPSEEK_CODE_BROWSER_ACCESSIBILITY (start and serve, new Chrome only)
   Neither setting changes a running or attached browser.
 
 OUTPUT (run)
-  --output json (default: one JSON line, unchanged for programs) | compact
-  (the result alone; a failure as KIND: message) | debug (all of the reply,
-  indented). --compact and --json are short forms. serve always speaks JSON
-  lines.
+  --output compact (default: the result or KIND: message) | json (one full
+  JSON line, including targetId and optional --state) | debug (indented).
+  Short forms: --compact, --json, --debug. serve always speaks JSON lines.
 
 start   Starts a Chrome that keeps running after this command exits (managed
         session NAME, default "default"). Shares NAME with dcl Browser at
@@ -99,7 +101,7 @@ serve   Reads one JSON request per line on stdin and writes one JSON reply per
                   "error":"...","steps":0}
 run --endpoint URL (or DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT)
         One script against a browser someone else runs. Opens a new tab unless --target is
-        given and leaves it open; the reply carries its targetId for the next
+        given and leaves it open; --json carries its targetId for the next
         call. --close-tab closes a tab this call opened. Exit status: 0 ok,
         1 failed, not run or busy, 3 outcome unknown, 4 human verification
         needed, 2 usage.
@@ -162,8 +164,9 @@ struct Options {
     allow_routes: bool,
     allow_cookies: bool,
     download_dir: Option<PathBuf>,
-    /// `run`: how the reply is printed (json, the default, compact or debug).
+    /// `run` and `snapshot` default to compact; listings default to JSON.
     output: Option<String>,
+    help: bool,
     /// `start`: without the extensions of the session's last start.
     no_extensions: bool,
 }
@@ -177,6 +180,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
     while let Some(flag) = argv.next() {
         let mut value = |name: &str| argv.next().with_context(|| format!("{name} needs a value"));
         match flag.as_str() {
+            "--help" | "-h" => o.help = true,
             "--endpoint" => o.endpoint = Some(value("--endpoint")?),
             "--allow-remote" => o.allow_remote = true,
             "--target" => o.target = Some(value("--target")?),
@@ -641,13 +645,12 @@ fn read_code(o: &Options) -> Result<String> {
     })
 }
 
-/// Prints a `run` reply: one JSON line by default (unchanged for programs),
-/// the result alone with `--output compact`, everything with `debug`.
+/// `run` and `snapshot` use the same output modes. `serve` is always JSONL.
 fn print_reply(o: &Options, reply: &Value) {
     match o.output.as_deref() {
-        Some("compact") => print!("{}", compact(reply)),
+        Some("json") => println!("{reply}"),
         Some("debug") => println!("{}", serde_json::to_string_pretty(reply).unwrap_or_default()),
-        _ => println!("{reply}"),
+        _ => print!("{}", compact(reply)),
     }
 }
 
@@ -779,148 +782,6 @@ async fn run(mut o: Options) -> Result<i32> {
     managed.save(&state)?;
     print_reply(&o, &reply);
     Ok(exit_code(&reply))
-}
-
-/// What `browser-use start` records for a session.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-struct ManagedState {
-    pid: u32,
-    endpoint: String,
-    profile: PathBuf,
-    headless: bool,
-    #[serde(default, rename = "targetId")]
-    target_id: Option<String>,
-    #[serde(default)]
-    uncertain: Option<[u8; 32]>,
-    /// IDs of the extensions `start --extension` loaded.
-    #[serde(default)]
-    extensions: Vec<String>,
-    /// Their folders: loaded again when the session's Chrome starts again,
-    /// so the profile keeps its extensions and their settings.
-    #[serde(default, rename = "extensionDirs")]
-    extension_dirs: Vec<PathBuf>,
-    #[serde(default, rename = "uploadDir")]
-    upload_dir: Option<PathBuf>,
-    #[serde(default, rename = "allowRoutes")]
-    allow_routes: bool,
-    #[serde(default, rename = "allowCookies")]
-    allow_cookies: bool,
-    #[serde(default, rename = "downloadDir")]
-    download_dir: Option<PathBuf>,
-}
-
-/// A named managed session's files.
-struct Managed {
-    name: String,
-    dir: PathBuf,
-    profiles: PathBuf,
-}
-
-impl Managed {
-    fn new(name: Option<&str>) -> Result<Self> {
-        let name = name.unwrap_or("default");
-        ensure!(
-            session::valid_session_name(name),
-            "--session must be 1-64 letters, digits, - or _"
-        );
-        let dir = match std::env::var_os("BROWSER_USE_HOME").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-                Some(dir) => PathBuf::from(dir).join("browser-use"),
-                None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-                    .join(".local/state/browser-use"),
-            },
-        };
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("cannot create {}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(Self {
-            name: name.to_owned(),
-            dir,
-            profiles: session::shared_profiles_dir().context("No home for browser profiles")?,
-        })
-    }
-
-    fn file(&self, suffix: &str) -> PathBuf {
-        self.dir.join(format!("{}{suffix}", self.name))
-    }
-
-    fn screenshots(&self) -> PathBuf {
-        self.file("-screenshots")
-    }
-
-    /// Files staged with `browser-use upload` for this session.
-    fn staging(&self) -> browser_use_rs::Staging {
-        browser_use_rs::Staging {
-            dir: self.file("-uploads"),
-        }
-    }
-
-    /// Protect both the shared root and any pre-migration CLI profiles.
-    fn protected(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.to_string_lossy().ends_with("-profile"))
-            .chain(std::iter::once(
-                self.profiles
-                    .canonicalize()
-                    .unwrap_or_else(|_| self.profiles.clone()),
-            ))
-            .collect()
-    }
-
-    /// One command at a time per session; released by the OS on exit.
-    fn try_lock(&self) -> Result<Option<std::fs::File>> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.file(".lock"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-        }
-    }
-
-    fn wait_lock(&self) -> Result<std::fs::File> {
-        for _ in 0..600 {
-            if let Some(lock) = self.try_lock()? {
-                return Ok(lock);
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        bail!("session {:?} stayed busy for a minute", self.name)
-    }
-
-    fn load(&self) -> Result<Option<ManagedState>> {
-        match std::fs::read(self.file(".json")) {
-            Ok(bytes) => Ok(Some(
-                serde_json::from_slice(&bytes).context("unreadable session state")?,
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn save(&self, state: &ManagedState) -> Result<()> {
-        let path = self.file(".json");
-        let temp = self.file(".json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(state)?)?;
-        std::fs::rename(&temp, &path)?;
-        Ok(())
-    }
-
-    fn running(&self, state: &ManagedState) -> bool {
-        browser_use_rs::chrome::is_detached_chrome(state.pid, &state.profile)
-    }
 }
 
 async fn start(o: Options) -> Result<i32> {
@@ -1141,6 +1002,28 @@ async fn extensions(o: Options) -> Result<i32> {
 /// `browser-use doctor`: whether this machine can run the browser, and the
 /// state of the managed sessions. No page contents, cookies or full
 /// addresses.
+/// Read only the Secret Service collection's Locked flag, never its contents.
+#[cfg(target_os = "linux")]
+fn keyring_check(profile: &Path) -> Value {
+    if !profile.join(".use-system-keyring").is_file() {
+        return json!({"check":"keyring", "ok":true, "store":"basic", "note":"No system-keyring marker. Keep .use-system-keyring when migrating an existing desktop profile."});
+    }
+    let result = std::process::Command::new("/usr/bin/busctl")
+        .args([
+            "--user", "--auto-start=no", "--timeout=2s", "get-property",
+            "org.freedesktop.secrets", "/org/freedesktop/secrets/aliases/default",
+            "org.freedesktop.Secret.Collection", "Locked",
+        ])
+        .output();
+    let status = match result {
+        Ok(out) if out.status.success() && out.stdout == b"b false\n" => "unlocked",
+        Ok(out) if out.status.success() && out.stdout == b"b true\n" => "locked",
+        _ => "unknown",
+    };
+    json!({"check":"keyring", "store":"system", "status":status, "ok":status == "unlocked",
+        "note":"Default Secret Service collection in this shell, not a login check. If locked or unknown, check the desktop D-Bus session and keyring before launching Chrome."})
+}
+
 async fn doctor(o: Options) -> Result<i32> {
     let mut checks = Vec::new();
     let mut ok = true;
@@ -1188,6 +1071,12 @@ async fn doctor(o: Options) -> Result<i32> {
         }
     }
     let managed = Managed::new(o.session.as_deref())?;
+    #[cfg(target_os = "linux")]
+    {
+        let check = keyring_check(&managed.profiles.join(&managed.name));
+        ok &= check["ok"] == true;
+        checks.push(check);
+    }
     let session = match managed.load()? {
         Some(state) => {
             let running = managed.running(&state);
@@ -1213,6 +1102,9 @@ async fn doctor(o: Options) -> Result<i32> {
     if o.output.as_deref() == Some("compact") {
         for c in &checks {
             println!("{:<10}{}", c["check"].as_str().unwrap_or_default(), if c["ok"] == true { "ok" } else { "PROBLEM" });
+            if c["check"] == "keyring" {
+                println!("          {}: {}", c["status"].as_str().unwrap_or("basic"), c["note"].as_str().unwrap_or_default());
+            }
         }
         println!("session   {}", if session["running"] == true { "running" } else { "stopped" });
     } else {
@@ -1347,6 +1239,26 @@ async fn api() -> Result<i32> {
     Ok(0)
 }
 
+fn command_help(command: &str) {
+    let usage = match command {
+        "start" => "[--session NAME] [--headless] [--chrome PATH] [--extension DIR ... | --no-extensions] [--upload-dir DIR] [--download-dir DIR] [--allow-routes] [--allow-cookies]\nStart or reuse a persistent Chrome. For SSH, set DISPLAY to the confirmed desktop or use --headless.",
+        "run" => "[-e CODE | --file PATH | --file -] [--arg KEY=VALUE]... [--args JSON] [--session NAME | --endpoint URL] [--allow-remote] [--target ID | --new-tab | --close-tab] [--timeout-ms N] [--state] [--output compact|json|debug]\nRun JavaScript (stdin by default). Compact by default; use --json for the full reply including targetId or --state. --debug indents it.",
+        "serve" => "[--headless] [--chrome PATH] [--endpoint URL] [--allow-remote] [--target ID] [--screenshots DIR] [--upload-dir DIR] [--download-dir DIR] [--allow-extension ID]... [--allow-routes] [--allow-cookies]\nRead and write JSON lines until EOF or close.",
+        "targets" => "[--endpoint URL] [--allow-remote]\nList available tabs without attaching.",
+        "stop" => "[--session NAME] [--delete-profile]\nClose Chrome. --delete-profile also deletes the shared profile and its sign-ins.",
+        "status" => "[--session NAME]\nShow the managed session and whether Chrome is running.",
+        "snapshot" => "[--session NAME] [--output compact|json|debug]\nPrint the page snapshot (compact by default).",
+        "profiles" => "[--compact]\nList shared profiles including stopped ones.",
+        "extensions" => "[--session NAME]\nList extensions and their pages.",
+        "doctor" => "[--session NAME] [--chrome PATH] [--endpoint URL] [--allow-remote] [--compact]\nCheck Chrome, display, profile and session health.",
+        "upload" => "[--session NAME] (FILE... [--name NAME] | --stdin --name NAME | --delete NAME)\nStage files for setInputFiles or remove a staged file.",
+        "uploads" => "[--session NAME]\nList staged files.",
+        "api" => "\nPrint the supported script API.",
+        _ => unreachable!(),
+    };
+    println!("Usage: browser-use {command} {usage}");
+}
+
 fn main() {
     use std::io::IsTerminal;
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1379,6 +1291,10 @@ fn main() {
         }
         command @ ("serve" | "run" | "targets" | "api" | "start" | "stop" | "status" | "upload"
         | "uploads" | "profiles" | "extensions" | "doctor" | "snapshot") => {
+            if options.help {
+                command_help(command);
+                return;
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -1398,9 +1314,6 @@ fn main() {
                     "snapshot" => {
                         let mut options = options;
                         options.code = Some("return await browserUse.snapshot()".into());
-                        if options.output.is_none() {
-                            options.output = Some("compact".into());
-                        }
                         run(options).await
                     }
                     "upload" | "uploads" => upload(options),

@@ -8,6 +8,8 @@
 //! driver lives in `deepseek-code-browser-cdp`; this crate adds the script
 //! realm and the ownership of a session's page.
 
+#[cfg(unix)]
+pub mod managed;
 pub mod script;
 pub mod session;
 

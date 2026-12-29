@@ -192,6 +192,7 @@ pub enum Request {
     /// Keeps the connection open and pushes the turn's events over it.
     Follow { id: String },
     RuntimeStatus,
+    Browser { command: crate::tools::BrowserCommand },
     RetainedContext {
         launch: RequestLaunch,
         provider: String,
@@ -262,6 +263,8 @@ pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_status: Option<super::runtime_status::RuntimeStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpResult>,
@@ -292,6 +295,7 @@ impl Reply {
             snapshot: None,
             job_id: id,
             error: None,
+            browser_status: None,
             permission_mode: None,
             permission_session_id: None,
             bash_session: None,
@@ -313,6 +317,7 @@ impl Reply {
             snapshot: None,
             job_id: None,
             error: Some(error.to_string()),
+            browser_status: None,
             permission_mode: None,
             permission_session_id: None,
             bash_session: None,
@@ -612,7 +617,9 @@ pub async fn call(worker: &Worker, request: &Request) -> Result<Reply> {
     if let Request::Mcp(op) = request {
         return McpClient::default().call(worker, op).await;
     }
-    exchange(&worker.endpoint, request, Duration::from_secs(5))
+    // Chrome startup alone can take 30 seconds. Do not retry a lost reply.
+    let timeout = if matches!(request, Request::Browser { .. }) { 60 } else { 5 };
+    exchange(&worker.endpoint, request, Duration::from_secs(timeout))
         .await?
         .checked()
 }

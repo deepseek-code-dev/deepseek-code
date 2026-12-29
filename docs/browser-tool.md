@@ -31,7 +31,9 @@ label, code or input.
 - Chrome comes from `DEEPSEEK_CODE_BROWSER_CHROME` or PATH (`google-chrome`,
   `chromium`, …). It never runs as root and never gets `--no-sandbox` or
   `--disable-web-security`. A visible Chrome needs `DISPLAY` or
-  `WAYLAND_DISPLAY`.
+  `WAYLAND_DISPLAY`. On Linux, if the user has confirmed a local X11
+  desktop, pass `display: ":N"` (replace N with its number) on the first
+  plain call. Only the new Chrome child gets that display. Never guess it.
 - `DEEPSEEK_CODE_BROWSER_ACCESSIBILITY=auto` (default) adds
   `--force-renderer-accessibility` to new visible Linux browsers so desktop
   accessibility tools can read pages. `on` forces it on all launches; `off`
@@ -50,6 +52,34 @@ label, code or input.
 - `DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES=1` / `…_ALLOW_COOKIES=1` let scripts
   use `page.route` and the `context` cookie calls.
 - `DEEPSEEK_CODE_BROWSER_OUTPUT=normal|debug` changes the default output.
+
+## CLI session handoff
+
+In the interactive `dcl` session, `/browser status` checks the current worker.
+`/browser connect work` takes control of the running CLI session named `work`;
+`/browser disconnect` returns it to the CLI. To launch a new Chrome on a
+confirmed Linux desktop instead, use `/browser display :N`. `/browser close`
+ends a browser launched by this task. No dcl restart is needed.
+
+On Unix, attach to a local `browser-use start --session work` **without**
+starting a second browser or inheriting `DISPLAY`:
+
+```json
+{"session":"work","code":"return await browserUse.status()"}
+```
+
+Use only a session the user authorized. `session` picks the live CLI tab,
+not a saved profile choice. Do not combine it with `display` or `profile`.
+Close your own page or detach from a borrowed one before switching. A task
+ID alone is not a connection. Missing or mismatched sessions do not launch
+Chrome. The CLI and Browser must see the same local state and profile roots.
+
+Check the page and HTTPS origin before using Vault values in a **separate**
+foreground call with `ensure_page: false`. Leave out `session` to reuse the
+page. Normal Vault and extension trust checks still apply; CLI upload,
+cookie and route permissions do not carry over. No arbitrary CDP address
+is accepted. Finish with `await browserUse.detach()` and `ensure_page: false`
+to return control to the CLI without closing the tab.
 
 ## Pages, snapshots and references
 
@@ -220,7 +250,9 @@ Needs Chrome as a non-root user and a display (Xvfb counts):
 ```sh
 cargo test --locked -p deepseek-code-browser-cdp -- --include-ignored
 cargo test --locked -p deepseek-code-browser-use-rs -- --include-ignored
-cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_ -- --ignored --nocapture
+cargo build --locked -p deepseek-code-browser-use-rs --bin browser-use
+BROWSER_USE_TEST_BIN="$PWD/target/debug/browser-use" BROWSER_TEST_DISPLAY="$DISPLAY" \
+  cargo test --locked -p deepseek-code-runtime --lib tools::browser::tests::live_ -- --ignored --nocapture
 cargo test --locked -p deepseek-code-cli --test sessions_misc sdk::native_browser:: -- --ignored --nocapture
 ```
 

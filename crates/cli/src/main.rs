@@ -568,6 +568,7 @@ fn starts_turn_command(command: &str, argument: &str) -> bool {
     match command {
         "/plan" | "/btw" | "/compact" => true,
         "/handoff" => argument.trim() != "show",
+        "/browser" => !matches!(argument.trim(), "" | "status"),
         "/loop" => {
             let argument = argument.trim();
             !argument.is_empty()
@@ -2966,8 +2967,8 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             let (command, argument) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
             let command = command_catalog::canonical(command);
-            if scheduled && command == "/handoff" {
-                command_eprintln!("/handoff cannot be scheduled.");
+            if scheduled && matches!(command, "/handoff" | "/browser") {
+                command_eprintln!("{command} cannot be scheduled.");
                 continue;
             }
             if starts_turn_command(command, argument) || (command == "/messages" && argument.trim() != "list") {
@@ -3550,6 +3551,9 @@ mod turn_command_tests {
             ("/compact", ""),
             ("/handoff", ""),
             ("/handoff", "load"),
+            ("/browser", "connect work"),
+            ("/browser", "disconnect"),
+            ("/browser", "display :1"),
             ("/goal", "ship it"),
             ("/mcp__fixture__search", ""),
         ] {
@@ -3560,6 +3564,7 @@ mod turn_command_tests {
             ("/goal", "clear"),
             ("/loop", "list"),
             ("/handoff", "show"),
+            ("/browser", "status"),
             ("/clear", ""),
         ] {
             assert!(!starts_turn_command(command, argument), "{command}");

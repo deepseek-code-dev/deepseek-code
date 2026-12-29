@@ -75,13 +75,19 @@ async fn live_profiles_keep_sign_ins_and_are_used_once() {
     }
     assert_eq!(closed["closed"], "page");
     assert!(!b.has_live_page().await);
-    // A detached CLI browser and the native tool take turns on the same data.
+    // Migrate a stopped profile to a new shared root, without copying live locks.
     script(&a, "await browserUse.close({}); return 1", json!({})).await.unwrap();
     assert!(!a.has_live_page().await);
     assert!(session::list_profiles(&paths("x")).iter().any(|p| p.name == "work" && !p.in_use));
+    let shared = dir.path().join("shared");
+    let profiles = shared.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::rename(state.join("profiles/work"), profiles.join("work")).unwrap();
+    let migrated = paths("C").with_profiles(profiles.clone());
+    let c = session::open(&migrated, "C").unwrap();
     let cli = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_browser-use"))
-            .env("BROWSER_USE_HOME", &state)
+            .env("BROWSER_USE_HOME", &shared)
             .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
             .args(args)
             .args(["--session", "work"])
@@ -98,7 +104,7 @@ async fn live_profiles_keep_sign_ins_and_are_used_once() {
         "-e",
         "await page.goto(browserUse.args.url); return await page.textContent('#cookie')",
     ]);
-    let blocked = a.ensure_page_with(&opener, work()).await;
+    let blocked = c.ensure_page_with(&opener, work()).await;
     let stopped = cli(&["stop"]);
     assert!(stopped.status.success(), "{stopped:?}");
     assert_eq!(
@@ -107,8 +113,8 @@ async fn live_profiles_keep_sign_ins_and_are_used_once() {
         "{read:?}"
     );
     assert!(blocked.unwrap_err().to_string().contains("PROFILE_BUSY"));
-    assert!(state.join("profiles/work").is_dir());
-    session::delete_profile(&paths("x"), "work").unwrap();
-    assert!(!state.join("profiles/work").exists());
+    assert!(profiles.join("work").is_dir());
+    session::delete_profile(&migrated, "work").unwrap();
+    assert!(!profiles.join("work").exists());
     assert!(ProfileChoice::parse("../etc").is_err());
 }

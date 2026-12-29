@@ -14,6 +14,47 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_browser-use");
 
 #[test]
+fn subcommand_help_never_starts_or_stops_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    for command in ["start", "run", "serve", "targets", "stop", "status", "snapshot", "profiles", "extensions", "doctor", "upload", "uploads", "api"] {
+        for flag in ["--help", "-h"] {
+            let out = Command::new(BIN).args([command, flag]).env("BROWSER_USE_HOME", home.path()).output().unwrap();
+            assert!(out.status.success(), "{command} {flag}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!("Usage: browser-use {command} ")));
+        }
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn doctor_distinguishes_basic_store_from_unavailable_keyring() {
+    let home = tempfile::tempdir().unwrap();
+    let doctor = || {
+        let out = Command::new(BIN)
+            .args(["doctor", "--session", "work"])
+            .env("BROWSER_USE_HOME", home.path())
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let keyring = checks.iter().find(|c| c["check"] == "keyring").unwrap();
+        (out.status.code(), keyring.clone())
+    };
+    assert_eq!(doctor().1["store"], "basic");
+    let profile = home.path().join("profiles/work");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".use-system-keyring"), "").unwrap();
+    let (exit, check) = doctor();
+    assert_eq!(exit, Some(1));
+    assert_eq!(check["store"], "system");
+    assert_eq!(check["status"], "unknown");
+    assert_eq!(check["ok"], false);
+}
+
+#[test]
 fn shared_profiles_survive_stop_and_cannot_be_uploaded_or_deleted_while_busy() {
     use browser_use_rs::session::{self, Paths};
     let home = tempfile::tempdir().unwrap();
@@ -223,6 +264,7 @@ impl Drop for Running {
 fn cli(args: &[&str]) -> (i32, Value) {
     let out = Command::new(BIN)
         .args(args)
+        .arg("--json")
         .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
         .output()
         .unwrap();
@@ -390,6 +432,7 @@ fn live_cli_managed_session_controls_and_human_check() {
     let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
         let mut child = Command::new(BIN)
             .args(args)
+            .arg("--json")
             .env("BROWSER_USE_HOME", home.path())
             .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
             .stdin(Stdio::piped())
@@ -686,6 +729,7 @@ fn live_cli_extension_pages_and_uploads() {
     let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
         let mut child = Command::new(BIN)
             .args(args)
+            .arg("--json")
             .env("BROWSER_USE_HOME", home.path())
             .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
             .stdin(Stdio::piped())
@@ -812,6 +856,7 @@ fn live_cli_frames_popups_network_downloads_and_more() {
     let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
         let mut child = Command::new(BIN)
             .args(args)
+            .arg("--json")
             .env("BROWSER_USE_HOME", home.path())
             .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
             .stdin(Stdio::piped())
@@ -1048,7 +1093,7 @@ fn live_cli_output_modes_doctor_and_extension_restart() {
         (out.status.code().unwrap(), text)
     };
     let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
-        let (code, text) = raw(args, stdin);
+        let (code, text) = raw(&[args, &["--json"]].concat(), stdin);
         (code, serde_json::from_str(text.trim()).unwrap_or(Value::Null))
     };
     let mut start = vec!["start", "--extension", extension];
@@ -1059,15 +1104,17 @@ fn live_cli_output_modes_doctor_and_extension_restart() {
     assert_eq!(code, 0, "{started}");
     let id = started["extensions"][0].as_str().unwrap().to_owned();
 
-    // The default stays one JSON line; compact is the result alone.
+    // Both spellings of run are compact; programs can request the full envelope.
     let site = support::site::start();
     let (code, json_out) = bu(&["--arg", &format!("u={}", site.url("/form")), "-e", "await page.goto(browserUse.args.u); return await page.title()"], None);
     assert_eq!((code, json_out["ok"].clone(), json_out["result"].clone()), (0, json!(true), json!("表单测试")));
+    assert_eq!(raw(&["run", "-e", "return await page.title()"], None), (0, "表单测试\n".into()));
+    assert_eq!(raw(&[], Some("return {value: 42}")), (0, "{\"value\":42}\n".into()));
     let (code, compact) = raw(&["--compact", "-e", "return await page.title()"], None);
     assert_eq!((code, compact.as_str()), (0, "表单测试\n"));
     let (code, nothing) = raw(&["--output", "compact", "-e", "await page.title()"], None);
     assert_eq!((code, nothing.as_str()), (0, "OK\n"));
-    let (code, failed) = raw(&["--compact", "-e", "await page.click('#missing', {timeout: 300})"], None);
+    let (code, failed) = raw(&["-e", "await page.click('#missing', {timeout: 300})"], None);
     assert_eq!(code, 1);
     assert!(failed.starts_with("FAILED: ") || failed.starts_with("NOT_DISPATCHED"), "{failed}");
     let (code, debug) = raw(&["--output", "debug", "-e", "return 1"], None);

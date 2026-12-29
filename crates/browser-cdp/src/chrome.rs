@@ -246,20 +246,17 @@ fn spawn(mut command: std::process::Command) -> std::io::Result<std::process::Ch
 }
 
 impl ChromeProcess {
-    /// Starts a visible (or, for explicit tests, headless) Chrome with a fresh
-    /// profile at `profile`. Anything already there is ours and is removed.
+    /// Starts Chrome with a fresh temporary profile owned by this task.
     pub async fn launch(
         executable: &Path,
         headless: bool,
         profile: PathBuf,
         deadline: Instant,
     ) -> Result<Self> {
-        Self::start(executable, headless, profile, deadline, false, false).await
+        Self::start(executable, headless, profile, deadline, false, false, None).await
     }
 
-    /// Starts Chrome with the persistent profile at `profile`: its cookies,
-    /// sign-ins and site storage stay after Chrome ends. A profile that
-    /// another Chrome has open is refused; its lock is never touched.
+    /// Starts Chrome without deleting the profile or taking over another browser's lock.
     pub async fn launch_persistent(
         executable: &Path,
         headless: bool,
@@ -267,23 +264,25 @@ impl ChromeProcess {
         deadline: Instant,
         allow_extensions: bool,
     ) -> Result<Self> {
-        if let Some(pid) = profile_owner(&profile) {
-            bail!("PROFILE_BUSY: this profile is open in another Chrome (process {pid}); close that browser or use another profile");
-        }
-        // The previous run's port file would point at a port that is gone.
-        let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
-        Self::start(executable, headless, profile, deadline, true, allow_extensions).await
+        Self::start(executable, headless, profile, deadline, true, allow_extensions, None).await
     }
 
-    async fn start(
+    pub(crate) async fn start(
         executable: &Path,
         headless: bool,
         profile: PathBuf,
         deadline: Instant,
         keep: bool,
         allow_extensions: bool,
+        display: Option<&str>,
     ) -> Result<Self> {
         availability()?;
+        if keep {
+            if let Some(pid) = profile_owner(&profile) {
+                bail!("PROFILE_BUSY: this profile is open in another Chrome (process {pid}); close that browser or use another profile");
+            }
+            let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+        }
         if profile.exists() && !keep {
             std::fs::remove_dir_all(&profile)
                 .context("Cannot remove the previous native Browser profile")?;
@@ -295,6 +294,10 @@ impl ChromeProcess {
             std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
         }
         let mut command = chrome_command(executable, headless, &profile, allow_extensions);
+        if let Some(display) = display {
+            command.env("DISPLAY", display).env_remove("WAYLAND_DISPLAY");
+            command.arg("--ozone-platform=x11");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -452,9 +455,27 @@ pub fn launch_detached(
 /// Whether `pid` is a Chrome using `profile` (guards against a reused pid).
 #[cfg(target_os = "linux")]
 pub fn is_detached_chrome(pid: u32, profile: &Path) -> bool {
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
-        let text = String::from_utf8_lossy(&c);
-        text.contains(&format!("--user-data-dir={}", profile.display()))
+    has_switch(pid, &format!("--user-data-dir={}", profile.display()))
+}
+
+#[cfg(target_os = "linux")]
+pub fn has_switch(pid: u32, arg: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmd| matches_switch(&cmd, arg.as_bytes()))
+}
+
+// Chrome rewrites argv to a single space-separated process title on Linux.
+// Keep spaces inside paths, but never match a prefix of a different profile.
+#[cfg(target_os = "linux")]
+fn matches_switch(cmd: &[u8], arg: &[u8]) -> bool {
+    let mut args = cmd.split(|&b| b == 0);
+    let title = args.next().unwrap_or_default();
+    if args.clone().any(|item| !item.is_empty()) {
+        return args.any(|item| item == arg);
+    }
+    title.iter().enumerate().any(|(i, &b)| {
+        b == b' ' && title[i + 1..].strip_prefix(arg)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(b" "))
     })
 }
 
@@ -485,7 +506,7 @@ pub fn stop_detached(pid: u32, profile: &Path) {
 
 /// `DevToolsActivePort` holds the port and the browser target path. Only a
 /// loopback WebSocket address built from those two lines is accepted.
-pub(crate) fn parse_active_port(text: &str) -> Option<String> {
+pub fn parse_active_port(text: &str) -> Option<String> {
     let mut lines = text.lines();
     let port: u16 = lines.next()?.trim().parse().ok().filter(|p| *p != 0)?;
     let path = lines.next()?.trim();
@@ -511,6 +532,19 @@ mod tests {
         assert!(parse_active_port("80\n/devtools/page/ab\n").is_none());
         assert!(parse_active_port("80\n/devtools/browser/@evil.test/x\n").is_none());
         assert!(parse_active_port("80\n").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn chrome_switches_survive_process_title_changes() {
+        for cmd in [
+            &b"chrome\0--user-data-dir=/a b/work\0--disable-extensions\0"[..],
+            &b"chrome --user-data-dir=/a b/work --disable-extensions\0\0"[..],
+        ] {
+            assert!(matches_switch(cmd, b"--user-data-dir=/a b/work"));
+            assert!(!matches_switch(cmd, b"--user-data-dir=/a b/wor"));
+            assert!(matches_switch(cmd, b"--disable-extensions"));
+        }
     }
 
     #[test]

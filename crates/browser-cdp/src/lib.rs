@@ -103,6 +103,8 @@ pub fn may_change_page(op: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct LaunchOptions {
     pub executable: PathBuf,
+    /// Optional local X11 display, applied only to the Chrome child.
+    pub display: Option<String>,
     /// Only for explicit test configurations; acceptance runs are visible.
     pub headless: bool,
     pub startup_timeout: Duration,
@@ -133,6 +135,7 @@ impl LaunchOptions {
     pub fn discover() -> Result<Self> {
         Ok(Self {
             executable: chrome::availability()?,
+            display: None,
             headless: false,
             startup_timeout: Duration::from_secs(30),
             extensions: None,
@@ -174,6 +177,8 @@ pub struct ControlledPage {
     stats: Stats,
     /// The persistent profile this page's browser uses, for status.
     profile_name: Option<String>,
+    /// Kept with the connection, so even a script that fails after detach releases it.
+    cli_lock: Option<std::fs::File>,
     /// Screenshots this host saved since the last `take_captures`.
     captures: Vec<PathBuf>,
     /// This Chrome runs extensions (a profile the host set up for them).
@@ -263,6 +268,15 @@ impl ControlledPage {
         self.profile_name.as_deref()
     }
 
+    pub fn hold_cli_session(&mut self, name: String, lock: std::fs::File) {
+        self.profile_name = Some(name);
+        self.cli_lock = Some(lock);
+    }
+
+    pub fn cli_session(&self) -> Option<&str> {
+        self.cli_lock.as_ref().and(self.profile_name())
+    }
+
     /// What the host allows this page beyond the defaults.
     pub fn set_grants(&mut self, grants: Grants) {
         self.grants = grants;
@@ -322,6 +336,7 @@ impl ControlledPage {
                 ..Stats::default()
             },
             profile_name: None,
+            cli_lock: None,
             captures: Vec::new(),
             extensions_on: false,
             vault_trusted: Vec::new(),
@@ -391,11 +406,16 @@ impl ControlledPage {
         let started = Instant::now();
         let deadline = Instant::now() + options.startup_timeout;
         let setup = options.extensions.as_ref().filter(|_| persistent);
-        let chrome = if persistent {
-            chrome::ChromeProcess::launch_persistent(&options.executable, options.headless, profile, deadline, setup.is_some()).await?
-        } else {
-            chrome::ChromeProcess::launch(&options.executable, options.headless, profile, deadline).await?
-        };
+        let chrome = chrome::ChromeProcess::start(
+            &options.executable,
+            options.headless,
+            profile,
+            deadline,
+            persistent,
+            setup.is_some(),
+            options.display.as_deref(),
+        )
+        .await?;
         let launched = Instant::now();
         let driver = match tokio::time::timeout_at(
             deadline.into(),
@@ -442,6 +462,7 @@ impl ControlledPage {
                 ..Stats::default()
             },
             profile_name: None,
+            cli_lock: None,
             captures: Vec::new(),
         })
     }
@@ -681,7 +702,7 @@ impl ControlledPage {
             };
             return Ok(json!({
                 "profile": profile,
-                "browser": browser,
+                "browser": if self.cli_lock.is_some() { "browser-use session" } else { browser },
                 "tab": tab,
                 "targetId": driver.target_id(),
                 "url": driver.show_url(driver.read("location.href").await.ok().as_ref().and_then(Value::as_str).unwrap_or_default()),
@@ -1185,6 +1206,12 @@ impl ControlledPage {
     /// their pages.
     pub fn set_extensions_on(&mut self) {
         self.extensions_on = true;
+    }
+
+    /// The CLI may have loaded extensions, but it cannot confer Vault trust.
+    pub fn check_attached_extensions(&mut self, trusted: Vec<String>) {
+        self.extensions_on = true;
+        self.vault_trusted = trusted;
     }
 
     /// IDs of the extensions whose pages scripts may open now.

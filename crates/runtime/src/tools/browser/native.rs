@@ -5,8 +5,7 @@
 //! discovers, probes or contacts dsb, Java, Node.js,
 //! Python, an MCP browser service or the Desktop Bridge, and a failure never
 //! falls back to them. Vault references are expanded only inside a Vault
-//! scope and their results withheld; image attachments and named profiles are
-//! refused before anything starts.
+//! scope and their results withheld. Named CLI sessions stay locked while attached.
 
 use super::{bound, failure, BrowserError, BrowserFailure, BrowserTarget, OriginCheck};
 use anyhow::{ensure, Context, Result};
@@ -75,8 +74,24 @@ pub(crate) fn available() -> bool {
 }
 
 pub(crate) fn binding_hint(root: &Path, session: &str) -> String {
-    match session::saved_binding(&paths(root, session)) {
-        Ok(Some(id)) => bound(id),
+    let paths = paths(root, session);
+    match session::saved_binding(&paths) {
+        Ok(Some(id)) => {
+            let status = match session::current(&paths) {
+                None => "Browser: not connected here; page: none.".to_owned(),
+                Some(controller) => match controller.slot.try_lock() {
+                    Err(_) => "Browser: busy; page: not checked.".to_owned(),
+                    Ok(mut slot) => match slot.as_mut().and_then(|page| page.alive().then_some(page)) {
+                        Some(page) => match page.cli_session() {
+                            Some(name) => format!("Browser: connected; page: open. CLI session: {name}."),
+                            None => "Browser: connected; page: open.".to_owned(),
+                        },
+                        None => "Browser: not connected; page: none.".to_owned(),
+                    },
+                },
+            };
+            format!("Task binding: bound (task_id={id}); omit task_id to reuse it. {status}")
+        }
         Ok(None) => super::UNBOUND.into(),
         Err(e) => format!("Task binding unavailable: {e}"),
     }
@@ -91,6 +106,7 @@ Typical: await page.goto(browserUse.args.url); return await browserUse.snapshot(
 Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout}) instead of fixed sleeps; page.frameLocator(css) (iframes of other sites too) and page.frames(); browserUse.signInState(); browserUse.close({}).
 More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses.
 Profiles: without profile the page uses a temporary profile removed on close; profile:'name' keeps sign-ins and cookies across closes and restarts (one task at a time). browserUse.close({}) ends this task's browser, browserUse.closeTab() closes a tab this task may close, browserUse.detach() leaves another browser's tab open.
+SSH: for a user-authorized running local browser-use CLI session, use session:'NAME' instead of profile on the first plain call (return await browserUse.status()). CLI run reports BUSY until browserUse.detach(); reuse this page without session, including for foreground Vault with ensure_page:false after checking the HTTPS origin. No raw endpoint. For a new Chrome use display:':N' only on the user's verified local X11 desktop; never guess a display.
 Work efficiently: one snapshot per page, then refs and diffs; fill a whole form and submit in one call; return only the fields you need; no fixed sleeps; no full HTML or screenshots unless needed.
 Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (nothing was done), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
 Human verification: never solve or click it; tell the user, and after they complete it in the visible window call browserUse.resumeAfterVerification({timeout}) in a new call.
@@ -107,6 +123,8 @@ Not supported here and they fail: clicking by element index, page.on/waitForEven
             "output":{"type":"string","enum":["compact","normal","debug"],"description":"How much to return; default compact."},
             "attach_images":{"type":"boolean","description":"Attach the last two screenshots this call took with page.screenshot() or locator.screenshot() so you can see them. Off by default; prefer browserUse.snapshot(). Not with Vault values."},
             "profile":{"type":"string","description":"A persistent profile name (sign-ins stay), or \"temporary\"; default: this task's last choice, else temporary."},
+            "session":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$","description":"Attach a running local browser-use session's tab (Unix). No profile or display. Detach before switching."},
+            "display":{"type":"string","pattern":"^:[0-9]{1,5}$","description":"Verified local Linux X11 display for a new Chrome only. Does not change the host environment."},
             "task_id":{"description":"Only this session's own native task ID.","anyOf":[{"type":"string"},{"type":"integer"}]}
         }}),
     }
@@ -143,6 +161,8 @@ fn validate(
                 | "args"
                 | "state"
                 | "profile"
+                | "session"
+                | "display"
                 | "attach_images"
                 | "timeout_ms"
                 | "task_id"
@@ -225,6 +245,20 @@ fn validate(
     let state = flag("state")?.unwrap_or(false) && mode == Mode::Plain;
     // Saving and login links act on the page the user is looking at.
     let ensure_page = flag("ensure_page")?.unwrap_or(true) && matches!(mode, Mode::Plain | Mode::Vault);
+    if let Some(name) = obj.get("session") {
+        ensure!(cfg!(unix) && name.as_str().is_some_and(session::valid_session_name),
+            "session must be a local browser-use session name on Unix; no script sent");
+        ensure!(profile.is_none() && !obj.contains_key("display"),
+            "session attaches to a running Chrome; omit profile and display. No script sent");
+    }
+    if let Some(display) = obj.get("display") {
+        let number = display.as_str().and_then(|v| v.strip_prefix(':')).unwrap_or_default();
+        ensure!(cfg!(target_os = "linux") && (1..=5).contains(&number.len())
+            && number.bytes().all(|b| b.is_ascii_digit()) && number.parse::<u16>().is_ok(),
+            "display must be a verified local Linux X11 display (:N); no script sent");
+        ensure!(ensure_page && mode == Mode::Plain,
+            "Use display on the first plain Browser call to open a page; no script sent");
+    }
     let ms = obj
         .get("timeout_ms")
         .map_or(Some(300_000), Value::as_u64)
@@ -278,25 +312,37 @@ impl Output {
 
 /// How this host opens a page: a configured CDP endpoint (local or remote)
 /// gets a new tab; otherwise a Chrome this host launches.
-fn opener() -> Result<session::Opener> {
+fn opener(display: Option<&str>) -> Result<session::Opener> {
     if let Some(endpoint) = browser_use_rs::Endpoint::from_env()? {
+        ensure!(display.is_none(), "display cannot change a configured CDP browser; no script sent");
         return Ok(session::Opener::Attach {
             endpoint,
             timeout: Duration::from_secs(30),
         });
     }
-    Ok(session::Opener::Launch(launch_options()?))
-}
-
-fn launch_options() -> Result<browser_use_rs::LaunchOptions> {
     let mut options = browser_use_rs::LaunchOptions::discover()?;
-    options.headless = std::env::var(HEADLESS_ENV).is_ok_and(|v| v == "1");
+    options.display = display.map(str::to_owned);
+    options.headless = display.is_none() && std::env::var(HEADLESS_ENV).is_ok_and(|v| v == "1");
     #[cfg(all(unix, not(target_os = "macos")))]
     ensure!(
-        options.headless || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())),
-        "No display is available for a visible native Browser page (DISPLAY or WAYLAND_DISPLAY). No page was opened and no script sent"
+        options.headless || display.is_some() || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())),
+        "No display is available (DISPLAY or WAYLAND_DISPLAY). Use display for a verified local X11 desktop or session to attach to a running browser-use session. No page was opened and no script sent"
     );
-    Ok(options)
+    Ok(session::Opener::Launch(options))
+}
+
+#[cfg(unix)]
+async fn connect_cli(paths: &Paths, name: &str) -> Result<browser_use_rs::ControlledPage> {
+    use browser_use_rs::managed::Managed;
+    #[cfg(not(test))]
+    let managed = Managed::new(Some(name))?;
+    #[cfg(test)]
+    let managed = Managed {
+        name: name.into(),
+        dir: paths.profiles.parent().unwrap().to_owned(),
+        profiles: paths.profiles.clone(),
+    };
+    managed.connect(paths).await
 }
 
 fn unknown(session: &str, id: i64, message: String) -> anyhow::Error {
@@ -604,9 +650,34 @@ async fn call(
         ));
     };
     let mut notes = Vec::new();
-    if ensure_page {
-        let options = opener()?;
-        match controller.ensure_page_with(&options, profile.clone()).await {
+    let cli = input.get("session").and_then(Value::as_str);
+    let display = input.get("display").and_then(Value::as_str);
+    // A live connection needs neither a launcher nor a display. Never replace
+    // it implicitly, even when the next call carries a different selector.
+    if controller.has_live_page().await {
+        let slot = controller.slot.lock().await;
+        let attached = slot.as_ref().and_then(|page| page.cli_session());
+        ensure!(cli.is_none() || attached == cli,
+            "SESSION_MISMATCH: detach or close this task's page before switching sessions; no script sent");
+        ensure!(display.is_none(), "A page is already open; omit display or close it before switching. No script sent");
+        if let Some(wanted) = profile {
+            ensure!(attached.is_none() && controller.page_profile().as_ref() == Some(&wanted),
+                "PROFILE_MISMATCH: close or detach this task's page before switching profiles; no script sent");
+        }
+    } else if let Some(name) = cli {
+        ensure!(ensure_page && mode == Mode::Plain,
+            "No attached page. Connect first with session and a plain status call; no script sent");
+        #[cfg(unix)]
+        {
+            let page = connect_cli(&paths, name).await.context("Cannot attach CLI session; no script sent")?;
+            *controller.slot.lock().await = Some(page);
+            notes.extend(controller.take_lost());
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("Local CLI session {name} needs Unix; no script sent");
+    } else if ensure_page {
+        let options = opener(display).with_context(|| binding_hint(root, session))?;
+        match controller.ensure_page_with(&options, profile).await {
             Ok(Some(note)) => notes.push(note),
             Ok(None) => {}
             Err(e) => {
@@ -616,7 +687,7 @@ async fn call(
                 )))
             }
         }
-    } else if !controller.has_live_page().await {
+    } else {
         notes.extend(controller.take_lost());
     }
     // An extension can read what is typed into a page: Vault values go only
@@ -843,7 +914,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
             let mut reply = json!({"ok": false, "msg": message, "data": data});
             mask(&controller, &mut reply).await;
             let rendered = match output {
-                Output::Compact => super::output::finish(root, compact(&reply, announce.then(|| bound(id))), true),
+                Output::Compact => super::output::finish(root, compact(&reply, announce.then(|| binding_hint(root, session))), true),
                 _ => super::output::render(root, id, &reply),
             };
             let text = match rendered {
@@ -858,7 +929,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
     let rendered = match output {
         Output::Compact => {
             let ok = reply["ok"] == true;
-            super::output::finish(root, compact(&reply, announce.then(|| bound(id))), ok)
+            super::output::finish(root, compact(&reply, announce.then(|| binding_hint(root, session))), ok)
         }
         Output::Normal => {
             if let Some(data) = reply["data"].as_object_mut() {
@@ -1152,6 +1223,10 @@ mod tests {
                 false,
                 "A profile name has",
             ),
+            (json!({"code":"return 1","session":"../work"}), false, "session"),
+            (json!({"code":"return 1","display":"remote:1"}), false, "display"),
+            (json!({"code":"return 1","session":"a","profile":"b"}), false, "session"),
+            (json!({"code":"return 1","session":"a","display":":1"}), false, "session"),
             (
                 json!({"code":"return 1","attach_images":"yes"}),
                 false,
@@ -1219,7 +1294,7 @@ mod tests {
         );
         let id = session::task_id("s2");
         assert!(text.contains(&format!("task_id={id}")));
-        assert_eq!(binding_hint(dir.path(), "s2"), bound(id));
+        assert!(binding_hint(dir.path(), "s2").contains("Browser: not connected; page: none"));
         // The dsb binding store is untouched.
         assert!(!crate::data_layout::DataLayout::from_root(dir.path())
             .state_dir("browser-bindings")
@@ -1312,6 +1387,7 @@ mod tests {
         assert!(text.contains("Not supported here"));
         let properties = definition.input_schema["properties"].as_object().unwrap();
         assert!(properties.contains_key("profile") && properties.contains_key("attach_images"));
+        assert!(properties.contains_key("session") && properties.contains_key("display"));
         assert_eq!(
             definition.input_schema["properties"]["code"]["description"],
             "Async JavaScript body, up to 1 MiB."

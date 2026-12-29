@@ -36,7 +36,14 @@ stop Chrome and move each old `NAME-profile` folder to the new `profiles/NAME`
 without overwriting existing data. On Linux, if a profile used the system keyring,
 keep that store by placing an empty `.use-system-keyring` file in the profile root.
 
-Close one browser before opening the profile in the other host. `--delete-profile`
+Close one browser before launching another Chrome on that profile. To use the
+**existing tab** instead, pass `session: "NAME"` to the built-in Browser on
+Unix with `code: "return await browserUse.status()"`. Use the same state home.
+If no tab was selected, only a unique blank tab can be taken over. Otherwise
+select one with `browser-use run --session NAME --target ID -e 'return await page.title()'`.
+CLI `run` reports `BUSY` until `browserUse.detach()` releases the session;
+the tab and Chrome stay open. See [Browser](../browser-tool.md#cli-session-handoff).
+`--delete-profile`
 removes the data for both. Every later call without `--endpoint` runs in that browser on the
 same tab (`--new-tab` for another), one call at a time per session (a second
 concurrent call gets `kind: "busy"`). Downloads go to
@@ -48,11 +55,12 @@ The script is not Node.js: it runs in QuickJS with `page`, locators,
 
 ## Output, diagnostics and listings
 
-- `run` prints one JSON line by default (unchanged for programs).
-  `--output compact` (or `--compact`) prints the result alone (`OK` when the
-  script returns nothing; a failure as `KIND: message`, and
-  `OUTCOME_UNKNOWN` adds "Do not retry"); `--output debug` prints the whole
-  reply indented; `--output json` (or `--json`) is the default. Exit codes:
+- `run` (also implicit with `-e` or stdin) defaults to `compact`: the result
+  or `OK`, followed by logs and notices. Failures show `KIND: message`;
+  `OUTCOME_UNKNOWN` adds "Do not retry". **Programs parsing the full reply
+  must now pass `--json`** (one line, including `targetId` and optional
+  `--state`). `--debug` indents it. `--output compact|json|debug` and
+  `--compact` also work. `browser-use COMMAND --help` shows usage. Exit codes:
   0 success, 1 failure, 3 outcome unknown, 4 human verification.
 - `browser-use snapshot [--session NAME]` prints the managed page as
   `browserUse.snapshot()` sees it.
@@ -64,7 +72,11 @@ The script is not Node.js: it runs in QuickJS with `page`, locators,
 - `browser-use doctor [--session NAME]` checks Chrome (path and version),
   the user (never root), the display, a configured endpoint, and reports
   the session: profile, owner, tab, page title and masked address. Exit 1
-  when something blocks use. No page content, cookies or full addresses.
+  when something blocks use. On Linux the keyring check reports `basic` or,
+  for `.use-system-keyring`, the default Secret Service collection's lock
+  state via `busctl`. `locked` or `unknown` means to check the desktop bus
+  and keyring before launching. This neither reads secrets nor checks site
+  login. A profile move cannot restore an expired or revoked session.
 - `serve` keeps its JSON-lines protocol.
 
 ## Two other ways to keep a page
@@ -116,7 +128,7 @@ and closes only its own tab.
 ### `run`: one script against a running browser
 
 ```sh
-browser-use run --endpoint http://127.0.0.1:9222 -e 'await page.goto(browserUse.args.url); return await page.title()' --arg url=https://example.org
+browser-use run --json --endpoint http://127.0.0.1:9222 -e 'await page.goto(browserUse.args.url); return await page.title()' --arg url=https://example.org
 browser-use run --endpoint http://127.0.0.1:9222 --target <targetId> -e 'return await page.url()'
 browser-use targets --endpoint http://127.0.0.1:9222
 ```

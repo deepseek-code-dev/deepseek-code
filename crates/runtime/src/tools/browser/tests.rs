@@ -181,6 +181,18 @@ fn native_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_native_vault_args_are_withheld() -> Result<()> {
+    verify_vault_page(false).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "set BROWSER_USE_TEST_BIN to the built browser-use and BROWSER_TEST_DISPLAY to a local display"]
+async fn live_native_managed_session() -> Result<()> {
+    verify_vault_page(true).await
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn verify_vault_page(managed: bool) -> Result<()> {
     use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
     use std::sync::atomic::Ordering;
     let (base, submissions) = native_site();
@@ -207,6 +219,50 @@ async fn live_native_vault_args_are_withheld() -> Result<()> {
         .await
         .unwrap_err();
     ensure!(format!("{refused:#}").contains("Vault access"), "{refused:#}");
+    let home = crate::data_layout::DataLayout::from_root(&root).state_dir("browser-native");
+    let cli = |args: &[&str]| -> Result<std::process::Output> {
+        Ok(std::process::Command::new(std::env::var("BROWSER_USE_TEST_BIN")?)
+            .env("BROWSER_USE_HOME", &home)
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .args(args).args(["--session", "fixture"]).output()?)
+    };
+    // Stop only this temporary fixture, including on an early test failure.
+    struct Cleanup<'a>(&'a dyn Fn(&[&str]) -> Result<std::process::Output>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = (self.0)(&["stop"]);
+        }
+    }
+    let _cleanup = managed.then(|| Cleanup(&cli));
+    if managed {
+        let display = std::env::var("BROWSER_TEST_DISPLAY")?;
+        let visible = run(json!({"display":display,"code":"return await page.title()"})).await?;
+        ensure!(visible.is_string());
+        let mismatch = run(json!({"session":"fixture","code":"return 1"})).await.unwrap_err();
+        ensure!(mismatch.to_string().contains("SESSION_MISMATCH"));
+        run(json!({"code":"await browserUse.close({})", "ensure_page":false})).await?;
+        let start = cli(&["start", "--headless"])?;
+        ensure!(start.status.success(), "{start:?}");
+        let state_file = home.join("fixture.json");
+        let original = std::fs::read(&state_file)?;
+        let mut wrong: Value = serde_json::from_slice(&original)?;
+        wrong["endpoint"] = json!("http://127.0.0.1:1");
+        std::fs::write(&state_file, serde_json::to_vec(&wrong)?)?;
+        let refused = run(json!({"session":"fixture","code":"return 1"})).await;
+        std::fs::write(&state_file, original)?;
+        let error = refused.unwrap_err();
+        ensure!(format!("{error:#}").contains("endpoint mismatch"), "{error:#}");
+        let status = run(json!({"session":"fixture","code":"return await browserUse.status()"})).await?;
+        ensure!(status.as_str().is_some_and(|s| s.contains("browser-use session") && s.contains("fixture")), "{status}");
+        run(json!({"code":"await browserUse.detach()", "ensure_page":false})).await?;
+        let before = cli(&["run", "-e", "await page.evaluate(() => document.title='fixture-tab')"])?;
+        ensure!(before.status.success(), "{before:?}");
+        let selected = run(json!({"session":"fixture","code":"return await page.title()"})).await?;
+        ensure!(selected == "fixture-tab", "{selected}");
+        ensure!(native::binding_hint(&root, "live-vault").contains("Browser: connected; page: open"));
+        let busy = cli(&["run", "-e", "return 1"])?;
+        ensure!(!busy.status.success() && busy.stdout.starts_with(b"BUSY:"));
+    }
     let (typed, thrown, echoed) = crate::tools::vault::scope(Some(vault), async {
         let typed = run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.t); await page.click('#go'); await page.locator('#receipt').waitFor(); console.log(browserUse.args.t); return await page.locator('#receipt').textContent()",
             "args":{"url":format!("{base}/form"),"t":"vault://login/token"},"state":true})).await;
@@ -230,6 +286,33 @@ async fn live_native_vault_args_are_withheld() -> Result<()> {
     // A later call without Vault args sees the page as it is.
     let receipt = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
     ensure!(receipt.as_str().unwrap().contains(secret), "the page itself shows what it got");
+    if managed {
+        run(json!({"code":"await browserUse.detach()", "ensure_page":false})).await?;
+        ensure!(native::binding_hint(&root, "live-vault").contains("page: none"));
+        let after = cli(&["run", "-e", "return await page.title()"])?;
+        ensure!(after.status.success() && after.stdout == b"native\n", "{after:?}");
+        use crate::tools::BrowserCommand;
+        let connected = BrowserCommand::Connect("fixture".into()).run(&root, "live-vault").await?;
+        ensure!(connected.contains("CLI session: fixture"), "{connected}");
+        ensure!(BrowserCommand::Status.run(&root, "live-vault").await? == connected);
+        let detached = BrowserCommand::Disconnect.run(&root, "live-vault").await?;
+        ensure!(detached.contains("page: none"), "{detached}");
+        ensure!(cli(&["stop"])?.status.success());
+        let missing = run(json!({"session":"fixture","code":"return 1"})).await.unwrap_err();
+        ensure!(format!("{missing:#}").contains("SESSION_NOT_RUNNING"));
+        let ext = browser_fixtures::extension_dir("notes");
+        let start = cli(&["start", "--headless", "--extension", ext.to_str().unwrap()])?;
+        ensure!(start.status.success(), "{start:?}");
+        run(json!({"session":"fixture","code":"return await browserUse.status()"})).await?;
+        let vault = Vault::open(&root)?;
+        let denied = crate::tools::vault::scope(Some(vault), run(json!({
+            "code":"return 1", "args":{"t":"vault://login/token"}, "ensure_page":false
+        }))).await;
+        run(json!({"code":"await browserUse.detach()", "ensure_page":false})).await?;
+        let denied = denied.unwrap_err();
+        ensure!(format!("{denied:#}").contains("VAULT_EXTENSIONS"), "{denied:#}");
+        return Ok(());
+    }
     run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
     Ok(())
 }

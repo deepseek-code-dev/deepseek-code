@@ -382,6 +382,25 @@ pub async fn run_from_env() -> Result<bool> {
                                 let _ = service::reply(stream, &response).await;
                             });
                         }
+                        Request::Browser { command } => {
+                            if active.load(Ordering::Acquire) && !matches!(command, deepseek_code_core::tools::BrowserCommand::Status) {
+                                let _ = service::reply(stream, &Reply::error("Wait for the current turn to finish before switching browsers")).await;
+                                continue;
+                            }
+                            idle = Instant::now();
+                            let owner = worker.clone();
+                            tokio::spawn(async move {
+                                let response = match command.run(&owner.root, &owner.session_id).await {
+                                    Ok(status) => {
+                                        let mut response = Reply::ok(None);
+                                        response.browser_status = Some(status);
+                                        response
+                                    }
+                                    Err(error) => Reply::error(format!("{error:#}")),
+                                };
+                                let _ = service::reply(stream, &response).await;
+                            });
+                        }
                         Request::RuntimeStatus => {
                             let source = mcp_target.runtime_status();
                             let response = match tokio::time::timeout(Duration::from_secs(1), source.snapshot()).await {

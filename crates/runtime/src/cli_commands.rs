@@ -83,6 +83,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/exit", "Exit (also /quit)"),
     ("/quit", "Exit"),
     ("/status", "Version, account, API and tool status; --check probes HTTP reachability"),
+    ("/browser", "Browser for this session: status | connect NAME | disconnect | display :N | close"),
     ("/history", "Persisted conversation messages"),
     ("/messages", "Find and delete a saved message with confirmation: [largest|list|delete ID]"),
     ("/rename", "Rename this session: /rename TITLE"),
