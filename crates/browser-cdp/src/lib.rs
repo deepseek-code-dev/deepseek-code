@@ -8,6 +8,7 @@
 //! from a script.
 
 mod cdp;
+mod flat;
 pub mod chrome;
 pub mod connect;
 mod grants;
@@ -76,6 +77,8 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("getBrowserState", false),
     ("signInState", false),
     ("targets", false),
+    ("frames", false),
+    ("snapshot", false),
     ("resumeAfterVerification", false),
     ("attach", false),
 ];
@@ -329,7 +332,22 @@ impl ControlledPage {
         args: &Value,
         budget: Duration,
     ) -> Result<Value, OpError> {
+        // An @N reference carries the frames of its element.
+        let reference = if args["selector"].is_string() || !args["by"].is_null() {
+            Spec::parse(args).ok().and_then(|spec| spec.reference())
+        } else {
+            None
+        };
         let chain = match &args["frames"] {
+            Value::Null if reference.is_some() => {
+                self.driver()?.ref_path(reference.unwrap_or_default())?
+            }
+            _ if reference.is_some() => {
+                return Err(OpError::NotSent {
+                    reason: "invalid_argument",
+                    message: "an @ref already names its frame; use it on the page, not inside a frameLocator".into(),
+                })
+            }
             Value::Null => Vec::new(),
             Value::Array(list) if !list.is_empty() && list.len() <= 8 => list
                 .iter()
@@ -703,6 +721,8 @@ impl ControlledPage {
             }
             "content" => driver.content().await,
             "getBrowserState" => driver.browser_state(args["includeElements"] == true).await,
+            "snapshot" => driver.snapshot(args, timeout(Duration::from_secs(15))?).await,
+            "frames" => driver.frames(timeout(Duration::from_secs(10))?).await,
             "signInState" => driver.sign_in_state(timeout(Duration::from_secs(3))?).await,
             "resumeAfterVerification" => {
                 driver

@@ -38,6 +38,15 @@ pub(crate) struct Scope {
     pub(crate) frame_id: String,
     /// Where the frame's viewport starts in the top page.
     pub(crate) offset: (f64, f64),
+    /// The flat session of the process the frame runs in, when that is not
+    /// the page's own.
+    pub(crate) session: Option<String>,
+    /// Where that process's own viewport starts in the top page: positions
+    /// it reports are relative to it.
+    pub(crate) base: (f64, f64),
+    /// What keeps a person from using the frame (an open modal dialog of
+    /// the page around it), if anything.
+    pub(crate) blocked: Option<String>,
 }
 
 /// Shared state that the page's event watchers fill.
@@ -54,6 +63,7 @@ pub(crate) struct Extras {
     downloads: Mutex<Vec<Value>>,
     pub(crate) download_dir: Mutex<Option<PathBuf>>,
     pub(crate) scope: Mutex<Option<Scope>>,
+    pub(crate) refs: Mutex<super::snapshot::Refs>,
 }
 
 impl Extras {
@@ -659,50 +669,193 @@ impl Driver {
         for (spec, nth) in chain {
             let world = self.world().await?;
             let element = self.unique(&world, spec, *nth, deadline).await?;
-            let node = self
-                .call("DOM.describeNode", json!({"objectId": element}))
-                .await
-                .map_err(cdp_failed)?;
-            let tag = node["node"]["nodeName"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if tag != "iframe" && tag != "frame" {
-                return Err(OpError::failed(
-                    "not_a_frame",
-                    format!("{spec:?} is not an <iframe>"),
-                ));
-            }
-            let Some(frame_id) = node["node"]["frameId"].as_str().map(str::to_owned) else {
-                return Err(OpError::failed(
-                    "not_a_frame",
-                    format!("{spec:?} has no loaded frame yet"),
-                ));
-            };
-            let quads = self
-                .call("DOM.getBoxModel", json!({"objectId": element}))
-                .await
-                .map_err(cdp_failed)?;
-            let content = &quads["model"]["content"];
-            let offset = (
-                content[0].as_f64().unwrap_or(0.0),
-                content[1].as_f64().unwrap_or(0.0),
-            );
-            let probe = self
-                .call(
-                    "Page.createIsolatedWorld",
-                    json!({"frameId": frame_id, "worldName": "dcl-native", "grantUniveralAccess": false}),
-                )
-                .await;
-            if probe.is_err() {
-                return Err(OpError::failed(
-                    "cross_origin_frame",
-                    format!("{spec:?} shows a page from another site that runs in its own process; open its address with page.goto, or use browserUse.targets()/attach to control it"),
-                ));
-            }
-            *self.extras.scope.lock().unwrap() = Some(Scope { frame_id, offset });
+            self.enter_frame_element(&element, &format!("{spec:?}")).await?;
         }
         Ok(())
+    }
+
+    /// Makes the frame shown by the `<iframe>` element `element` (an object
+    /// of the current scope) the scope. A frame of another site runs in its
+    /// own process; it is reached through its own session, never by loading
+    /// its address in the page.
+    pub(crate) async fn enter_frame_element(&self, element: &str, label: &str) -> OpResult<()> {
+        let node = self
+            .call("DOM.describeNode", json!({"objectId": element}))
+            .await
+            .map_err(cdp_failed)?;
+        let tag = node["node"]["nodeName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if tag != "iframe" && tag != "frame" {
+            return Err(OpError::failed(
+                "not_a_frame",
+                format!("{label} is not an <iframe>"),
+            ));
+        }
+        let Some(frame_id) = node["node"]["frameId"].as_str().map(str::to_owned) else {
+            return Err(OpError::failed(
+                "not_a_frame",
+                format!("{label} has no loaded frame yet"),
+            ));
+        };
+        let _ = self
+            .call("DOM.scrollIntoViewIfNeeded", json!({"objectId": element}))
+            .await;
+        let world = self.world().await?;
+        let blocked = self
+            .helper(&world, Some(element), "blockedBy", &[], true)
+            .await
+            .ok()
+            .and_then(|v| v["value"].as_str().map(str::to_owned))
+            .or_else(|| self.scoped_frame().and_then(|s| s.blocked));
+        let quads = self
+            .call("DOM.getBoxModel", json!({"objectId": element}))
+            .await
+            .map_err(cdp_failed)?;
+        let content = &quads["model"]["content"];
+        let current = self.scoped_frame();
+        let (session, base) = current
+            .as_ref()
+            .map(|s| (s.session.clone(), s.base))
+            .unwrap_or((None, (0.0, 0.0)));
+        let offset = (
+            base.0 + content[0].as_f64().unwrap_or(0.0),
+            base.1 + content[1].as_f64().unwrap_or(0.0),
+        );
+        let probe = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId": frame_id, "worldName": "dcl-native", "grantUniveralAccess": false}),
+            )
+            .await;
+        if probe.is_ok() {
+            *self.extras.scope.lock().unwrap() = Some(Scope {
+                frame_id,
+                offset,
+                session,
+                base,
+                blocked,
+            });
+            return Ok(());
+        }
+        // Another process: its target id is the frame id.
+        let unreachable = |why: String| {
+            OpError::failed(
+                "cross_origin_frame",
+                format!("{label} shows a page from another site that could not be reached ({why})"),
+            )
+        };
+        let flat = self.flat().await.map_err(|e| unreachable(format!("{e:#}")))?;
+        let own = flat
+            .session(&frame_id)
+            .await
+            .map_err(|e| unreachable(bounded(&format!("{e:#}"), 160)))?;
+        flat.call(
+            Some(&own),
+            "Page.createIsolatedWorld",
+            json!({"frameId": frame_id, "worldName": "dcl-native", "grantUniveralAccess": false}),
+        )
+        .await
+        .map_err(|e| unreachable(bounded(&format!("{e:#}"), 160)))?;
+        *self.extras.scope.lock().unwrap() = Some(Scope {
+            frame_id,
+            offset,
+            session: Some(own),
+            base: offset,
+            blocked,
+        });
+        Ok(())
+    }
+
+    /// Every frame of the page, nested ones and frames of other sites
+    /// included (at most 40, 6 deep): where it is and how to act in it.
+    pub(crate) async fn frames(&self, timeout: Duration) -> OpResult<Value> {
+        let deadline = Instant::now() + timeout;
+        let result = self.list_frames(deadline).await;
+        self.leave_frames();
+        result
+    }
+
+    async fn list_frames(&self, deadline: Instant) -> OpResult<Value> {
+        let set = |scope: Option<Scope>| *self.extras.scope.lock().unwrap() = scope;
+        set(None);
+        let world = self.world().await?;
+        let info = self.helper(&world, None, "frameInfo", &[], true).await?["value"].clone();
+        let mut out = vec![json!({
+            "index": 0,
+            "parent": null,
+            "url": self.show_url(info["url"].as_str().unwrap_or_default()),
+            "title": info["title"],
+            "process": "page",
+            "path": [],
+        })];
+        let mut queue: VecDeque<(usize, Vec<Value>, Option<Scope>, usize)> =
+            VecDeque::from([(0, Vec::new(), None, 0)]);
+        while let Some((parent, path, scope, depth)) = queue.pop_front() {
+            if depth >= 6 || out.len() >= 40 || Instant::now() > deadline {
+                continue;
+            }
+            set(scope.clone());
+            let Ok(world) = self.world().await else {
+                continue;
+            };
+            let hops = self.helper(&world, None, "frameHops", &[], true).await?["value"].clone();
+            for hop in hops.as_array().cloned().unwrap_or_default() {
+                if out.len() >= 40 {
+                    break;
+                }
+                set(scope.clone());
+                let link = json!({"by": hop["by"], "nth": hop["nth"]});
+                let mut entry = json!({
+                    "index": out.len(),
+                    "parent": parent,
+                    "name": hop["name"],
+                    "title": hop["title"],
+                });
+                if hop["visible"] == false {
+                    entry["hidden"] = json!(true);
+                }
+                let mut child_path = path.clone();
+                child_path.push(link.clone());
+                entry["path"] = json!(child_path);
+                let entered = async {
+                    let spec = Spec::parse(&link)?;
+                    let world = self.world().await?;
+                    let element = self
+                        .unique(&world, &spec, link["nth"].as_i64(), Instant::now())
+                        .await?;
+                    self.enter_frame_element(&element, "the frame").await
+                }
+                .await;
+                match entered {
+                    Ok(()) => {
+                        let inner = self.scoped_frame();
+                        let own = inner.as_ref().and_then(|s| s.session.clone());
+                        let theirs = scope.as_ref().and_then(|s| s.session.clone());
+                        entry["process"] = json!(if own.is_some() && own != theirs { "own" } else { "page" });
+                        if let Ok(world) = self.world().await {
+                            if let Ok(info) = self.helper(&world, None, "frameInfo", &[], true).await {
+                                let info = &info["value"];
+                                entry["url"] = json!(self.show_url(info["url"].as_str().unwrap_or_default()));
+                                if entry["title"].as_str().unwrap_or_default().is_empty() {
+                                    entry["title"] = info["title"].clone();
+                                }
+                                if entry["name"].as_str().unwrap_or_default().is_empty() {
+                                    entry["name"] = info["name"].clone();
+                                }
+                            }
+                        }
+                        queue.push_back((out.len(), child_path, inner, depth + 1));
+                    }
+                    Err(error) => {
+                        entry["unreachable"] = json!(error.reason());
+                    }
+                }
+                out.push(entry);
+            }
+        }
+        Ok(Value::Array(out))
     }
 
     pub(crate) fn leave_frames(&self) {

@@ -58,9 +58,9 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
+    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
     locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
-    browserUse: 'args, help, close, getBrowserState, signInState, targets, attach, resumeAfterVerification',
+    browserUse: 'args, help, close, snapshot, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
 
@@ -204,6 +204,17 @@
       nth: (index) => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: nthOf(index) }]),
     });
   }
+
+  const framed = (f) => {
+    const base = f.path.length === 0 ? makeLocatorRoot() : makeFrame(f.path);
+    return freeze({ ...base, name: () => f.name || '', url: () => f.url || '', title: () => f.title || '', isCrossSite: () => f.process === 'own', index: f.index, parentIndex: f.parent, ...(f.unreachable ? { unreachable: f.unreachable } : {}) });
+  };
+  function makeLocatorRoot() {
+    const inside = {};
+    for (const [name, build] of Object.entries(SPECS)) inside[name] = (...args) => makeLocator(build(...args));
+    return { ...inside, frameLocator: (selector) => makeFrame([{ by: SPECS.locator(selector) }]) };
+  }
+  const mainFrame = freeze({ ...makeLocatorRoot(), name: () => '', isCrossSite: () => false, url: () => op('url', {}), title: () => op('title', {}) });
 
   // Waits that must start before the action that causes them: the mark is
   // taken when the wait is created, the waiting happens when it is awaited.
@@ -363,6 +374,18 @@
     isChecked: (selector) => css(selector).isChecked(),
     waitForSelector: (selector, options) => css(selector).waitFor(options),
     frameLocator: (selector) => makeFrame([{ by: SPECS.locator(selector) }]),
+    // page.frame('name'), page.frame({name}) or page.frame({url}): a frame of
+    // this page by its name or address (string, substring, or RegExp).
+    frame: (which) => {
+      const wanted = typeof which === 'string' ? { name: which } : optionsOf(which);
+      if (wanted.name !== undefined) return makeFrame([{ by: { kind: 'frameName', value: StringCtor(wanted.name) } }]);
+      if (wanted.url !== undefined) return makeFrame([{ by: { kind: 'frameUrl', value: textArg(wanted.url, 'url') } }]);
+      throw new BrowserError('invalid_argument', 'page.frame needs a name or {name} or {url}');
+    },
+    // Every frame, nested and cross-site ones included, each usable like a
+    // frameLocator, with name(), url(), title() and isCrossSite().
+    frames: () => op('frames', {}).then((list) => list.map((f) => framed(f))),
+    mainFrame: () => mainFrame,
     dragAndDrop: (source, target, options) => css(source).dragTo(css(target), options),
     waitForResponse: (pattern, options) => later('networkMark', 'waitForResponse', { pattern: networkPattern(pattern, 'waitForResponse'), ...timeoutOf(options) }, responseOf),
     waitForRequest: (pattern, options) => later('networkMark', 'waitForRequest', { pattern: networkPattern(pattern, 'waitForRequest'), ...timeoutOf(options) }, requestOf),
@@ -405,10 +428,12 @@
     browserUse: SUPPORTED.browserUse.split(', '),
     expect: SUPPORTED.expect.split(', '),
     context: ['cookies', 'addCookies', 'clearCookies'],
-    notSupported: ['page.on and waitForEvent (use waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs)', 'route handlers as functions (pass an object)', 'cross-origin iframes that run in their own process (use targets/attach)', 'uploading keys, credentials or browser profiles', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
+    notSupported: ['page.on and waitForEvent (use waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs)', 'route handlers as functions (pass an object)', 'uploading keys, credentials or browser profiles', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
     humanVerification: 'goto fails with reason human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until the check is gone.',
     keys: 'press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or a single character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C',
     gated: 'page.route and context cookies work only when the host turns them on (browser-use --allow-routes, --allow-cookies); downloads only with a download folder',
+    snapshot: 'browserUse.snapshot({limit, scope}) lists what matters first (an open dialog, alerts, controls in view, headings, short texts), frames of other sites and open shadow roots included; secret-like values show as [hidden]. Each control has an @N reference: use it as a selector (page.click(\'@3\'), page.locator(\'@3\').fill(...)). A reference stays bound to that element; after the element or its document is replaced, using it fails with STALE_REF and nothing is done. A locator that matches several elements fails with AMBIGUOUS and lists them.',
+    frames: 'page.frameLocator(css) enters an iframe, also one of another site that runs in its own process. page.frame({name} or {url}) finds a frame of the page by name or address; page.frames() lists every frame (nested ones too) and each can be used like a frameLocator.',
     notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm, prompt, promptText, beforeunload}) says accept. Start waitForResponse, waitForRequest and waitForDownload before the action that causes them, then await them.',
   });
 
@@ -422,6 +447,19 @@
       }
       return op('close', {});
     },
+    // A compact view of the page for deciding the next step: controls with
+    // @N references, headings, alerts and short texts, frames (other sites
+    // too) and open shadow roots. Pass {limit} (default 80) or {scope: css}.
+    // Use a reference as a selector: page.click('@3'), page.locator('@3').
+    snapshot: (options) => {
+      const { limit, scope, timeout } = optionsOf(options);
+      const extra = {};
+      if (limit !== undefined) extra.limit = limit;
+      if (scope !== undefined) extra.scope = typeof scope === 'string' ? scope : StringCtor(scope);
+      if (timeout !== undefined) extra.timeout = timeout;
+      return op('snapshot', extra);
+    },
+    frames: () => op('frames', {}).then((list) => list.map(({ path, ...rest }) => rest)),
     targets: () => op('targets', {}),
     attach: (options) => {
       const { targetId, endpoint } = optionsOf(options);

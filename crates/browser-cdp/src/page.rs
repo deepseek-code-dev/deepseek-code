@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) mod extras;
+pub(crate) mod snapshot;
 
 const HELPERS: &str = include_str!("helpers.js");
 
@@ -38,9 +39,22 @@ const KINDS: &[&str] = &[
     "testId",
     "altText",
     "title",
+    "frameName",
+    "frameUrl",
 ];
 
 impl Spec {
+    /// The `@N` snapshot reference this locator is, if it is one.
+    pub(crate) fn reference(&self) -> Option<u32> {
+        match &self.value {
+            Value::String(text) => snapshot::ref_number(text),
+            Value::Object(map) if map.get("kind") == Some(&json!("css")) && map.get("parent").map_or(true, Value::is_null) => {
+                map.get("value").and_then(Value::as_str).and_then(snapshot::ref_number)
+            }
+            _ => None,
+        }
+    }
+
     pub fn css(selector: &str) -> Self {
         Self {
             value: json!(selector),
@@ -208,6 +222,8 @@ type OpResult<T> = Result<T, OpError>;
 /// A remote object handle with its isolated world.
 struct World {
     helpers: String,
+    /// The isolated world's execution context.
+    context: i64,
 }
 
 fn cdp_failed(error: anyhow::Error) -> OpError {
@@ -277,6 +293,7 @@ impl Driver {
             .ok_or_else(|| OpError::failed("cdp_error", "helpers unavailable"))?;
         Ok(World {
             helpers: id.to_owned(),
+            context,
         })
     }
 
@@ -330,6 +347,9 @@ impl Driver {
         nth: Option<i64>,
         deadline: Instant,
     ) -> OpResult<String> {
+        if let Some(n) = selector.reference() {
+            return self.resolve_ref(world, n).await;
+        }
         loop {
             let found = self
                 .helper(
@@ -345,7 +365,27 @@ impl Driver {
             }
             let count = found["value"].as_u64().unwrap_or(0);
             if count > 1 {
-                return Err(OpError::failed("several_matches", format!("the locator {selector:?} matches {count} elements; use a more precise selector")));
+                // Say which elements match, so the next call can name one.
+                let seen = self
+                    .helper(world, None, "candidates", &[selector.value.clone()], true)
+                    .await
+                    .map(|v| v["value"].clone())
+                    .unwrap_or(Value::Null);
+                let list: Vec<String> = seen
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, c)| format!("  nth={i}: {}", c.as_str().unwrap_or_default()))
+                    .collect();
+                let more = if list.len() < count as usize { "\n  …" } else { "" };
+                return Err(OpError::failed(
+                    "several_matches",
+                    format!(
+                        "AMBIGUOUS: the locator {selector:?} matches {count} elements (nothing was done):\n{}{more}\nPick one with .nth(i), a more precise locator, or an @ref from browserUse.snapshot().",
+                        list.join("\n")
+                    ),
+                ));
             }
             if Instant::now() >= deadline {
                 return Err(OpError::failed(
@@ -417,10 +457,14 @@ impl Driver {
                     .step_by(2)
                     .filter_map(Value::as_f64)
                     .collect();
-                let x = xs.iter().sum::<f64>() / xs.len().max(1) as f64;
-                let y = ys.iter().sum::<f64>() / ys.len().max(1) as f64;
+                // Positions come relative to the viewport of the process the
+                // frame runs in; input goes to the top page.
+                let scope = self.scoped_frame();
+                let (bx, by) = scope.as_ref().map(|s| s.base).unwrap_or((0.0, 0.0));
+                let x = bx + xs.iter().sum::<f64>() / xs.len().max(1) as f64;
+                let y = by + ys.iter().sum::<f64>() / ys.len().max(1) as f64;
                 // Inside a frame the hit test runs in the frame's own viewport.
-                let (ox, oy) = self.scoped_frame().map(|s| s.offset).unwrap_or((0.0, 0.0));
+                let (ox, oy) = scope.map(|s| s.offset).unwrap_or((0.0, 0.0));
                 let hit = self
                     .helper(
                         &world,
@@ -436,6 +480,9 @@ impl Driver {
                         "covered",
                         hit["covering"].as_str().unwrap_or("").to_owned(),
                     )));
+                }
+                if let Some(blocked) = self.scoped_frame().and_then(|s| s.blocked) {
+                    return Ok(Err(("covered", format!("the frame is behind {blocked}"))));
                 }
                 Ok(Ok(Ok((world, element, x, y))))
             };
@@ -454,6 +501,7 @@ impl Driver {
             }
             if Instant::now() >= deadline {
                 let message = match last {
+                    "covered" if detail.starts_with("the frame is behind") => format!("{selector:?} cannot be used: {detail}"),
                     "covered" => format!("another element ({detail}) covers {selector:?}"),
                     "disabled" => format!("{selector:?} stayed disabled"),
                     "not_editable" => format!("{selector:?} is not an editable field"),
@@ -669,6 +717,9 @@ impl Driver {
 
     pub(crate) async fn count(&self, selector: &Spec) -> OpResult<Value> {
         let world = self.world().await?;
+        if let Some(n) = selector.reference() {
+            return Ok(json!(u8::from(self.resolve_ref(&world, n).await.is_ok())));
+        }
         Ok(self
             .helper(&world, None, "count", &[selector.value.clone()], true)
             .await?["value"]
@@ -692,15 +743,22 @@ impl Driver {
         loop {
             let attempt = async {
                 let world = self.world().await?;
-                let found = self
-                    .helper(
-                        &world,
-                        None,
-                        "resolve",
-                        &[selector.value.clone(), json!(nth)],
-                        false,
-                    )
-                    .await?;
+                let found = match selector.reference() {
+                    Some(n) => match self.resolve_ref(&world, n).await {
+                        Ok(element) => json!({"objectId": element}),
+                        Err(_) => json!({"value": 0}),
+                    },
+                    None => {
+                        self.helper(
+                            &world,
+                            None,
+                            "resolve",
+                            &[selector.value.clone(), json!(nth)],
+                            false,
+                        )
+                        .await?
+                    }
+                };
                 let count = found["value"].as_u64().unwrap_or(1);
                 if count > 1 {
                     return Err(OpError::failed(
@@ -867,7 +925,14 @@ impl Driver {
         loop {
             let look = async {
                 let world = self.world().await?;
-                let flags = self.helper(&world, None, "signIn", &[], true).await?["value"].clone();
+                let mut flags = self.helper(&world, None, "signIn", &[], true).await?["value"].clone();
+                if flags["unreached"].as_u64().unwrap_or(0) > 0 {
+                    // Frames of other sites (an identity provider's form)
+                    // are read through their own sessions.
+                    let inner = self.other_site_sign_in(&world).await;
+                    self.leave_frames();
+                    merge_sign_in(&mut flags, &inner);
+                }
                 Ok::<_, OpError>(sign_in_word(&flags, self.verification().await.is_some()))
             };
             let word = match look.await {
@@ -882,6 +947,37 @@ impl Driver {
             last = Some(word);
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+    }
+
+    /// The sign-in flags of the page's frames that run in their own process.
+    async fn other_site_sign_in(&self, top: &World) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Ok(hops) = self.helper(top, None, "frameHops", &[], true).await else {
+            return out;
+        };
+        for hop in hops["value"].as_array().cloned().unwrap_or_default().into_iter().take(8) {
+            if hop["visible"] == false {
+                continue;
+            }
+            self.leave_frames();
+            let entered = async {
+                let link = json!({"by": hop["by"], "nth": hop["nth"]});
+                let spec = Spec::parse(&link)?;
+                let world = self.world().await?;
+                let element = self.unique(&world, &spec, link["nth"].as_i64(), Instant::now()).await?;
+                self.enter_frame_element(&element, "the frame").await?;
+                if self.scoped_frame().and_then(|s| s.session).is_none() {
+                    return Ok(None);
+                }
+                let world = self.world().await?;
+                Ok::<_, OpError>(Some(self.helper(&world, None, "signIn", &[], true).await?["value"].clone()))
+            }
+            .await;
+            if let Ok(Some(flags)) = entered {
+                out.push(flags);
+            }
+        }
+        out
     }
 
     /// Waits, without sending any input, until a person has completed the
@@ -1082,6 +1178,25 @@ impl Driver {
 /// The fixed word for a sign-in's flags. A missing form is never reported
 /// as success, and a page with frames that could not be read is `unknown`
 /// rather than "no form".
+/// Adds what frames of other sites show to the page's own sign-in flags.
+fn merge_sign_in(flags: &mut Value, inner: &[Value]) {
+    let reached = inner.len() as u64;
+    for other in inner {
+        if let Some(map) = other.as_object() {
+            for (key, value) in map {
+                if value == &Value::Bool(true) {
+                    flags[key.as_str()] = json!(true);
+                }
+            }
+        }
+        if other["unreached"].as_u64().unwrap_or(0) > 0 {
+            flags["unreached"] = json!(flags["unreached"].as_u64().unwrap_or(0) + 1);
+        }
+    }
+    let left = flags["unreached"].as_u64().unwrap_or(0).saturating_sub(reached);
+    flags["unreached"] = json!(left);
+}
+
 pub(crate) fn sign_in_word(flags: &Value, human: bool) -> &'static str {
     let on = |key: &str| flags[key] == true;
     if human {
@@ -1684,6 +1799,26 @@ impl Driver {
             let observed = async {
                 let world = self.world().await?;
                 let reply = match target {
+                    Some((spec, _)) if spec.reference().is_some() => {
+                        let n = spec.reference().unwrap_or_default();
+                        match self.resolve_ref(&world, n).await {
+                            Ok(element) => {
+                                self.helper(
+                                    &world,
+                                    Some(&element),
+                                    "assess",
+                                    &[Value::Null, Value::Null, json!(matcher), expected.clone()],
+                                    true,
+                                )
+                                .await?
+                            }
+                            // A reference whose element is gone counts as absent.
+                            Err(_) => json!({"value": {
+                                "pass": matches!(matcher, "toBeHidden") || (matcher == "toHaveCount" && *expected == json!(0)),
+                                "actual": "absent",
+                            }}),
+                        }
+                    }
                     Some((spec, nth)) => {
                         self.helper(
                             &world,
@@ -2042,6 +2177,16 @@ mod tests {
         assert!(key_spec("Control+A").is_none());
         assert!(key_spec("").is_none());
         assert!(key_spec("\n").is_none());
+    }
+
+    #[test]
+    fn frames_of_other_sites_add_to_the_sign_in_flags() {
+        let mut flags = json!({"password": false, "failed": true, "unreached": 1});
+        merge_sign_in(&mut flags, &[json!({"password": true, "unreached": 0})]);
+        assert_eq!(flags["password"], true);
+        assert_eq!(flags["failed"], true);
+        assert_eq!(flags["unreached"], 0);
+        assert_eq!(sign_in_word(&flags, false), "authentication_failed");
     }
 
     #[test]

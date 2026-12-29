@@ -55,10 +55,14 @@
     }
   };
   const roleOf = (el) => (el.getAttribute('role') || '').trim().split(/\s+/)[0] || implicitRole(el);
-  const byIds = (ids) => norm(ids.split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent).join(' '));
+  // Ids resolve in the element's own tree (its shadow root or the document).
+  const byIds = (ids, el) => {
+    const scope = el.getRootNode && el.getRootNode().getElementById ? el.getRootNode() : document;
+    return norm(ids.split(/\s+/).map((id) => scope.getElementById(id)).filter(Boolean).map((n) => n.innerText || n.textContent).join(' '));
+  };
   const labelText = (el) => {
     const ids = el.getAttribute('aria-labelledby');
-    if (ids && byIds(ids)) return byIds(ids);
+    if (ids && byIds(ids, el)) return byIds(ids, el);
     if (norm(el.getAttribute('aria-label'))) return norm(el.getAttribute('aria-label'));
     if (el.labels && el.labels.length) return norm([...el.labels].map((l) => l.innerText || l.textContent).join(' '));
     return '';
@@ -73,7 +77,37 @@
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return norm(el.getAttribute('title') || el.getAttribute('placeholder'));
     return norm(el.innerText || el.textContent) || norm(el.getAttribute('title'));
   };
-  const all = (root) => [...root.querySelectorAll('*')].filter((el) => !['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE'].includes(el.tagName));
+  // The focused element, inside open shadow roots too.
+  const activeDeep = () => {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  };
+  // Every element under `root` in document order, open shadow roots
+  // included (closed ones cannot be read and are reported elsewhere).
+  const SKIPPED = new Set(['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'NOSCRIPT', 'TEMPLATE']);
+  const deep = (root) => {
+    const out = [];
+    const visit = (parent) => {
+      for (let el = parent.firstElementChild; el; el = el.nextElementSibling) {
+        out.push(el);
+        if (el.shadowRoot) visit(el.shadowRoot);
+        visit(el);
+      }
+    };
+    if (root.shadowRoot) visit(root.shadowRoot);
+    visit(root);
+    return out;
+  };
+  const all = (root) => deep(root).filter((el) => !SKIPPED.has(el.tagName));
+  // CSS matches inside each open shadow root as well as in `root`.
+  const css = (root, selector) => {
+    const scopes = [root, ...(root.shadowRoot ? [root.shadowRoot] : []), ...deep(root).filter((el) => el.shadowRoot).map((el) => el.shadowRoot)];
+    const seen = new Set();
+    const out = [];
+    for (const scope of scopes) for (const el of scope.querySelectorAll(selector)) if (!seen.has(el)) { seen.add(el); out.push(el); }
+    return out;
+  };
   let find;
   const one = (link) => {
     const found = find(link.spec);
@@ -89,7 +123,7 @@
     }
     const { kind, value, name, exact } = spec;
     switch (kind) {
-      case 'css': return [...root.querySelectorAll(value)];
+      case 'css': return css(root, value);
       case 'text': {
         // Innermost elements whose text matches, hidden ones included (as in
         // Playwright); visibility is for the action or assertion to judge.
@@ -99,10 +133,13 @@
       case 'role': return all(root).filter((el) => roleOf(el) === value && rendered(el)
         && (name === undefined || name === null || matches(nameOf(el), name, exact)));
       case 'label': return all(root).filter((el) => rendered(el) && labelText(el) && matches(labelText(el), value, exact));
-      case 'placeholder': return [...root.querySelectorAll('[placeholder]')].filter((el) => matches(el.getAttribute('placeholder'), value, exact));
-      case 'testId': return [...root.querySelectorAll('[data-testid]')].filter((el) => el.getAttribute('data-testid') === value);
-      case 'altText': return [...root.querySelectorAll('[alt]')].filter((el) => matches(el.getAttribute('alt'), value, exact));
-      case 'title': return [...root.querySelectorAll('[title]')].filter((el) => matches(el.getAttribute('title'), value, exact));
+      case 'placeholder': return css(root, '[placeholder]').filter((el) => matches(el.getAttribute('placeholder'), value, exact));
+      case 'testId': return css(root, '[data-testid]').filter((el) => el.getAttribute('data-testid') === value);
+      case 'altText': return css(root, '[alt]').filter((el) => matches(el.getAttribute('alt'), value, exact));
+      case 'title': return css(root, '[title]').filter((el) => matches(el.getAttribute('title'), value, exact));
+      // Frames by their name or address, for page.frame({name}) / frame({url}).
+      case 'frameName': return css(root, 'iframe,frame').filter((el) => matches(el.getAttribute('name') || el.name || '', value, true));
+      case 'frameUrl': return css(root, 'iframe,frame').filter((el) => matches(el.src || el.getAttribute('src') || '', value, exact));
       default: throw new Error('unknown locator kind ' + kind);
     }
   };
@@ -118,6 +155,21 @@
     if (el.type === 'checkbox' || el.type === 'radio') return el.checked;
     const aria = el.getAttribute('aria-checked');
     return aria === null ? null : aria === 'true';
+  };
+
+  // How to reach the frame element `el` from its document: a short unique
+  // locator when there is one, else its position among the frames.
+  const hopFor = (el) => {
+    const frames = css(document, 'iframe,frame');
+    const unique = (sel) => css(document, sel).length === 1;
+    const quote = (v) => '"' + v.replace(/["\\]/g, '\\$&') + '"';
+    const tag = el.tagName.toLowerCase();
+    const name = el.getAttribute('name') || '';
+    const title = el.getAttribute('title') || '';
+    if (el.id && /^[A-Za-z][\w-]*$/.test(el.id) && unique('#' + el.id)) return { by: { kind: 'css', value: '#' + el.id } };
+    if (name && name.length < 80 && unique(tag + '[name=' + quote(name) + ']')) return { by: { kind: 'css', value: tag + '[name=' + quote(name) + ']' } };
+    if (title && title.length < 80 && unique(tag + '[title=' + quote(title) + ']')) return { by: { kind: 'css', value: tag + '[title=' + quote(title) + ']' } };
+    return { by: { kind: 'css', value: 'iframe,frame' }, nth: frames.indexOf(el) };
   };
 
   return ({
@@ -149,11 +201,12 @@
   },
   // One observation for expect(); never changes the page.
   assess(spec, nth, matcher, expected) {
+    // With no spec, `this` is the element (an @ref resolved by the host).
+    const found = spec === null ? [this] : find(spec);
     if (matcher === 'toHaveCount') {
-      const n = find(spec).length;
+      const n = found.length;
       return { pass: n === expected, actual: n };
     }
-    const found = find(spec);
     let el;
     if (nth === null || nth === undefined) {
       if (found.length > 1) return { pass: false, actual: found.length + ' matches', strict: true };
@@ -175,7 +228,7 @@
         return { pass: matcher === 'toBeEnabled' ? enabled : !enabled, actual: enabled ? 'enabled' : 'disabled' };
       }
       case 'toBeChecked': return { pass: checkedOf(el) === true, actual: String(checkedOf(el)) };
-      case 'toBeFocused': return { pass: document.activeElement === el, actual: document.activeElement === el ? 'focused' : 'not focused' };
+      case 'toBeFocused': return { pass: activeDeep() === el, actual: activeDeep() === el ? 'focused' : 'not focused' };
       case 'toBeEditable': {
         const editable = !el.matches(':disabled') && ((['INPUT', 'TEXTAREA'].includes(el.tagName) && !el.readOnly) || el.isContentEditable);
         return { pass: editable, actual: editable ? 'editable' : 'not editable' };
@@ -308,7 +361,10 @@
     const flags = {
       password, code, account,
       rejected: has(alerts, /incorrect|wrong|invalid|not (correct|recognized|valid)|doesn['’]t match|didn['’]t match|invalid-field|密码错误|不正确|错误/),
-      limited: has(alerts + ' ' + near, /too many|try again later|rate limit|temporarily (locked|blocked)|稍后再试|次数过多/),
+      // "Try again later" alone also ends ordinary failures, so it counts
+      // as a rate limit only when nothing says the sign-in failed.
+      limited: has(alerts + ' ' + near, /too many|rate limit|temporarily (locked|blocked)|次数过多/)
+        || (has(alerts + ' ' + near, /try again later|稍后再试/) && !has(alerts, /could not sign you in|couldn['’]t sign you in|sign[- ]?in failed|authentication failed|unable to sign in|login failed|登录失败/)),
       failed: has(alerts, /could not sign you in|couldn['’]t sign you in|sign[- ]?in failed|authentication failed|unable to sign in|login failed|登录失败/),
       email: code && has(near, /e-?mail|inbox|邮箱|邮件/),
       sms: code && has(near, /\bsms\b|text message|phone|mobile|短信|手机/),
@@ -319,9 +375,177 @@
     };
     return flags;
   },
+  // A compact, prioritized view of this document for browserUse.snapshot():
+  // what a person would act on or read first. Returns {json, els}: the
+  // description, and the elements that get references. Field values are
+  // shown only where they are not secret-like.
+  snapshot(options) {
+    const opts = options || {};
+    const limit = Math.max(1, Math.min(opts.limit || 80, 400));
+    let root = document;
+    if (opts.root) {
+      const found = find(opts.root);
+      if (found.length === 0) return { json: JSON.stringify({ error: 'scope_not_found' }), els: [] };
+      root = found[0];
+    }
+    const modal = (() => { try { return document.querySelector('dialog:modal'); } catch (e) { return null; } })()
+      || [...document.querySelectorAll('[aria-modal=true]')].find(rendered) || null;
+    const INTERACTIVE = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'listbox', 'option', 'slider', 'spinbutton', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem']);
+    const TEXTROLES = new Set(['heading', 'alert', 'status', 'log', 'alertdialog']);
+    const SECRET_WORDS = /pass(word|code)?|secret|token|api[-_ ]?key|apikey|private|\botp\b|one[- ]?time|cvc|cvv|card ?number|\bssn\b|\bpin\b|密码|验证码|密钥/i;
+    const looksSecret = (v) => /^(sk|pk|rk|ghp|gho|ghs|xox[abprs]|AKIA)[-_][-_A-Za-z0-9]{6,}/.test(v)
+      || (/^[A-Za-z0-9_\-+/=.]{24,}$/.test(v) && /\d/.test(v) && /[A-Za-z]/.test(v));
+    const short = (t, n) => { const v = norm(t); return v.length > n ? v.slice(0, n) + '…' : v; };
+    // Key- or token-like words inside a text are hidden, the rest is kept.
+    const scrub = (t) => t.replace(/\b(?:sk|pk|rk|ghp|gho|ghs|xox[abprs]|AKIA)[-_][-_A-Za-z0-9]{6,}|\b(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{32,}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, '[hidden]');
+    const valueFor = (el) => {
+      const tag = el.tagName;
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'SELECT') return { value: short([...el.selectedOptions].map((o) => o.label || o.text).join(', '), 60) };
+      if (!(tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable)) return null;
+      if (['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden', 'range', 'color'].includes(type)) return null;
+      const v = String(valueOf(el) == null ? '' : valueOf(el));
+      if (!v) return { value: '' };
+      const words = [el.getAttribute('name'), el.id, el.getAttribute('autocomplete'), labelText(el), el.getAttribute('placeholder')].join(' ');
+      if (type === 'password' || SECRET_WORDS.test(words) || /cc-|one-time-code|password/.test(el.getAttribute('autocomplete') || '') || looksSecret(v)) return { hidden: true };
+      return { value: scrub(short(v, 60)) };
+    };
+    const contextOf = (el) => {
+      for (let node = el.parentNode || el.host; node; node = node.parentNode || node.host) {
+        if (node.nodeType !== 1) continue;
+        const role = roleOf(node);
+        if (['dialog', 'alertdialog', 'region', 'form', 'navigation', 'group', 'search'].includes(role) || node.tagName === 'SECTION' || node.tagName === 'FIELDSET') {
+          let name = labelText(node);
+          if (!name && node.tagName === 'FIELDSET') { const legend = node.querySelector('legend'); if (legend) name = norm(legend.textContent); }
+          if (!name) { const h = node.querySelector('h1,h2,h3,h4,[role=heading]'); if (h) name = norm(h.textContent); }
+          if (name) return short(name, 40);
+        }
+      }
+      return '';
+    };
+    const inViewport = (el) => { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; };
+    const insideControl = (el, labels) => { for (let n = el.parentElement; n; n = n.parentElement) { if (INTERACTIVE.has(roleOf(n)) || (labels && n.tagName === 'LABEL')) return true; } return false; };
+    const candidates = [];
+    let closedShadow = 0;
+    let behind = 0;
+    for (const el of all(root)) {
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+        if (!rendered(el)) continue;
+        if (modal && !modal.contains(el)) { behind++; continue; }
+        candidates.push({ el, kind: 'frame', prio: 2 });
+        continue;
+      }
+      // A custom element with no open shadow root may hide a closed one.
+      if (el.tagName.includes('-') && !el.shadowRoot && el.childElementCount === 0 && !norm(el.textContent) && rendered(el)) closedShadow++;
+      const role = roleOf(el);
+      const interactive = INTERACTIVE.has(role) || el.tagName === 'SUMMARY' || el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
+      if (!interactive && !TEXTROLES.has(role) && !el.hasAttribute('aria-live')) {
+        // Short text that is not part of a control or a label.
+        if (['LABEL', 'LEGEND', 'OPTION', 'SCRIPT', 'STYLE'].includes(el.tagName)) continue;
+        const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' ');
+        const text = norm(own);
+        if (!text || text.length > 160 || el.childElementCount > 2 || !rendered(el) || insideControl(el, true)) continue;
+        if (modal && !modal.contains(el)) { behind++; continue; }
+        candidates.push({ el, kind: 'text', role: 'text', text, prio: modal ? 3 : inViewport(el) ? 6 : 7 });
+        continue;
+      }
+      if (!rendered(el)) continue;
+      if (interactive && insideControl(el, false) && role !== 'option') continue;
+      if (modal && !modal.contains(el)) { behind++; continue; }
+      let prio;
+      if (modal) prio = 0;
+      else if (['alert', 'status', 'log', 'alertdialog'].includes(role) || el.hasAttribute('aria-live')) prio = 1;
+      else if (interactive) prio = inViewport(el) ? 2 : 5;
+      else prio = 4;
+      candidates.push({ el, kind: interactive ? 'control' : 'text', role, prio });
+    }
+    const chosen = [...candidates].sort((a, b) => a.prio - b.prio).slice(0, limit);
+    const keep = new Set(chosen);
+    const items = [];
+    const els = [];
+    for (const c of candidates) {
+      if (!keep.has(c)) continue;
+      const el = c.el;
+      const item = { kind: c.kind, role: c.role || 'frame' };
+      if (c.kind === 'frame') {
+        item.name = short(el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('aria-label') || '', 60);
+        item.el = els.length; els.push(el);
+      } else if (c.kind === 'text') {
+        const t = c.text || norm(el.innerText || el.textContent);
+        if (!t) continue;
+        if (c.role === 'heading') item.level = Number((el.tagName.match(/^H(\d)$/) || [])[1] || el.getAttribute('aria-level') || 0) || undefined;
+        item.name = scrub(short(t, 120));
+      } else {
+        item.name = scrub(short(nameOf(el), 80));
+        const v = valueFor(el);
+        if (v) Object.assign(item, v);
+        const states = [];
+        const checked = checkedOf(el);
+        if (checked === true) states.push('checked');
+        else if (checked === false && ['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(c.role)) states.push('unchecked');
+        if (el.matches && el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') states.push('disabled');
+        if (el.readOnly) states.push('readonly');
+        if (el.required) states.push('required');
+        if (el.getAttribute('aria-expanded') !== null) states.push(el.getAttribute('aria-expanded') === 'true' ? 'expanded' : 'collapsed');
+        if (el.getAttribute('aria-invalid') === 'true') states.push('invalid');
+        if (activeDeep() === el) states.push('focused');
+        if (!inViewport(el)) states.push('offscreen');
+        if (states.length) item.states = states;
+        item.el = els.length; els.push(el);
+      }
+      item.ctx = contextOf(el);
+      if (modal && modal.contains(el)) item.dialog = true;
+      items.push(item);
+    }
+    // Context is shown only where it tells same-named controls apart.
+    const key = (i) => i.role + '\u0000' + i.name;
+    const counts = new Map();
+    for (const i of items) counts.set(key(i), (counts.get(key(i)) || 0) + 1);
+    for (const i of items) if (!(counts.get(key(i)) > 1) || !i.ctx) delete i.ctx;
+    const out = { items, total: candidates.length, shown: items.length, behind, closedShadow, title: document.title.slice(0, 120), url: location.href };
+    if (modal) out.dialog = short(labelText(modal) || (modal.querySelector('h1,h2,h3') || {}).textContent || 'dialog', 60);
+    return { json: JSON.stringify(out), els };
+  },
+  frameInfo() {
+    let name = '';
+    try { name = window.name || ''; } catch (e) { name = ''; }
+    return { url: location.href, title: document.title.slice(0, 120), name: name.slice(0, 80) };
+  },
+  // How to reach each frame of this document (open shadow roots included):
+  // a short unique locator when there is one, else its position.
+  frameHops() {
+    return css(document, 'iframe,frame').slice(0, 40).map((el) => ({ ...hopFor(el),
+      name: (el.getAttribute('name') || '').slice(0, 80), title: (el.getAttribute('title') || '').slice(0, 80), visible: visible(el) }));
+  },
+  // What keeps a person from using the element `this` at all: an open modal
+  // dialog it is not part of, or an inert ancestor. Null when nothing does.
+  blockedBy() {
+    let modal = null;
+    try { modal = document.querySelector('dialog:modal'); } catch (e) { modal = null; }
+    if (modal && !modal.contains(this)) return 'an open dialog' + (labelText(modal) ? ' "' + labelText(modal).slice(0, 40) + '"' : '');
+    for (let n = this; n; n = n.parentElement) if (n.inert) return 'an inert part of the page';
+    return null;
+  },
+  // The hop to the frame `this`, as frames() lists it.
+  hopOf() {
+    return hopFor(this);
+  },
+  // Short descriptions of what `spec` matches, for an AMBIGUOUS error.
+  candidates(spec) {
+    return find(spec).slice(0, 5).map((el) => {
+      const role = roleOf(el) || el.tagName.toLowerCase();
+      let ctx = '';
+      for (let node = el.parentNode || el.host; node && !ctx; node = node.parentNode || node.host) {
+        if (node.nodeType !== 1) continue;
+        if (['dialog', 'region', 'form', 'navigation'].includes(roleOf(node)) || node.tagName === 'SECTION' || node.tagName === 'FIELDSET') ctx = labelText(node) || norm((node.querySelector('h1,h2,h3,legend') || {}).textContent || '');
+      }
+      const name = norm(nameOf(el)).slice(0, 60);
+      return role + ' "' + name + '"' + (ctx ? ' in ' + ctx.slice(0, 40) : '') + (visible(el) ? '' : ' (hidden)');
+    });
+  },
   focus() {
     this.focus();
-    return document.activeElement === this || this.contains(document.activeElement);
+    return activeDeep() === this || this.contains(activeDeep());
   },
   // Chooses an <option> by value, else by its visible label, and fires the
   // events a user's choice fires.
@@ -348,7 +572,7 @@
       selection.removeAllRanges();
       selection.addRange(range);
     }
-    return document.activeElement === this || this.contains(document.activeElement);
+    return activeDeep() === this || this.contains(activeDeep());
   },
   currentValue() {
     return this.isContentEditable ? this.innerText : this.value;

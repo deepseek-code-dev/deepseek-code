@@ -1389,3 +1389,42 @@ async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
     run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
     Ok(())
 }
+
+/// v2 Task 3 through the Browser tool: a compact snapshot with references,
+/// a frame of another site acted on by reference, nothing secret shown.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_v2_snapshot_refs_and_frames() -> Result<()> {
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-v2s", &input, false, None).await }
+    };
+    let text = |r: &Result<Value>| match r {
+        Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+        Err(e) => format!("{e:#}"),
+    };
+    let snap = text(&run(json!({"code":"await page.goto(browserUse.args.url); await page.click('#cancel'); await page.evaluate(() => { const p = document.createElement('p'); p.textContent = 'Your token: sk-live-PAGETOKEN12345 (keep it safe)'; document.querySelector('main').append(p); }); return await browserUse.snapshot()",
+        "args":{"url":site.url("/checkout")}})).await);
+    println!("{snap}");
+    ensure!(!snap.contains("FIXTURESECRET") && !snap.contains("PAGETOKEN"), "{snap}");
+    ensure!(snap.contains("Your token: [hidden] (keep it safe)"), "{snap}");
+    ensure!(snap.contains("frame \"Terms\" (other site):"), "{snap}");
+    let agree = snap
+        .lines()
+        .find(|l| l.contains("checkbox \"I agree to the terms\""))
+        .and_then(|l| l.trim().split(' ').next())
+        .context("a reference for the terms box")?
+        .to_owned();
+    let done = text(&run(json!({"code": format!("await page.check('{agree}'); return await page.frameLocator('#terms').locator('#terms-state').textContent()"), "ensure_page": false})).await);
+    ensure!(done.contains("agreed"), "{done}");
+    // A reference whose element is gone is refused, and nothing is done.
+    let stale = text(&run(json!({"code": format!("await page.goto(browserUse.args.url); await page.click('{agree}')"), "args":{"url":site.url("/checkout")}, "ensure_page": false})).await);
+    ensure!(stale.contains("STALE_REF") && stale.contains("NOT_DISPATCHED"), "{stale}");
+    ensure!(site.count("order") == 0);
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    Ok(())
+}

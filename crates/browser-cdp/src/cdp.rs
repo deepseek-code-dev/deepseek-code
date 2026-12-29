@@ -71,6 +71,10 @@ pub(crate) struct Driver {
     pub(crate) extras: Arc<crate::page::extras::Extras>,
     /// The session's URL variables, shared with the page wrapper.
     pub(crate) mask: Arc<Mutex<crate::privacy::UrlMask>>,
+    /// The browser's WebSocket address, for the frame connection.
+    ws_url: String,
+    /// A second connection for frames in their own process, opened on first use.
+    flat: tokio::sync::Mutex<Option<Arc<crate::flat::Flat>>>,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -130,6 +134,8 @@ impl Driver {
             notices: Arc::default(),
             extras: Arc::default(),
             mask: Arc::default(),
+            ws_url: ws_url.to_owned(),
+            flat: tokio::sync::Mutex::default(),
         };
         driver.watch().await?;
         Ok(driver)
@@ -210,8 +216,39 @@ impl Driver {
         Ok(self.browser.execute(Raw { method, params }).await?.result)
     }
 
+    /// Sends a command for the controlled page. While an operation acts
+    /// inside a frame that runs in its own process, the commands that read or
+    /// change documents (Runtime, DOM, isolated worlds) go to that frame's
+    /// session; input, navigation and screenshots stay with the page.
     pub(crate) async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
+        let framed = method.starts_with("Runtime.")
+            || method.starts_with("DOM.")
+            || method == "Page.createIsolatedWorld"
+            || method == "Page.getFrameTree";
+        if framed {
+            let session = self
+                .extras
+                .scope
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|scope| scope.session.clone());
+            if let Some(session) = session {
+                return self.flat().await?.call(Some(&session), method, params).await;
+            }
+        }
         Ok(self.page.execute(Raw { method, params }).await?.result)
+    }
+
+    /// The frame connection, opened (again) when needed.
+    pub(crate) async fn flat(&self) -> Result<Arc<crate::flat::Flat>> {
+        let mut slot = self.flat.lock().await;
+        if let Some(flat) = slot.as_ref().filter(|f| f.alive()) {
+            return Ok(flat.clone());
+        }
+        let flat = Arc::new(crate::flat::Flat::connect(&self.ws_url).await?);
+        *slot = Some(flat.clone());
+        Ok(flat)
     }
 
     /// The browser's page targets: ID, type, title and URL without query.
