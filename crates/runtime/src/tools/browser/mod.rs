@@ -15,10 +15,8 @@ pub(crate) mod native {
         Native,
     }
     pub(crate) fn selected() -> anyhow::Result<Kind> {
-        match std::env::var("DEEPSEEK_CODE_BROWSER_BACKEND").ok().as_deref().map(str::trim) {
-            None | Some("") | Some("dsb") => Ok(Kind::Dsb),
-            _ => anyhow::bail!("The native Browser is not available on this platform; no script sent"),
-        }
+        let _ = Kind::Dsb;
+        anyhow::bail!("The Browser is not available on this platform; no script sent")
     }
     pub(crate) fn is_selected() -> bool {
         false

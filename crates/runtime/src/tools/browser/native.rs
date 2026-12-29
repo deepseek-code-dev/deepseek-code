@@ -1,7 +1,8 @@
 //! The native Browser backend: QuickJS → Rust → CDP → a Chrome this host owns.
 //!
-//! Selected only by the trusted host setting `DEEPSEEK_CODE_BROWSER_BACKEND=native`.
-//! In this mode nothing here discovers, probes or contacts dsb, Java, Node.js,
+//! The default Browser (`DEEPSEEK_CODE_BROWSER_BACKEND` unset or `native`; the
+//! old value `dsb` is refused with a migration message). Nothing here
+//! discovers, probes or contacts dsb, Java, Node.js,
 //! Python, an MCP browser service or the Desktop Bridge, and a failure never
 //! falls back to them. Vault references are expanded only inside a Vault
 //! scope and their results withheld; image attachments and named profiles are
@@ -28,11 +29,12 @@ pub(crate) enum Kind {
     Native,
 }
 
+/// The native Browser is the default; the old dsb backend is gone.
 pub(crate) fn kind_from(value: Option<&str>) -> Result<Kind> {
     match value.map(str::trim) {
-        None | Some("") | Some("dsb") => Ok(Kind::Dsb),
-        Some("native") => Ok(Kind::Native),
-        Some(_) => anyhow::bail!("{BACKEND_ENV} must be \"native\" or \"dsb\"; no script sent"),
+        None | Some("") | Some("native") => Ok(Kind::Native),
+        Some("dsb") => anyhow::bail!("{BACKEND_ENV}=dsb is no longer supported: the Browser is built into dcl now (no dsb, Java or Node.js). Unset {BACKEND_ENV} or set it to \"native\"; no script sent"),
+        Some(_) => anyhow::bail!("{BACKEND_ENV} must be \"native\" (the default) or unset; no script sent"),
     }
 }
 
@@ -1091,10 +1093,11 @@ mod tests {
 
     #[test]
     fn only_native_or_dsb_is_accepted_and_unset_keeps_dsb() {
-        assert_eq!(kind_from(None).unwrap(), Kind::Dsb);
-        assert_eq!(kind_from(Some("")).unwrap(), Kind::Dsb);
-        assert_eq!(kind_from(Some("dsb")).unwrap(), Kind::Dsb);
-        assert_eq!(kind_from(Some("native")).unwrap(), Kind::Native);
+        assert_eq!(kind_from(None).unwrap(), Kind::Native);
+        assert_eq!(kind_from(Some("")).unwrap(), Kind::Native);
+        assert_eq!(kind_from(Some(" native ")).unwrap(), Kind::Native);
+        let dsb = kind_from(Some("dsb")).unwrap_err().to_string();
+        assert!(dsb.contains("no longer supported") && dsb.contains("Unset"), "{dsb}");
         for bad in ["Native", "playwright", "node", "auto", "1"] {
             assert!(kind_from(Some(bad)).is_err(), "{bad}");
         }

@@ -230,6 +230,7 @@ fn edit_retry_counts_only_matching_errors_and_resets_after_a_write() {
     assert_eq!(state.guard("Edit", &edit, "cwd"), None);
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn browser_human_handoff_needs_a_new_typed_message_and_only_checks_state() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -269,6 +270,7 @@ async fn browser_human_handoff_needs_a_new_typed_message_and_only_checks_state()
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -333,6 +335,7 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -387,6 +390,7 @@ async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Res
 
 /// A closed page can never pass the origin check. Waiting for it to pass would
 /// keep the browser locked for the rest of the turn.
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn a_closed_page_unlocks_the_browser_but_never_the_same_script() -> Result<()> {
     let dir = tempfile::tempdir()?;

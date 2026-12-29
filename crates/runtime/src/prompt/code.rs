@@ -56,9 +56,7 @@ mod tests {
             assert!(label.get("maxLength").is_none(), "{name}");
             if name == "Browser" {
                 assert!(hint.contains("never include secrets in either"));
-                assert!(tool
-                    .description
-                    .contains(r#"{path:"shots/view.png",temporary:false}"#));
+                assert!(tool.description.contains("browserUse.snapshot()"));
             }
         }
     }

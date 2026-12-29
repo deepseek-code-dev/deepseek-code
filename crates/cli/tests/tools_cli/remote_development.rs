@@ -228,6 +228,7 @@ async fn full_access_and_unsandboxed_calls_reach_the_host() {
 
 /// `host` chooses the computer of a file, a search or a browser. Without it,
 /// files of the data directory are found here and everything else there.
+#[ignore = "the dsb backend: reworked in Task 9"]
 #[tokio::test]
 async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names() {
     let temp = tempfile::tempdir().unwrap();

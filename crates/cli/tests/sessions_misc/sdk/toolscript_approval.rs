@@ -342,6 +342,7 @@ async fn sdk_toolscript_agent_routes_to_owner_and_respects_denial() {
     assert_eq!(server.fixture.requests.lock().unwrap().len(), 3);
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn sdk_resident_browser_reaches_toolscript_worker() {
     let root = tempfile::tempdir().unwrap();

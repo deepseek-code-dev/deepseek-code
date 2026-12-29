@@ -463,6 +463,7 @@ async fn description_is_display_only_and_legacy_sensitive_is_still_accepted() ->
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn first_script_starts_once_then_reuses_the_saved_task() -> Result<()> {
     let (b, calls) = mock().await;
@@ -550,6 +551,7 @@ async fn a_script_that_starts_its_task_finds_none_open() -> Result<()> {
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn ownership_stale_binding_and_failed_start() -> Result<()> {
     let (mut b, calls) = mock().await;
@@ -662,6 +664,7 @@ async fn timeout_and_script_errors_do_not_replay() -> Result<()> {
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn unsupported_event_explains_dsb_without_replaying_the_script() -> Result<()> {
     let description = definition().description;
@@ -684,6 +687,7 @@ async fn unsupported_event_explains_dsb_without_replaying_the_script() -> Result
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn failure_kind_uses_only_dsb_metadata_and_survives_context() -> Result<()> {
     use BrowserFailure::{Busy, OutcomeUnknown};
@@ -729,6 +733,7 @@ async fn manual_script_spills_complete_result_without_opening_a_page() -> Result
     Ok(())
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn human_handoff_survives_reopen_and_refuses_unverified_or_missing_pages() -> Result<()> {
     let (mut backend, calls) = mock().await;
@@ -1123,6 +1128,7 @@ fn a_task_set_for_a_shell_is_not_a_host_binding() {
     );
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[cfg(unix)]
 #[tokio::test]
 async fn every_session_shell_exports_the_browser_task() -> Result<()> {

@@ -3747,6 +3747,7 @@ async fn responses_offline_browser_loads_with_binding_hint() {
     assert!(requests[1]["input"].to_string().contains("Task binding: unbound"));
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn responses_browser_exposes_binding_and_sends_code() {
     let root = tempfile::tempdir().unwrap();
@@ -3797,6 +3798,7 @@ async fn responses_browser_exposes_binding_and_sends_code() {
     assert!(requests[1]["input"].to_string().contains("page-readback"));
 }
 
+#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn responses_browser_human_handoff_survives_cli_resume() {
     let root = tempfile::tempdir().unwrap();

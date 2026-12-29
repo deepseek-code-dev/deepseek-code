@@ -18,6 +18,7 @@ fn assert_update(rows: &[Value], expected: Option<&str>) {
     }
 }
 
+#[ignore = "the dsb backend: reworked in Task 9"]
 #[tokio::test]
 async fn changes_are_developer_deltas_on_one_socket() {
     let mut session = Session::new(vec![browser(0), browser(1), browser(2), mock::answer()]).await;
