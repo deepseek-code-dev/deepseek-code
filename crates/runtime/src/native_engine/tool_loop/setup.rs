@@ -98,7 +98,8 @@ impl ToolLoopExecutor {
             provider_manager: None,
             permission_manager: None,
             file_memory: None,
-            browser: None,
+            #[cfg(test)]
+            browser_fake: None,
             browser_in_job: false,
             native_browser: false,
             browser_binding: None,
@@ -456,12 +457,30 @@ impl ToolLoopExecutor {
         self
     }
 
-    pub(crate) fn with_browser(mut self, browser: Option<crate::tools::browser::Backend>) -> Self {
-        self.browser = browser;
+    pub(super) fn has_browser_fake(&self) -> bool {
+        #[cfg(test)]
+        return self.browser_fake.is_some();
+        #[cfg(not(test))]
+        false
+    }
+
+    /// The Browser's binding line for this session.
+    pub(super) fn browser_hint(&self, root: &std::path::Path, session: &str) -> String {
+        #[cfg(test)]
+        if let Some(fake) = &self.browser_fake {
+            return fake.hint();
+        }
+        crate::tools::browser::binding_hint(root, session)
+    }
+
+    /// Tests only: answer Browser calls with a fake that needs no Chrome.
+    #[cfg(test)]
+    pub(crate) fn with_browser(mut self, browser: Option<crate::tools::browser::tests::Fake>) -> Self {
+        self.browser_fake = browser;
         self
     }
 
-    /// The native Browser is available as the session default.
+    /// The Browser is available as the session default.
     pub(crate) fn with_native_browser(mut self, available: bool) -> Self {
         self.native_browser = available;
         self

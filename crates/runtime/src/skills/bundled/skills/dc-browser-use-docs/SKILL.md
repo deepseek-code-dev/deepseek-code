@@ -1,113 +1,139 @@
 ---
 name: dc-browser-use-docs
-description: Browser 工具和 browser-use 命令使用指南。写一次完成业务的页面脚本，选择器与等待，读取页面状态和截图，处理失败、结果未知和人机验证；说明原生后端（QuickJS + CDP）与 dsb 后端的差别、连接本机或远程 Windows/Linux 上已有浏览器的配置，以及宿主开启的扩展页面和文件上传（含 ZeroOmega 代理配置案例）。
+description: Browser 工具和 browser-use 命令使用指南。dcl 内置原生浏览器（QuickJS + CDP，不需要 dsb、Node.js 或任何服务）：页面快照和 @引用、iframe 与 Shadow DOM、多条件等待和页面差异、一次调用完成多步、Vault 登录、人机验证、结果未知时的恢复、持久 profile 和 Chrome 扩展、页面事件、截图、连接本机或远程已有浏览器，以及独立 browser-use 命令（含 ZeroOmega 代理配置案例）。
 ---
 
 # Browser
 
-`Browser` 每次运行一段异步 JavaScript（`code` 是函数体，顶层 `await`，用 `return` 返回需要的字段）。参数放 `args`，脚本里用 `browserUse.args` 读取，不要拼进代码。一次调用里把可预期的步骤写完：打开、填写、提交、等待回执、读取结果。
+`Browser` 是 dcl 的内置工具，直接调用即可：不要先运行 dsb、不要手动启动服务，也不要用 Bash 探测浏览器。每次调用运行一段异步 JavaScript（`code` 是函数体，顶层 `await`，用 `return` 返回需要的字段）。参数放 `args`，脚本里用 `browserUse.args` 读取，不要拼进代码。第一次调用会自己打开一个 Chrome 页面，之后同一会话一直用这个页面。
+
+不确定写法时运行 `{"code":"return browserUse.help('topics')","ensure_page":false}`，再看具体主题，例如 `browserUse.help('snapshot')`。
+
+## 推荐流程：快照、引用、一次做完
 
 ```json
-{"code":"await page.goto(browserUse.args.url); await page.fill('#q', browserUse.args.q); await page.click('#go'); await page.locator('#result').waitFor(); return await page.locator('#result').textContent();","args":{"url":"https://example.test/search","q":"关键词"},"state":true,"description":"搜索并读取结果"}
+{"code":"await page.goto(browserUse.args.url); return await browserUse.snapshot();","args":{"url":"https://example.test/login"}}
 ```
 
-先看工具说明里写的是哪种后端。说明里有 `native backend` 的是原生后端，否则是 dsb 后端。不确定时运行 `{"code":"return browserUse.help()","ensure_page":false}`。
+快照列出页面上能操作的元素，每个带 `@数字` 引用、角色、名称和状态，跨域 iframe、Shadow DOM 和弹出的对话框也在里面。下一次调用直接用引用：
 
-## 原生后端能用的 API
+```json
+{"code":"await page.fill('@1', browserUse.args.account); return await page.clickAndObserve('@2');","args":{"account":"demo"},"ensure_page":false}
+```
+
+- 引用在元素存在期间不变；元素或页面被替换后用旧引用会报 `STALE_REF`，什么也不做，重新拿一次快照。
+- `browserUse.snapshot({mode: 'diff'})` 或 `browserUse.observe()` 只返回和上次快照相比的变化；没变化时只有 `OK · unchanged`。
+- `page.clickAndObserve(目标)` 点击一次并返回点击后的变化，表单校验拦下提交时会直接说明。
+- 能预期的步骤写在一次调用里：打开、填写、提交、等待结果、读取回执。
+- 只返回需要的字段，不要返回整页 HTML。默认输出很短：成功又没有返回值时只有 `OK`。需要更多信息时加 `"output":"normal"` 或 `"debug"`。
+
+## 等待页面变化
+
+- 不要用固定延时。等一个结果用 `locator.waitFor()`；结果可能有几种时用 `page.waitForAny([...])`，返回先出现的那个：
+
+```js
+await page.click('#next');
+return await page.waitForAny([
+  { type: 'password' }, { type: 'verification-code' }, { type: 'error' },
+  { type: 'navigation' }, { text: '已登录', as: 'signed-in' },
+], { timeout: 10000 });
+```
+
+- `browserUse.observe({until: 'stable'})` 等页面稳定后返回变化。
+- 网络：先创建等待，再做触发它的操作，最后 await：`const r = page.waitForResponse('**/api/items*'); await page.click('#load'); const res = await r; return await res.json();`。`page.waitForRequest` 同理。
+- 下载：`const d = page.waitForDownload(); await page.click('#export'); return await d;` 得到保存路径。
+- 已经发生的事用 `browserUse.events({types, since})` 读：console、pageerror、request、response、requestfailed、dialog、download，按时间排序，地址已脱敏，不含请求头、正文和 cookie。把返回的 `next` 作为下次的 `since` 只取新事件。不支持 `page.on` 和 `waitForEvent`。
+
+## 定位与操作
 
 | 对象 | 方法 |
 |---|---|
-| `page` | `goto(url)`（只限 http、https、about:blank，以及宿主开启的扩展页面）、`frameLocator(css)`、`waitForResponse`、`waitForRequest`、`waitForDownload`、`waitForPopup()`、`handleDialogs()`、`dialogs()`、`pdf()`、`dragAndDrop(a, b)`、`goBack()`、`goForward()`、`reload()`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`waitForURL(网址、通配符或正则)`、`waitForLoadState()`、`waitForTimeout(ms)`、`keyboard.press/type`、`screenshot({fullPage})`，以及按 CSS 直接操作的 `fill`、`click`、`press`、`selectOption` 等 |
-| 定位 | `page.locator(css)`、`getByRole(role, {name})`、`getByText`、`getByLabel`、`getByPlaceholder`、`getByTestId`、`getByAltText`、`getByTitle`，可以链式缩小范围，可用 `nth(i)`、`first()`、`last()` |
-| locator 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(key 或组合键)`、`type(text)`、`check`、`uncheck`、`selectOption(value)`、`setInputFiles(路径或路径数组)`、`dragTo(locator)`、`scrollIntoViewIfNeeded`、`screenshot()` |
-| locator 读取 | `textContent`、`innerText`、`innerHTML`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`boundingBox`、`count`、`waitFor({state})`、`evaluate(fn(el, arg))` |
-| 断言 | `expect(locator)` 的 `toBeVisible`、`toBeHidden`、`toBeEnabled`、`toBeDisabled`、`toBeChecked`、`toHaveText`、`toContainText`、`toHaveValue`、`toHaveCount`、`toHaveAttribute`、`toHaveClass` 等，`expect(page)` 的 `toHaveURL`、`toHaveTitle`，都支持 `.not`，默认重试 5 秒，只观察不操作 |
-| `browserUse` | `args`、`help()`、`getBrowserState({includeElements:true})`、`close({})`、`targets()`、`attach({targetId})`、`resumeAfterVerification({timeout})` |
+| 定位 | `@引用`、`page.locator(css)`、`getByRole(role, {name})`、`getByText`、`getByLabel`、`getByPlaceholder`、`getByTestId`、`getByAltText`、`getByTitle`，可链式缩小，`nth(i)`、`first()`、`last()` |
+| 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(键或组合键)`、`type`、`check`、`uncheck`、`selectOption`、`setInputFiles`、`dragTo`、`scrollIntoViewIfNeeded`、`screenshot()` |
+| 读取 | `textContent`、`innerText`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`count`、`evaluate(fn(el, arg))` |
+| 断言 | `expect(locator).toBeVisible()`、`toHaveText`、`toHaveValue`、`toHaveCount` 等，`expect(page).toHaveURL/toHaveTitle`，支持 `.not` |
+| `page` | `goto`、`goBack`、`goForward`、`reload`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`frameLocator(css)`、`frames()`、`waitForURL`、`waitForLoadState`、`keyboard.press/type`、`handleDialogs`、`dialogs()`、`waitForPopup()`、`pdf()` |
+| `browserUse` | `args`、`help`、`snapshot`、`observe`、`events`、`frames`、`signInState`、`getBrowserState`、`status`、`newTab`、`targets`、`attach`、`closeTab`、`detach`、`close`、`extensions`、`openExtensionPage`、`resumeAfterVerification` |
 
-`press` 按一个键或组合键：Enter、Tab、Escape、Backspace、Delete、Insert、方向键、Home、End、PageUp、PageDown、Space、F1 到 F12 或单个字符，前面可以加 `Control+`、`Shift+`、`Alt+`、`Meta+`、`ControlOrMeta+`，例如 `Control+A`、`Shift+Tab`。`<select>` 用 `selectOption`，按 value 或可见文字选择，`fill` 对它会立即报 `not_editable`。
+- 定位必须正好匹配一个元素。匹配到多个会报 `AMBIGUOUS` 并列出候选（带引用），选其中一个再做。
+- `click`、`fill` 默认最多等 6.5 秒，直到元素可见、可用、没有被遮挡，然后发送真实的鼠标和键盘输入。失败会说明原因：`not_found`、`disabled`、`covered`、`not_editable`、`not_visible`。
+- `page.evaluate` 的函数在页面里运行，看不到脚本里的变量，要用的值作为第二个参数传入。
+- 调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。
 
-调用不存在的方法会直接报 `unsupported`，不会静默返回 `undefined`。原生后端没有按索引点击、`page.on`、`waitForEvent`、跨进程的跨域 iframe、命名 profile 和 `attach_images`，也不会替人完成人机验证。`page.route` 和 `context` 的 cookie 接口要宿主开启才能用。
+## iframe 和 Shadow DOM
 
-## 等待、弹窗、iframe、下载
+- 快照已经包含所有 iframe（同域、跨域、独立进程的都算）和打开的 Shadow DOM，直接用引用最简单。
+- 也可以 `page.frameLocator('#pay').getByLabel('卡号').fill(…)`，嵌套 iframe 就链式写多层。`browserUse.frames()` 列出所有 frame（地址脱敏、所属进程、是否被遮挡）。
+- 被页面上打开的模态框挡住的 iframe 不能操作，会报 `covered`，先处理对话框。
+- 普通 CSS 和 `getBy*` 会穿透打开的 Shadow DOM；封闭的 Shadow DOM 读不到。
 
-- **等网络：** 先创建等待，再做触发它的操作，最后 await：`const r = page.waitForResponse('**/api/items*'); await page.click('#load'); const res = await r; return await res.json();`。也有 `res.status()`、`res.ok()`、`res.text()` 和 `page.waitForRequest`。
-- **下载：** 同样先 `const d = page.waitForDownload()`，点击后 `await d`，得到保存路径和网站给的文件名。只在 browser-use 自己启动的 Chrome（或宿主给了下载目录）里可用。
-- **新标签：** 页面打开新标签后，`await page.waitForPopup()` 会切过去，之后的 `page` 就是新标签。
-- **对话框：** alert 总是确认；confirm、prompt、beforeunload 默认取消。要确认就先 `await page.handleDialogs({confirm: 'accept', prompt: 'accept', promptText: '内容'})`，`page.dialogs()` 能看到最近的对话框。
-- **iframe：** `page.frameLocator('#frame').getByLabel('姓名').fill('…')`。跨域且在独立进程里的 iframe 会报 `cross_origin_frame`，这时直接打开它的地址，或用 `targets()`、`attach()`。
-- **拖拽：** `await page.locator('#a').dragTo(page.locator('#b'))`。
-- **PDF：** `await page.pdf()` 返回保存路径。
-- **请求拦截和 cookie：** 宿主开启后才能用。`page.route('**/api/*', {fulfill: {json: {...}}})`、`{abort: true}`、`{continue: {headers}}`，`page.unroute()` 取消；`context.cookies()`、`context.addCookies([...])`、`context.clearCookies({name})`。
+## 标签页和弹窗
 
-## Vault（dcl 原生后端）
+- 页面打开新标签（含 OAuth 登录弹窗）时：`const p = page.waitForPopup(); await page.click('#connect'); await p;` 之后的 `page` 就是新标签。弹窗自己关掉后，下一次读取会回到剩下的标签并提示；这时的操作不会发出，先看页面再做。
+- `browserUse.newTab(url)` 在这个任务自己的浏览器里开新标签；`browserUse.targets()` 列出标签，另一次调用里 `browserUse.attach({targetId})` 切过去。
+- 对话框：alert 总是确认；confirm、prompt、beforeunload 默认取消，要确认先 `page.handleDialogs({confirm: 'accept'})`。
 
-- 和 dsb 后端一样：凭据写成 `args` 里的 `vault://名称/字段`，脚本用 `browserUse.args` 取值。这次调用的结果、日志、报错和对话框都不回传，只说成功或第几步失败；之后用不带 Vault 参数的调用查看页面。
-- `browserUse.saveToVault()` 和 `browserUse.openLoginLink()` 的写法、参数和限制与 dsb 后端相同，只能在 HTTPS 页面上用。独立的 browser-use 命令不接受 Vault 引用。
+## 结果未知与恢复
 
-## 选择器与等待
-
-- 优先用 `getByRole`、`getByLabel`、`getByText` 这类按用户所见来定位的写法，比长 CSS 路径更稳。名字和文字默认不区分大小写、按包含匹配，要精确匹配传 `{exact: true}`，也可以传正则。
-- 定位必须正好匹配一个元素。匹配到多个会报 `several_matches`：换更精确的 CSS，或者确实要第几个时用 `nth(i)`、`first()`、`last()`（负数从末尾数）。
-- 不知道选什么时，先读状态：`return await browserUse.getBrowserState({includeElements:true})`。每个可操作元素带角色、名称和一个已验证唯一的 `selector`，下一步直接用这个选择器。不要按索引操作，索引在导航后会失效。
-- `click`、`fill` 默认最多等 6.5 秒，直到元素可见、可用、没有被遮挡，然后发送真实的鼠标和键盘输入。超时会说明原因：`not_found`、`disabled`、`covered`、`not_editable`、`not_visible`。可以传 `{timeout: 毫秒}`。
-- 用 `locator(css).waitFor()` 等待结果出现，不要用固定延时。
-- 每次调用最多 200 个页面步骤，总时长由 `timeout_ms` 控制（默认 300000）。
-
-## page.evaluate
-
-函数在页面里运行，看不到脚本里的变量。要用的值作为第二个参数传入，必须能转成 JSON：
-
-```js
-const id = browserUse.args.id;
-return await page.evaluate(id => document.getElementById(id).textContent, id);
-```
-
-写成 `page.evaluate(() => document.getElementById(id))` 会在页面里报 `id is not defined`。没有限时的页面调用 90 秒后按结果未知处理。
-
-## 结果、截图与状态
-
-- 只返回需要的字段，不要返回整页 HTML。
-- `state:true` 会附上最终 URL（去掉查询串）和标题，适合点击、填写或导航之后。
-- `page.screenshot()` 不接受参数，宿主把图片存到受控目录，返回路径和尺寸。
-- 页面弹出的 alert 会被接受，confirm、prompt、beforeunload 会被取消，结果里的 `notices` 会说明。页面打开新标签页时只报告，原页面继续受控。下载一律拒绝。
-
-## 失败与不重放
-
-- 校验错误（参数、选择器写法、不支持的方法、Vault 引用）在发送任何操作之前就会拒绝，可以改正后再试。
-- 报 `OUTCOME_UNKNOWN` 说明某个可能改变页面的操作已经发出、结果不知道。绝不重放同一段脚本。只能先做只读检查，例如 `{"code":"return await page.evaluate(() => location.origin)","ensure_page":false}`，然后在页面或服务端核对业务结果。
+- 校验错误（参数、选择器、不支持的方法）在发送任何操作之前就会拒绝，报 `NOT_DISPATCHED` 或 `NOT_RUN`，改正后可以重试。
+- 报 `OUTCOME_UNKNOWN` 说明某个可能改变页面的操作已经发出、结果不知道。绝不重放同一段脚本。先做只读检查，例如 `{"code":"return await page.evaluate(() => location.origin)","ensure_page":false}`，再在页面或服务端核对业务结果。
 - 脚本自己 `catch` 掉错误再返回成功，结果仍然算未知。
-- `Busy` 表示同一会话的另一次调用正在运行，或者另一个 dcl 进程控制着这个会话的页面。等它结束，不要强制重启。
-- 页面所在的浏览器退出或崩溃后，绑定还在，但页面没了。`ensure_page:false` 时不会新开页面；需要时省略它，会开一个新页面，原来的登录状态不会带过来。
+- `Busy` 表示同一会话的另一次调用正在运行。等它结束，不要强制重启。
+- 页面所在的浏览器退出后，`ensure_page:false` 不会新开页面；省略它会开新页面，临时 profile 的登录状态不会带过来。
+
+## Vault 登录
+
+- 凭据写成 `args` 里的 `vault://名称/字段`，脚本用 `browserUse.args` 取值。这次调用的结果、日志、报错和对话框都不回传，只说成功或第几步失败，并附一行固定的 `Page now:` 说明页面接下来要什么。之后用不带 Vault 参数的调用查看页面。
+- `browserUse.signInState()` 返回固定词（如 `password_required`、`verification_required`、`credentials_rejected`），不返回页面文字。
+- `browserUse.saveToVault()` 和 `browserUse.openLoginLink()` 只能在 HTTPS 页面上、由用户直接发起的调用里用，详见 dc-vault。
+- ToolScript、子代理和远程主机（`host:"remote"`）里不能用 Vault。浏览器里有用户没信任的扩展时会报 `VAULT_EXTENSIONS`。
 
 ## 人机验证
 
-- 页面要求证明“你是人”（Cloudflare、reCAPTCHA、hCaptcha 等验证页或验证框）时，`goto` 会报 `human_verification`，`getBrowserState()` 的结果里也会有 `humanVerification`。
-- 不要尝试点击、绕过或破解验证。告诉用户在打开的 Chrome 窗口里自己完成。
-- 用户说完成后，在新的一次调用里执行 `return await browserUse.resumeAfterVerification()`。它只等待验证消失（默认最多 120 秒，可传 `{timeout}`），不发送任何输入，通过后返回 `{cleared:true, url, title}`，然后接着做原来的事。
-- 无头浏览器没有窗口，人无法完成验证。
+- 页面要求证明“你是人”时，`goto` 会报 `human_verification`。不要点击、绕过或破解验证，告诉用户在打开的 Chrome 窗口里自己完成。
+- 用户说完成后，新的一次调用里执行 `return await browserUse.resumeAfterVerification()`，它只等待验证消失，不发送任何输入。
 
-## 扩展页面与文件上传
+## 地址和隐私
 
-扩展只有宿主能在命令行打开，脚本不能自己打开，目前只有独立的 `browser-use` 命令支持。上传在 browser-use 和 dcl 原生后端里都能用。
+- 结果里的地址会隐去敏感参数（令牌、code、state、签名、密码等），普通业务参数和 `#/路由` 保留。被隐去的值显示成 `{browser.env.名字}`，原样传回 `page.goto()` 就能用，值本身不会出现在对话里。
+- 不要返回 cookie、token 或整页内容。
 
-- `browser-use start --extension 目录` 加载未打包的扩展（可重复），返回 `extensions` 里的扩展 ID；之后脚本可以 `page.goto('chrome-extension://ID/options.html')`。别的扩展的页面一律拒绝。连用户自己的浏览器时用 `--allow-extension ID`，browser-use 不往别人的浏览器里装扩展。
-- `locator.setInputFiles('/路径/a.jpg')` 或 `page.setInputFiles(css, ['a.txt', 'b.txt'])` 可以上传本机任何文件，敏感文件除外：SSH 和 GPG 密钥、`.pem` 等证书和密钥文件、`.env`、`.netrc`、云服务和包仓库凭据、shell 历史、密码库、浏览器 profile 和 dcl 自己的数据目录，这些报 `sensitive_file`。相对路径先找暂存区，再找当前目录。每个文件最大 50MB，最多 32 个；目标必须是 type=file 的 input，单选框只能放一个文件。
-- 浏览器在另一台机器上时（`--endpoint` 连的浏览器），文件内容会直接送进页面，不需要文件在那台机器上。
-- 暂存区对应 dsb 的 upload 接口：`browser-use upload 文件 [--name 新名字]`、`browser-use upload --stdin --name 名字`、`browser-use uploads`、`browser-use upload --delete 名字`；`serve` 里用 `{"op":"upload","filename":…,"contentBase64":…}`。回执里的 `relativePath` 可以直接交给 `setInputFiles`。
-- 宿主传 `--upload-dir 目录` 时，只能上传这个目录和暂存区里的文件，其他报 `outside_upload_dir`。
+## Profile 和生命周期
+
+- 默认是临时 profile，关闭后删除。要保留登录状态，在调用里传 `"profile":"名字"`（和 `code` 并列，不写在代码里）。同一个 profile 一次只能被一个任务用，否则报 `PROFILE_BUSY`；已有页面用的是别的 profile 时报 `PROFILE_MISMATCH`，先 `browserUse.close({})`。
+- `browserUse.status()` 说明当前用的 profile、浏览器和标签。`browserUse.close({})` 结束这个任务启动的浏览器（持久 profile 保留）；`closeTab()` 只关这个任务能关的标签；`detach()` 断开接管的别人的标签，不关闭它。
+- 用户在终端里管理：`dcl browser profiles`、`dcl browser delete-profile 名字 --yes`。不要替用户删除 profile。
+
+## Chrome 扩展
+
+- 扩展只装在持久 profile 上，由用户在终端设置，脚本不能安装：`dcl browser extensions add --profile 名字 解压目录`，还有 `list`、`remove`、`enable`、`disable`、`trust`（允许它和 Vault 同在）、`on`（让这个 profile 保留用户从 Chrome 网上应用店装的扩展）、`off`。临时 profile 没有扩展。
+- 脚本里：`browserUse.extensions()` 列出扩展和它们的 options/popup 页；`browserUse.openExtensionPage({id, page: 'options'})` 打开选项页，之后像普通页面一样操作。扩展和设置在浏览器重启后都还在，不同 profile 互不影响。
 - 完整案例：[ZeroOmega 安装与自动切换](references/cases/zeroomega-proxy-setup.md)。
 
-## 连接已有的浏览器（本机或远程 Windows/Linux）
+## 截图、上传、下载
 
-由运行 dcl 的人配置，模型不能在脚本里指定地址。
+- 优先用快照。`page.screenshot({fullPage})` 和 `locator.screenshot()` 把图片存到受控目录并返回路径；调用里加 `"attach_images":true` 会把这次调用最后两张截图附给你看（带 Vault 参数的调用不行）。
+- `locator.setInputFiles('/路径/a.jpg')` 可以上传本机任何文件，敏感文件除外（SSH/GPG 密钥、证书、`.env`、云凭据、密码库、浏览器 profile 等，报 `sensitive_file`）。
+
+## ToolScript、远程项目、已有浏览器
+
+- ToolScript 里的 `tools.call('Browser', …)` 由当前会话执行，用的是同一个页面，但不能用 Vault 和登录链接。
+- 远程项目（`dcl --ssh`）里 Browser 默认在用户自己的电脑上运行；要访问只有远程主机能到的页面或调试端口，传 `host:"remote"`，那台主机上需要有 Chrome。
+- 连接已有浏览器由运行 dcl 的人配置，模型不能在脚本里指定地址：`DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222`（远程地址还要 `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1`，最好走 SSH 隧道）。连接后默认新开一个标签，只控制它；要操作对方已打开的页面先 `browserUse.targets()`，再 `browserUse.attach({targetId})`。
+
+## 独立 browser-use 命令
+
+给其他程序或 agent 用，和内置 Browser 是同一个引擎：
 
 ```bash
-export DEEPSEEK_CODE_BROWSER_BACKEND=native
-export DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222   # 或 ws://…/devtools/browser/<id>
+browser-use start [--headless] [--extension 解压目录]
+browser-use --compact <<'JS'
+await page.goto('https://example.com');
+return await browserUse.snapshot();
+JS
+browser-use snapshot | profiles | extensions | doctor | status | stop
 ```
 
-- 对方浏览器用 `--remote-debugging-port=9222` 启动。新版 Chrome 只在本机回环地址上监听调试端口，远程机器上的浏览器通过 SSH 隧道转到本机端口最稳妥：`ssh -N -L 9222:127.0.0.1:9222 user@remote-host`。
-- CDP 协议本身没有认证。地址不在本机时，必须同时设置 `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1` 才会连接；不要把调试端口直接暴露在网络上。也支持 `https://` 和 `wss://`，证书按公共根证书校验。
-- 连接后默认新开一个标签页，只控制这个标签，关闭时只关这个标签，不关对方的浏览器，也不改对方浏览器的下载设置。
-- 要操作对方已经打开的页面（包括 Windows 上开启了 CDP 的 WebView2 应用）：先 `return await browserUse.targets()` 列出页面，再用另一次调用 `{"code":"return await browserUse.attach({targetId: browserUse.args.id})","args":{"id":"…"},"ensure_page":false}` 切换过去。接管的页面关闭时只断开连接。
-- macOS 的 WKWebView 和 Linux 的 WebKitGTK 不支持 CDP，连不上。
+- `run` 默认输出一行 JSON（兼容旧调用方）；`--output compact|json|debug`（或 `--compact`、`--json`）。`serve` 始终是一行一个 JSON 的请求和回复。
+- `start --extension` 会记住扩展，之后 `start` 自动带上；`--no-extensions` 不带。`doctor` 检查 Chrome、用户、显示器和会话状态。
+- 不接受 Vault 引用。

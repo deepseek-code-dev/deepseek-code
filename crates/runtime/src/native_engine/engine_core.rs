@@ -1393,32 +1393,15 @@ impl QueryEngine {
         let probe_browser = customization.loading("Browser").on_demand
             && !customization.tool_loading.contains_key("Browser")
             && !customization.is_disabled("Browser");
-        let backend_kind = crate::tools::browser::native::selected();
-        let (browser, browser_available) = if !probe_browser {
-            (None, false)
-        } else if !matches!(backend_kind, Ok(crate::tools::browser::native::Kind::Dsb)) {
-            // Native (or an invalid choice): a bounded local check only. No
-            // dsb discovery, port probe or binding happens in this mode.
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            let available = backend_kind.is_ok()
-                && *options.browser_resident.get_or_insert_with(crate::tools::browser::native::available);
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            let available = false;
-            (None, available)
-        } else {
-            use crate::tools::browser::Backend;
-            let backend = match options.browser_resident {
-                Some(true) => Backend::discover().ok(),
-                Some(false) => None,
-                None => {
-                    let backend = Backend::probe().await;
-                    options.browser_resident = Some(backend.is_some());
-                    backend
-                }
-            };
-            let available = backend.is_some();
-            (backend, available)
-        };
+        // A bounded local check only (is Chrome there); nothing is started,
+        // probed or bound. A refused setting (`dsb`) leaves the tool offline
+        // and its calls explain the migration.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let browser_available = probe_browser
+            && crate::tools::browser::native::is_selected()
+            && *options.browser_resident.get_or_insert_with(crate::tools::browser::native::available);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let browser_available = false;
         let customization = customization
             .with_browser_available(browser_available)
             .with_edit_profile(edit_tool_profile);
@@ -2283,8 +2266,7 @@ impl QueryEngine {
         .with_read_only_shell(agent_read_only)
         .with_prompt_profile(prompt_profile)
         .with_edit_tool_profile(edit_tool_profile)
-        .with_native_browser(browser.is_none() && browser_available)
-        .with_browser(browser)
+        .with_native_browser(browser_available)
         .with_turn_context(turn_context)
         .with_bundled_resources(self.bundled_resources.clone())
         .with_search_config_path(search_config_path)

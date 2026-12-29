@@ -124,13 +124,13 @@ impl ToolLoopExecutor {
         &mut self,
         tools: &[crate::tools::ToolDefinition],
     ) -> Option<String> {
-        use crate::tools::browser::{binding_hint, UNBOUND};
+        use crate::tools::browser::UNBOUND;
         if !tools.iter().any(|tool| tool.name == "Browser") {
             self.browser_binding = None;
             return None;
         }
         let root = crate::data_layout::data_root_of(self.search_config_path.as_deref()?)?;
-        let hint = binding_hint(root, self.conv_id.as_deref()?, self.browser.as_ref());
+        let hint = self.browser_hint(root, self.conv_id.as_deref()?);
         let previous = self
             .browser_binding
             .replace((self.context_boundary(), hint.clone()));
@@ -164,7 +164,7 @@ impl ToolLoopExecutor {
         let Some(session) = self.conv_id.as_deref() else {
             return;
         };
-        let hint = crate::tools::browser::binding_hint(root, session, self.browser.as_ref());
+        let hint = self.browser_hint(root, session);
         let last = messages.iter().rev().find_map(|message| {
             let row = serde_json::to_value(message).ok()?;
             crate::tools::browser::last_binding(&row, &hint)

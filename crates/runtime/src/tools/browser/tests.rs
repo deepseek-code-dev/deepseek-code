@@ -1,13 +1,78 @@
 use super::*;
-use axum::{
-    extract::State,
-    routing::{get, post},
-    Json, Router,
-};
 use std::sync::{Arc, Mutex};
 
-type Calls = Arc<Mutex<Vec<Value>>>;
+pub(crate) type Calls = Arc<Mutex<Vec<Value>>>;
 
+/// A Browser for tests of the tool loop: it answers by the code it is sent,
+/// with the same failure kinds and recovery targets as the real one, and
+/// records every call. It opens no page and starts no Chrome.
+#[derive(Clone)]
+pub(crate) struct Fake {
+    pub(crate) calls: Calls,
+}
+
+pub(crate) async fn mock() -> (Fake, Calls) {
+    let calls = Calls::default();
+    (Fake { calls: calls.clone() }, calls)
+}
+
+const FAKE_BASE: &str = "fake";
+
+impl Fake {
+    /// The binding line: the task of the last call, as the real Browser binds it.
+    pub(crate) fn hint(&self) -> String {
+        let calls = self.calls.lock().unwrap();
+        match calls.iter().rev().find(|call| call["code"] != ORIGIN_CHECK) {
+            Some(call) => bound(call["id"].as_i64().unwrap_or(72)),
+            None => UNBOUND.into(),
+        }
+    }
+
+    pub(crate) async fn execute(&self, root: &Path, session: &str, input: &Value) -> Result<Value> {
+        let code = input["code"].as_str().context("Expected JavaScript in code")?.to_owned();
+        let id = input.get("task_id").map(task_number).transpose()?.unwrap_or(72);
+        self.calls.lock().unwrap().push(json!({"id":id,"code":code,"args":input["args"]}));
+        let reply = match code.as_str() {
+            "busy" => return Err(failure(Some(BrowserFailure::Busy), format!("{}\nAnother Browser call of this session is running; no script sent", bound(id)))),
+            "throw Error('oops')" | "null response" => {
+                return Err(BrowserError {
+                    kind: Some(BrowserFailure::OutcomeUnknown),
+                    message: format!("{}\nA page action was sent and its result is unknown: oops. failedStep: script", bound(id)),
+                    target: Some(BrowserTarget { base: FAKE_BASE.into(), session: session.into(), id }),
+                }
+                .into())
+            }
+            "return await page.url()" => json!({"ok":true,"data":{"result":"about:blank"}}),
+            _ => json!({"ok":true,"data":{"result":"Fixture"}}),
+        };
+        output::render(root, id, &reply).map(Value::String)
+    }
+}
+
+impl CheckOrigin for Fake {
+    fn check_origin<'a>(
+        &'a self,
+        _root: &'a Path,
+        session: &'a str,
+        target: &'a BrowserTarget,
+    ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a {
+        async move {
+            if target.base != FAKE_BASE || target.session != session {
+                return OriginCheck::Failed;
+            }
+            let mut calls = self.calls.lock().unwrap();
+            let first = !calls.iter().any(|call| call["code"] == ORIGIN_CHECK);
+            calls.push(json!({"id":target.id,"code":ORIGIN_CHECK,"args":{}}));
+            match target.id {
+                76 => OriginCheck::Closed,
+                73 if first => OriginCheck::Failed,
+                _ => OriginCheck::Checked,
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn encrypted_fixture(args: &Value) -> Value {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use ring::{aead, agreement, rand::SystemRandom};
@@ -39,898 +104,39 @@ fn encrypted_fixture(args: &Value) -> Value {
     json!({"key":STANDARD.encode(public),"nonce":STANDARD.encode([0;12]),"data":STANDARD.encode(data)})
 }
 
-pub(crate) async fn mock() -> (Backend, Calls) {
-    async fn tasks(State(calls): State<Calls>) -> Json<Value> {
-        let mut tasks = vec![json!({"id":72}), json!({"id":"9007199254740993"})];
-        for call in calls.lock().unwrap().iter() {
-            if call["method"] == "start" && call["id"] != "13" {
-                tasks.push(json!({"id":call["id"],"profile":call["params"]["profile"]}));
-            }
-        }
-        Json(json!({"ok":true,"data":{"tasks":tasks}}))
-    }
-    async fn command(State(calls): State<Calls>, Json(body): Json<Value>) -> Json<Value> {
-        calls.lock().unwrap().push(body.clone());
-        if body["method"] == "start" {
-            return Json(json!({"ok":body["id"] != "13", "msg":"DISPLAY_UNAVAILABLE"}));
-        }
-        assert_eq!(body["method"], "run_script");
-        let data = match body["params"]["code"].as_str().unwrap() {
-            ORIGIN_CHECK if body["id"] == "76" => {
-                return Json(json!({"ok":false,"msg":"Target page, context or browser has been closed\nprivate"}));
-            }
-            ORIGIN_CHECK => {
-                let first = calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|call| call["params"]["code"] == ORIGIN_CHECK)
-                    .count()
-                    == 1;
-                if body["id"] == "73" && first {
-                    return Json(json!({"ok":false,"msg":"private","data":{"actionStatus":"unknown"}}));
-                }
-                json!({"result":"https://example.test","logs":["private"],"state":"private"})
-            }
-            "null response" => return Json(Value::Null),
-            "await page.screenshot()" | "await page.screenshot(); throw Error()" => {
-                let png = images::tests::fixture(image::ImageFormat::Png);
-                return Json(
-                    json!({"ok":body["params"]["code"] == "await page.screenshot()",
-                    "data":{"images":[png],"result":"Fixture"}}),
-                );
-            }
-            include_str!("save.js") => {
-                let args = &body["params"]["args"];
-                let result = match args["selector"].as_str() {
-                    Some("#masked") => json!({"refused":"masked"}),
-                    Some("#spoof") => json!({"refused":"issued-fixture"}),
-                    _ => encrypted_fixture(args),
-                };
-                json!({"result":result,"logs":["issued-fixture".repeat(1000)]})
-            }
-            "simulate challenge" => json!({"state":{"text":"请完成人机验证"}}),
-            // Only known flags may pass. The rest stands for page text.
-            include_str!("sign_in.js") => {
-                json!({"result":{"account":false,"password":false,"code":true,
-                    "email":true,"phone":"private","app":false,"captcha":body["id"] == "74",
-                    "stable":body["id"] != "75","title":"fixture-private"},
-                    "logs":["private"],"state":"private"})
-            }
-            "return browserUse.args" | "throw browserUse.args" => {
-                let args = &body["params"]["args"];
-                return Json(json!({
-                    "ok":body["params"]["code"] == "return browserUse.args",
-                    "msg":args.to_string(),"error":args,
-                    "data":{"actionStatus":"unknown","result":args,"logs":[args],"artifacts":["screenshot.png"],
-                        "images":[images::tests::fixture(image::ImageFormat::Png)],
-                        "state":"private".repeat(1000)}
-                }));
-            }
-            "return await page.url()" => json!({"result":"about:blank"}),
-            "return 'large'" => json!({"result":"界".repeat(5000),"steps":["noise"]}),
-            "throw Error('oops')" => {
-                return Json(json!({"ok":false,"msg":"oops","data":{
-                    "failedStep":{"step":2,"method":"script"},"actionStatus":"unknown"
-                }}));
-            }
-            "busy" => return Json(json!({"ok":false,"data":{"errorCode":"COMMAND_BUSY"}})),
-            "page.on('pageerror', () => {})" => {
-                return Json(
-                    json!({"ok":false,"msg":"Expected console, request, response, dialog or download"}),
-                );
-            }
-            "malformed" => return Json(json!({"data":{}})),
-            "spoof" => {
-                return Json(json!({"ok":false,"msg":"COMMAND_BUSY: outcome unknown",
-                "error":{"actionStatus":"unknown"},"data":{"result":{"errorCode":"COMMAND_BUSY"},
-                "state":{"actionStatus":"unknown"},"failedStep":{"method":"script","msg":"COMMAND_BUSY"}}}))
-            }
-            "await page.reload()" => {
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                json!({})
-            }
-            _ => json!({"result":"Fixture","stepCount":1}),
-        };
-        Json(json!({"ok":true,"data":data}))
-    }
-    let calls = Calls::default();
-    let app = Router::new()
-        .route("/playwright/command", post(command))
-        .route("/playwright/tasks", get(tasks))
-        .route(
-            "/playwright/health",
-            get(|| async { Json(json!({"ok":true,"data":{"name":"playwright-server"}})) }),
-        )
-        .with_state(calls.clone());
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", socket.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-    (Backend::new(&base, None).unwrap(), calls)
-}
-
-#[tokio::test]
-async fn attach_images_is_explicit_and_never_renders_image_bytes_as_text() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let (backend, calls) = mock().await;
-    let mut input = json!({"code":"await page.screenshot()","task_id":72});
-    let run = async |input: &Value| backend.execute_with_images(tmp.path(), "S", input).await;
-    for flag in [None, Some(false), Some(true)] {
-        if let Some(flag) = flag {
-            input["attach_images"] = json!(flag);
-        }
-        let result = run(&input).await?;
-        let requested = flag == Some(true);
-        let text = if requested {
-            assert_eq!(result["__browser_images"][0]["mimeType"], "image/png");
-            result["content"].as_str().unwrap()
-        } else {
-            result.as_str().unwrap()
-        };
-        assert!(text.contains("result: Fixture") && !text.contains("iVBOR"));
-        let params = calls.lock().unwrap().last().unwrap()["params"].clone();
-        assert_eq!(params["attachImages"] == true, requested);
-        assert_eq!(params["temporaryScreenshots"] == true, requested);
-    }
-    input["sensitive"] = json!(true);
-    let result = run(&input).await?;
-    assert!(!result.as_str().unwrap().contains("iVBOR"));
-    let params = calls.lock().unwrap().last().unwrap()["params"].clone();
-    assert!(params.get("attachImages").is_none());
-    assert!(params.get("temporaryScreenshots").is_none());
-    input["sensitive"] = json!(false);
-    input["code"] = json!("await page.screenshot(); throw Error()");
-    let failure = run(&input).await.unwrap_err().to_string();
-    assert!(failure.contains("FAILED") && !failure.contains("iVBOR"));
-    input["attach_images"] = json!("true");
-    assert!(run(&input)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("Expected boolean attach_images"));
-    assert_eq!(calls.lock().unwrap().len(), 5);
-    Ok(())
-}
-
-#[tokio::test]
-async fn only_task_discovery_retries_a_transient_server_error() -> Result<()> {
-    use axum::http::StatusCode;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let reads = Arc::new(AtomicUsize::new(0));
-    let writes = Arc::new(AtomicUsize::new(0));
-    let app = Router::new()
-        .route(
-            "/playwright/tasks",
-            get({
-                let reads = reads.clone();
-                move || async move {
-                    match reads.fetch_add(1, Ordering::SeqCst) {
-                        1 => Ok(Json(json!({"ok":true,"data":{"tasks":[{"id":72}]}}))),
-                        4 => Err(StatusCode::FORBIDDEN),
-                        5 => Ok(Json(json!({"ok":true,"data":{"tasks":[],"launching":{}}}))),
-                        _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
-                    }
-                }
-            }),
-        )
-        .route(
-            "/playwright/command",
-            post({
-                let writes = writes.clone();
-                move || async move {
-                    writes.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-            }),
-        );
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let backend = Backend::new(&format!("http://{}", socket.local_addr()?), None)?;
-    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-
-    assert!(backend.task_active(72).await?);
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        classify_failure(&backend.task_active(72).await.unwrap_err()),
-        None
-    );
-    assert_eq!(reads.load(Ordering::SeqCst), 4);
-    assert!(backend.task_active(72).await.is_err());
-    assert_eq!(reads.load(Ordering::SeqCst), 5);
-    let busy = backend.task_active(72).await.unwrap_err();
-    assert_eq!(classify_failure(&busy), Some(BrowserFailure::Busy));
-    assert!(busy.to_string().contains("no script sent"));
-    let err = backend
-        .command(72, "run_script", json!({}), Duration::from_secs(2))
-        .await
-        .unwrap_err();
-    assert_eq!(classify_failure(&err), Some(BrowserFailure::OutcomeUnknown));
-    assert_eq!(writes.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[test]
-fn withheld_failures_name_the_step_but_never_a_value() {
-    let code = "const p = page;\nif (new URL(p.url()).origin !== 'x') return;\nawait p.locator('#otp').press('Enter');";
-    let missing = withheld_failure(
-        &json!({"data":{"cause":{"type":"ReferenceError","missing":"URL"},"failedStep":{"method":"script"}}}),
-        code,
-    );
-    assert!(missing.starts_with("Failed: URL is not defined in scripts\n"), "{missing}");
-    let property = withheld_failure(&json!({"data":{"cause":{"type":"TypeError","property":"origin"}}}), code);
-    assert!(property.starts_with("Failed: the value before .origin is undefined or null\n"), "{property}");
-    let press = withheld_failure(
-        &json!({"data":{"cause":{"type":"Error","line":3},"failedStep":{"method":"locator.press","reason":"not_found"}}}),
-        code,
-    );
-    assert!(press.starts_with("Failed: line 3, in press(), no matching element"), "{press}");
-    let hostile = withheld_failure(
-        &json!({"msg":"hunter2","data":{"cause":{"type":"hunter2","line":948271,"missing":"hunter2","property":"hunter2"},
-            "frame":"hunter2","errorCode":"hunter2","failedStep":{"method":"page.hunter2","reason":"hunter2"}}}),
-        code,
-    );
-    assert!(hostile.starts_with("The message is withheld"), "{hostile}");
-    assert!(!hostile.contains("hunter2") && !hostile.contains("948271"), "{hostile}");
-}
-
-#[tokio::test]
-async fn vault_only_expands_script_args_and_withholds_echoes_and_artifacts() -> Result<()> {
-    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
-
-    let (b, calls) = mock().await;
+fn a_vault_save_takes_only_authenticated_ciphertext_for_a_new_field() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let vault = Vault::open(root)?;
+    let vault = deepseek_code_vault::Vault::open(tmp.path())?;
     vault.initialize(Some("fixture passphrase"))?;
-    let secret = "fixture-\"secret\\value";
-    let values = Fields::from([("token".into(), Zeroizing::new(secret.to_owned()))]);
-    for (name, enabled) in [("login", true), ("disabled", false)] {
-        vault.save(
-            &Entry {
-                name: name.into(),
-                fields: vec!["token".into()],
-                enabled,
-                ..Entry::default()
-            },
-            &values,
-        )?;
-    }
-    let mut input = json!({"code":"return browserUse.args","task_id":72,
-        "args":{"nested":[false, 3, {"header":"Bearer vault://login/token"}]},
-        "state":true,"attach_images":true,"description":"Check login"});
-    assert!(b.execute(root, "V", &input).await.is_err());
-    let target = crate::tools::vault::scope(Some(vault), async {
-        for bad in [
-            json!({"code":"return 'vault://login/token'"}),
-            json!({"code":"return 1","args":{"a":["vault://login/token",{"vault://login/token":1}]}}),
-            json!({"code":"return 1","task_id":72,"args":{"a":["vault://login/token","vault://missing/token"]}}),
-            json!({"code":"return 1","task_id":72,"args":{"a":"vault://disabled/token"}}),
-        ] {
-            let err = b.execute(root, "V", &bad).await.unwrap_err();
-            assert!(!format!("{err:#}").contains("fixture-"));
-        }
-        assert!(calls.lock().unwrap().is_empty());
-        let success = b.execute(root, "V", &input).await?;
-        input["code"] = json!("throw browserUse.args");
-        input["sensitive"] = json!(false);
-        let failure = b.execute(root, "V", &input).await.unwrap_err();
-        let target = unknown_target(&failure).unwrap().clone();
-        assert_eq!(classify_failure(&failure), Some(BrowserFailure::OutcomeUnknown));
-        assert!(success.starts_with(&format!("run_script OK\n{}\nThe result is withheld", bound(72))), "{success}");
-        let failure = format!("{failure:#}");
-        assert!(failure.contains("The message is withheld"), "{failure}");
-        assert!(!failure.contains("Page now:"));
-        assert!(success.contains("\nPage now: it asks for a verification code (the page mentions email)."), "{success}");
-        for text in [&success, &failure] {
-            assert!(!text.contains("fixture-") && !text.contains("private") && !text.contains("screenshot"), "{text}");
-        }
-        Ok::<_, anyhow::Error>(target)
-    })
-    .await?;
-    assert_eq!(b.check_origin(root, "another", &target).await, OriginCheck::Failed);
-    let mut wrong_task = target.clone();
-    wrong_task.id = 73;
-    assert_eq!(b.check_origin(root, "V", &wrong_task).await, OriginCheck::Failed);
-    assert_eq!(b.check_origin(root, "V", &target).await, OriginCheck::Checked);
-    assert_eq!(
-        input["args"]["nested"][2]["header"],
-        "Bearer vault://login/token"
-    );
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
-    assert_eq!(calls[1]["params"]["code"], include_str!("sign_in.js"));
-    assert_eq!(calls[3]["params"]["code"], ORIGIN_CHECK);
-    assert_eq!(calls[3]["params"]["args"], json!({}));
-    for look in calls.iter().skip(1).step_by(2) {
-        assert!(!look.to_string().contains("fixture-"));
-    }
-    for call in calls.iter().step_by(2) {
-        assert_eq!(call["method"], "run_script");
-        assert_eq!(call["params"]["sensitive"], true);
-        assert!(call["params"].get("attachImages").is_none());
-        assert!(call["params"].get("temporaryScreenshots").is_none());
-        assert!(call["params"].get("description").is_none());
-        assert_eq!(call["params"]["state"], false);
-        assert_eq!(
-            call["params"]["args"],
-            json!({"nested":[false,3,{"header":format!("Bearer {secret}")}]})
-        );
-    }
-    let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");
-    assert!(!dir.exists());
-    Ok(())
-}
-
-#[test]
-fn the_sign_in_state_is_a_fixed_sentence() {
-    let say = |flags: Value| sign_in_state(&json!({"ok":true,"data":{"result":flags}}));
-    let one = |key: &str| {
-        let mut flags = json!({"account":false,"password":false});
-        flags[key] = json!(true);
-        say(flags).unwrap()
-    };
-    assert_eq!(one("password"), "Page now: a password field is shown.");
-    assert_eq!(one("none"), "Page now: no sign-in field is left; confirm the signed-in account.");
-    assert!(one("rejected").contains("not accepted"));
-    assert!(one("captcha").contains("CAPTCHA"));
-    assert_eq!(say(json!("private")), None);
-    assert_eq!(say(json!({"password":"private"})), None);
-    assert_eq!(sign_in_state(&json!({"ok":false,"data":{"result":{"password":true}}})), None);
-}
-
-#[tokio::test]
-async fn vault_save_requires_bound_page_and_authenticated_ciphertext() -> Result<()> {
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let vault = deepseek_code_vault::Vault::open(root)?;
-    vault.initialize(Some("fixture passphrase"))?;
-    let mut input = json!({"code":"browserUse.saveToVault()", "args":{
-        "name":"demo", "field":"token", "origin":"https://example.org", "selector":"#new"}});
-    assert!(b.execute(root, "V", &input).await.is_err());
-    let mixed = json!({"code":"await page.reload(); browserUse.saveToVault()"});
-    let err = b.execute(root, "V", &mixed).await.unwrap_err();
-    assert!(err.to_string().contains("must be the whole script"));
-    crate::tools::vault::scope(Some(vault.clone()), async {
-        assert!(b.execute(root, "V", &input).await.is_err());
-        binding::bind(root, "V", &b, Some(72))?;
-        let remote = Backend::new("https://example.org", None)?;
-        assert!(remote.execute(root, "V", &input).await.is_err());
-        for key in ["state", "task_id"] {
-            let mut bad = input.clone();
-            bad[key] = json!(true);
-            assert!(b.execute(root, "V", &bad).await.is_err());
-        }
-        for (key, value) in [("selector", "vault://demo/password"), ("extra", "ignored")] {
-            let mut bad = input.clone();
-            bad["args"][key] = json!(value);
-            assert!(b.execute(root, "V", &bad).await.is_err());
-        }
-        for origin in ["https://example.org/", "http://example.org", "https://x@y"] {
-            let mut bad = input.clone();
-            bad["args"]["origin"] = json!(origin);
-            assert!(b.execute(root, "V", &bad).await.is_err());
-        }
-        assert!(calls.lock().unwrap().is_empty());
-        input["args"]["selector"] = json!("#tampered");
-        let err = b.execute(root, "V", &input).await.unwrap_err();
-        assert!(!format!("{err:#}").contains("issued-fixture"));
-        assert!(vault.list()?.is_empty());
-        for (selector, reason) in [
-            ("#masked", "value is masked"),
-            ("#spoof", "Vault save failed"),
-        ] {
-            input["args"]["selector"] = json!(selector);
-            let error = format!("{:#}", b.execute(root, "V", &input).await.unwrap_err());
-            assert!(error.contains(reason), "{error}");
-            assert!(!error.contains("issued-fixture"));
-        }
-        input["args"]["selector"] = json!("#new");
-        let saved = b.execute(root, "V", &input).await?;
-        assert_eq!(saved, format!("Saved vault://demo/token\n{}", bound(72)));
-        assert!(b.execute(root, "V", &input).await.is_err());
-        let access = crate::tools::vault::current().unwrap();
-        assert!(access.expand("vault://demo/token")? == "issued-fixture");
-        Ok::<_, anyhow::Error>(())
-    })
-    .await?;
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
-    for call in calls.iter() {
-        assert_eq!(call["params"]["sensitive"], true);
-        assert_eq!(call["params"]["state"], false);
-        assert!(call["params"]["args"].get("name").is_none());
-    }
-    let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");
-    assert!(!dir.exists());
-    Ok(())
-}
-
-#[tokio::test]
-async fn description_is_display_only_and_legacy_sensitive_is_still_accepted() -> Result<()> {
-    let schema = definition().input_schema;
-    assert_eq!(schema["properties"]["description"]["type"], "string");
-    assert!(schema["properties"].get("sensitive").is_none());
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let input = json!({"code":"return await page.url()", "task_id":72,
-        "description":"Check current page", "sensitive":true});
-    b.execute(tmp.path(), "A", &input).await?;
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0]["params"].get("description").is_none());
-    assert_eq!(calls[0]["params"]["sensitive"], true);
-    Ok(())
-}
-
-#[ignore = "the dsb backend: removed in Task 9"]
-#[tokio::test]
-async fn first_script_starts_once_then_reuses_the_saved_task() -> Result<()> {
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    assert!(binding_hint(root, "A", Some(&b)).contains("unbound"));
-    assert!(calls.lock().unwrap().is_empty());
-    let code = "await page.goto(browserUse.args.url);\nreturn await page.title()";
-    let input = json!({"code":code,"args":{"url":"about:blank"},"state":true,"timeout_ms":7000});
-    let result = b.execute(root, "A", &input).await?;
-    assert!(result.contains("result: Fixture"));
-    let reopened = Backend::new(&b.base, None)?;
-    reopened.execute(root, "A", &input).await?;
-    b.execute(root, "B", &input).await?;
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 5);
-    let id = calls[0]["id"].as_str().unwrap();
-    assert!(result.contains(&binding_hint(root, "A", Some(&b))));
-    assert!(binding_hint(root, "A", Some(&b)).contains(&format!("bound (task_id={id})")));
-    assert_eq!(calls[0]["method"], "start");
-    assert_eq!(calls[0]["params"]["headless"], false);
-    assert_eq!(
-        calls[1],
-        json!({"id":id,"method":"run_script","responseMode":"compact",
-        "params":{"code":code,"args":{"url":"about:blank"},"state":true,"timeoutMs":7000,"sensitive":false}})
-    );
-    assert_eq!(calls[1], calls[2]);
-    assert_ne!(calls[3]["id"], id);
-    Ok(())
-}
-
-#[tokio::test]
-async fn named_profile_starts_once_reuses_and_never_closes_another_profile() -> Result<()> {
-    let (backend, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let run = async |input: &Value| backend.execute(tmp.path(), "session", input).await;
-    let named = json!({"code":"return 1", "profile":"work"});
-    run(&named).await?;
-    run(&named).await?;
-    for other in [
-        json!({"code":"return 1","profile":"home"}),
-        json!({"code":"return 1","profile":" "}),
-        json!({"code":"browserUse.start({})","profile":"work"}),
-        json!({"code":"return 1","profile":"work","ensure_page":false}),
+    let access = deepseek_code_vault::References::new(vault.clone());
+    let args = |selector: &str| json!({"name":"demo","field":"token","origin":"https://example.org","selector":selector});
+    for bad in [
+        json!({"name":"demo","field":"token","origin":"https://example.org/","selector":"#new"}),
+        json!({"name":"demo","field":"token","origin":"http://example.org","selector":"#new"}),
+        json!({"name":"demo","field":"token","origin":"https://example.org","selector":"#new","extra":1}),
+        json!({"name":"de mo","field":"token","origin":"https://example.org","selector":"#new"}),
     ] {
-        assert!(run(&other).await.is_err());
+        assert!(save::SavePlan::new(bad, &access).is_err());
     }
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[0]["params"]["profile"], "work");
-    assert!(calls[1..].iter().all(|call| call["method"] == "run_script"));
+    // The page's reply is checked: a refusal names a fixed reason, tampering saves nothing.
+    let plan = save::SavePlan::new(args("#masked"), &access)?;
+    let error = plan.finish(&json!({"refused":"masked"}), &access).unwrap_err();
+    assert!(format!("{error:#}").contains("value is masked"));
+    let plan = save::SavePlan::new(args("#tampered"), &access)?;
+    let sealed = encrypted_fixture(&plan.args);
+    assert!(plan.finish(&sealed, &access).is_err());
+    assert!(vault.list()?.is_empty());
+    let plan = save::SavePlan::new(args("#new"), &access)?;
+    let sealed = encrypted_fixture(&plan.args);
+    assert_eq!(plan.finish(&sealed, &access)?, "Saved vault://demo/token");
+    assert_eq!(&*access.expand("vault://demo/token")?, "issued-fixture");
+    // The same field is never overwritten.
+    assert!(save::SavePlan::new(args("#new"), &access).is_err());
     Ok(())
 }
 
-#[test]
-fn a_profile_is_known_by_its_name_or_its_folder() {
-    use super::http::active_profile;
-    for (task, name) in [
-        (json!({"profile":"work"}), Some("work")),
-        (json!({"profileDir":"/home/u/.config/browseruse/profiles/named/work"}), Some("work")),
-        (json!({"profileDir":"C:\\profiles\\named\\work"}), Some("work")),
-        (json!({"profile":"home", "profileDir":"/p/named/work"}), Some("home")),
-        (json!({"profileDir":"/home/u/.config/browseruse/profiles/shared"}), None),
-        (json!({"id":72}), None),
-    ] {
-        assert_eq!(active_profile(&task), name, "{task}");
-    }
-}
-
-#[tokio::test]
-async fn a_script_that_starts_its_task_finds_none_open() -> Result<()> {
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let code = "await browserUse.start({profile: 'work'});\nreturn 1";
-    b.execute(tmp.path(), "A", &json!({"code":code})).await?;
-    let sent = |calls: &Vec<Value>| calls.iter().map(|c| c["method"].clone()).collect::<Vec<_>>();
-    assert_eq!(sent(&calls.lock().unwrap()), ["run_script"]);
-    // Only a real call counts, and the caller may still ask for a page.
-    b.execute(tmp.path(), "B", &json!({"code":"return browserUse.startHelp"})).await?;
-    b.execute(tmp.path(), "C", &json!({"code":code,"ensure_page":true})).await?;
-    assert_eq!(
-        sent(&calls.lock().unwrap())[1..],
-        ["start", "run_script", "start", "run_script"]
-    );
-    Ok(())
-}
-
-#[ignore = "the dsb backend: removed in Task 9"]
-#[tokio::test]
-async fn ownership_stale_binding_and_failed_start() -> Result<()> {
-    let (mut b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let input = json!({"code":"return await page.title()"});
-    b.execute(
-        root,
-        "A",
-        &json!({"code":"return 1","task_id":"9007199254740993"}),
-    )
-    .await?;
-    b.host_task = Some(123);
-    assert!(binding_hint(root, "H", Some(&b)).contains("task_id=123"));
-    assert!(b.execute(root, "A", &input).await.is_err());
-    b.execute(root, "H", &input).await?;
-    calls.lock().unwrap().clear(); // Simulate a backend restart.
-    b.execute(root, "H", &input).await?;
-    b.host_task = Some(13);
-    let err = b.execute(root, "F", &input).await.unwrap_err();
-    assert_eq!(classify_failure(&err), None);
-    assert!(err.to_string().contains("script not sent"));
-    assert!(err.to_string().contains("Task binding: bound (task_id=13)"));
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[0]["id"], "123");
-    assert_eq!(calls[0]["method"], "start");
-    assert_eq!(calls[1]["method"], "run_script");
-    assert_eq!(calls[2]["method"], "start");
-    Ok(())
-}
-
-#[tokio::test]
-async fn discovery_and_invalid_input_do_not_start_a_task() -> Result<()> {
-    let (mut b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let tool = definition();
-    for hint in [
-        "browserUse.targets",
-        "browserUse.attach",
-        "ensure_page:false",
-        "targetId",
-    ] {
-        assert!(tool.description.contains(hint), "{hint}");
-    }
-    let schema = tool.input_schema;
-    assert_eq!(schema["required"], json!(["code"]));
-    assert!(schema["properties"].get("method").is_none());
-    assert!(schema["properties"].get("steps").is_none());
-    assert!(b.reachable().await);
-    b.host_task = Some(123);
-    for input in [
-        json!({"method":"start"}),
-        json!({"code":"return 1", "steps":[]}),
-        json!({"code":" "}),
-        json!({"code":"x".repeat((1 << 20) + 1)}),
-        json!({"code":"return 1", "args":[]}),
-        json!({"code":"return 1", "task_id":456}),
-        json!({"code":"return 1", "timeout_ms":900001}),
-        json!({"code":"return 1", "state":"yes"}),
-    ] {
-        assert!(b.execute(tmp.path(), "H", &input).await.is_err());
-    }
-    assert!(calls.lock().unwrap().is_empty());
-    assert!(binding::saved(tmp.path(), "H", &b, None)?.is_none());
-    Ok(())
-}
-
-#[test]
-fn only_local_http_may_auto_start() -> Result<()> {
-    let config = json!({"host":"config-host","port":10055});
-    assert_eq!(
-        http::endpoint(None, None, &config)?,
-        "http://config-host:10055"
-    );
-    let v6 = http::endpoint(Some("::1".into()), Some("10050".into()), &config)?;
-    for base in ["http://localhost:10049", "http://127.0.0.1:1234", &v6] {
-        assert!(http::local_start_allowed(base, ""));
-        for flag in ["False", "off", "0", "no"] {
-            assert!(!http::local_start_allowed(base, flag));
-        }
-    }
-    for base in [
-        "https://localhost",
-        "http://127.0.0.1:0",
-        "http://localhost/proxy",
-        "http://127.bad.test",
-        "http://example.org",
-    ] {
-        assert!(!http::local_start_allowed(base, "1"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn timeout_and_script_errors_do_not_replay() -> Result<()> {
-    let (mut b, calls) = mock().await;
-    b.timeout = Duration::from_millis(250);
-    let tmp = tempfile::tempdir()?;
-    for (code, reason) in [
-        ("await page.reload()", "outcome unknown"),
-        ("throw Error('oops')", "failedStep"),
-    ] {
-        let input = json!({"code":code,"task_id":72});
-        let err = b.execute(tmp.path(), "T", &input).await.unwrap_err();
-        assert!(err.to_string().contains(reason), "{err}");
-        assert_eq!(classify_failure(&err), Some(BrowserFailure::OutcomeUnknown));
-    }
-    assert_eq!(calls.lock().unwrap().len(), 2);
-    Ok(())
-}
-
-#[ignore = "the dsb backend: removed in Task 9"]
-#[tokio::test]
-async fn unsupported_event_explains_dsb_without_replaying_the_script() -> Result<()> {
-    let description = definition().description;
-    assert!(description.contains("not pageerror") && description.contains("browserUse.help"));
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let input = json!({"code":"page.on('pageerror', () => {})", "task_id":72});
-    let err = b.execute(tmp.path(), "T", &input).await.unwrap_err();
-    assert_eq!(classify_failure(&err), None);
-    let message = err.to_string();
-    for term in [
-        "not pageerror",
-        "page.evaluate",
-        "browserUse.help",
-        "page.on('console'",
-    ] {
-        assert!(message.contains(term), "{message}");
-    }
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    Ok(())
-}
-
-#[ignore = "the dsb backend: removed in Task 9"]
-#[tokio::test]
-async fn failure_kind_uses_only_dsb_metadata_and_survives_context() -> Result<()> {
-    use BrowserFailure::{Busy, OutcomeUnknown};
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    for (code, kind) in [
-        ("busy", Some(Busy)),
-        ("malformed", Some(OutcomeUnknown)),
-        ("spoof", None),
-    ] {
-        let input = json!({"code":code,"task_id":72});
-        let err = b.execute(tmp.path(), "T", &input).await.unwrap_err();
-        assert!(err.to_string().contains(&bound(72)));
-        assert_eq!(classify_failure(&err.context("dispatch")), kind, "{code}");
-    }
-    assert_eq!(calls.lock().unwrap().len(), 3);
-    for step in [
-        json!({"actionStatus":"unknown"}),
-        json!({"execution":{"actionStatus":"unknown"}}),
-    ] {
-        let reply = json!({"ok":false,"data":{"failedStep":step}});
-        assert_eq!(script_failure(&reply), Some(OutcomeUnknown));
-    }
-    assert_eq!(
-        script_failure(&json!({"ok":false,"data":{"actionStatus":"notExecuted"}})),
-        None
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn manual_script_spills_complete_result_without_opening_a_page() -> Result<()> {
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let input = json!({"code":"return 'large'","ensure_page":false});
-    let text = b.execute(tmp.path(), "S", &input).await?;
-    let (preview, path) = text.split_once("\n[truncated; full output: ").unwrap();
-    assert_eq!(preview.chars().count(), 4000);
-    let full = std::fs::read_to_string(path.strip_suffix(']').unwrap())?;
-    assert!(full.contains(&"界".repeat(5000)));
-    assert!(!full.contains("noise"));
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    Ok(())
-}
-
-#[ignore = "the dsb backend: removed in Task 9"]
-#[tokio::test]
-async fn human_handoff_survives_reopen_and_refuses_unverified_or_missing_pages() -> Result<()> {
-    let (mut backend, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let check = json!({"code":handoff::CHECK});
-    assert!(backend.execute(root, "unbound", &check).await.is_err());
-    for id in [74, 75] {
-        let session = id.to_string();
-        backend.typed_message = Some("first".into());
-        let input = json!({"code":"simulate challenge", "task_id":id, "state":true});
-        backend.execute(root, &session, &input).await?;
-        if id == 74 {
-            let login = backend.after_login(root, &session, id).await?.unwrap();
-            assert!(login.contains(handoff::PAUSED) && !login.contains("private"));
-        }
-        let mut next = Backend::new(&backend.base, None)?;
-        assert!(binding_hint(root, &session, Some(&next)).contains(handoff::PAUSED));
-        let count = calls.lock().unwrap().len();
-        assert!(next.execute(root, &session, &check).await.is_err());
-        next.typed_message = Some("reply".into());
-        for blocked in [
-            json!({"code":"await browserUse.close({})", "ensure_page":false}),
-            json!({"code":"await browserUse.start({})"}),
-            json!({"code":handoff::CHECK, "args":{"submit":true}}),
-            json!({"code":"browserUse.saveToVault()"}),
-        ] {
-            let err = next.execute(root, &session, &blocked).await.unwrap_err();
-            assert!(err.to_string().contains(handoff::PAUSED));
-        }
-        let login = json!({"code":crate::tools::login_links::OPEN,
-            "args":{"origin":"https://example.test","ref":"fake"}});
-        let err = next
-            .open_login_link(root, &session, &login, &Default::default())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains(handoff::PAUSED));
-        assert_eq!(calls.lock().unwrap().len(), count);
-        for _ in 0..2 {
-            let err = next.execute(root, &session, &check).await.unwrap_err();
-            assert!(err.to_string().contains(handoff::PAUSED));
-        }
-        assert_eq!(calls.lock().unwrap().len(), count + 1);
-        calls.lock().unwrap().clear(); // simulated task loss
-        next.typed_message = Some("later".into());
-        let err = next.execute(root, &session, &check).await.unwrap_err();
-        assert!(err.to_string().contains("no longer active"));
-        assert!(calls.lock().unwrap().is_empty());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated local dsb with screenshot attachments"]
-async fn live_owned_screenshot_attachment() -> Result<()> {
-    let b = Backend::discover()?;
-    ensure!(
-        b.host_task.is_none() && http::local_start_allowed(&b.base, "") && b.reachable().await,
-        "Requires a running, unbound local test endpoint"
-    );
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let input = json!({"code":r#"await page.goto('about:blank');
-        await page.evaluate(() => {
-          document.body.innerHTML = '<main>Local screenshot fixture</main>';
-        });
-        return await page.screenshot()"#, "state":true, "attach_images":true});
-    let result = b.execute_with_images(root, "shot", &input).await;
-    if let Some(id) = binding::saved(root, "shot", &b, None)? {
-        if b.task_active(id).await? {
-            b.execute(
-                root,
-                "shot",
-                &json!({"ensure_page":false,"code":"return (await browserUse.close({})).ok"}),
-            )
-            .await?;
-            ensure!(!b.task_active(id).await?, "Task was not released");
-        }
-    }
-    let result = result?;
-    let text = result["content"]
-        .as_str()
-        .context("No screenshot attached")?;
-    ensure!(
-        text.contains("Local screenshot fixture"),
-        "Missing page text"
-    );
-    ensure!(!text.contains("iVBOR"), "PNG bytes leaked into text");
-    let image = &result["__browser_images"][0];
-    ensure!(
-        image["mimeType"] == "image/png"
-            && image["data"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("iVBOR")),
-        "Expected separate PNG attachment"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated local dsb and simulated human input"]
-async fn live_owned_human_handoff() -> Result<()> {
-    let mut b = Backend::discover()?;
-    ensure!(
-        b.host_task.is_none() && http::local_start_allowed(&b.base, "") && b.reachable().await,
-        "Requires a running, unbound local test endpoint"
-    );
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let session = uuid::Uuid::new_v4().to_string();
-    let id = binding::shell_task(root, &session);
-    ensure!(!b.task_active(id).await?, "Test task already in use");
-    let result: Result<()> = async {
-        b.typed_message = Some("start".into());
-        let input = json!({"code":r#"await page.goto('about:blank');
-            await page.evaluate(() => {
-              document.title = 'same document';
-              window.submits = 1;
-              document.body.innerHTML = '<main>Verify you are human</main><input value="saved draft">';
-            });"#, "state":true});
-        let first = b.execute(root, &session, &input).await?;
-        ensure!(first.contains(handoff::PAUSED), "No pause: {first}");
-        let submit = json!({"code":"await page.evaluate(() => window.submits++)"});
-        let check = json!({"code":handoff::CHECK});
-        let close = json!({"code":"await browserUse.close({})", "ensure_page":false});
-        for attempt in [&submit, &close, &check] {
-            let err = b.execute(root, &session, attempt).await.unwrap_err();
-            ensure!(err.to_string().contains(handoff::PAUSED), "{err}");
-        }
-        ensure!(b.task_active(id).await?, "Paused page lost");
-        println!("Paused on {id}; submit, close and automatic recheck rejected");
-        b.typed_message = Some("early reply".into());
-        let err = b.execute(root, &session, &check).await.unwrap_err();
-        ensure!(err.to_string().contains("Could not confirm"), "{err}");
-        // Only the fixture changes its local page, independently of the model.
-        let change = json!({"code":r#"return await page.evaluate(() => {
-            const main = document.querySelector('main');
-            if (location.href !== 'about:blank' || main.innerText !== 'Verify you are human') return false;
-            main.innerText = 'Local fixture completed'; return true;
-        })"#, "args":{}, "state":false});
-        let update = b.command(id, "run_script", change, Duration::from_secs(10)).await?;
-        ensure!(update["data"]["result"] == true, "Local fixture not found");
-        ensure!(b.execute(root, &session, &check).await.is_err(), "Reused old reply");
-        b.typed_message = Some("confirmed".into());
-        let status = b.execute(root, &session, &check).await?;
-        ensure!(status.contains("no longer visible") && !status.contains("draft"), "{status}");
-        let inspect = json!({"code":r#"return await page.evaluate(() =>
-            [document.title, document.querySelector('input').value, window.submits,
-            document.querySelector('main').innerText].join('|'))"#});
-        let after = b.execute(root, &session, &inspect).await?;
-        ensure!(after.contains("same document|saved draft|1|Local fixture completed"), "{after}");
-        println!("Resumed on {id}: {after}");
-        Ok(())
-    }.await;
-    if binding::saved(root, &session, &b, None)? == Some(id) && b.task_active(id).await? {
-        b.command(id, "close", json!({}), Duration::from_secs(15))
-            .await?;
-        ensure!(!b.task_active(id).await?, "Test task was not released");
-        println!("Released {id}");
-    }
-    result
-}
-
-#[tokio::test]
-#[ignore = "uses local dsb and a new visible browser task"]
-async fn live_owned_blank_page() -> Result<()> {
-    let b = Backend::discover()?;
-    ensure!(
-        b.host_task.is_none() && http::local_start_allowed(&b.base, ""),
-        "Requires an unbound local test endpoint"
-    );
-    let tmp = tempfile::tempdir()?;
-    println!("dsb ready before call: {}", b.reachable().await);
-    let run = async |input: Value| b.execute(tmp.path(), "live", &input).await;
-    let result: Result<()> = async {
-        let first = run(json!({"code":"await page.goto('about:blank'); await page.evaluate(t => document.title = t, browserUse.args.title); return await page.title()", "args":{"title":"dsb-first-call"}})).await?;
-        println!("{first}");
-        ensure!(first.contains("result: dsb-first-call"), "Title not set");
-        let second = run(json!({"code":"return await page.evaluate(() => [location.href, document.title])", "state":true})).await?;
-        println!("{second}");
-        ensure!(second.contains("about:blank") && second.contains("dsb-first-call"), "Page was not reused");
-        Ok(())
-    }.await;
-    if let Some(id) = binding::saved(tmp.path(), "live", &b, None)? {
-        if b.task_active(id).await? {
-            println!(
-                "{}",
-                run(json!({"ensure_page":false,"code":"return (await browserUse.close({})).ok"}))
-                    .await?
-            );
-            ensure!(!b.task_active(id).await?, "Task was not released");
-        }
-    }
-    result
-}
-
-/// A one-page local site that counts submissions on the server.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn native_site() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -1054,6 +260,13 @@ async fn live_native_owned_page() -> Result<()> {
     let second = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
     ensure!(second.as_str().unwrap().contains("已收到：中文"), "page reused: {second}");
     ensure!(submissions.load(Ordering::SeqCst) == 1, "still one submission");
+    // A screenshot the call took is attached only when asked, as image bytes.
+    let shot = run(json!({"code":"const s = await page.screenshot(); return s.width > 0","ensure_page":false,"attach_images":true})).await?;
+    let images = shot["__browser_images"].as_array().context("attached image")?;
+    ensure!(images.len() == 1 && images[0]["mimeType"] == "image/png", "one PNG attached");
+    ensure!(shot["content"].as_str().is_some_and(|text| text.contains("result: true") && !text.contains("iVBOR")), "{shot}");
+    let plain = run(json!({"code":"await page.screenshot(); return 1","ensure_page":false})).await?;
+    ensure!(plain.is_string(), "no attachment unless asked");
     // A concurrent call of the same session is Busy and sends nothing.
     let slow = run(json!({"code":"await page.locator('#never').waitFor({timeout: 1500}).catch(() => {}); return 1","ensure_page":false}));
     let racing = async {
@@ -1098,54 +311,6 @@ async fn live_native_owned_page() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_session_shell_uses_the_browser_task_before_and_after_binding() -> Result<()> {
-    let (b, calls) = mock().await;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
-    let before = binding::shell_task(root, "A");
-    assert_ne!(before, binding::shell_task(root, "B"));
-    b.execute(root, "A", &json!({"code":"return 1"})).await?;
-    assert_eq!(calls.lock().unwrap()[0]["id"], before.to_string());
-    assert_eq!(binding::shell_task(root, "A"), before);
-    // A task handed over explicitly replaces the default.
-    b.execute(root, "B", &json!({"code":"return 1","task_id":72})).await?;
-    assert_eq!(binding::shell_task(root, "B"), 72);
-    Ok(())
-}
-
-#[test]
-fn a_task_set_for_a_shell_is_not_a_host_binding() {
-    let get = |pairs: &'static [(&str, &str)]| {
-        host_task(move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
-    };
-    assert_eq!(get(&[]), None);
-    assert_eq!(get(&[("DSB_TASK_ID", "7")]).as_deref(), Some("7"));
-    assert_eq!(get(&[("DSB_TASK_ID", "7"), ("DCL_SHELL_DSB_TASK_ID", "7")]), None);
-    assert_eq!(
-        get(&[("DSB_TASK_ID", "8"), ("DCL_SHELL_DSB_TASK_ID", "7")]).as_deref(),
-        Some("8")
-    );
-}
-
-#[ignore = "the dsb backend: removed in Task 9"]
-#[cfg(unix)]
-#[tokio::test]
-async fn every_session_shell_exports_the_browser_task() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let cwd = tmp.path().to_str().unwrap();
-    let task = binding::shell_task(tmp.path(), "A").to_string();
-    for shell in ["brush", "bash"] {
-        let input = json!({"command":"sh -c 'echo task=$DSB_TASK_ID'","shell":shell});
-        let run = crate::tools::tool_bash_async(input, cwd);
-        let owner = Some((tmp.path().to_path_buf(), "A".to_owned()));
-        let out = crate::tools::background_shell::scope(owner, run).await?;
-        assert!(out.to_string().contains(&format!("task={task}")), "{shell}: {out}");
-    }
-    Ok(())
-}
-
-/// PSS and swap (KiB) of one process, from smaps_rollup.
 #[cfg(target_os = "linux")]
 fn pss_kib(pid: u32) -> Option<(u64, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;

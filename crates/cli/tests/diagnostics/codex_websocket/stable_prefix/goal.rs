@@ -18,14 +18,15 @@ fn assert_update(rows: &[Value], expected: Option<&str>) {
     }
 }
 
-#[ignore = "the dsb backend: reworked in Task 9"]
 #[tokio::test]
 async fn changes_are_developer_deltas_on_one_socket() {
-    let mut session = Session::new(vec![browser(0), browser(1), browser(2), mock::answer()]).await;
+    // Three different reads, so none is held back as a repeated failure.
+    let read = |i: usize| call(i, "Browser", json!({"code": format!("return {i}")}));
+    let mut session = Session::new(vec![read(0), read(1), read(2), mock::answer()]).await;
     let data = session.root.path().join("data");
     let id = session.id.clone();
     // Change state while the tool is running, before its result is returned.
-    (session.endpoint, session.calls) = dsb(move |index| {
+    (session.endpoint, session.calls) = cdp(move |index| {
         let db = RuntimePaths::new(data.clone())
             .unwrap()
             .open_database()

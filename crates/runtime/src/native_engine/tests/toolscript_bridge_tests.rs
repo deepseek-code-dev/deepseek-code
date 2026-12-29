@@ -372,7 +372,6 @@ async fn repeated_calls_and_replayed_events_keep_distinct_rows() {
         .unwrap();
 }
 
-#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn browser_branch_and_denied_call_share_normal_dispatch() {
     crate::config::OrchestrationConfig::init_global().unwrap();

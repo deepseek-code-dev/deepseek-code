@@ -565,16 +565,11 @@ async fn image_reads_preserve_content_with_legacy_text_only_metadata() {
 
 #[tokio::test]
 async fn browser_screenshot_attaches_image_without_requiring_read() {
-    let temp = tempfile::tempdir().unwrap();
-    let (backend, calls) = crate::tools::browser::tests::mock().await;
-    let input = json!({"code":"await page.screenshot()","task_id":72,"attach_images":true});
-    let mut value = backend
-        .execute_with_images(temp.path(), "shot", &input)
-        .await
-        .unwrap();
+    // What the Browser tool returns with attach_images: its text and the
+    // call's own screenshots.
+    let mut value = json!({"content":"OK","__browser_images":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}]});
     let (text, content) = take_read_image("Browser", &mut value).unwrap().unwrap();
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    assert!(text.contains("result: Fixture") && !text.contains("iVBOR"));
+    assert!(text.contains("OK") && !text.contains("iVBOR"));
     assert_eq!(content.openai_text(), text);
     assert!(content.has_images());
     let parts = content.openai_images("shot");

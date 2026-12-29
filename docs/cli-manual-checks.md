@@ -1380,6 +1380,9 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 
 ### I65. Browser 与命令行 `dsb` 共用任务、Vault 技能提醒与合并步骤
 
+> 2026-12-29：dcl 已移除 dsb 后端，Browser 只用内置原生浏览器。本节中依赖 dsb 的步骤只作历史记录，对应检查见 [Browser 文档](browser-tool.md) 的真机测试。
+
+
 改动范围：`crates/runtime/src/tools/browser/`、`crates/runtime/src/tools/{mod,background_shell,brush_shell}.rs`、`crates/runtime/src/native_engine/tool_loop/vault.rs`、`crates/runtime/src/prompt/code.md`、内置 `dc-vault` 技能。
 
 1. **同一任务**：会话的 brush、系统 Bash、后台命令和 Monitor 都带 `DSB_TASK_ID`，值与 Browser 工具的任务相同，首次使用 Browser 之前也如此。先用 shell `dsb` 打开命名资料，再用 Browser 工具，应直接在同一页面执行，不报 `BROWSER_CONFIG_CONFLICT`。

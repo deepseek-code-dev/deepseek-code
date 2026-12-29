@@ -1023,7 +1023,7 @@ impl ToolLoopExecutor {
             base = base.with_mode(&mode);
         }
         Ok((
-            base.with_browser_available(self.browser.is_some() || self.native_browser)
+            base.with_browser_available(self.native_browser || self.has_browser_fake())
                 .with_edit_profile(self.edit_tool_profile),
             script_only,
         ))
@@ -1397,8 +1397,7 @@ impl ToolLoopExecutor {
                     }
                 }
             }
-            // The native definition only; dsb's text and the cached prefix of
-            // dsb sessions stay as they were.
+            // Points the Browser's own definition at its guide.
             if let Some(browser) = tools.iter_mut().find(|tool| {
                 tool.name == "Browser" && tool.description.contains("(native backend)")
             }) {

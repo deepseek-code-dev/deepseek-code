@@ -328,10 +328,13 @@ pub struct ToolLoopExecutor {
     provider_manager: Option<Arc<tokio::sync::Mutex<super::provider_manager::ProviderManager>>>,
     permission_manager: Option<Arc<PermissionManager>>,
     file_memory: Option<crate::services::memory_files::FileMemory>,
-    browser: Option<crate::tools::browser::Backend>,
-    /// This executor serves a ToolScript job; a native page is not reachable from it.
+    /// Tests only: a Browser that answers without Chrome.
+    #[cfg(test)]
+    browser_fake: Option<crate::tools::browser::tests::Fake>,
+    /// This executor serves a ToolScript job; the page belongs to the owner, so
+    /// its Browser calls are hosted there.
     browser_in_job: bool,
-    /// The host chose the native Browser and it can run here.
+    /// A Browser page can be opened here (a Chrome or a configured endpoint).
     native_browser: bool,
     /// Last Browser hint seen in this turn and the boundary it belongs to.
     browser_binding: Option<(Option<String>, String)>,

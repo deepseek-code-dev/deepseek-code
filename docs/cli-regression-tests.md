@@ -41,7 +41,7 @@ node scripts/regression.mjs        # 与 origin/main 相比的改动
 
 ## 原生 Browser（真机，需显式运行）
 
-改到 `crates/browser-cdp`、`crates/browser-use-rs`、`crates/runtime/src/tools/browser/` 或 Browser 的分发、恢复时，除上面的脚本外，再用非 root 用户、有显示器（或 Xvfb）的环境跑 [Browser 文档](browser-tool.md#native-backend-browser-use-rs) 末尾的四条真机命令。它们默认 ignored，脚本不会跑；每条都要实际运行到测试，筛选为 0 条不算通过。CLI 那条用本次构建的 `dcl`，检查 dsb 哨兵 0 次请求、dsb/java/npx 测试桩没有运行。`node --version`、`python3 --version` 各一次来自系统提示的环境探测，不属于 Browser 链路。设置 `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT`（远程再加 `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1`）可在已有浏览器上重跑。
+改到 `crates/browser-cdp`、`crates/browser-use-rs`、`crates/runtime/src/tools/browser/` 或 Browser 的分发、恢复时，除上面的脚本外，再用非 root 用户、有显示器（或 Xvfb）的环境跑 [Browser 文档](browser-tool.md#live-verification) 末尾的真机命令。它们默认 ignored，脚本不会跑；每条都要实际运行到测试，筛选为 0 条不算通过。CLI 那条用本次构建的 `dcl`，检查旧 dsb 地址上的哨兵 0 次请求、dsb/java/npx 测试桩没有运行（dsb 后端已移除）。`node --version`、`python3 --version` 各一次来自系统提示的环境探测，不属于 Browser 链路。设置 `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT`（远程再加 `DEEPSEEK_CODE_BROWSER_CDP_ALLOW_REMOTE=1`）可在已有浏览器上重跑。
 
 ## 已知失败
 

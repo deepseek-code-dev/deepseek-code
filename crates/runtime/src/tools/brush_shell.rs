@@ -1761,8 +1761,8 @@ async fn build_brush_shell(
         // process, on the other hand, receives its ID from the command builder.
         shell.env_mut().unset(super::background_shell::SESSION_ID_ENV)?;
     }
-    if let Some((root, session)) = super::background_shell::owner() {
-        let mut exports = super::browser::shell_env(&root, &session);
+    if let Some((_root, session)) = super::background_shell::owner() {
+        let mut exports = Vec::new();
         if !session.is_empty() {
             exports.push((super::background_shell::SESSION_ID_ENV, session));
         }

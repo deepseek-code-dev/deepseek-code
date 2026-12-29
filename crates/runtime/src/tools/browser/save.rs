@@ -1,4 +1,3 @@
-use super::{binding, bound, classify_failure, failure, script_failure, Backend};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use deepseek_code_vault::{valid_name, Zeroizing};
@@ -6,7 +5,6 @@ use ring::{aead, agreement, rand::SystemRandom};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,8 +15,7 @@ struct Destination {
     field: String,
 }
 
-// dsb's sensitive mode suppresses diagnostics, not the script result. Only
-// ciphertext crosses that boundary. Each invocation uses a fresh key pair.
+// The script result is never shown: only ciphertext crosses that boundary. Each invocation uses a fresh key pair.
 fn decrypt(private: agreement::EphemeralPrivateKey, result: &Value) -> Option<Zeroizing<String>> {
     let decode = |field: &str, limit: usize| {
         let text = result[field].as_str()?;
@@ -56,38 +53,6 @@ fn refusal(code: &str) -> Option<&'static str> {
         "text" => "the matched element must hold only the value, as one word or in a code block",
         _ => return None,
     })
-}
-
-impl Backend {
-    pub(super) async fn save_to_vault(
-        &self,
-        root: &Path,
-        session: &str,
-        args: Value,
-        sent_to: &mut Option<i64>,
-    ) -> Result<String> {
-        let access = self.vault_access()?;
-        let plan = SavePlan::new(args, &access)?;
-        let id = binding::saved(root, session, self, None)?
-            .context("Vault save requires a bound page")?;
-        ensure!(
-            self.task_active(id).await?,
-            "Vault save requires an active page"
-        );
-        let params = json!({"code":SAVE_JS, "state":false, "sensitive":true,
-            "args":plan.args.clone(),"timeoutMs":10000});
-        // Never send the dsb reply (including errors, state and attachments) to the renderer.
-        *sent_to = Some(id);
-        let reply = self
-            .command(id, "run_script", params, Duration::from_secs(15))
-            .await
-            .map_err(|e| failure(classify_failure(&e), SAVE_FAILED))?;
-        if reply["ok"] != true {
-            return Err(failure(script_failure(&reply), SAVE_FAILED));
-        }
-        let saved = plan.finish(&reply["data"]["result"], &self.vault_access()?)?;
-        Ok(format!("{saved}\n{}", bound(id)))
-    }
 }
 
 /// The fixed page script that encrypts a new credential for this host.

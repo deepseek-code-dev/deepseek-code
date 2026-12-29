@@ -230,47 +230,7 @@ fn edit_retry_counts_only_matching_errors_and_resets_after_a_write() {
     assert_eq!(state.guard("Edit", &edit, "cwd"), None);
 }
 
-#[ignore = "the dsb backend: removed in Task 9"]
-#[tokio::test]
-async fn browser_human_handoff_needs_a_new_typed_message_and_only_checks_state() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
-    manager.set_mode(PermissionMode::BypassPermissions);
-    let (backend, calls) = crate::tools::browser::tests::mock().await;
-    ex = ex.with_browser(Some(backend));
-    ex.messages[0]["origin"] = json!("typed");
-    ex.messages[0]["id"] = json!("first");
-    let initial = json!({"code":"simulate challenge", "state":true, "task_id":72});
-    let (_, text, failed) = ex.execute_tool_call("Browser", &initial, "submit").await;
-    assert!(
-        !failed && text.contains("resumeAfterVerification"),
-        "{text}"
-    );
-    ex.live_inputs
-        .push(json!({"role":"user","origin":"task_notification","id":"done"}));
-    let check = json!({"code":"browserUse.resumeAfterVerification()"});
-    let (_, text, failed) = ex.execute_tool_call("Browser", &check, "auto").await;
-    assert!(failed && text.contains("No script sent"), "{text}");
-    assert_eq!(calls.lock().unwrap().len(), 1);
-    ex.live_inputs
-        .push(json!({"role":"user","origin":"typed","id":"reply","content":"已完成"}));
-    let (_, text, failed) = ex.execute_tool_call("Browser", &check, "verify").await;
-    assert!(!failed && text.contains("no longer visible"), "{text}");
-    assert!(!text.contains("private"));
-    let inspect = json!({"code":"return await page.title()"});
-    let (_, text, failed) = ex.execute_tool_call("Browser", &inspect, "next").await;
-    assert!(!failed && text.contains("Fixture"), "{text}");
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
-    assert!(calls.iter().all(|c| c["id"] == "72"));
-    assert_eq!(calls[1]["params"]["sensitive"], true);
-    assert_eq!(calls[1]["params"]["state"], false);
-    assert_eq!(calls[1]["params"]["args"], json!({}));
-    assert_eq!(calls[2]["params"]["code"], inspect["code"]);
-    Ok(())
-}
 
-#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -312,12 +272,9 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 3); // busy, original action, one fixed read
         assert_eq!(calls[1]["id"], calls[2]["id"]);
-        assert_eq!(calls[2]["method"], "run_script");
-        assert_eq!(
-            calls[2]["params"],
-            json!({"code":ORIGIN_CHECK,"args":{},
-            "state":false,"sensitive":true,"timeoutMs":5000})
-        );
+        // The fixed read-only origin check, nothing of the script's args.
+        assert_eq!(calls[2]["code"], ORIGIN_CHECK);
+        assert!(!calls[2].to_string().contains("private"));
     }
     let write = json!({"code":"return 42", "state":true, "ensure_page":false});
     for input in [&script, &write] {
@@ -335,7 +292,6 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
     Ok(())
 }
 
-#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -383,14 +339,13 @@ async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Res
     }
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
-    assert!(calls.iter().all(|call| call["id"] == "73"));
+    assert!(calls.iter().all(|call| call["id"] == 73));
     assert_eq!(calls[1], calls[2]);
     Ok(())
 }
 
 /// A closed page can never pass the origin check. Waiting for it to pass would
 /// keep the browser locked for the rest of the turn.
-#[ignore = "the dsb backend: removed in Task 9"]
 #[tokio::test]
 async fn a_closed_page_unlocks_the_browser_but_never_the_same_script() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -407,7 +362,7 @@ async fn a_closed_page_unlocks_the_browser_but_never_the_same_script() -> Result
     assert!(ex.execute_tool_call("Browser", &other, "sibling").await.2);
     assert_eq!(calls.lock().unwrap().len(), 2);
     let hint = ex.recovery_reminder(1, &[], &[])?.unwrap();
-    assert!(hint.contains("start the browser again"), "{hint}");
+    assert!(hint.contains("call Browser again"), "{hint}");
     assert!(ex.execute_tool_call("Browser", &script, "replay").await.2);
     assert_eq!(calls.lock().unwrap().len(), 2);
     let (_, text, failed) = ex.execute_tool_call("Browser", &other, "verify").await;
@@ -434,8 +389,8 @@ async fn blocked_actions_do_not_run_and_merge_once_without_untrusted_text() -> R
     assert!(!dir.path().join("ran").exists());
     let hint = ex.recovery_reminder(1, &[], &[])?.unwrap();
     assert_eq!(hint.matches("<system-reminder>").count(), 1);
-    assert_eq!(hint.matches("shared Browser service").count(), 1);
-    assert!(hint.find("shared Browser service").unwrap() < hint.find("/vault").unwrap());
+    assert_eq!(hint.matches("shared browser service").count(), 1);
+    assert!(hint.find("shared browser service").unwrap() < hint.find("/vault").unwrap());
     assert!(!hint.contains("injection"));
     assert!(ex.execute_tool_call("Bash", &stop, "again").await.2);
     assert!(ex.recovery_reminder(2, &[], &[])?.is_none());

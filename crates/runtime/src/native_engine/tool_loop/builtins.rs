@@ -640,56 +640,42 @@ impl ToolLoopExecutor {
                 .ok_or_else(|| anyhow!("Browser requires a runtime data directory"))?;
             let session = self.conv_id.as_deref()
                 .ok_or_else(|| anyhow!("Browser requires a session"))?;
-            // The host's choice; an unknown value is refused, never mapped to dsb.
-            if crate::tools::browser::native::selected()? == crate::tools::browser::native::Kind::Native {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                {
-                    use crate::tools::browser::native;
-                    // Type-erased: the CDP driver's types would otherwise reach every
-                    // caller's `Send` check and overflow the trait solver.
-                    let links = if tool_input["code"] == crate::tools::login_links::OPEN {
-                        anyhow::ensure!(
-                            self.may_open_login_link(tool_use_id),
-                            "Protected login links require a direct Browser call outside plan mode, subagents and scripts"
-                        );
-                        Some(&self.login_links)
-                    } else {
-                        None
-                    };
-                    let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
-                    let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> =
-                        Box::pin(crate::tools::vault::scope(
-                            vault,
-                            native::execute(root, session, tool_input, self.browser_in_job, links),
-                        ));
-                    return Box::pin(self.recovery.run_browser(&native::Native, root, session, tool_input, run)).await;
-                }
+            #[cfg(test)]
+            if let Some(fake) = self.browser_fake.clone() {
+                let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
+                let run = Box::pin(crate::tools::vault::scope(vault, async move {
+                    fake.execute(root, session, tool_input).await
+                }));
+                let fake = self.browser_fake.clone().expect("checked above");
+                return Box::pin(self.recovery.run_browser(&fake, root, session, tool_input, run)).await;
             }
-            let mut backend = match &self.browser {
-                Some(backend) => backend.clone(),
-                None => crate::tools::browser::Backend::discover()?,
-            };
-            // Notifications and automatic continuation must not resume a human handoff.
-            backend.typed_message = self.last_typed_message().or_else(|| {
-                crate::tools::browser::HOST_TYPED_MESSAGE.try_with(Clone::clone).ok().flatten()
-            });
-            if tool_input["code"] == crate::tools::login_links::OPEN {
-                anyhow::ensure!(
-                    self.may_open_login_link(tool_use_id),
-                    "Protected login links require a direct Browser call outside plan mode, subagents and scripts"
-                );
-                let run =
-                    Box::pin(backend.open_login_link(root, session, tool_input, &self.login_links));
-                return Box::pin(
-                    self.recovery
-                        .run_browser(&backend, root, session, tool_input, run),
-                )
-                .await;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                use crate::tools::browser::native;
+                // The host's setting: unset or "native"; "dsb" explains the
+                // migration. Nothing starts before this check.
+                native::selected()?;
+                // Type-erased: the CDP driver's types would otherwise reach every
+                // caller's `Send` check and overflow the trait solver.
+                let links = if tool_input["code"] == crate::tools::login_links::OPEN {
+                    anyhow::ensure!(
+                        self.may_open_login_link(tool_use_id),
+                        "Protected login links require a direct Browser call outside plan mode, subagents and scripts"
+                    );
+                    Some(&self.login_links)
+                } else {
+                    None
+                };
+                let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
+                let run: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> =
+                    Box::pin(crate::tools::vault::scope(
+                        vault,
+                        native::execute(root, session, tool_input, self.browser_in_job, links),
+                    ));
+                return Box::pin(self.recovery.run_browser(&native::Native, root, session, tool_input, run)).await;
             }
-            let vault = self.vault_for_call(tool_name, tool_input, tool_use_id);
-            let run = Box::pin(backend.execute_with_images(root, session, tool_input));
-            let run = crate::tools::vault::scope(vault, run);
-            return Box::pin(self.recovery.run_browser(&backend, root, session, tool_input, run)).await;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            anyhow::bail!("The Browser tool is not available on this platform");
         }
         if tool_name == "WebFetch" && tool_input.get("urls").is_some() {
             return self

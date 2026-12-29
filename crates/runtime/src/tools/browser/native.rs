@@ -25,7 +25,6 @@ const NATIVE_BASE: &str = "native";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Kind {
-    Dsb,
     Native,
 }
 
@@ -196,7 +195,7 @@ fn validate(
     } else {
         Mode::Plain
     };
-    ensure!(!super::starts_task(code), "browserUse.start() is a dsb call; the native Browser opens its page itself (ensure_page). No script sent");
+    ensure!(!super::starts_task(code), "browserUse.start() is not part of the Browser: it opens its page itself (ensure_page), and profile: \"NAME\" picks a persistent profile. No script sent");
     let profile = match obj.get("profile") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => Some(session::ProfileChoice::parse(name).map_err(|e| anyhow::anyhow!("{e}; no script sent"))?),
@@ -228,7 +227,7 @@ fn validate(
         .context("Expected timeout_ms in 1..900000")?;
     let requested = input
         .get("task_id")
-        .map(super::binding::number)
+        .map(super::task_number)
         .transpose()?;
     let output = match obj.get("output").map(Value::as_str) {
         None => Output::default_from_env(),
@@ -1141,7 +1140,7 @@ mod tests {
             (
                 json!({"code":"await browserUse.start({profile:'a'})"}),
                 false,
-                "dsb call",
+                "not part of the Browser",
             ),
             (
                 json!({"code":"return 1","profile":"../work"}),

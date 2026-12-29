@@ -347,7 +347,6 @@ fn request_identity_covers_every_model_provider_post() {
         ("runtime/src/foreground.rs", "loopback admission test fixture"),
         ("runtime/src/memory/mod.rs", "memory backend API"),
         ("runtime/src/scheduler/mod.rs", "scheduled webhook delivery"),
-        ("runtime/src/tools/browser/http.rs", "local dsb browser service"),
         ("runtime/src/services/anthropic_auth.rs", "OAuth token exchange"),
         ("runtime/src/services/voice.rs", "speech service"),
         ("runtime/src/services/remote_control.rs", "remote control sync"),

@@ -4,17 +4,6 @@ use std::{fmt::Write as _, io::Write as _, path::Path};
 
 const PREVIEW: usize = 4000;
 
-// Only the visible page state counts. A CAPTCHA library in a network log,
-// a script's return value or a hidden widget is not a handoff request.
-pub(super) fn human_check(state: &Value) -> bool {
-    static CHECK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bverify (?:that )?you are (?:a )?human\b|\bi['’]m not a robot\b|请完成人机验证|请验证您是真人").unwrap()
-    });
-    state["text"]
-        .as_str()
-        .is_some_and(|text| CHECK.is_match(text))
-}
-
 fn fields(text: &mut String, data: &Value) {
     if let Some(obj) = data.as_object() {
         for (key, value) in obj {
@@ -39,7 +28,7 @@ fn fields(text: &mut String, data: &Value) {
 pub(super) fn render(root: &Path, id: i64, v: &Value) -> Result<String> {
     let ok = v["ok"]
         .as_bool()
-        .context("Invalid dsb response: missing ok; do not replay")?;
+        .context("Invalid Browser reply: missing ok; do not replay")?;
     let mut text = format!(
         "run_script {}\n{}\n",
         if ok { "OK" } else { "FAILED" },
@@ -47,9 +36,6 @@ pub(super) fn render(root: &Path, id: i64, v: &Value) -> Result<String> {
     );
     if let Some(msg) = v["msg"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(text, "{msg}");
-    }
-    if human_check(&v["data"]["state"]) {
-        let _ = writeln!(text, "{}", super::handoff::PAUSED);
     }
     fields(&mut text, &v["data"]);
     if !v["error"].is_null() {
@@ -95,18 +81,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn handoff_uses_visible_challenge_only_and_login_link_never_spills() -> Result<()> {
+    fn a_long_result_spills_and_a_login_link_never_does() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let url = "https://example.test/magic-link#fixture-only";
-        let prompt = "Verify you are human";
-        let mut reply = json!({"ok":true,"data":{"logs":[prompt],"result":prompt,
-            "state":{"url":url,"text":"Learn about reCAPTCHA"}}});
+        let reply = json!({"ok":true,"data":{"result":"a".repeat(5000),"state":{"url":url}}});
         let text = render(dir.path(), 1, &reply)?;
-        assert!(!text.contains("Leave the page open") && !text.contains("fixture-only"));
-        reply["data"]["state"]["text"] = json!(prompt);
-        reply["data"]["result"] = json!("a".repeat(5000));
-        let text = render(dir.path(), 1, &reply)?;
-        assert!(text.contains("Leave the page open"));
+        assert!(!text.contains("fixture-only"));
         let path = text
             .split_once("full output: ")
             .unwrap()
@@ -115,10 +95,6 @@ mod tests {
             .unwrap();
         let saved = std::fs::read_to_string(path)?;
         assert!(saved.contains("protected login link") && !saved.contains("fixture-only"));
-        let state = super::super::sign_in_state(&json!({"ok":true,"data":{"result":{
-            "password":false,"captcha":true}}}))
-        .unwrap();
-        assert!(state.contains("ask the user") && state.contains("not by resubmitting"));
         Ok(())
     }
 }

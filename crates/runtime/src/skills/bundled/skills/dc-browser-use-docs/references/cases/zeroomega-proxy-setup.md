@@ -1,8 +1,8 @@
-# ZeroOmega 安装与自动切换（browser-use 命令）
+# ZeroOmega 安装与自动切换（dcl 的 Browser 或 browser-use 命令）
 
 用于给 browser-use 控制的 Chrome 配置用户已有的网络代理。扩展本身不提供网络服务。文档和输出只用中性描述：扩展安装、网络代理、自动切换和连接验证；不把私人规则列表、访问记录或环境信息写出来。
 
-扩展加载和文件上传都由宿主在命令行开启，脚本不能自己打开。dcl 内置的原生 Browser 后端目前不开启这两项，这个流程只适用于独立的 `browser-use` 命令。
+扩展由用户在命令行给某个持久 profile 装上，脚本不能自己安装。dcl 里用 `dcl browser extensions add --profile 名字 目录`，之后 Browser 调用带 `profile: "名字"`；独立命令用 `browser-use start --extension 目录`。两种方式里扩展和它的设置在浏览器重启后都还在。
 
 ## 1. 准备扩展包
 
@@ -29,6 +29,17 @@ python3 scripts/prepare.py config --input "$HOME/Private/OmegaOptions.bak" --out
 
 ## 3. 启动带扩展的浏览器
 
+dcl 里（扩展在这个 profile 的浏览器下次启动时加载，之后一直保留）：
+
+```bash
+dcl browser extensions add --profile proxy "$HOME/BrowserTools/ZeroOmega/3.5.2"
+dcl browser extensions list --profile proxy
+```
+
+然后 Browser 调用都带 `"profile":"proxy"`，用 `browserUse.extensions()` 取扩展 ID，`browserUse.openExtensionPage({id, page: 'options'})` 打开选项页。这个 profile 里有未被信任的扩展时，带 Vault 参数的调用会被拒绝（`VAULT_EXTENSIONS`）；确实要在这里填凭据，由用户执行 `dcl browser extensions trust --profile proxy 扩展ID`。
+
+独立命令：
+
 ```bash
 browser-use start --session zeroomega \
   --extension "$HOME/BrowserTools/ZeroOmega/3.5.2" \
@@ -36,7 +47,7 @@ browser-use start --session zeroomega \
 ```
 
 - 返回的 `extensions` 是扩展 ID，后面用它打开扩展页面。`browser-use status --session zeroomega` 也能看到。
-- 扩展通过 CDP 的 `Extensions.loadUnpacked` 加载，新版正式版 Chrome 不再认 `--load-extension` 也没关系。扩展只在这次启动期间有效，`stop` 后再 `start` 要重新传 `--extension`。
+- 扩展通过 CDP 的 `Extensions.loadUnpacked` 加载，新版正式版 Chrome 不再认 `--load-extension` 也没关系。`stop` 后再 `start` 会自动重新加载上次的扩展，设置保留在 profile 里；`start --no-extensions` 不带扩展启动。
 - 会话已经在运行时不能追加扩展或上传目录，`start` 会报错。不要为此停掉别的任务正在用的会话，换一个 `--session` 名字即可。
 - 要配置用户自己的 Chrome（`--endpoint`）：browser-use 不往别人的浏览器里装扩展。请用户在 `chrome://extensions/` 打开开发者模式，选“加载已解压的扩展程序”，然后从扩展详情里读 ID，之后每次运行加 `--allow-extension ID --upload-dir 目录`。上传要求浏览器和 browser-use 在同一台机器上。
 
@@ -78,6 +89,6 @@ EOF
 ## 5. 验收与输出
 
 - 回读扩展 ID、GAE-Proxy 的地址和端口、当前模式、启动模式。联网验证用用户指定的测试站点，只报告标题和成功或失败。页面能打开只说明可达，不能证明走了代理还是直连；需要证明路由时再看扩展的匹配结果或代理日志的脱敏摘要。
-- 没有重启验证时，只说配置已写入这个会话的 profile，不保证重启后仍然生效；不能为了验证去关别的任务的浏览器。交付时说明解压目录要保留。
+- 重启验证：关掉这个任务自己的浏览器（`browserUse.close({})` 或 `browser-use stop --session zeroomega`），再打开，确认扩展还在、模式没变。不能为了验证去关别的任务的浏览器。交付时说明解压目录要保留。
 - 脚本只 `return` 需要的几个字段，不要返回整页内容或完整配置。
 - 最后给用户 3 到 5 行结果，不显示完整 profile 路径、内部地址、私人规则、认证字段、下载地址的查询参数或大段响应。

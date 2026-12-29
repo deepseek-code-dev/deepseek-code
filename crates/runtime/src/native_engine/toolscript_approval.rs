@@ -182,8 +182,11 @@ impl ToolLoopExecutor {
         host.fallback_cwd = self.fallback_cwd.clone();
         host.read_only_shell = self.read_only_shell;
         host.exposed_tools = self.exposed_tools.clone();
-        host.browser = self.browser.clone();
         host.native_browser = self.native_browser;
+        #[cfg(test)]
+        {
+            host.browser_fake = self.browser_fake.clone();
+        }
         host.loaded_tools = self.loaded_tools.clone();
         host.mcp_tools = self.mcp_tools.clone();
         host.mcp_states = self.mcp_states.clone();

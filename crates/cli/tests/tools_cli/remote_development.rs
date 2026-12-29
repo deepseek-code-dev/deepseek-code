@@ -228,7 +228,6 @@ async fn full_access_and_unsandboxed_calls_reach_the_host() {
 
 /// `host` chooses the computer of a file, a search or a browser. Without it,
 /// files of the data directory are found here and everything else there.
-#[ignore = "the dsb backend: reworked in Task 9"]
 #[tokio::test]
 async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names() {
     let temp = tempfile::tempdir().unwrap();
@@ -244,8 +243,9 @@ async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names()
     program(&bin.join("ssh-keygen"), "#!/bin/sh\necho known\n");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dcl"), bin.join("dcl")).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let (browser, scripts) = dsb().await;
-    fs::write(host.join(".profile"), format!("export PATH='{path}' DSB_BASE_URL='{browser}'\n")).unwrap();
+    let (browser, there) = cdp().await;
+    let (local_browser, here_calls) = cdp().await;
+    fs::write(host.join(".profile"), format!("export PATH='{path}' DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT='{browser}'\n")).unwrap();
     fs::write(project.join("there.txt"), "needle there\n").unwrap();
     fs::write(here.join("here.txt"), "needle here\n").unwrap();
     let own = data.join("skills/own.txt");
@@ -263,10 +263,9 @@ async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names()
         ("Read", json!({"file_path":here.join("here.txt"),"host":"local"})),
         ("Read", json!({"file_path":"here.txt","host":"local"})),
         ("Glob", json!({"pattern":"*","path":"/no/such/folder"})),
-        ("Browser", json!({"code":"return 1","host":"remote","ensure_page":false})),
-        ("Browser", json!({"code":"return 2","host":"remote","ensure_page":false,"args":{"p":"vault://a/b"}})),
-        ("Browser", json!({"code":"lose the answer","host":"remote","ensure_page":false})),
-        ("Browser", json!({"code":"return 3","host":"remote","ensure_page":false})),
+        ("Browser", json!({"code":"return 1","host":"remote"})),
+        ("Browser", json!({"code":"return 2","host":"remote","args":{"p":"vault://a/b"}})),
+        ("Browser", json!({"code":"return 3"})),
     ];
     let (mock, base, _server) = serve("openai", calls).await;
     let mut command = cli_command(&data, &here, &base, "openai", "bypass", "fixture");
@@ -274,9 +273,9 @@ async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names()
         .env("PATH", &path)
         .env("FAKE_HOME", &host)
         .env("FAKE_KNOWN", &known)
-        // Nothing answers here, so a script that ran did so on the host.
-        .env("DSB_BASE_URL", "http://127.0.0.1:9")
-        .env("DSB_AUTO_START", "0")
+        // Each computer's browser endpoint counts the calls that reach it.
+        .env("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT", &local_browser)
+        .env_remove("DEEPSEEK_CODE_BROWSER_BACKEND")
         .arg("--ssh")
         .arg(format!("box:{}", project.display()))
         .args(["--", "go"]);
@@ -299,7 +298,7 @@ async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names()
         .filter(|message| message["role"] == "tool")
         .map(|message| message["content"].as_str().unwrap())
         .collect();
-    assert_eq!(results.len(), 10, "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(results.len(), 9, "{}", String::from_utf8_lossy(&output.stderr));
     let places = |result: &str, texts: [&str; 4]| {
         let found = texts.map(|text| result.find(text).unwrap_or_else(|| panic!("{text}: {result}")));
         assert!(found.is_sorted(), "{result}");
@@ -309,38 +308,28 @@ async fn files_searches_and_the_browser_work_on_the_computer_that_a_call_names()
     assert!(results[3].contains("needle here"), "{}", results[3]);
     assert!(results[4].contains("absolute path"), "{}", results[4]);
     assert!(results[5].contains("does not exist") && results[5].contains("remote host `box`"), "{}", results[5]);
-    assert!(results[6].contains("from the host"), "{}", results[6]);
+    // The host's own Browser tried the host's endpoint; this computer's was not asked.
+    assert!(results[6].contains("Could not open a native page"), "{}", results[6]);
     assert!(results[7].contains("only in the Browser on the user's computer"), "{}", results[7]);
-    assert!(results[8].contains("OUTCOME_UNKNOWN"), "{}", results[8]);
-    // An uncertain action is not followed by another script.
-    assert!(!results[9].contains("from the host"), "{}", results[9]);
-    let scripts = scripts.lock().unwrap();
-    assert_eq!(scripts[..2], ["return 1", "lose the answer"], "{scripts:?}");
-    assert!(scripts[2..].iter().all(|code| code.contains("location.origin")), "{scripts:?}");
+    assert!(results[8].contains("Could not open a native page"), "{}", results[8]);
+    assert_eq!(*there.lock().unwrap(), 1, "the remote call reached the host's browser endpoint");
+    assert_eq!(*here_calls.lock().unwrap(), 1, "the local call reached this computer's endpoint");
 }
 
-/// The browser service of the host.
-async fn dsb() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    use axum::{routing::{get, post}, Json, Router};
-    let scripts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = scripts.clone();
-    let command = move |Json(body): Json<serde_json::Value>| async move {
-        let code = body["params"]["code"].as_str().unwrap_or_default().to_owned();
-        seen.lock().unwrap().push(code.clone());
-        Json(if code == "return 1" {
-            json!({"ok":true,"data":{"result":"from the host"}})
-        } else {
-            json!({"ok":false,"msg":"lost","data":{"actionStatus":"unknown"}})
-        })
-    };
-    let health = || async { Json(json!({"ok":true,"data":{"name":"playwright-server"}})) };
-    let tasks = || async { Json(json!({"ok":true,"data":{"tasks":[]}})) };
-    let app = Router::new()
-        .route("/playwright/health", get(health))
-        .route("/playwright/tasks", get(tasks))
-        .route("/playwright/command", post(command));
+/// A browser endpoint that counts the calls reaching it and has no browser.
+async fn cdp() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+    use axum::{routing::get, Router};
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let seen = hits.clone();
+    let app = Router::new().route(
+        "/json/version",
+        get(move || async move {
+            *seen.lock().unwrap() += 1;
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "fixture: no browser")
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (base, scripts)
+    (base, hits)
 }
