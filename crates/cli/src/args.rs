@@ -642,12 +642,14 @@ pub enum Commands {
         #[arg(long)]
         send: bool,
     },
+    /// Use `local` to install offline multilingual Whisper (~190 MB), or a remote URL.
     VoiceConfig {
         endpoint: String,
         #[arg(long, default_value = "whisper-1")]
         model: String,
         #[arg(long, default_value = "VOICE_API_KEY")]
         credential: String,
+        /// Local: auto (default), zh, en. Remote: provider-specific language code.
         #[arg(long)]
         language: Option<String>,
     },

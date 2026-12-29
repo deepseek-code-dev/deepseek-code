@@ -3,7 +3,8 @@ import { invokeDesktop as invoke } from '../platform/native';
 import { Mic, X, Loader2 } from 'lucide-react';
 import { useI18n } from '../hooks/useI18n';
 import { requireSecureContext } from '../platform/secureContext';
-import { hasNativeDesktop } from '../services/bridgeConnection';
+import { hasNativeDesktop, hasPhoneEngine } from '../services/bridgeConnection';
+import { localWav } from '../features/voice/pcm';
 
 export type VoiceInputStatus = 'idle' | 'listening' | 'processing' | 'done' | 'error';
 interface VoiceInputProps { onResult: (text: string) => void; onClose: () => void; isOpen: boolean }
@@ -72,11 +73,13 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onResult, onClose, isOpen }) =>
         setStatus('processing');
         try {
           const blob = new Blob(chunks, { type: recording.mimeType });
-          const audio = new Uint8Array(await blob.arrayBuffer());
+          const buffer = await blob.arrayBuffer();
+          const local = id.startsWith('local-');
+          const audio = local ? await localWav(buffer) : new Uint8Array(buffer);
           if (current !== generation.current) return;
           // Raw bytes over IPC; the JSON number array this replaces was 3-4x larger.
           const transcript = await invoke<string>('voice_transcribe', audio, {
-            headers: { 'x-voice-id': id, 'x-voice-mime': recording.mimeType.split(';')[0] },
+            headers: { 'x-voice-id': id, 'x-voice-mime': local ? 'audio/wav' : recording.mimeType.split(';')[0] },
           });
           if (current !== generation.current) return;
           job.current = null;
@@ -101,8 +104,8 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onResult, onClose, isOpen }) =>
   return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" role="dialog" aria-modal="true" aria-label={t('chat.voiceInput')}>
     <div className="w-[460px] max-w-[95vw] bg-deepseek-input border border-deepseek-border rounded-2xl p-6 shadow-xl text-deepseek-text">
       <div className="flex items-center justify-between"><h3 className="text-lg">{t('chat.voiceInput')}</h3><button aria-label={t('chat.closeVoiceInput')} onClick={close}><X size={20} /></button></div>
-      {!hasNativeDesktop() ? <p className="text-sm mt-4" role="status">{t('services.voice.desktopRecording')}</p> : <>
-      <p className="text-sm my-4" role="status">{status === 'listening' ? `正在录音 · ${seconds} 秒` : status === 'processing' ? '正在准备或转写音频…' : status === 'done' ? '转写完成，可继续录音或编辑后使用' : '通过设置中的音频转写后端识别，每段最多 60 秒'}</p>
+      {!hasNativeDesktop() && !hasPhoneEngine() ? <p className="text-sm mt-4" role="status">{t('services.voice.desktopRecording')}</p> : <>
+      <p className="text-sm my-4" role="status">{job.current?.startsWith('local-') && `${t('chatChrome.local')} · Whisper · `}{status === 'listening' ? `正在录音 · ${seconds} 秒` : status === 'processing' ? '正在准备或转写音频…' : status === 'done' ? '转写完成，可继续录音或编辑后使用' : '通过设置中的音频转写后端识别，每段最多 60 秒'}</p>
       {error && <p role="alert" className="text-sm text-red-500 mb-3">{error}</p>}
       <textarea aria-label="转写文本" className="w-full min-h-24 bg-deepseek-bg border border-deepseek-border rounded p-3" value={text} onChange={event => setText(event.target.value)} />
       <div className="flex justify-between mt-4 gap-3">

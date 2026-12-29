@@ -569,6 +569,7 @@ fn main() {
             commands::peripheral::peripheral_credential,
             commands::peripheral::peripheral_credential_delete,
             commands::peripheral::voice_begin,
+            commands::peripheral::voice_setup_local,
             commands::peripheral::voice_cancel,
             commands::peripheral::voice_transcribe,
             commands::get_platform,

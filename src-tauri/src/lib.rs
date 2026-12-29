@@ -71,11 +71,18 @@ pub fn mobile_main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_haptics::init())
         .plugin(tauri_plugin_barcode_scanner::init())
-        .invoke_handler(tauri::generate_handler![commands::get_bridge_endpoint])
+        .invoke_handler(tauri::generate_handler![
+            commands::get_bridge_endpoint,
+            commands::peripheral::voice_setup_local,
+            commands::peripheral::voice_begin,
+            commands::peripheral::voice_cancel,
+            commands::peripheral::voice_transcribe,
+        ])
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
-            start_mobile_bridge(data_dir);
+            app.manage(commands::peripheral::PeripheralHost::default());
+            start_mobile_bridge(data_dir, app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!());
@@ -86,7 +93,8 @@ pub fn mobile_main() {
 
 /// Starts the in-process Bridge used by the mobile app's local mode.
 #[cfg(mobile)]
-fn start_mobile_bridge(data_dir: std::path::PathBuf) {
+fn start_mobile_bridge(data_dir: std::path::PathBuf, app: tauri::AppHandle) {
+    use tauri::Manager;
     // The engine, tools and runtime paths resolve the data directory and home
     // from the environment; Android apps have neither by default.
     std::env::set_var("DEEPSEEK_CODE_DATA_DIR", &data_dir);
@@ -101,6 +109,7 @@ fn start_mobile_bridge(data_dir: std::path::PathBuf) {
             Ok(bridge) => bridge,
             Err(error) => return tracing::error!(module = "Bridge", "Cannot open database: {error}"),
         };
+        app.manage(bridge.mobile_stores());
         if let Err(error) = bridge.start(30085).await {
             tracing::error!(module = "Bridge", "Server failed to start: {error}");
         }

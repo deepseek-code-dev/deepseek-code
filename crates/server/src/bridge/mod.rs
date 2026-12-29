@@ -316,6 +316,11 @@ fn prepare_first_project(stores: &Stores, data_dir: &std::path::Path) -> Result<
 }
 
 impl BridgeServer {
+    /// Share the mobile engine's preferences with native voice commands.
+    pub fn mobile_stores(&self) -> Arc<Stores> {
+        self.db_manager.clone()
+    }
+
     pub fn open_mobile(data_dir: PathBuf) -> Result<Self> {
         let paths = deepseek_code_core::runtime::RuntimePaths::new(data_dir.clone())?;
         let stores = paths.open_database()?;

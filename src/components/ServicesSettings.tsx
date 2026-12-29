@@ -4,7 +4,7 @@ import ScheduledPromptsPanel from './ScheduledPromptsPanel';
 import SkillImportPanel from './SkillImportPanel';
 import React, { useCallback, useEffect, useState } from 'react';
 import { invokeDesktop as invoke } from '../platform/native';
-import { hasNativeDesktop } from '../services/bridgeConnection';
+import { hasNativeDesktop, hasPhoneEngine } from '../services/bridgeConnection';
 import MagicDocsPanel from './MagicDocsPanel';
 import LegacySessionImport from './LegacySessionImport';
 import TeamContextSharing from './TeamContextSharing';
@@ -56,10 +56,13 @@ function ToolRow({ label, description, children }: { label: string; description:
 export default function ServicesSettings() {
   const { t } = useI18n();
   const desktop = hasNativeDesktop();
+  const phone = hasPhoneEngine();
   const [showTeamContext,setShowTeamContext]=useState(false);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState(''); const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false);
   const [voiceUrl, setVoiceUrl] = useState(''); const [voiceModel, setVoiceModel] = useState('whisper-1'); const [voiceKey, setVoiceKey] = useState('');
+  const [localVoice, setLocalVoice] = useState(phone);
+  const [voiceLanguage, setVoiceLanguage] = useState('auto');
   const [teamUrl, setTeamUrl] = useState(''); const [teamId, setTeamId] = useState(''); const [teamKey, setTeamKey] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [title, setTitle] = useState(''); const [content, setContent] = useState(''); const [tags, setTags] = useState('');
@@ -70,7 +73,10 @@ export default function ServicesSettings() {
   }, []);
   useEffect(() => {
     refresh().then(data => {
-      if (data.voice) {setVoiceUrl(data.voice.endpoint); setVoiceModel(data.voice.model);}
+      if (data.voice?.endpoint === 'local') {
+        setLocalVoice(true);
+        setVoiceLanguage(data.voice.language || 'auto');
+      } else if (data.voice) {setVoiceUrl(data.voice.endpoint); setVoiceModel(data.voice.model);}
       if (data.team) {setTeamUrl(data.team.endpoint); setTeamId(data.team.team);}
     }).catch(failure => setError(String(failure)));
     return startVisiblePolling(() => refresh().catch(failure => setError(String(failure))), 3000, { immediate: false });
@@ -111,14 +117,29 @@ export default function ServicesSettings() {
       <ToolRow label={t('services.diagnostics.title')} description={t('services.diagnostics.summary')}><PeripheralDiagnostics /></ToolRow>
     </SettingsSection>
 
-    <SettingsSection title={t('services.voice.title')} description={desktop ? t('services.voice.description') : t('services.voice.desktopRecording')}>
+    <SettingsSection title={t('services.voice.title')} description={!desktop && !phone ? t('services.voice.desktopRecording') : localVoice ? 'Whisper Small · CPU · 中文 / English' : t('services.voice.description')}>
       <div className={card}>
+        {desktop && <label className="flex items-center gap-2 text-[13px]">
+          <input type="checkbox" checked={localVoice} disabled={busy || !snapshot} onChange={e => {setLocalVoice(e.target.checked); setVoiceKey('');}} />
+          {t('chatChrome.local')} · Whisper Small
+        </label>}
+        {localVoice ? <>
+          <label className="grid gap-1 text-[13px] text-deepseek-textSecondary">{t('settings.language')}
+            <select className="field-control" value={voiceLanguage} disabled={busy || (!desktop && !phone)} onChange={e => setVoiceLanguage(e.target.value)}>
+              <option value="auto">{t('settings.auto')}</option><option value="zh">中文</option><option value="en">English</option>
+            </select>
+          </label>
+          {(desktop || phone) && <button disabled={busy || !snapshot} className="btn btn-primary" onClick={() => run(() => invoke('voice_setup_local', {language: voiceLanguage}), t('codeWorkspace.saved'))}>
+            {snapshot?.voice?.endpoint !== 'local' && `${t('codePanel.download')} (190 MB) · `}{t('services.voice.save')}{busy && '…'}
+          </button>}
+        </> : <>
         {field(t('services.voice.endpoint'), voiceUrl, setVoiceUrl)}{field(t('services.voice.model'), voiceModel, setVoiceModel)}
         {credential(t('services.voice.credential'), voiceKey, setVoiceKey, voiceCredential)}
-        <button disabled={busy || !voiceUrl || !voiceModel} className="btn btn-primary" onClick={() => run(async () => {
-          await configure('voice_config', {endpoint: voiceUrl, model: voiceModel, credential: voiceCredential, language: snapshot?.voice?.language || null}, voiceKey);
+        <button disabled={busy || !voiceUrl || voiceUrl === 'local' || !voiceModel} className="btn btn-primary" onClick={() => run(async () => {
+          await configure('voice_config', {endpoint: voiceUrl, model: voiceModel, credential: voiceCredential, language: snapshot?.voice?.endpoint === 'local' ? null : snapshot?.voice?.language || null}, voiceKey);
           setVoiceKey('');
         }, desktop ? t('services.voice.saved') : t('codeWorkspace.saved'))}>{t('services.voice.save')}</button>
+        </>}
       </div>
     </SettingsSection>
 

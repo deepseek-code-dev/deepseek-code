@@ -32,7 +32,8 @@ fn context(app: &tauri::AppHandle) -> Result<ServiceContext> {
     Ok(ServiceContext {
         paths: RuntimePaths::new(super::app_data_dir().map_err(anyhow::Error::msg)?)?,
         db: app
-            .state::<Arc<deepseek_code_core::db::session_store::Stores>>()
+            .try_state::<Arc<deepseek_code_core::db::session_store::Stores>>()
+            .context("Voice and service settings are not ready")?
             .inner()
             .clone(),
         credentials: Arc::new(DesktopCredentials(app.clone())),
@@ -52,6 +53,25 @@ pub async fn peripheral_command(
 ) -> Result<Value, String> {
     let context = context(&app).map_err(|e| e.to_string())?;
     run(context, &host, request).await.map_err(|e| e.to_string())
+}
+
+/// Native only: do not expose model installation to remote Bridge clients.
+#[tauri::command]
+pub async fn voice_setup_local(app: tauri::AppHandle, language: String) -> Result<(), String> {
+    let context = context(&app).map_err(|e| e.to_string())?;
+    let config = voice::VoiceConfig {
+        endpoint: "local".into(),
+        model: voice::MODEL.into(),
+        credential: String::new(),
+        language: Some(language),
+    };
+    config.validate().map_err(|e| e.to_string())?;
+    voice::install(&context.paths)
+        .await
+        .map_err(|e| e.to_string())?;
+    context
+        .save_global_setting(GlobalSetting::MachinePreference("voice"), &config)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -93,9 +113,11 @@ pub fn voice_begin(
         let config: voice::VoiceConfig = context
             .global_setting(GlobalSetting::MachinePreference("voice"))?
             .context("请先在设置 → 服务与团队中配置音频转写后端")?;
-        config.validate()?;
-        context.credentials.get(&config.credential)?;
-        let id = uuid::Uuid::new_v4().to_string();
+        config.prepare(context.credentials.as_ref())?;
+        #[cfg(mobile)]
+        anyhow::ensure!(config.is_local(), "Select local Whisper in voice settings first");
+        let prefix = if config.is_local() { "local-" } else { "" };
+        let id = format!("{prefix}{}", uuid::Uuid::new_v4());
         host.begin_voice_job(id.clone());
         Ok(id)
     };
@@ -136,10 +158,17 @@ pub async fn voice_transcribe(
     };
     let result = async {
         let context = context(&app)?;
+        let config: voice::VoiceConfig = context
+            .global_setting(GlobalSetting::MachinePreference("voice"))?
+            .context("Voice backend is not configured")?;
+        anyhow::ensure!(
+            config.is_local() == id.starts_with("local-"),
+            "Voice backend changed; record again"
+        );
         tokio::select! {
             biased;
             _ = cancellation.changed() => Err(anyhow::anyhow!("Transcription was cancelled")),
-            result = voice::transcribe(&context, audio, &mime) => result,
+            result = voice::transcribe_with(&context, &config, audio, &mime) => result,
         }
     }
     .await

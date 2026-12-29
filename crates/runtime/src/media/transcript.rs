@@ -39,7 +39,7 @@ pub(super) async fn cached(
         return Ok(tokio::fs::read_to_string(path).await?);
     }
     let wav = load_blob(dir, digest, 10 * 1024 * 1024).await?;
-    let result = voice::request(config, credentials, wav, "audio/wav", true).await?;
+    let result = voice::request(config, credentials, wav, "audio/wav", true, None).await?;
     let mut text = String::new();
     for s in result.segments {
         let from = start + s.start.max(0.);

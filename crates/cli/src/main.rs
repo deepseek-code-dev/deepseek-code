@@ -1119,13 +1119,27 @@ async fn run(cli: &mut Cli) -> Result<()> {
             language,
         }) => {
             let context = services::context(&paths)?;
-            let config = deepseek_code_core::services::voice::VoiceConfig {
+            use deepseek_code_core::services::voice as speech;
+            let local = endpoint == "local";
+            let config = speech::VoiceConfig {
                 endpoint: endpoint.clone(),
-                model: model.clone(),
-                credential: credential.clone(),
+                model: if local {
+                    speech::MODEL.into()
+                } else {
+                    model.clone()
+                },
+                credential: if local {
+                    String::new()
+                } else {
+                    credential.clone()
+                },
                 language: language.clone(),
             };
             config.validate()?;
+            if local {
+                eprintln!("Checking local Whisper model (downloads 190 MB if missing)…");
+                speech::install(&paths).await?;
+            }
             context.save_global_setting(GlobalSetting::MachinePreference("voice"), &config)?;
             return services::print(&config);
         }

@@ -171,8 +171,7 @@ pub async fn run(
     let config: deepseek_code_core::services::voice::VoiceConfig = context
         .global_setting(GlobalSetting::MachinePreference("voice"))?
         .context("Voice backend is not configured; use voice-config")?;
-    config.validate()?;
-    context.credentials.get(&config.credential)?;
+    config.prepare(context.credentials.as_ref())?;
     let resumed = if send {
         let resume_id = if cli.continue_session {
             Some(
@@ -277,7 +276,9 @@ pub async fn run(
             };
             crate::worker_frontend::Shutdown::dispatch(action)?;
             eprintln!("Transcribing…");
-            let text = deepseek_code_core::services::voice::transcribe(context, bytes, mime).await?;
+            let text =
+                deepseek_code_core::services::voice::transcribe_with(context, &config, bytes, mime)
+                    .await?;
             if let Some(session) = &session {
                 session
                     .turn(

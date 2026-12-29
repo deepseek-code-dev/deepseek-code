@@ -82,6 +82,7 @@ roxmltree = "0.21"
 unsafe-libyaml = "0.2"
 scraper = "0.24"
 deepseek-code-ocr-protocol = { path = "../ocr-protocol" }
+deepseek-code-asr = { path = "../asr" }
 
 tempfile = "3"
 semver = "1"

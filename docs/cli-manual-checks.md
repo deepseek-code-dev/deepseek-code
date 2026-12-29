@@ -4,6 +4,12 @@
 
 测试已经覆盖的内容不写在这里，直接看测试本身。2026-12-24 以前的完整清单在 Git 历史里：`git show 929e8417:docs/cli-regression-tests.md`。
 
+## 本地中英文语音
+
+1. 临时数据目录运行 `dcl voice-config local`，首次从 [whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small-q5_1.bin) 下载约 190 MB 到 `resources/voice`，验证 SHA-256 后才替换配置。构建需 CMake、C++ 和 libclang。可事先放入同名、同摘要的文件。离线再次配置应直接复用。
+2. 断网、无 API 凭据分别用 `dcl voice --file en.wav` 与 `dcl voice --file zh.wav` 转写中英文 16 位 PCM WAV。默认自动判断，不翻译。用 `dcl voice-config local --language zh` 或 `--language en` 固定语言，`--language auto` 恢复。损坏模型、静音、非 WAV 必须报错，不能回退至网络。
+3. `dcl voice --push-to-talk` 按回车开始和结束录音，Ctrl+C 取消；`--continuous` 连续输入。默认只打印文字，另加 `--send` 才发送转写文本。`dcl voice-config URL --model MODEL --credential ENV_NAME` 可切回远程。
+
 ## 怎样在真实终端里测
 
 在伪终端里启动 `dcl`，发送按键，再看屏幕内容。Linux 和 macOS 用 `tmux`，Windows 用 ConPTY；`dc-docs` 技能的 `scripts/drive_dcl.py` 可以完成输入、按键和截屏。先 `cargo build --locked -p deepseek-code-cli`。

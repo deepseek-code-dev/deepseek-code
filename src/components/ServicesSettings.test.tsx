@@ -7,6 +7,19 @@ const snapshot = {voice:null,team:{endpoint:'http://127.0.0.1:5000',team:'alpha'
 const action = (args: unknown) => (args as {request?: {action: string}})?.request?.action;
 beforeEach(() => {vi.unstubAllGlobals();vi.stubGlobal('__TAURI_INTERNALS__', {});vi.resetAllMocks();vi.mocked(invoke).mockImplementation(async (cmd,args) => cmd === 'peripheral_command' && action(args) === 'status' ? snapshot : {});});
 describe('shared service controls', () => {
+  it('selects local bilingual Whisper without staging a credential', async () => {
+    render(<ServicesSettings />);
+    const toggle = screen.getByRole('checkbox', {name: /Whisper Small/});
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    expect(screen.queryByLabelText('Voice credential')).toBeNull();
+    const language = screen.getByRole('combobox', {name: 'Language'});
+    expect(language).toHaveValue('auto');
+    fireEvent.change(language, {target:{value:'zh'}});
+    fireEvent.click(screen.getByText(/Download .*190 MB/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('voice_setup_local', {language:'zh'}));
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'peripheral_credential')).toBe(false);
+  });
   it('labels team memory storage as saving an entry in Japanese', async () => {
     const { language } = useUIStore.getState();
     useUIStore.setState({language:'ja-JP'});

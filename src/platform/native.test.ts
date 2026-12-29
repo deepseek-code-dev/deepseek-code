@@ -85,3 +85,17 @@ it('never passes byte payloads to a JSON web fallback', async () => {
   await expect(invokeDesktop('peripheral_command', new Uint8Array([1]))).rejects.toBeInstanceOf(DesktopOnlyError);
   expect(request).not.toHaveBeenCalled();
 });
+
+it('only exposes native voice in phone local mode, never through a remote connection', async () => {
+  (window as any).__TAURI_INTERNALS__ = {};
+  vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Android');
+  const { invokeDesktop, DesktopOnlyError } = await import('./native');
+  vi.mocked(invoke).mockResolvedValueOnce('local-job');
+  await expect(invokeDesktop('voice_begin')).resolves.toBe('local-job');
+  localStorage.setItem('dcd_server_url', 'https://remote.test');
+  try {
+    await expect(invokeDesktop('voice_begin')).rejects.toBeInstanceOf(DesktopOnlyError);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
+  } finally { localStorage.removeItem('dcd_server_url'); }
+});

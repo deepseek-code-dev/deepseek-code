@@ -283,6 +283,10 @@ Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/
 
 真实 PTY 自动化：`cargo test --locked -p deepseek-code-runtime --lib configured_bash_and_wsl -- --ignored --test-threads=1`，需要 Git Bash 和已安装的 `dcl-linux-test`。
 
+## 本地语音识别
+
+在 Desktop「服务与团队」勾选本地 Whisper Small，手机本地引擎直接选语言并下载保存（约 190 MB）。首次失败不应改掉原设置。断网重启后录制中英文，停止后可编辑，点使用文本才填入输入框。检查拒绝麦克风、取消转写、录音中切换本地/远程时都不上传音频或插入迟到结果。Android、iOS 分别检查系统授权和实际录音格式。网页和连接远程服务器时不可调用本地录音命令。
+
 ## 会话 Bash 授权与工具结果
 
 1. Ask 模式触发普通 Bash 审批：只显示一份弹窗，提供 `Allow for Session`；选择后，同一会话下一条普通 Bash 不再弹窗。

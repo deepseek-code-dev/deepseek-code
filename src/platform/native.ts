@@ -1,4 +1,4 @@
-import { hasNativeDesktop } from '../services/bridgeConnection';
+import { hasNativeDesktop, hasPhoneEngine } from '../services/bridgeConnection';
 
 /** Raised for a Desktop command that has no equivalent in the browser or the mobile app. */
 export class DesktopOnlyError extends Error {
@@ -56,7 +56,8 @@ export async function invokeDesktop<T = unknown>(
   args?: Args | Uint8Array | ArrayBuffer,
   options?: { headers: Record<string, string> },
 ): Promise<T> {
-  if (hasNativeDesktop()) {
+  const phoneVoice = hasPhoneEngine() && ['voice_setup_local', 'voice_begin', 'voice_cancel', 'voice_transcribe'].includes(command);
+  if (hasNativeDesktop() || phoneVoice) {
     const { invoke } = await import('@tauri-apps/api/core');
     // Byte payloads cross IPC as raw binary instead of a JSON number array.
     return invoke<T>(command, args as never, options);
