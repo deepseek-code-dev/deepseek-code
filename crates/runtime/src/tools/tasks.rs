@@ -1095,15 +1095,25 @@ fn execute_at_owned(name: &str, mut input: Value, path: &Path, shell_owner: bool
             let todos = input["todos"]
                 .as_array()
                 .context("todos must be an array")?;
-            for todo in todos {
-                if todo["content"].as_str().is_none_or(|s| s.trim().is_empty())
-                    || !matches!(
+            for (index, todo) in todos.iter().enumerate() {
+                ensure!(
+                    todo["content"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "todos[{index}].content must be a non-empty string"
+                );
+                ensure!(
+                    matches!(
                         todo["status"].as_str(),
                         Some("pending" | "in_progress" | "completed")
-                    )
-                {
-                    bail!("Invalid todo content or status");
-                }
+                    ),
+                    "todos[{index}].status is {}; expected pending, in_progress or completed",
+                    if todo.get("status").is_none() {
+                        "missing"
+                    } else {
+                        "invalid"
+                    }
+                );
             }
             let todos = active_todos(todos);
             tx.execute("INSERT INTO deepseek_code_todo(singleton,body) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET body=excluded.body",[json!(todos).to_string()])?;
@@ -2197,13 +2207,27 @@ mod tests {
         let cwd = dir.path().to_str().unwrap();
         let good = json!({"todos":[{"content":"task","status":"pending"}]});
         execute("TodoWrite", good.clone(), cwd).unwrap();
-        assert!(execute(
-            "TodoWrite",
-            json!({"todos":[{"content":"bad","status":"made_up"}]}),
-            cwd
-        )
-        .is_err());
-        assert_eq!(execute("TodoRead", json!({}), cwd).unwrap(), good);
+        for (bad, field) in [
+            (json!({"content":"审查变更"}), "status is missing"),
+            (
+                json!({"content":"bad","status":"made_up"}),
+                "status is invalid",
+            ),
+            (
+                json!({"content":"  ","status":"pending"}),
+                "content must be",
+            ),
+        ] {
+            let mut todos =
+                vec![json!({"content":"实现接口并验证".repeat(10),"status":"pending"}); 5];
+            todos.push(bad);
+            let error = execute("TodoWrite", json!({"todos":todos}), cwd).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("todos[5].{field}")),
+                "{error}"
+            );
+            assert_eq!(execute("TodoRead", json!({}), cwd).unwrap(), good);
+        }
     }
 
     #[test]
