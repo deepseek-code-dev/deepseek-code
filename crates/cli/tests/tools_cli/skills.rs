@@ -97,7 +97,9 @@ async fn project_skill_uses_the_same_winner_for_management_and_execution() {
     assert!(off.status.success());
     let denied = command().args(["skills", "execute", "check-inbox"]).output().await.unwrap();
     assert!(!denied.status.success());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("disabled"));
+    let error = String::from_utf8_lossy(&denied.stderr);
+    assert!(error.contains("disabled globally"), "{error}");
+    assert!(!error.contains("--mode"));
 }
 
 #[tokio::test]
@@ -929,18 +931,72 @@ fn skills_state_mode_edits_are_scoped_and_do_not_freeze_discovery() {
     std::fs::create_dir_all(&personal).unwrap();
     std::fs::write(personal.join("SKILL.md"), "Personal fixture").unwrap();
     let row = |name| run_skills(&data, &["search", name])[0].clone();
-    assert_eq!(row(mail)["modeEnabled"], false);
+    let disabled = row(mail);
+    assert_eq!(disabled["modeEnabled"], false);
+    assert!(disabled["disabledReason"]
+        .as_str()
+        .unwrap()
+        .contains("--mode code agent-mail user"));
     assert_eq!(row("later-fixture")["modelInvocable"], true);
     state(&["--mode=code", mail, "user-only"], true);
     let item = row(mail);
     assert_eq!(item["userInvocable"], true);
     assert_eq!(item["modelInvocable"], false);
+    assert!(item.get("disabledReason").is_none());
     assert!(state(&["--mode", "code"], true).contains("agent-mail  user-only"));
     assert!(state(&[mail, "--mode", "pi"], true).contains("off  (mode: pi"));
     assert!(state(&[mail, "user", "--mode", "missing"], false).contains("Unknown mode"));
     state(&[mail, "off"], true);
     assert!(state(&[mail, "user", "--mode", "code"], false).contains("off globally"));
     assert_eq!(row(mail)["modeEnabled"], false);
+}
+
+#[test]
+fn skills_state_warns_about_filtered_install_without_widening_access() {
+    use deepseek_code_core::modes;
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let mut code = modes::ModeConfig::default_code();
+    code.skills = modes::SkillFilter::selected(["agent-mail".into()]);
+    modes::upsert_mode(&data, code).unwrap();
+    let personal = data.join("skills/later-fixture");
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(personal.join("SKILL.md"), "Personal fixture").unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_dcl"))
+            .current_dir(temp.path())
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("skills")
+            .args(args)
+            .env_remove("DEEPSEEK_CODE_DATA_DIR")
+            .output()
+            .unwrap()
+    };
+    let fix = "dcl skills state --mode code later-fixture user-only";
+    for args in [
+        &["state", "later-fixture", "user-only"][..],
+        &["state", "later-fixture"],
+        &["execute", "later-fixture"],
+    ] {
+        let output = run(args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(fix), "{args:?}: {error}");
+        assert_eq!(output.status.success(), args[0] == "state");
+        if output.status.success() {
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "later-fixture  user-only"
+            );
+        }
+    }
+    let enabled = run(&["state", "--mode", "code", "later-fixture", "user-only"]);
+    assert!(enabled.status.success(), "{enabled:?}");
+    let list = run_skills(&data, &["search", "later-fixture"]);
+    assert_eq!(list[0]["userInvocable"], true);
+    assert_eq!(list[0]["modelInvocable"], false);
+    assert!(list[0].get("disabledReason").is_none());
 }
 
 #[test]
@@ -972,6 +1028,10 @@ fn skills_list_distinguishes_installed_state_from_mode_and_model_access() {
         assert_eq!(item["enabled"], true);
         assert_eq!(item["activeMode"], "code");
         assert_eq!(item["modeEnabled"], false);
+        assert!(item["disabledReason"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--mode code {name} user")));
         assert_eq!(item["modelInvocable"], false);
     }
     assert_eq!(row("skill-creator")["modeEnabled"], true);
@@ -979,6 +1039,7 @@ fn skills_list_distinguishes_installed_state_from_mode_and_model_access() {
     // Explicit mode selection can enable an otherwise off built-in.
     assert_eq!(row("task-template")["enabled"], false);
     assert_eq!(row("task-template")["modelInvocable"], true);
+    assert!(row("task-template").get("disabledReason").is_none());
     // Tool guides are not listed, but remain callable in Code mode.
     assert_eq!(row("dc-vault")["modelInvocable"], true);
 }
@@ -1005,6 +1066,9 @@ async fn skills_list_honors_personal_enablement_and_command_state() {
         assert_eq!(row["source"], "user");
         assert_eq!(row["state"], state);
         assert_eq!(row["enabled"], enabled);
+        if state == "user" && !enabled {
+            assert!(row["disabledReason"].as_str().unwrap().contains("SKILL.md"));
+        }
         assert_eq!(
             discover(&data, temp.path()).unwrap().contains_key(name),
             enabled

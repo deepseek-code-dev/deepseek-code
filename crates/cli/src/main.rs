@@ -2722,7 +2722,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         if let Some(state) = state {
                             match reload_skill_commands(&paths, &session.workspace, &mut skills, &mut input).await {
                                 Ok(count) if args.mode.is_some() => command_eprintln!("Reloaded: {count} skill commands · {text}"),
-                                Ok(count) => command_eprintln!("Reloaded: {count} skill commands · {} is now {state}.", skill.unwrap_or_default()),
+                                Ok(count) => command_eprintln!("Reloaded: {count} skill commands · global state of {} is now {state}.", skill.unwrap_or_default()),
                                 Err(error) => command_eprintln!("Error: {error:#}"),
                             }
                         } else {
@@ -3252,6 +3252,12 @@ async fn run(cli: &mut Cli) -> Result<()> {
                             entry => entry.is_some(),
                         };
                         if !skill {
+                            if !scheduled {
+                                if let Some(reason) = skill_commands::listing::disabled_slash(&paths, &session.workspace, word).await {
+                                    command_eprintln!("{reason}");
+                                    continue;
+                                }
+                            }
                             command_eprintln!("Unknown command: {word}. Use /help; use /multiline to send text starting with /.");
                             continue;
                         }

@@ -20,18 +20,56 @@ pub(crate) struct Entry {
     state: &'static str,
     active_mode: String,
     mode_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
     model_invocable: bool,
     user_invocable: bool,
 }
 
 impl Entry {
     pub fn invocation(&self, args: &[String]) -> Result<String> {
-        ensure!(self.mode_enabled, "Skill is disabled in this mode");
+        if let Some(reason) = &self.disabled_reason {
+            anyhow::bail!("{reason}");
+        }
         ensure!(self.user_invocable, "Skill is not user-invocable");
         // Use normal slash dispatch (including permissions, shell and fork),
         // never paste a definition directly into a user prompt.
         Ok(format!("/{} {}", self.command_name, args.join(" ")))
     }
+}
+
+pub(super) fn mode_disabled_reason(name: &str, mode: &str, global: states::SkillState) -> String {
+    // Use the slash name, never an arbitrary display name in a shell command.
+    let safe = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    };
+    let hint = if safe(name) && safe(mode) {
+        let state = match global {
+            states::SkillState::Off => "user", // Off by default, not explicitly disabled.
+            state => state.label(),
+        };
+        format!("To enable it here: dcl skills state --mode {mode} {name} {state}")
+    } else {
+        "Review this skill in /skills.".into()
+    };
+    format!(
+        "Skill {name} is disabled in mode {mode} (global: {}). {hint}",
+        global.label()
+    )
+}
+
+/// Only exact slash names qualify; a display name or an ID is not a command.
+pub async fn disabled_slash(paths: &RuntimePaths, workspace: &Path, word: &str) -> Option<String> {
+    let name = word.strip_prefix('/')?;
+    load(paths, workspace)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.command_name == name)?
+        .disabled_reason
 }
 
 pub fn find<'a>(entries: &'a [Entry], input: &str) -> Result<&'a Entry> {
@@ -114,9 +152,19 @@ pub async fn load(paths: &RuntimePaths, workspace: &Path) -> Result<Vec<Entry>> 
     Ok(rows
         .into_iter()
         .map(|(name, mut skill)| {
-            let state = states::effective_in(&stored, &name, skill.source == SkillSource::Bundled);
+            let bundled = skill.source == SkillSource::Bundled;
+            let state = states::effective_in(&stored, &name, bundled);
             let command = commands.get(&name);
             let mode_enabled = skill.enabled && command.is_some();
+            let disabled_reason = (!mode_enabled).then(|| {
+                if !skill.enabled {
+                    format!("Skill {name} is disabled in SKILL.md.")
+                } else if states::stored_in(&stored, &name, bundled) == Some(states::SkillState::Off) {
+                    format!("Skill {name} is disabled globally. Change its global state before enabling it in a mode.")
+                } else {
+                    mode_disabled_reason(&name, &mode.id, state)
+                }
+            });
             skill.enabled = state.enables(skill.enabled);
             Entry {
                 skill,
@@ -125,6 +173,7 @@ pub async fn load(paths: &RuntimePaths, workspace: &Path) -> Result<Vec<Entry>> 
                 state: state.label(),
                 active_mode: mode.id.to_string(),
                 mode_enabled,
+                disabled_reason,
                 model_invocable: mode_enabled
                     && mode.tools.allows_exact("Skill")
                     && command.is_some_and(|c| c.model_invocable()),

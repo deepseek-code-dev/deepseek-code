@@ -443,7 +443,7 @@ pub async fn state_command(
         })
         .transpose()?;
     SkillsManager::with_path(paths.data_dir.join("skills")).ensure_installed()?;
-    let stored = states::load(&paths.data_dir);
+    let mut stored = states::load(&paths.data_dir);
     let installed = discovery::installed_bundled_skills(&paths.data_dir);
     let discovered = discovery::discover_unfiltered(&paths.data_dir, workspace);
     let is_bundled = |name: &str| {
@@ -494,22 +494,37 @@ pub async fn state_command(
                     })?
                     .contains_key(name);
             anyhow::ensure!(known, "Unknown skill {name}");
-            let Some(label) = state else {
-                return Ok(line(name, mode.as_ref()));
-            };
-            let update: states::SkillState = label.parse()?;
-            if let Some(mode) = mode {
-                let saved = modes::set_mode_skill_state(
-                    &paths.data_dir,
-                    &mode.id,
-                    name,
-                    is_bundled(name),
-                    Some(update),
-                )?;
-                return Ok(line(name, Some(&saved)));
+            let bundled = is_bundled(name);
+            let update = state.map(str::parse::<states::SkillState>).transpose()?;
+            if let Some(mut mode) = mode {
+                if let Some(update) = update {
+                    mode = modes::set_mode_skill_state(
+                        &paths.data_dir,
+                        &mode.id,
+                        name,
+                        bundled,
+                        Some(update),
+                    )?;
+                }
+                return Ok(line(name, Some(&mode)));
             }
-            states::set(&paths.data_dir, name, update)?;
-            Ok(format!("{name}  {}", update.label()))
+            if let Some(update) = update {
+                states::set(&paths.data_dir, name, update)?;
+                stored.insert(name.to_owned(), update);
+            }
+            let global = states::effective_in(&stored, name, bundled);
+            let active = modes::active_mode_for_workspace(&paths.data_dir, Some(workspace));
+            if global != states::SkillState::Off
+                && modes::effective_skill_state(&active, &stored, name, bundled)
+                    == states::SkillState::Off
+            {
+                // Preserve the machine-readable NAME  STATE line on stdout.
+                command_eprintln!(
+                    "{}",
+                    listing::mode_disabled_reason(name, &active.id, global)
+                );
+            }
+            Ok(format!("{name}  {}", global.label()))
         }
     }
 }
