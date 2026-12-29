@@ -40,7 +40,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 // 第一轮：列出应用、绑定目标窗口、仅读取 Accessibility 树（不截屏，低延迟）
 var apps = await cua.listApps();
 var app = await cua.getApp('Notepad');
-var state = await app.getAXState();
+var state = await app.getAXState({fallbackScreenshot: false});
 nodeRepl.write(state.rendered_tree);
 ```
 
@@ -54,7 +54,31 @@ await app.waitForSettledState({ settleMs: 150 });
 await app.getScreenshot();
 ```
 
-每次调用都要等一次模型往返，通常几秒，而点击本身不到一秒。能预见的步骤应写进一次调用，用 `settle` 等画面稳定，不要猜 `cua.sleep` 的时长：
+每次调用都要等一次模型往返。能预见的步骤应写进一次调用。有控件时优先等结果出现，而不是反复截图。例如在已绑定窗口中：
+
+```js
+const batch = await app.findMany(['保存', '取消'], {profile:true}); // 同一次读取
+if (!batch.complete) throw Error(`${batch.status}: ${batch.scanned}`);
+nodeRepl.write(batch.results.map(r => [r.query, r.matches.length]));
+```
+
+`findElements` 仍返回数组，读取不完整时另给提示。`findElementsDetailed` 返回 `matches` 和完整性信息；`strict:true` 时不完整就报错。`app.snapshot()` 返回可在脚本里多次 `find(query)` 的同一份快照。查询默认不补截图；`profile:true` 显示本次观测的耗时（毫秒）、截图请求次数和读取的节点数，不含模型等待。重新观测后不要再使用旧索引。
+
+`/status` 的 `Recorded sums` 分别累计本会话已记录的模型请求时间、其中首个内容到达前的等待时间，以及顶层工具执行时间。并行调用可能重叠，不能直接相加当作实际经过的时间；未测量的项显示 `n/a`。
+
+Linux X11 下，已知操作前后的控件名称和角色时，可一次完成点击和验证：
+
+```js
+return await app.clickAndWait({
+  target: {name:'隐藏侧边栏', role:'push button'},
+  expect: {name:'显示侧边栏', role:'push button'},
+  timeoutMs:1500, intervalMs:80
+});
+```
+
+只对完整树中唯一、启用且有主动作的精确目标点击一次。预期结果已存在时不点击。`delivered:true` 但 `verified:false` 时先检查界面，不能重放。其他条件用 `waitForAX`；读取控件树也计入等待预算。
+
+需要看画面时用 `settle`，不要猜 `cua.sleep` 的时长：
 
 ```js
 await app.getScreenshot();
@@ -76,7 +100,7 @@ nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
 
 一段脚本以点击、打字、按键、滚动、拖动或 `setValue` 结束，且没有自己再观察窗口时，`cua_js` 的结果会附上最后一次输入后的状态（`after_input`）：
 
-- 窗口有控件树：给出变化的控件；超过 4000 字符时只提示用 `findElements` 或 `getAXState` 查看。
+- 窗口有控件树：先读控件，不截图；超过 4000 字符时只提示用 `findMany` 或 `getAXState` 查看。
 - 没有控件树：截图存到数据目录，给出路径和画面有没有变化，图片不发给模型。模型需要时自己用 `Read` 打开。
 - `cua.fillFromVault()` 之后，直到模型主动观察窗口前，不自动截图或读取控件。
 
@@ -94,7 +118,9 @@ Linux 按 PID、标题和位置在 AT-SPI 中找窗口。用 AccessKit 的程序
 {"display":":77","code":"return await cua.diagnostics()"}
 ```
 
-`ready` 表示可连接并枚举 X11，`atspi_bus` 表示能否读取 AX 注册表（未探测为 `null`），不保证某窗口暴露控件。先用 `cua.listApps()` 找 PID，再用 `cua.listWindows(String(pid))` 核对标题与边界。多个候选不会自动选择。将返回的 `window_id` 原样传给 `cua.getApp(String(pid), {windowId: chosen.window_id})`；它包含显示、PID 与 XID，切换后重新枚举。AX 需要进程及顶层标题、几何唯一对应，否则看 `notes`，此时会自动附上窗口截图，可接着用 `clickScreenshot()`。坐标相对客户区；XTEST 会移动鼠标。指针操作先请窗口管理器激活目标窗口（`_NET_ACTIVE_WINDOW`），最多等 1.5 秒；未获焦或操作点仍被遮挡时拒绝。元素动作失败不会自动补点。
+`ready` 表示可连接并枚举 X11，`atspi_bus` 表示能否读取 AX 注册表，不保证某窗口暴露控件。先用 `cua.listApps()` 找 PID，再用 `cua.listWindows(String(pid))` 核对标题与边界。多个候选不会自动选择。将返回的 `window_id` 原样传给 `cua.getApp(String(pid), {windowId: chosen.window_id})`；它包含显示、PID 与 XID，切换后重新枚举。
+
+`await app.diagnostics()` 不截图。`status` 可区分总线不可用（`bus_unavailable`）、进程未注册（`target_not_registered`）、窗口无法唯一匹配（`window_not_matched`）、无控件（`no_controls`）及读取不完整（`truncated`）。`ax_ready` 只表示读到了节点；`complete:false` 时空结果不代表控件不存在。检查 `notes` 和目标应用与 CUA 是否共用 AT-SPI 总线。`getAXState()` 默认在空树时附截图，可接着用 `clickScreenshot()`。同一窗口连续截图会短暂复用 X11 重定向，首次或重映射后仍等待重绘。坐标相对客户区；XTEST 会移动鼠标。指针操作先请窗口管理器激活目标窗口（`_NET_ACTIVE_WINDOW`），最多等 1.5 秒；未获焦或操作点仍被遮挡时拒绝。元素动作失败不会自动补点。
 
 Linux 的 `cua.fillFromVault()` 由宿主执行，`target` 为 `{app, pid, window_id, exe}`，显示取自 `window_id`。它按 X 服务器记录的客户端 PID（XRes，不信 `_NET_WM_PID`）核对 `/proc/PID/exe`，激活窗口后向当前焦点输入一次：
 

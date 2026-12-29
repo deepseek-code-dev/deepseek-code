@@ -63,6 +63,49 @@ fn save_snapshot(session: &Session, snapshot: Value) {
 }
 
 #[tokio::test]
+async fn recorded_sums_distinguish_model_wait_and_top_level_tool_time() {
+    let (_root, session) = fixture("fixture", Some(4096)).await;
+    assert!(!consistent_report(&session).await.contains("Recorded sums"));
+    for id in ["r1", "r2"] {
+        save_snapshot(
+            &session,
+            json!({"id":id, "totalDurationMs":1350, "ttftMs":400}),
+        );
+    }
+    assert_eq!(
+        field(&consistent_report(&session).await, "Recorded sums"),
+        "model 2.70s (first token wait 800ms) · tools n/a"
+    );
+    session
+        .selected_session()
+        .unwrap()
+        .write(|history| {
+            let message = history.append("assistant", "fixture")?;
+            for (id, origin, ms) in [("outer", None, 125), ("inner", Some(("outer", 1)), 70)] {
+                history.tool(
+                    &message_repo::ToolCallRow {
+                        id: id.into(),
+                        message_id: message.clone(),
+                        name: "ToolScript".into(),
+                        input: None,
+                        output: Some("ok".into()),
+                        is_error: false,
+                        sort_order: 0,
+                    },
+                    origin,
+                )?;
+                history.tool_duration(id, ms)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        field(&consistent_report(&session).await, "Recorded sums"),
+        "model 2.70s (first token wait 800ms) · tools 125ms"
+    );
+}
+
+#[tokio::test]
 async fn token_usage_distinguishes_empty_and_partially_measured_sessions() {
     let (_root, session) = fixture("fixture", Some(4096)).await;
     assert_eq!(

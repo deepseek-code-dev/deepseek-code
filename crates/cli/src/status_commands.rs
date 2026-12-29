@@ -102,6 +102,10 @@ pub async fn text(session: &Session, argument: &str) -> Result<String> {
         .selected_session()?
         .repository()
         .usage_totals(&live)?;
+    let (model_ms, first_ms, tools_ms) = session
+        .selected_session()?
+        .repository()
+        .recorded_durations_ms()?;
     let boundary = deepseek_code_core::services::context_usage::latest_boundary(
         &session.store.db,
         &session.id,
@@ -331,6 +335,22 @@ pub async fn text(session: &Session, argument: &str) -> Result<String> {
             ("Compactions", compactions.to_string()),
         ],
     ];
+    if model_ms.is_some() || first_ms.is_some() || tools_ms.is_some() {
+        let show = |ms: Option<u64>| match ms {
+            Some(ms) if ms < 1000 => format!("{ms}ms"),
+            Some(ms) => format!("{:.2}s", ms as f64 / 1000.0),
+            None => "n/a".to_owned(),
+        };
+        sections[1].push((
+            "Recorded sums",
+            format!(
+                "model {} (first token wait {}) · tools {}",
+                show(model_ms),
+                show(first_ms),
+                show(tools_ms)
+            ),
+        ));
+    }
     if session
         .selected_session()?
         .read(|r| r.setting(deepseek_code_core::db::session_store::settings::PERSISTENT_MODE))?

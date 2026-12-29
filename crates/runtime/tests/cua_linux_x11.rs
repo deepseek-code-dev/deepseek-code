@@ -186,6 +186,18 @@ async fn isolated_linux_x11() {
     ))
     .await;
     assert_eq!(missing["element_count"], 0);
+    let diagnosis = call(None, "return await missing.diagnostics()").await;
+    assert_eq!(diagnosis["value"]["status"], "target_not_registered");
+    assert_eq!(diagnosis["value"]["ax_ready"], false);
+    assert!(diagnosis.get("screenshot_path").is_none());
+    let absent = call(
+        None,
+        "return await missing.findElementsDetailed('missing', {profile:true})",
+    )
+    .await;
+    assert_eq!(absent["value"]["complete"], false);
+    assert_eq!(absent["value"]["profile"]["screenshots"], 0);
+    assert!(absent.get("screenshot_path").is_none());
     assert!(
         missing["notes"].to_string().contains("not registered"),
         "{missing}"
@@ -225,6 +237,7 @@ async fn isolated_linux_x11() {
     ))
     .await;
     assert_eq!(mismatch["element_count"], 0);
+    assert_eq!(mismatch["ax_status"], "window_not_matched");
     assert!(
         mismatch["notes"].to_string().contains("no unique"),
         "{mismatch}"
@@ -478,6 +491,28 @@ async fn isolated_linux_x11() {
         assert!(!snap["notes"].to_string().contains("diffed"));
         println!("AX {yes}: {}", snap["rendered_tree"]);
     }
+    let results = call(
+        None,
+        "return await beta.findMany(['Press-Beta','FixtureTextBeta','absent'],{profile:true})",
+    )
+    .await;
+    assert_eq!(results["tool_calls"], 1, "{results}");
+    let batch = &results["value"];
+    assert_eq!(batch["complete"], true);
+    assert_eq!(batch["results"][0]["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(batch["results"][2]["matches"], json!([]));
+    assert_eq!(batch["profile"]["screenshots"], 0);
+    let partial = run("return await beta.findElementsDetailed('absent',{maxTreeNodes:1})").await;
+    assert_eq!(partial["status"], "truncated");
+    assert_eq!(partial["scanned"], 1);
+    let frames = run("const samples=[]; for(let i=0;i<4;i++){const s=await beta.getScreenshot({profile:true}); if (!s.has_screenshot) throw Error(s.notes); samples.push(s.profile.total_ms)} return samples").await;
+    println!("GTK cold and warm screenshot ms: {frames}");
+    let combined =
+        run("return await beta.getAXStateAndScreenshot({settle:true,changeMs:0,profile:true})")
+            .await;
+    assert_eq!(combined["has_screenshot"], true);
+    assert_eq!(combined["settled"], true);
+    assert_eq!(combined["ax_status"], "ok");
     screenshot("return await beta.getScreenshot()", "Beta").await;
     let filler = run("return (await beta.findElements('filler')).find(x=>x.role==='filler')").await;
     assert_eq!(filler["actions"], json!([]));
@@ -515,19 +550,40 @@ async fn isolated_linux_x11() {
         println!("GTK insertText: {written}");
         assert_eq!(written["delivered"], true);
     }
-    assert_eq!(
-        run("return (await beta.click([40,40])).delivered").await,
-        true
-    );
-    let after = run("await cua.sleep(180); return await beta.findElements('Confirmed-Beta')").await;
+    let clicked = run("return await beta.clickAndWait({target:{name:'Press-Beta',role:'push button'},expect:{name:'Confirmed-Beta',role:'push button'},timeoutMs:2000})").await;
+    assert_eq!(clicked, json!({"delivered":true,"verified":true}));
+    let after = run("return await beta.findElements('Confirmed-Beta')").await;
     assert_eq!(after.as_array().unwrap().len(), 1);
     println!("GTK readback: {after}");
+    screenshot("return await beta.getScreenshot()", "Beta").await;
+    std::fs::write(home.join("remap"), b"").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !home.join("remapped").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    screenshot(
+        "await beta.waitForAX(t=>t.window_focused); return await beta.getScreenshot()",
+        "Beta",
+    )
+    .await;
+    std::fs::write(home.join("resize"), b"").unwrap();
+    screenshot(
+        "await beta.waitForAX(t=>t.window_bounds.width===420); return await beta.getScreenshot()",
+        "Beta",
+    )
+    .await;
     std::fs::write(home.join("overlay"), b"").unwrap();
     run("await cua.sleep(200)").await;
     assert!(home.join("covered").exists());
     rejected("await beta.click([40,40])", "covered").await;
     rejected("await beta.scroll('down',{x:40,y:40})", "covered").await;
     rejected("await beta.drag(40,40,42,42)", "covered").await;
+    for _ in 0..2 {
+        screenshot("return await beta.getScreenshot()", "Beta").await;
+    }
     let second = env::var("CUA_SECOND").unwrap();
     assert!(second.strip_prefix(':').unwrap().parse::<u16>().unwrap() >= 200);
     let switched = call(Some(&second), "var secondScreen = 1; return [typeof beta, (await cua.listWindows('CuaFixture')).windows.map(w=>w.title)]").await;

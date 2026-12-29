@@ -114,11 +114,23 @@ def gtk(names):
         if Path('present').exists():
             Path('present').unlink()
             windows[1].present()
+        if Path('remap').exists():
+            Path('remap').unlink()
+            windows[1].hide()
+            windows[1].show()
+            windows[1].present()
+            Path('remapped').touch()
+        if Path('resize').exists():
+            Path('resize').unlink()
+            windows[1].resize(420, 205)
         if Path('overlay').exists():
             popup = Gtk.Window(type=Gtk.WindowType.POPUP)
             windows.append(popup)
             popup.move(460, 60)
             popup.set_default_size(355, 160)
+            style = Gtk.CssProvider()
+            style.load_from_data(b'window { background: #ff0000; }')
+            popup.get_style_context().add_provider(style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             popup.show_all()
             Path('covered').touch()
             return False
@@ -217,6 +229,8 @@ def probe_ax(expected, browsers, after=False):
 
 
 def verify_images(home, chrome):
+    import gi
+    gi.require_version('GdkPixbuf', '2.0')
     from gi.repository import GdkPixbuf
     pictures = sorted((home / 'data').rglob('screenshots/*.png'), key=lambda p: p.stat().st_mtime_ns)
     evidence = Path(tempfile.mkdtemp(dir=home.parent, prefix='shots-'))
@@ -232,6 +246,13 @@ def verify_images(home, chrome):
             samples.append(rgb)
     if chrome:
         assert samples == [[255, 0, 0], [0, 0, 255]], samples
+    # The last two Beta frames were requested with a red popup over the button.
+    for path in pictures[-2:]:
+        pix = GdkPixbuf.Pixbuf.new_from_file(str(path))
+        assert pix.get_width() == 420
+        offset = pix.get_rowstride() * 40 + pix.get_n_channels() * 40
+        r, g, b = pix.get_pixels()[offset:offset + 3]
+        assert min(r, g, b) > 80, (r, g, b)  # neither overlay nor an undrawn backing store
 
 
 def desktop(binary, chrome):
