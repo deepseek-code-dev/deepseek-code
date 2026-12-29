@@ -86,3 +86,34 @@ the real `dcl` in `sessions_misc::sdk::native_browser::live_native_browser_in_to
   on the project's host; Vault references, saveToVault and login links are
   refused there; no debugging port is opened beyond Chrome's own loopback
   one, and remote CDP endpoints still need the host's explicit opt-in.
+
+## Task 8: native by default
+
+- With `DEEPSEEK_CODE_BROWSER_BACKEND` unset, empty or `native`, `dcl`
+  uses the native Browser; no configuration is needed.
+- `DEEPSEEK_CODE_BROWSER_BACKEND=dsb` fails before any script runs, with a
+  message saying dsb is no longer supported and to unset the variable or set
+  it to `native`. Nothing falls back to dsb.
+
+## Task 9: dsb removed
+
+- The dsb backend (HTTP client, binding, handoff, login helper, image
+  fetch, the `sign_in.js` helper) is gone from the runtime. The shell no
+  longer receives dsb variables. The Browser tool, its help and the system
+  prompt describe the native Browser only.
+- Unit tests that used a dsb server now use an in-process fake browser
+  (`tests.rs` `Fake`) or a fake CDP endpoint; dsb-only tests were removed.
+- Recovery texts name "a shared browser service" generally; the shell guard
+  that keeps scripts from starting a dsb server stays.
+- Skills (`dc-browser-use-docs`, the ZeroOmega case, `dc-vault`) and
+  `docs/browser-tool.md` rewritten for the native Browser.
+
+## Task 10: regression, release and install
+
+- Docs: `browser-use-cli.md` (output modes, snapshot/profiles/extensions/
+  doctor, events, tabs, extensions); v1 records marked historical.
+- Full regression (`node scripts/regression.mjs --skip
+  deepseek-code-desktop`), all live suites against real Chrome, the real
+  `dcl` through ToolScript, release build and install: see the final report
+  in the task thread. Failures that also fail on main in this sandbox (no
+  bubblewrap, no ssh server) are listed there.

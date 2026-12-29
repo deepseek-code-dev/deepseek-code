@@ -264,7 +264,7 @@ async fn live_native_owned_page() -> Result<()> {
     let shot = run(json!({"code":"const s = await page.screenshot(); return s.width > 0","ensure_page":false,"attach_images":true})).await?;
     let images = shot["__browser_images"].as_array().context("attached image")?;
     ensure!(images.len() == 1 && images[0]["mimeType"] == "image/png", "one PNG attached");
-    ensure!(shot["content"].as_str().is_some_and(|text| text.contains("result: true") && !text.contains("iVBOR")), "{shot}");
+    ensure!(shot["content"].as_str().is_some_and(|text| text.trim() == "true" && !text.contains("iVBOR")), "{shot}");
     let plain = run(json!({"code":"await page.screenshot(); return 1","ensure_page":false})).await?;
     ensure!(plain.is_string(), "no attachment unless asked");
     // A concurrent call of the same session is Busy and sends nothing.
