@@ -119,6 +119,18 @@ impl Recording {
             .context("Microphone thread exited")?
     }
 }
+impl Recording {
+    async fn wait_for_confirmation(
+        self,
+        input: &mut crate::terminal::input::TerminalInput,
+    ) -> Result<Option<Vec<u8>>> {
+        // Drop stops the stream even when cancelled before its first sample.
+        if input.recv().await.is_none() {
+            return Ok(None);
+        }
+        self.finish().await.map(Some)
+    }
+}
 impl Drop for Recording {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -267,11 +279,12 @@ pub async fn run(
                 }
                 let recording = Recording::start().await?;
                 eprintln!("Recording; press Enter to transcribe, Ctrl+C to cancel.");
-                let line = input.as_mut().unwrap().recv().await;
-                let bytes = recording.finish().await?;
-                if line.is_none() {
+                let Some(bytes) = recording
+                    .wait_for_confirmation(input.as_mut().unwrap())
+                    .await?
+                else {
                     break;
-                }
+                };
                 (bytes, "audio/wav")
             };
             crate::worker_frontend::Shutdown::dispatch(action)?;
@@ -317,6 +330,37 @@ mod tests {
         assert_eq!(u32::from_le_bytes(data[40..44].try_into().unwrap()), 6);
         assert_eq!(&data[44..], &[0, 128, 0, 0, 255, 127]);
     }
+    #[cfg(all(feature = "devices", not(target_os = "android")))]
+    #[tokio::test]
+    async fn cancelling_before_first_sample_stops_recording_without_an_audio_error() {
+        for confirm in [false, true] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            if confirm {
+                tx.send(String::new()).unwrap();
+            }
+            drop(tx);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (send, result) = oneshot::channel();
+            send.send(Err(anyhow::anyhow!("Microphone returned no audio")))
+                .unwrap();
+            let recording = Recording {
+                stop: stop.clone(),
+                result,
+                thread: None,
+            };
+            let audio = recording.wait_for_confirmation(&mut rx.into()).await;
+            assert!(stop.load(Ordering::SeqCst));
+            if confirm {
+                assert_eq!(
+                    audio.unwrap_err().to_string(),
+                    "Microphone returned no audio"
+                );
+            } else {
+                assert!(audio.unwrap().is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires a real default microphone; captures 250 ms locally without uploading"]
     async fn native_microphone_capture_releases_the_device() {
