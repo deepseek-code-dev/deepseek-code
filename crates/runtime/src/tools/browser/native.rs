@@ -74,11 +74,14 @@ pub(crate) fn available() -> bool {
 }
 
 pub(crate) fn binding_hint(root: &Path, session: &str) -> String {
+    // A restart drops the controller. An already disconnected page hasn't
+    // changed state, so keep the same hint for history comparison.
+    const DISCONNECTED: &str = "Browser: not connected; page: none.";
     let paths = paths(root, session);
     match session::saved_binding(&paths) {
         Ok(Some(id)) => {
             let status = match session::current(&paths) {
-                None => "Browser: not connected here; page: none.".to_owned(),
+                None => DISCONNECTED.to_owned(),
                 Some(controller) => match controller.slot.try_lock() {
                     Err(_) => "Browser: busy; page: not checked.".to_owned(),
                     Ok(mut slot) => match slot.as_mut().and_then(|page| page.alive().then_some(page)) {
@@ -86,7 +89,7 @@ pub(crate) fn binding_hint(root: &Path, session: &str) -> String {
                             Some(name) => format!("Browser: connected; page: open. CLI session: {name}."),
                             None => "Browser: connected; page: open.".to_owned(),
                         },
-                        None => "Browser: not connected; page: none.".to_owned(),
+                        None => DISCONNECTED.to_owned(),
                     },
                 },
             };
@@ -1275,6 +1278,30 @@ mod tests {
             "no lock, binding or profile: {:?}",
             files(dir.path())
         );
+    }
+
+    #[test]
+    fn disconnected_binding_survives_restart_but_not_a_state_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = "restart";
+        let original = paths(dir.path(), session);
+        let controller = session::open(&original, session).unwrap();
+        let hint = binding_hint(dir.path(), session);
+        let result = json!({"role":"tool", "content":hint});
+
+        // A fresh process sees the saved task but has no in-memory controller.
+        let restart = tempfile::tempdir().unwrap();
+        let saved = paths(restart.path(), session).binding;
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::copy(&original.binding, saved).unwrap();
+        let resumed = binding_hint(restart.path(), session);
+        assert_eq!(resumed, hint);
+        assert_eq!(super::super::last_binding(&result, &resumed), Some(true));
+
+        let _guard = controller.slot.try_lock().unwrap();
+        let busy = binding_hint(dir.path(), session);
+        assert!(busy.contains("Browser: busy"));
+        assert_eq!(super::super::last_binding(&result, &busy), Some(false));
     }
 
     #[tokio::test]
