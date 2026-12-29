@@ -193,7 +193,7 @@ impl ChromeProcess {
         profile: PathBuf,
         deadline: Instant,
     ) -> Result<Self> {
-        Self::start(executable, headless, profile, deadline, false).await
+        Self::start(executable, headless, profile, deadline, false, false).await
     }
 
     /// Starts Chrome with the persistent profile at `profile`: its cookies,
@@ -204,13 +204,14 @@ impl ChromeProcess {
         headless: bool,
         profile: PathBuf,
         deadline: Instant,
+        allow_extensions: bool,
     ) -> Result<Self> {
         if let Some(pid) = profile_owner(&profile) {
             bail!("PROFILE_BUSY: this profile is open in another Chrome (process {pid}); close that browser or use another profile");
         }
         // The previous run's port file would point at a port that is gone.
         let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
-        Self::start(executable, headless, profile, deadline, true).await
+        Self::start(executable, headless, profile, deadline, true, allow_extensions).await
     }
 
     async fn start(
@@ -219,6 +220,7 @@ impl ChromeProcess {
         profile: PathBuf,
         deadline: Instant,
         keep: bool,
+        allow_extensions: bool,
     ) -> Result<Self> {
         availability()?;
         if profile.exists() && !keep {
@@ -232,8 +234,15 @@ impl ChromeProcess {
             std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
         }
         let mut command = std::process::Command::new(executable);
+        // A persistent profile the host set up for extensions: Chrome runs
+        // them and lets this host load unpacked ones over CDP. The sandbox
+        // and every other setting stay as they are.
         command
-            .args(ARGS)
+            .args(
+                ARGS.iter()
+                    .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
+            )
+            .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
             .arg(format!("--user-data-dir={}", profile.display()))
             .args(headless.then_some("--headless=new"))
             .arg("about:blank")

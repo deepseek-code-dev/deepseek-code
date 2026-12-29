@@ -60,7 +60,7 @@
   const SUPPORTED = {
     page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, clickAndObserve, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForAny, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
     locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, clickAndObserve, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
-    browserUse: 'args, help, close, closeTab, detach, status, snapshot, observe, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
+    browserUse: 'args, help, close, closeTab, newTab, detach, status, events, extensions, openExtensionPage, snapshot, observe, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
 
@@ -412,12 +412,18 @@
     waitForResponse: (pattern, options) => later('networkMark', 'waitForResponse', { pattern: networkPattern(pattern, 'waitForResponse'), ...timeoutOf(options) }, responseOf),
     waitForRequest: (pattern, options) => later('networkMark', 'waitForRequest', { pattern: networkPattern(pattern, 'waitForRequest'), ...timeoutOf(options) }, requestOf),
     waitForDownload: (options) => later('downloadMark', 'waitForDownload', timeoutOf(options), (d) => d),
+    // Starts waiting when awaited, so `const p = page.waitForPopup();
+    // await page.click(...); await p` works: a tab opened in between is kept.
     waitForPopup: (options) => {
       const { attach } = optionsOf(options);
-      return op('waitForPopup', { ...timeoutOf(options), attach: attach !== false });
+      let started;
+      const start = () => (started = started || op('waitForPopup', { ...timeoutOf(options), attach: attach !== false }));
+      return { then: (resolve, reject) => start().then(resolve, reject), catch: (reject) => start().catch(reject), finally: (fn) => start().finally(fn) };
     },
     handleDialogs: (options) => op('dialogPolicy', optionsOf(options)),
     dialogs: () => op('dialogs', {}),
+    on: () => { throw new BrowserError('unsupported', "page.on is not supported: a script ends with its call, so listeners would miss events. Read what happened with browserUse.events({types, since}), or wait with page.waitForResponse, waitForRequest, waitForDownload, waitForPopup or browserUse.waitForAny"); },
+    waitForEvent: () => { throw new BrowserError('unsupported', "page.waitForEvent is not supported; use page.waitForResponse, waitForRequest, waitForDownload, waitForPopup or browserUse.waitForAny, and browserUse.events() for what already happened"); },
     route: (pattern, handler) => op('route', { pattern: networkPattern(pattern, 'route'), handler: routeHandler(handler) }).then(() => undefined),
     unroute: (pattern) => op('unroute', pattern === undefined ? {} : { pattern: networkPattern(pattern, 'unroute') }).then(() => undefined),
     pdf: (options) => {
@@ -453,7 +459,9 @@
     downloads: "const d = page.waitForDownload(); await page.click(...); const file = await d; returns the saved file path. Downloads are saved only in a Chrome this host started (or with a host download folder). page.pdf() and page.screenshot({fullPage}) return saved file paths.",
     uploads: "locator.setInputFiles(path or [paths]) takes any local file except keys, credentials, browser profiles and DeepSeek Code's own data.",
     dialogs: "Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm: 'accept', prompt: 'accept', promptText, beforeunload: 'accept'}) says otherwise. page.dialogs() lists what the page showed. A modal <dialog> on the page is shown first by browserUse.snapshot().",
-    popups: "When the page opens a new tab, the result says so. await page.waitForPopup() switches to it ({attach: false} only reports its id). browserUse.targets() lists the browser's tabs; browserUse.attach({targetId}) in a separate call switches to one.",
+    popups: "When the page opens a new tab, the result says so. await page.waitForPopup() switches to it ({attach: false} only reports its id); a sign-in popup (OAuth) works the same way, and when it closes itself the task goes back to the remaining tab. browserUse.newTab(url) opens a tab of this task's own browser. browserUse.targets() lists the browser's tabs; browserUse.attach({targetId}) in a separate call switches to one. If the current tab closes, the next call takes the other open tab of this task's browser (an action is then not sent).",
+    extensions: "browserUse.extensions() lists this browser's extensions with their options and popup pages; browserUse.openExtensionPage({id, page: 'options' | 'popup'}) opens one in the current tab, where locators work as on any page. The person sets up which extensions a persistent profile has (dcl browser extensions add --profile NAME DIR, or browser-use start --extension DIR); a temporary profile has none. Extensions are never installed by a script, and Chrome Web Store installs are confirmed by the person in Chrome.",
+    events: "browserUse.events({types, since, limit}) returns {events, next}: what the page did, oldest first. types: console, pageerror, request, response, requestfailed, dialog, download (all by default); pass next as since to get only newer ones. Up to 50 by default, 200 at most; addresses are masked, no headers, bodies or cookies. page.on is not supported.",
     keys: "press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or one character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C. page.keyboard.press(key) and page.keyboard.type(text) act on the focused element.",
     expect: "expect(locator | page).toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle and .not; retries for up to 5 s ({timeout}) and never acts.",
     signin: "await browserUse.signInState({timeout}) returns one fixed word: account_required, password_required, credentials_required, verification_required (email_, sms_, authenticator_), device_approval_required, credentials_rejected, verification_rejected, authentication_failed, rate_limited, human_verification_required, redirecting, unknown or sign_in_form_not_detected. It reads identity frames of other sites too and never returns values or page text. It never says 'signed in': check the application's own page for that.",
@@ -464,13 +472,13 @@
 
   const HELP = freeze({
     backend: 'native',
-    topics: 'call browserUse.help(topic) with one of: snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses',
+    topics: 'call browserUse.help(topic) with one of: snapshot, locators, actions, waiting, frames, network, events, extensions, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses',
     page: SUPPORTED.page.split(', '),
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
     expect: SUPPORTED.expect.split(', '),
     context: ['cookies', 'addCookies', 'clearCookies'],
-    notSupported: ['page.on and waitForEvent (use waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs)', 'route handlers as functions (pass an object)', 'uploading keys, credentials or browser profiles', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
+    notSupported: ['page.on and waitForEvent (use browserUse.events, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs)', 'route handlers as functions (pass an object)', 'uploading keys, credentials or browser profiles', 'clickElementByIndex', 'saveToVault', 'openLoginLink', 'solving human checks'],
     humanVerification: 'goto fails with reason human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until the check is gone.',
     keys: 'press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or a single character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C',
     gated: 'page.route and context cookies work only when the host turns them on (browser-use --allow-routes, --allow-cookies); downloads only with a download folder',
@@ -527,6 +535,33 @@
     closeTab: () => op('closeTab', {}),
     // Which profile, browser and tab this task uses now.
     status: () => op('status', {}),
+    // Opens a new tab in this task's own browser and controls it; the
+    // previous tab stays open (browserUse.targets() lists both).
+    newTab: async (url) => {
+      const opened = await op('newTab', {});
+      if (url !== undefined) await page.goto(url);
+      return opened;
+    },
+    // The browser's extensions ({available, extensions: [{id, name, version,
+    // enabled, pages}]}); the host decides which a profile has.
+    extensions: () => op('extensions', {}),
+    // Opens an extension's options or popup page (or another of its pages)
+    // in the current tab: {id (or name), page: 'options' | 'popup' | path}.
+    openExtensionPage: async (options) => {
+      const { id, page: which = 'options' } = optionsOf(options);
+      if (typeof id !== 'string' || id.length === 0) throw new BrowserError('invalid_argument', 'browserUse.openExtensionPage needs {id} from browserUse.extensions()');
+      const url = await op('extensionPage', { id, page: StringCtor(which) });
+      await page.goto(url);
+      return url;
+    },
+    // What the page did since `since` (the `next` of an earlier call), oldest
+    // first: console, pageerror, request, response, requestfailed, dialog,
+    // download. Addresses are masked; no headers, bodies or cookies.
+    events: (options) => {
+      const { types, since, limit } = optionsOf(options);
+      const list = types === undefined ? undefined : (Array.isArray(types) ? types : [types]);
+      return op('events', { ...(list === undefined ? {} : { types: list }), ...(since === undefined ? {} : { since }), ...(limit === undefined ? {} : { limit }) });
+    },
     targets: () => op('targets', {}),
     attach: (options) => {
       const { targetId, endpoint } = optionsOf(options);

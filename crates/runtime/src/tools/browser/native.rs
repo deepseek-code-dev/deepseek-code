@@ -90,7 +90,7 @@ Results are compact (output:'normal' or 'debug' for more). A failure starts with
 Human verification: never solve or click it; tell the user, and after they complete it in the visible window call browserUse.resumeAfterVerification({timeout}) in a new call.
 Vault references (vault://name/field) go in args values only; that call returns only fixed words. To save a newly issued credential on an HTTPS page, the whole script is browserUse.saveToVault() with only args {origin,selector,name,field} and optional description (see dc-vault); to open a login link, the whole script is browserUse.openLoginLink() with args {origin,ref}. Never return secrets.
 With a host-configured CDP endpoint (possibly a remote Windows or Linux machine) the page is a new tab there; browserUse.targets() lists its pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one. Addresses are host settings, never script arguments.
-Not supported here and they fail: clicking by element index, page.on/waitForEvent, solving human checks, uploading sensitive files, attach_images. Payments, deletions, messages and authorizations still need the user's confirmation. Never close another task."#.into(),
+Not supported here and they fail: clicking by element index, page.on/waitForEvent, solving human checks, uploading sensitive files. Payments, deletions, messages and authorizations still need the user's confirmation. Never close another task."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":format!("{} The label and code are visible; never include secrets in either.", super::super::SCRIPT_LABEL_DESCRIPTION)},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB."},
@@ -99,6 +99,7 @@ Not supported here and they fail: clicking by element index, page.on/waitForEven
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Total time for the script and all its steps; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page if none is open. Default true; false for help, close or a read-only check."},
             "output":{"type":"string","enum":["compact","normal","debug"],"description":"How much to return; default compact."},
+            "attach_images":{"type":"boolean","description":"Attach the last two screenshots this call took with page.screenshot() or locator.screenshot() so you can see them. Off by default; prefer browserUse.snapshot(). Not with Vault values."},
             "profile":{"type":"string","description":"A persistent profile name (sign-ins stay), or \"temporary\"; default: this task's last choice, else temporary."},
             "task_id":{"description":"Only this session's own native task ID.","anyOf":[{"type":"string"},{"type":"integer"}]}
         }}),
@@ -126,7 +127,7 @@ await page.goto(browserUse.args.url);"#;
 fn validate(
     input: &Value,
     nested: bool,
-) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode, Output, Option<session::ProfileChoice>)> {
+) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode, Output, Option<session::ProfileChoice>, bool)> {
     let obj = input.as_object().context("Expected Browser input object")?;
     ensure!(
         obj.keys().all(|key| matches!(
@@ -206,7 +207,10 @@ fn validate(
                 .with_context(|| format!("Expected boolean {key}"))
         })
     };
-    ensure!(flag("attach_images")? != Some(true), "attach_images is not supported by the native Browser; return page.screenshot() for a saved file instead. No script sent");
+    // Screenshots are attached only to a plain call: a call that saw
+    // credentials could show them on screen.
+    let attach = flag("attach_images")?.unwrap_or(false);
+    ensure!(!attach || mode == Mode::Plain, "attach_images is not available in a call that uses the Vault, saves to it or opens a login link. No script sent");
     ensure!(
         flag("sensitive")? != Some(true),
         "sensitive is not supported by the native Browser; no script sent"
@@ -241,6 +245,7 @@ fn validate(
         mode,
         output,
         profile,
+        attach,
     ))
 }
 
@@ -388,6 +393,157 @@ pub(crate) fn delete_profile(root: &Path, name: &str) -> Result<()> {
     session::delete_profile(&paths(root, "profiles"), name)
 }
 
+/// `dcl browser extensions ...`: the person's own settings for a persistent
+/// profile's extensions. Applied when the profile's browser next starts.
+pub(crate) fn extensions_command(
+    root: &Path,
+    verb: &str,
+    profile: Option<&str>,
+    value: Option<&str>,
+    json: bool,
+) -> Result<String> {
+    let paths = paths(root, "profiles");
+    let need = |what: Option<&str>, label: &str| what.map(str::to_owned).with_context(|| format!("Name the {label}"));
+    let id_of = |value: &str| -> Result<String> {
+        let dir = Path::new(value);
+        if dir.is_dir() {
+            return session::unpacked_extension_id(dir);
+        }
+        ensure!(browser_use_rs::is_extension_id(value), "{value} is neither an extension folder nor a 32-letter extension ID");
+        Ok(value.to_owned())
+    };
+    let later = |name: &str| {
+        if session::profile_in_use(&paths, name) {
+            format!("The profile {name} is in use: it takes effect after its browser closes and starts again.")
+        } else {
+            format!("It takes effect the next time the profile {name} starts.")
+        }
+    };
+    match verb {
+        "list" => {
+            let mut names: Vec<String> = session::list_profiles(&paths).into_iter().map(|p| p.name).collect();
+            if let Some(name) = profile {
+                names.retain(|n| n == name);
+                if names.is_empty() {
+                    names.push(name.to_owned());
+                }
+            }
+            let mut report = Vec::new();
+            for name in &names {
+                let setup = session::profile_extensions(&paths, name)?;
+                let load: Vec<Value> = setup
+                    .iter()
+                    .flat_map(|s| s.load.iter())
+                    .map(|dir| {
+                        let id = session::unpacked_extension_id(dir).unwrap_or_default();
+                        let disabled = setup.as_ref().is_some_and(|s| s.disabled.contains(&id));
+                        json!({"folder": dir, "id": id, "enabled": !disabled})
+                    })
+                    .collect();
+                report.push(json!({
+                    "profile": name,
+                    "extensions": setup.is_some(),
+                    "unpacked": load,
+                    "disabled": setup.as_ref().map(|s| s.disabled.clone()).unwrap_or_default(),
+                    "vaultTrusted": setup.as_ref().map(|s| s.vault_trusted.clone()).unwrap_or_default(),
+                    "toRemove": setup.as_ref().map(|s| s.uninstall.clone()).unwrap_or_default(),
+                }));
+            }
+            if json {
+                return Ok(serde_json::to_string_pretty(&report)?);
+            }
+            if report.is_empty() {
+                return Ok("No persistent Browser profiles yet. `dcl browser extensions add --profile NAME DIR` sets one up with an extension.".into());
+            }
+            let mut out = String::from("Browser extensions by profile
+");
+            for r in &report {
+                out.push_str(&format!("
+{}: {}
+", r["profile"].as_str().unwrap_or_default(), if r["extensions"] == true { "extensions on" } else { "no extensions" }));
+                for e in r["unpacked"].as_array().into_iter().flatten() {
+                    out.push_str(&format!("  {} {} ({})
+", e["id"].as_str().unwrap_or_default(), e["folder"].as_str().unwrap_or_default(), if e["enabled"] == true { "on" } else { "off" }));
+                }
+                for (key, label) in [("disabled", "off"), ("vaultTrusted", "trusted with Vault values"), ("toRemove", "removed at next start")] {
+                    let list: Vec<&str> = r[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    if !list.is_empty() {
+                        out.push_str(&format!("  {label}: {}
+", list.join(", ")));
+                    }
+                }
+            }
+            out.push_str("
+Extensions installed from the Chrome Web Store in a profile's browser are listed there by browserUse.extensions().
+");
+            Ok(out)
+        }
+        "add" => {
+            let name = need(profile, "profile (--profile NAME)")?;
+            let folder = need(value, "unpacked extension folder")?;
+            let dir = Path::new(&folder)
+                .canonicalize()
+                .with_context(|| format!("the extension folder {folder} does not exist"))?;
+            ensure!(dir.join("manifest.json").is_file(), "{} has no manifest.json; name the unpacked extension's folder", dir.display());
+            let id = session::unpacked_extension_id(&dir)?;
+            session::change_profile_extensions(&paths, &name, true, |s| {
+                if !s.load.contains(&dir) {
+                    s.load.push(dir.clone());
+                }
+                s.uninstall.retain(|u| u != &id);
+                Ok(())
+            })?;
+            Ok(format!("Added the extension {id} ({}) to the profile {name}. {}", dir.display(), later(&name)))
+        }
+        "remove" => {
+            let name = need(profile, "profile (--profile NAME)")?;
+            let id = id_of(&need(value, "extension folder or ID")?)?;
+            let changed = session::change_profile_extensions(&paths, &name, false, |s| {
+                s.load.retain(|dir| session::unpacked_extension_id(dir).ok().as_deref() != Some(id.as_str()));
+                s.disabled.retain(|d| d != &id);
+                s.vault_trusted.retain(|d| d != &id);
+                if !s.uninstall.contains(&id) {
+                    s.uninstall.push(id.clone());
+                }
+                Ok(())
+            })?;
+            ensure!(changed.is_some(), "The profile {name} has no extensions");
+            Ok(format!("The extension {id} will be removed from the profile {name}, with its settings. {} An extension from the Chrome Web Store is removed in Chrome itself (chrome://extensions).", later(&name)))
+        }
+        "enable" | "disable" | "trust" | "untrust" => {
+            let name = need(profile, "profile (--profile NAME)")?;
+            let id = id_of(&need(value, "extension folder or ID")?)?;
+            let changed = session::change_profile_extensions(&paths, &name, false, |s| {
+                let list = if matches!(verb, "enable" | "disable") { &mut s.disabled } else { &mut s.vault_trusted };
+                list.retain(|d| d != &id);
+                if matches!(verb, "disable" | "trust") {
+                    list.push(id.clone());
+                }
+                Ok(())
+            })?;
+            ensure!(changed.is_some(), "The profile {name} has no extensions; `dcl browser extensions add` sets them up");
+            let what = match verb {
+                "enable" => "turned on",
+                "disable" => "turned off",
+                "trust" => "allowed in a browser that types Vault values",
+                _ => "no longer allowed near Vault values",
+            };
+            Ok(format!("The extension {id} is {what} for the profile {name}. {}", later(&name)))
+        }
+        "on" => {
+            let name = need(profile, "profile (--profile NAME)")?;
+            session::change_profile_extensions(&paths, &name, true, |_| Ok(()))?;
+            Ok(format!("The profile {name} runs extensions; extensions installed from the Chrome Web Store in its browser stay with it. {}", later(&name)))
+        }
+        "off" => {
+            let name = need(profile, "profile (--profile NAME)")?;
+            session::turn_off_extensions(&paths, &name)?;
+            Ok(format!("The profile {name} runs without extensions; their files and settings stay in the profile. {}", later(&name)))
+        }
+        other => anyhow::bail!("Unknown extensions command {other}"),
+    }
+}
+
 async fn call(
     root: &Path,
     session: &str,
@@ -396,7 +552,7 @@ async fn call(
     links: Option<&crate::tools::login_links::LoginLinks>,
 ) -> Result<Value> {
     ensure!(!session.is_empty(), "Browser requires a session");
-    let (code, mut args, state, ensure_page, timeout, requested, mode, output, profile) =
+    let (code, mut args, state, ensure_page, timeout, requested, mode, output, profile, attach) =
         validate(input, nested)?;
     // Check access before any page is touched or any value is read.
     let vault = match mode {
@@ -456,6 +612,21 @@ async fn call(
         }
     } else if !controller.has_live_page().await {
         notes.extend(controller.take_lost());
+    }
+    // An extension can read what is typed into a page: Vault values go only
+    // to a browser whose enabled extensions the person trusted with them.
+    if matches!(mode, Mode::Vault | Mode::Save) {
+        let untrusted = match controller.slot.lock().await.as_ref() {
+            Some(page) => page.untrusted_extensions().await.unwrap_or_else(|_| vec!["(unknown)".into()]),
+            None => Vec::new(),
+        };
+        ensure!(
+            untrusted.is_empty(),
+            "{}
+VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on the page ({}). Use a profile without extensions, or the person trusts one with `dcl browser extensions trust --profile NAME ID`. No script sent",
+            bound(id),
+            untrusted.join(", ")
+        );
     }
     match mode {
         Mode::Save => {
@@ -527,6 +698,9 @@ async fn call(
         }
         Mode::Plain => {}
     }
+    if let Some(page) = controller.slot.lock().await.as_mut() {
+        page.take_captures();
+    }
     let outcome = script::run(
         controller.slot.clone(),
         &code,
@@ -539,11 +713,12 @@ async fn call(
     if outcome.as_ref().is_ok_and(|done| done.closed) {
         let _ = controller.has_live_page().await;
     }
-    let (notices, final_state) = {
+    let (notices, final_state, captures) = {
         let mut slot = controller.slot.lock().await;
         match slot.as_mut() {
             Some(page) => {
                 let notices = page.take_notices();
+                let captures = page.take_captures();
                 let final_state = if state && outcome.is_ok() {
                     page.run("getBrowserState", &json!({}), Duration::from_secs(5))
                         .await
@@ -551,9 +726,9 @@ async fn call(
                 } else {
                     None
                 };
-                (notices, final_state)
+                (notices, final_state, captures)
             }
-            None => (Vec::new(), None),
+            None => (Vec::new(), None, Vec::new()),
         }
     };
     if mode == Mode::Vault {
@@ -692,9 +867,39 @@ async fn call(
             super::output::render(root, id, &reply)
         }
     };
-    rendered
-        .map(Value::String)
-        .map_err(|e| failure(None, e.to_string()))
+    let text = rendered.map_err(|e| failure(None, e.to_string()))?;
+    let images = if attach && reply["ok"] == true { image_blocks(&captures) } else { Vec::new() };
+    if images.is_empty() {
+        Ok(Value::String(text))
+    } else {
+        Ok(json!({"content": text, "__browser_images": images}))
+    }
+}
+
+/// At most this many screenshots of one call are attached, the latest ones.
+const MAX_IMAGES: usize = 2;
+const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Image blocks for screenshots this host saved during the call. Only paths
+/// the page wrapper recorded are read; nothing a script returned counts.
+fn image_blocks(captures: &[std::path::PathBuf]) -> Vec<Value> {
+    use base64::Engine;
+    let skip = captures.len().saturating_sub(MAX_IMAGES);
+    captures
+        .iter()
+        .skip(skip)
+        .filter_map(|path| {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if !meta.is_file() || !(1..=MAX_IMAGE_BYTES).contains(&meta.len()) {
+                return None;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            let mime = crate::runtime::image_media_type_from_bytes(&bytes)
+                .filter(|mime| matches!(*mime, "image/png" | "image/jpeg"))?;
+            Some(json!({"type":"image","mimeType":mime,
+                "data":base64::engine::general_purpose::STANDARD.encode(&bytes)}))
+        })
+        .collect()
 }
 
 /// The model's view of a call: the result itself, and only what the next
@@ -941,9 +1146,14 @@ mod tests {
                 "A profile name has",
             ),
             (
-                json!({"code":"return 1","attach_images":true}),
+                json!({"code":"return 1","attach_images":"yes"}),
                 false,
                 "attach_images",
+            ),
+            (
+                json!({"code":"await page.fill('#p', browserUse.args.p)","args":{"p":"vault://site/password"},"attach_images":true}),
+                false,
+                "attach_images is not available",
             ),
             (
                 json!({"code":"return 1","sensitive":true}),
@@ -1094,7 +1304,7 @@ mod tests {
         }
         assert!(text.contains("Not supported here"));
         let properties = definition.input_schema["properties"].as_object().unwrap();
-        assert!(properties.contains_key("profile") && !properties.contains_key("attach_images"));
+        assert!(properties.contains_key("profile") && properties.contains_key("attach_images"));
         assert_eq!(
             definition.input_schema["properties"]["code"]["description"],
             "Async JavaScript body, up to 1 MiB."

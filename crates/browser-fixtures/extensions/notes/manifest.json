@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Fixture Notes",
+  "version": "1.0",
+  "description": "Second test extension for the native Browser: one saved note. Test use only.",
+  "permissions": ["storage"],
+  "options_ui": { "page": "settings.html", "open_in_tab": true }
+}

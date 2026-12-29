@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use chromiumoxide::cdp::browser_protocol::page::EventJavascriptDialogOpening;
-use chromiumoxide::cdp::browser_protocol::target::EventTargetCreated;
+use chromiumoxide::cdp::browser_protocol::target::{EventTargetCreated, EventTargetDestroyed};
 use chromiumoxide::handler::HandlerConfig;
 use chromiumoxide::{Browser, Page};
 use chromiumoxide_types::{Command, Method, MethodId};
@@ -75,6 +75,8 @@ pub(crate) struct Driver {
     ws_url: String,
     /// A second connection for frames in their own process, opened on first use.
     flat: tokio::sync::Mutex<Option<Arc<crate::flat::Flat>>>,
+    /// Set when the controlled tab is closed (by the page or the user).
+    pub(crate) gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -136,6 +138,7 @@ impl Driver {
             mask: Arc::default(),
             ws_url: ws_url.to_owned(),
             flat: tokio::sync::Mutex::default(),
+            gone: Arc::default(),
         };
         driver.watch().await?;
         Ok(driver)
@@ -208,7 +211,26 @@ impl Driver {
                 }
             }
         }));
+        self.gone.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut destroyed = self.browser.event_listener::<EventTargetDestroyed>().await?;
+        let own = self.page.target_id().clone();
+        let gone = self.gone.clone();
+        self.watchers.push(tokio::spawn(async move {
+            while let Some(event) = destroyed.next().await {
+                if event.target_id == own {
+                    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }));
         self.watch_extras().await
+    }
+
+    pub(crate) fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+
+    pub(crate) fn tab_gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A browser-level command (not tied to the controlled page).

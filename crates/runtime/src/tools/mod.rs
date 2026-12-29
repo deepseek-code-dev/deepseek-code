@@ -29,6 +29,26 @@ pub fn browser_profiles(data_root: &std::path::Path, json: bool) -> anyhow::Resu
     }
 }
 
+/// `dcl browser extensions VERB`: a persistent profile's extensions (list,
+/// add, remove, enable, disable, trust, untrust, on, off).
+pub fn browser_extensions(
+    data_root: &std::path::Path,
+    verb: &str,
+    profile: Option<&str>,
+    value: Option<&str>,
+    json: bool,
+) -> anyhow::Result<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        browser::native::extensions_command(data_root, verb, profile, value, json)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (data_root, verb, profile, value, json);
+        anyhow::bail!("The native Browser is not available on this platform")
+    }
+}
+
 /// `dcl browser delete-profile NAME --yes`: deletes a persistent profile.
 pub fn browser_delete_profile(data_root: &std::path::Path, name: &str) -> anyhow::Result<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

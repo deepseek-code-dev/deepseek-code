@@ -181,6 +181,9 @@ pub(super) fn hosted(name: &str) -> bool {
         name,
         CATALOG | "LSP" | "Agent" | "SendMessage" | "ListAgents" | "ListSessions" | "SessionSend"
     ) || crate::mcp::states::server_of(name).is_some()
+        // The page belongs to the session that owns the script: its host
+        // runs the call, without the Vault or login links of a direct turn.
+        || (name == "Browser" && crate::tools::browser::native::is_selected())
 }
 
 tokio::task_local! {

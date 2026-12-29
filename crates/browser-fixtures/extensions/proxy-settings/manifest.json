@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Fixture Proxy Settings",
+  "version": "1.0",
+  "description": "Test extension for the native Browser: a proxy switcher with an options page and a popup. Test use only.",
+  "permissions": ["proxy", "storage"],
+  "background": { "service_worker": "background.js" },
+  "options_page": "options.html",
+  "action": { "default_popup": "popup.html", "default_title": "Fixture proxy" }
+}

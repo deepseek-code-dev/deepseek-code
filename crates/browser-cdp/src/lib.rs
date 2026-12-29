@@ -87,6 +87,10 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("detach", false),
     ("closeTab", true),
     ("status", false),
+    ("events", false),
+    ("newTab", true),
+    ("extensions", false),
+    ("extensionPage", false),
 ];
 
 pub fn may_change_page(op: &str) -> bool {
@@ -102,6 +106,27 @@ pub struct LaunchOptions {
     /// Only for explicit test configurations; acceptance runs are visible.
     pub headless: bool,
     pub startup_timeout: Duration,
+    /// Extensions for a persistent profile, from the host's own settings
+    /// (never from a script). `None`: Chrome runs with extensions off.
+    pub extensions: Option<ExtensionSetup>,
+}
+
+/// What the host set up for a profile's extensions. Applied each time its
+/// Chrome starts; the profile keeps their settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExtensionSetup {
+    /// Unpacked extension folders to load.
+    #[serde(default)]
+    pub load: Vec<PathBuf>,
+    /// IDs to keep turned off.
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    /// IDs of unpacked extensions to remove from the profile.
+    #[serde(default)]
+    pub uninstall: Vec<String>,
+    /// IDs the person allows in a browser that types Vault values.
+    #[serde(default, rename = "vaultTrusted")]
+    pub vault_trusted: Vec<String>,
 }
 
 impl LaunchOptions {
@@ -110,6 +135,7 @@ impl LaunchOptions {
             executable: chrome::availability()?,
             headless: false,
             startup_timeout: Duration::from_secs(30),
+            extensions: None,
         })
     }
 }
@@ -148,6 +174,12 @@ pub struct ControlledPage {
     stats: Stats,
     /// The persistent profile this page's browser uses, for status.
     profile_name: Option<String>,
+    /// Screenshots this host saved since the last `take_captures`.
+    captures: Vec<PathBuf>,
+    /// This Chrome runs extensions (a profile the host set up for them).
+    extensions_on: bool,
+    /// Extensions the person allows near Vault values.
+    vault_trusted: Vec<String>,
 }
 
 /// Where this page's time went, for diagnostics only: counts and
@@ -215,6 +247,12 @@ impl Stats {
 }
 
 impl ControlledPage {
+    /// The screenshots this host itself wrote since the last call, oldest
+    /// first. Never a path a script or page named.
+    pub fn take_captures(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.captures)
+    }
+
     /// Names the persistent profile of this page's browser (status only).
     pub fn set_profile_name(&mut self, name: Option<String>) {
         self.profile_name = name;
@@ -284,6 +322,9 @@ impl ControlledPage {
                 ..Stats::default()
             },
             profile_name: None,
+            captures: Vec::new(),
+            extensions_on: false,
+            vault_trusted: Vec::new(),
         })
     }
 
@@ -349,8 +390,9 @@ impl ControlledPage {
     ) -> Result<Self> {
         let started = Instant::now();
         let deadline = Instant::now() + options.startup_timeout;
+        let setup = options.extensions.as_ref().filter(|_| persistent);
         let chrome = if persistent {
-            chrome::ChromeProcess::launch_persistent(&options.executable, options.headless, profile, deadline).await?
+            chrome::ChromeProcess::launch_persistent(&options.executable, options.headless, profile, deadline, setup.is_some()).await?
         } else {
             chrome::ChromeProcess::launch(&options.executable, options.headless, profile, deadline).await?
         };
@@ -371,13 +413,27 @@ impl ControlledPage {
                 anyhow::bail!("Chrome did not accept the CDP connection in time");
             }
         };
+        let mut granted = Vec::new();
+        if let Some(setup) = setup {
+            match apply_extensions(&chrome.ws_url, setup).await {
+                Ok(ids) => granted = ids,
+                Err(error) => {
+                    driver.close().await;
+                    chrome.shutdown().await;
+                    return Err(error);
+                }
+            }
+        }
         Ok(Self {
             chrome: Some(chrome),
             driver: Some(driver),
             screenshots,
             shots: 0,
+            extensions_on: setup.is_some(),
+            vault_trusted: setup.map(|s| s.vault_trusted.clone()).unwrap_or_default(),
             grants: Grants {
                 files_local: true,
+                extensions: granted,
                 ..Grants::default()
             },
             stats: Stats {
@@ -386,6 +442,7 @@ impl ControlledPage {
                 ..Stats::default()
             },
             profile_name: None,
+            captures: Vec::new(),
         })
     }
 
@@ -474,6 +531,15 @@ impl ControlledPage {
         args: &Value,
         budget: Duration,
     ) -> Result<Value, OpError> {
+        if op == "newTab" {
+            return self.new_tab().await;
+        }
+        if op == "extensions" || op == "extensionPage" {
+            return self.extension_op(op, args).await;
+        }
+        if !matches!(op, "targets" | "status" | "attach" | "detach") {
+            self.recover_closed_tab(op).await?;
+        }
         // An @N reference carries the frames of its element.
         let reference = if args["selector"].is_string() || !args["by"].is_null() {
             Spec::parse(args).ok().and_then(|spec| spec.reference())
@@ -583,19 +649,23 @@ impl ControlledPage {
                 Some(spec()?)
             };
             let full = args["fullPage"] == true;
-            if element.is_none() && !full {
-                return self.driver()?.screenshot(&dir, &name).await;
+            let shot = if element.is_none() && !full {
+                self.driver()?.screenshot(&dir, &name).await
+            } else {
+                self.driver()?
+                    .screenshot_area(
+                        &dir,
+                        &name,
+                        element.as_ref().map(|s| (s, nth)),
+                        full,
+                        timeout(ACTION_TIMEOUT)?,
+                    )
+                    .await
+            };
+            if shot.is_ok() {
+                self.captures.push(dir.join(&name));
             }
-            return self
-                .driver()?
-                .screenshot_area(
-                    &dir,
-                    &name,
-                    element.as_ref().map(|s| (s, nth)),
-                    full,
-                    timeout(ACTION_TIMEOUT)?,
-                )
-                .await;
+            return shot;
         }
         if op == "status" {
             let driver = self.driver()?;
@@ -719,6 +789,24 @@ impl ControlledPage {
             }
             "dialogPolicy" => driver.set_dialog_policy(args),
             "dialogs" => Ok(driver.dialog_log()),
+            "events" => {
+                let types: Vec<String> = match &args["types"] {
+                    Value::Null => Vec::new(),
+                    Value::Array(list) => list
+                        .iter()
+                        .map(|t| {
+                            t.as_str()
+                                .filter(|t| matches!(*t, "console" | "pageerror" | "request" | "response" | "requestfailed" | "dialog" | "download"))
+                                .map(str::to_owned)
+                                .ok_or_else(|| invalid("events types: console, pageerror, request, response, requestfailed, dialog, download"))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    _ => return Err(invalid("types must be a list")),
+                };
+                let since = args["since"].as_u64().unwrap_or(0);
+                let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+                Ok(driver.events(&types, since, limit))
+            }
             "waitForDownload" => {
                 driver
                     .wait_download(since, timeout(Duration::from_secs(120))?)
@@ -983,6 +1071,166 @@ impl ControlledPage {
         }
     }
 
+    /// When the controlled tab was closed (by the page or the user), takes
+    /// over another tab of a browser this host launched. An action is not
+    /// sent then, since it was meant for the closed page.
+    async fn recover_closed_tab(&mut self, op: &str) -> Result<(), OpError> {
+        let Some(driver) = self.driver.as_mut() else { return Ok(()) };
+        if !driver.tab_gone() {
+            return Ok(());
+        }
+        let closed = |extra: &str| OpError::NotSent {
+            reason: "tab_closed",
+            message: format!("the tab this task used was closed; {extra}"),
+        };
+        if driver.ownership != cdp::Ownership::Browser {
+            return Err(closed("browserUse.newTab() opens a new one, or browserUse.targets() and browserUse.attach() take an open one (nothing was done)"));
+        }
+        let next = driver
+            .targets()
+            .await
+            .ok()
+            .and_then(|list| {
+                list.as_array()?
+                    .iter()
+                    .filter(|t| t["type"] == "page")
+                    .filter_map(|t| t["targetId"].as_str().map(str::to_owned))
+                    .last()
+            });
+        let Some(next) = next else {
+            return Err(closed("no other tab is open; browserUse.newTab() opens one (nothing was done)"));
+        };
+        driver
+            .use_target_keeping(&next, true)
+            .await
+            .map_err(|e| closed(&format!("switching to another tab failed: {e:#}")))?;
+        let url = driver.read("location.href").await.ok();
+        let url = driver.show_url(url.as_ref().and_then(Value::as_str).unwrap_or_default());
+        if OPERATIONS.iter().any(|(name, action)| *name == op && *action) {
+            return Err(closed(&format!("now controlling the other open tab ({url}). Nothing was done; check this page, then try again")));
+        }
+        driver.notices.lock().unwrap().push(cdp::Notice {
+            kind: "tab",
+            detail: format!("the tab this task used was closed; now controlling the other open tab ({url})"),
+            action: None,
+        });
+        Ok(())
+    }
+
+    /// The extensions of this browser, and the address of one of their
+    /// pages (options, popup or another page of the extension) for goto.
+    async fn extension_op(&mut self, op: &str, args: &Value) -> Result<Value, OpError> {
+        let Some(ws) = self.driver.as_ref().filter(|_| self.extensions_on).map(|d| d.ws_url().to_owned()) else {
+            if op == "extensions" {
+                return Ok(json!({"available": false, "extensions": [], "note": "extensions are off in this browser; the host turns them on for a persistent profile"}));
+            }
+            return Err(OpError::NotSent { reason: "not_allowed", message: "extensions are off in this browser; the host turns them on for a persistent profile".into() });
+        };
+        let list = list_extensions(&ws)
+            .await
+            .map_err(|e| OpError::Failed { reason: "cdp_error", message: format!("{e:#}") })?;
+        // In a profile the person set up for extensions, pages of extensions
+        // they added since launch (from the Web Store) may be opened too.
+        // Another browser's extensions stay as the host granted them.
+        for e in list.iter().filter(|_| self.chrome.is_some()) {
+            if let Some(id) = e["id"].as_str() {
+                if !self.grants.extensions.iter().any(|g| g == id) {
+                    self.grants.extensions.push(id.to_owned());
+                }
+            }
+        }
+        if op == "extensions" {
+            return Ok(json!({"available": true, "extensions": list}));
+        }
+        let id = args["id"].as_str().unwrap_or_default();
+        let found = list.iter().find(|e| e["id"] == id || e["name"] == id).ok_or_else(|| OpError::NotSent {
+            reason: "not_found",
+            message: format!("no extension {id:?} in this browser; browserUse.extensions() lists them"),
+        })?;
+        let granted = found["id"].as_str().is_some_and(|id| self.grants.extensions.iter().any(|g| g == id));
+        if !granted {
+            return Err(OpError::NotSent {
+                reason: "not_allowed",
+                message: "the host has not allowed this extension's pages (browser-use: --allow-extension ID)".into(),
+            });
+        }
+        let page = args["page"].as_str().unwrap_or("options");
+        let path = match found["pages"][page].as_str() {
+            Some(path) => path.to_owned(),
+            None if page != "options" && page != "popup" && extension_path_ok(page) => page.trim_start_matches('/').to_owned(),
+            None => {
+                return Err(OpError::NotSent {
+                    reason: "not_found",
+                    message: format!("the extension has no {page} page"),
+                })
+            }
+        };
+        Ok(json!(format!("chrome-extension://{}/{}", found["id"].as_str().unwrap_or_default(), path)))
+    }
+
+    /// Names of enabled extensions that the person has not trusted with Vault
+    /// values (empty when extensions are off).
+    pub async fn untrusted_extensions(&self) -> Result<Vec<String>> {
+        Ok(self
+            .enabled_extensions()
+            .await?
+            .into_iter()
+            .filter(|(id, _)| !self.vault_trusted.iter().any(|t| t == id))
+            .map(|(id, name)| if name.is_empty() { id } else { name })
+            .collect())
+    }
+
+    /// The host started this browser with extensions (for example
+    /// `browser-use start --extension`): scripts may list them and open
+    /// their pages.
+    pub fn set_extensions_on(&mut self) {
+        self.extensions_on = true;
+    }
+
+    /// IDs of the extensions whose pages scripts may open now.
+    pub fn granted_extensions(&self) -> Vec<String> {
+        self.grants.extensions.clone()
+    }
+
+    /// The IDs and names of this browser's enabled extensions (empty when
+    /// extensions are off), for the host's own checks such as the Vault's.
+    pub async fn enabled_extensions(&self) -> Result<Vec<(String, String)>> {
+        let Some(driver) = self.driver.as_ref().filter(|_| self.extensions_on) else {
+            return Ok(Vec::new());
+        };
+        Ok(list_extensions(driver.ws_url())
+            .await?
+            .into_iter()
+            .filter(|e| e["enabled"] == true)
+            .map(|e| (e["id"].as_str().unwrap_or_default().to_owned(), e["name"].as_str().unwrap_or_default().to_owned()))
+            .collect())
+    }
+
+    /// Opens a new blank tab in this task's browser and controls it. The
+    /// previous tab stays open.
+    async fn new_tab(&mut self) -> Result<Value, OpError> {
+        let driver = self.driver.as_mut().ok_or(OpError::NotSent {
+            reason: "no_page",
+            message: "the page is closed".into(),
+        })?;
+        if driver.ownership != cdp::Ownership::Browser {
+            return Err(OpError::NotSent {
+                reason: "not_allowed",
+                message: "this browser is not this task's own; browserUse.targets() and browserUse.attach() take one of its open tabs (nothing was opened)".into(),
+            });
+        }
+        let created = driver
+            .browser_call("Target.createTarget", json!({"url": "about:blank"}))
+            .await
+            .map_err(|e| OpError::Failed { reason: "cdp_error", message: format!("{e:#}") })?;
+        let id = created["targetId"].as_str().unwrap_or_default().to_owned();
+        driver
+            .use_target_keeping(&id, true)
+            .await
+            .map_err(|e| OpError::Failed { reason: "cdp_error", message: format!("the new tab opened but could not be taken over: {e:#}") })?;
+        Ok(json!({"targetId": id}))
+    }
+
     /// Closes what this host owns: its Chrome (and a temporary profile), or
     /// the tab it opened. An attached page is only detached.
     pub async fn close(mut self) {
@@ -1028,6 +1276,110 @@ pub async fn load_extension(ws_url: &str, dir: &Path) -> Result<String> {
     let id = reply["id"].as_str().unwrap_or_default();
     anyhow::ensure!(is_extension_id(id), "Chrome returned no extension ID");
     Ok(id.to_owned())
+}
+
+/// Loads, turns off and removes extensions as the host set them up, and
+/// returns the IDs of every extension the profile then has (their pages may
+/// be opened). Host configuration only.
+async fn apply_extensions(ws_url: &str, setup: &ExtensionSetup) -> Result<Vec<String>> {
+    for id in &setup.uninstall {
+        anyhow::ensure!(is_extension_id(id), "{id} is not an extension ID");
+        // Gone already is fine.
+        let _ = cdp::browser_command(ws_url, "Extensions.uninstall", json!({"id": id})).await;
+    }
+    for dir in &setup.load {
+        load_extension(ws_url, dir).await?;
+    }
+    let list = list_extensions(ws_url).await?;
+    for e in &list {
+        let id = e["id"].as_str().unwrap_or_default();
+        let off = setup.disabled.iter().any(|d| d == id);
+        if e["enabled"].as_bool() == Some(off) {
+            set_extension_enabled(ws_url, id, !off).await?;
+        }
+    }
+    Ok(list
+        .iter()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// The profile's extensions: id, name, version, enabled and the pages a
+/// script may open. Never their files or settings.
+pub async fn list_extensions(ws_url: &str) -> Result<Vec<Value>> {
+    let reply = cdp::browser_command(ws_url, "Extensions.getExtensions", json!({}))
+        .await
+        .map_err(|e| anyhow::anyhow!("Chrome did not list its extensions: {e:#}"))?;
+    Ok(reply["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let pages = e["path"].as_str().map(|p| extension_pages(Path::new(p))).unwrap_or_default();
+            json!({
+                "id": e["id"],
+                "name": e["name"],
+                "version": e["version"],
+                "enabled": e["enabled"],
+                "pages": pages,
+            })
+        })
+        .collect())
+}
+
+/// The options and popup pages that an extension's manifest names.
+fn extension_pages(dir: &Path) -> Value {
+    let manifest: Value = std::fs::read(dir.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let options = manifest["options_ui"]["page"].as_str().or(manifest["options_page"].as_str());
+    let popup = manifest["action"]["default_popup"]
+        .as_str()
+        .or(manifest["browser_action"]["default_popup"].as_str());
+    let mut pages = serde_json::Map::new();
+    for (key, page) in [("options", options), ("popup", popup)] {
+        if let Some(page) = page.filter(|p| extension_path_ok(p)) {
+            pages.insert(key.into(), json!(page.trim_start_matches('/')));
+        }
+    }
+    Value::Object(pages)
+}
+
+fn extension_path_ok(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 200
+        && !path.contains("..")
+        && !path.contains(':')
+        && !path.contains('\\')
+        && !path.starts_with("//")
+}
+
+/// Turns an extension on or off, as its switch on chrome://extensions does.
+/// Host configuration only; Chrome's own rules (policies) still apply.
+pub async fn set_extension_enabled(ws_url: &str, id: &str, enabled: bool) -> Result<()> {
+    anyhow::ensure!(is_extension_id(id), "{id} is not an extension ID");
+    let flat = flat::Flat::connect(ws_url).await?;
+    let created = flat
+        .call(None, "Target.createTarget", json!({"url": "chrome://extensions/", "background": true}))
+        .await?;
+    let target = created["targetId"].as_str().unwrap_or_default().to_owned();
+    let result = async {
+        let session = flat.session(&target).await?;
+        let source = format!(
+            "new Promise((ok, fail) => {{ const go = () => chrome.management.setEnabled({id:?}, {enabled}, () => chrome.runtime.lastError ? fail(new Error(chrome.runtime.lastError.message)) : ok(true)); document.readyState === 'complete' ? go() : addEventListener('load', go); }})"
+        );
+        let reply = flat
+            .call(Some(&session), "Runtime.evaluate", json!({"expression": source, "awaitPromise": true, "returnByValue": true}))
+            .await?;
+        if let Some(text) = reply["exceptionDetails"]["exception"]["description"].as_str() {
+            anyhow::bail!("Chrome did not change the extension {id}: {text}");
+        }
+        Ok(())
+    }
+    .await;
+    let _ = flat.call(None, "Target.closeTarget", json!({"targetId": target})).await;
+    result
 }
 
 /// Bounded JSON for errors that reach a script or a result.

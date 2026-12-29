@@ -26,3 +26,63 @@ reads / wall time. Raw numbers: `evidence/v2-task5.json`.
 
 Diagnostics for a session: `dcl browser stats` (or `--json`); counts and
 durations only, never page content, input or addresses.
+
+## Task 7: native capabilities
+
+Live tests (real Chrome for Testing 156, non-root, sandbox on):
+`browser-use-rs/tests/live_tabs.rs`, `live_extensions.rs`,
+`live_cli.rs::live_cli_output_modes_doctor_and_extension_restart`, runtime
+`live_v2_attachments_and_events`, `live_v2_extensions_through_the_tool`, and
+the real `dcl` in `sessions_misc::sdk::native_browser::live_native_browser_in_toolscript`.
+
+- **Page events**: `browserUse.events({types, since, limit})` returns console
+  messages, uncaught errors, requests, responses, failed requests, dialogs
+  and downloads, oldest first, bounded (200 console entries, 50 returned by
+  default) and masked (no headers, bodies or cookies). `page.on` and
+  `page.waitForEvent` fail with a pointer to `events` and the waits.
+- **Tabs and popups**: `browserUse.newTab(url)` in the task's own browser.
+  `page.waitForPopup()` starts when awaited, so `const p = page.waitForPopup();
+  await page.click(...); await p` works (OAuth popups). When the controlled
+  tab closes (a popup that closes itself, `window.close()`), the next read
+  continues in the remaining tab with a notice; an action is not sent
+  (`tab_closed`, "Nothing was done; check this page").
+- **Screenshots**: `attach_images: true` on a Browser call attaches the last
+  two screenshots that call took (PNG/JPEG, 4 MiB each), only paths the host
+  itself wrote; refused with Vault values. Element screenshots inside a
+  cross-site frame are clipped at the frame's place in the page, and no
+  longer resize the viewport (which blanked out-of-process frames).
+- **ToolScript**: a script's Browser calls go to the session's own host,
+  which owns the page; the Vault and login links stay with direct turns
+  (`VAULT_CONTEXT_UNAVAILABLE` from a script).
+- **Chrome extensions** (per persistent profile; temporary profiles never
+  run extensions; the sandbox stays on):
+  - `dcl browser extensions add|remove|enable|disable|trust|untrust|on|off
+    --profile NAME` and `list`. The person's settings file sits beside the
+    profile; changes apply when the profile's Chrome starts. Unpacked
+    folders are loaded again at each start, so extensions and their
+    settings survive restarts; `remove` uninstalls (settings included);
+    `on` lets the profile keep extensions the person installs from the Chrome
+    Web Store (Chrome's own confirmation; nothing is installed by a script).
+  - Scripts: `browserUse.extensions()` and `browserUse.openExtensionPage({id,
+    page: 'options' | 'popup'})`; then ordinary locators work on the page.
+  - Vault: a call with Vault values (or saveToVault) is refused
+    (`VAULT_EXTENSIONS`) while an enabled extension is not trusted by the
+    person (`dcl browser extensions trust`).
+  - `browser-use start --extension DIR` remembers the folders: a later
+    `start` loads them again (`--no-extensions` starts without them).
+  - Verified with two fixture extensions: a proxy switcher that sets
+    `chrome.proxy` (pages really load through the fixture HTTP proxy after
+    saving the options page) and a notes extension; settings kept after a
+    restart; profiles isolated; disable and remove applied.
+  - Not verified here: ZeroOmega itself. Its options UI needs a bower build
+    whose registry this sandbox cannot reach, and building third-party code
+    here was not allowed. Loading a built ZeroOmega folder uses the same
+    path as the fixture proxy extension.
+- **browser-use CLI**: `run --output json` (default, unchanged) | `compact`
+  | `debug` (`--compact`, `--json` short forms); `snapshot`, `profiles`,
+  `extensions`, `doctor` (Chrome, user, display, endpoint, session, tab and
+  page title with masked address; exit 1 on a problem). `serve` is unchanged.
+- **Remote projects (`dcl --ssh`)**: `host:"remote"` runs the Browser tool
+  on the project's host; Vault references, saveToVault and login links are
+  refused there; no debugging port is opened beyond Chrome's own loopback
+  one, and remote CDP endpoints still need the host's explicit opt-in.

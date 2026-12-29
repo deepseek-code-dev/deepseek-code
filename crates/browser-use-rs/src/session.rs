@@ -324,8 +324,88 @@ pub fn delete_profile(paths: &Paths, name: &str) -> Result<()> {
         "The profile {name} is in use; close its browser first"
     );
     std::fs::remove_dir_all(&dir).with_context(|| format!("Cannot delete the profile {name}"))?;
+    let _ = turn_off_extensions(paths, &name);
     let _ = std::fs::remove_file(paths.profiles.join(format!("{name}.lock")));
     Ok(())
+}
+
+fn extensions_file(paths: &Paths, name: &str) -> PathBuf {
+    paths.profiles.join(format!("{name}.extensions.json"))
+}
+
+/// The extensions the host set up for a persistent profile; `None` when the
+/// profile runs without extensions (the default).
+pub fn profile_extensions(paths: &Paths, name: &str) -> Result<Option<crate::ExtensionSetup>> {
+    match std::fs::read(extensions_file(paths, name)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+            format!("The extension settings of the profile {name} are not valid JSON")
+        })?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Changes a profile's extension settings. With `create`, a profile without
+/// them gets extensions turned on; otherwise nothing changes for it. Takes
+/// effect the next time the profile's Chrome starts.
+pub fn change_profile_extensions(
+    paths: &Paths,
+    name: &str,
+    create: bool,
+    change: impl FnOnce(&mut crate::ExtensionSetup) -> Result<()>,
+) -> Result<Option<crate::ExtensionSetup>> {
+    let ProfileChoice::Named(name) = ProfileChoice::parse(name)? else {
+        anyhow::bail!("a temporary profile has no extensions; name a persistent profile");
+    };
+    let mut setup = match profile_extensions(paths, &name)? {
+        Some(setup) => setup,
+        None if create => crate::ExtensionSetup::default(),
+        None => return Ok(None),
+    };
+    change(&mut setup)?;
+    std::fs::create_dir_all(&paths.profiles)?;
+    let file = extensions_file(paths, &name);
+    let temp = file.with_extension(format!("json.{}", std::process::id()));
+    std::fs::write(&temp, serde_json::to_vec_pretty(&setup)?)?;
+    std::fs::rename(&temp, &file)?;
+    Ok(Some(setup))
+}
+
+/// Turns extensions off for a profile: its Chrome then starts without them.
+/// Their files and settings stay in the profile.
+pub fn turn_off_extensions(paths: &Paths, name: &str) -> Result<bool> {
+    match std::fs::remove_file(extensions_file(paths, name)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The ID Chrome gives an unpacked extension in `dir`: from the manifest's
+/// key when it has one, otherwise from the folder's path.
+pub fn unpacked_extension_id(dir: &Path) -> Result<String> {
+    use base64::Engine;
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("the extension folder {} does not exist", dir.display()))?;
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.join("manifest.json"))
+            .with_context(|| format!("{} has no manifest.json", dir.display()))?,
+    )
+    .context("manifest.json is not valid JSON")?;
+    let digest = match manifest["key"].as_str() {
+        Some(key) => Sha256::digest(
+            base64::engine::general_purpose::STANDARD
+                .decode(key.trim())
+                .context("the manifest's key is not Base64")?,
+        ),
+        None => Sha256::digest(dir.as_os_str().as_encoded_bytes()),
+    };
+    Ok(digest[..16]
+        .iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .map(|n| (b'a' + n) as char)
+        .collect())
 }
 
 /// How a session gets a page when it has none.
@@ -479,9 +559,11 @@ impl NativeSession {
                     ),
                     Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
                 }
+                let mut options = options.clone();
+                options.extensions = profile_extensions(&self.paths, name)?;
                 (
                     PageSource::LaunchPersistent {
-                        options: options.clone(),
+                        options,
                         profile: self.paths.profiles.join(name),
                     },
                     Some(lock),
@@ -505,6 +587,11 @@ impl NativeSession {
         };
         let note = self.open_page(opener, source).await?;
         if let ProfileChoice::Named(name) = &wanted {
+            // Removals are done once the profile's Chrome applied them.
+            let _ = change_profile_extensions(&self.paths, name, false, |setup| {
+                setup.uninstall.clear();
+                Ok(())
+            });
             if let Some(page) = self.slot.lock().await.as_mut() {
                 page.set_profile_name(Some(name.clone()));
             }
@@ -524,6 +611,7 @@ impl NativeSession {
             routes: on("DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES"),
             cookies: on("DEEPSEEK_CODE_BROWSER_ALLOW_COOKIES"),
             download_dir: launched.then(|| self.paths.downloads.clone()),
+            extensions: page.granted_extensions(),
             ..crate::Grants::default()
         });
         // Downloads land in this session's folder in a Chrome this host

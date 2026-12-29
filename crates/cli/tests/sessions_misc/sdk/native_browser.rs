@@ -297,7 +297,7 @@ async fn live_native_browser_without_dsb() {
             out[5]
         );
         assert!(
-            out[6].contains("result: http://127.0.0.1:"),
+            out[6].contains("http://127.0.0.1:") && !out[6].contains("run_script"),
             "read-only check: {}",
             out[6]
         );
@@ -314,7 +314,7 @@ async fn live_native_browser_without_dsb() {
     {
         let requests = server.requests.lock().unwrap();
         let out = outputs(&requests);
-        assert!(out.last().unwrap().contains("result: closed"), "{out:?}");
+        assert!(out.last().unwrap().contains("closed"), "{out:?}");
     }
     assert!(client.finish().await.0.success());
     // Denied: the same dcl with Browser disallowed starts nothing.
@@ -370,6 +370,87 @@ async fn live_native_browser_without_dsb() {
         "environment probes seen: {:?}",
         stub_log.lines().collect::<Vec<_>>()
     );
+}
+
+/// A ToolScript drives the session's page through the session's own host;
+/// the Vault stays with direct calls.
+#[tokio::test]
+#[ignore = "needs a real Chrome, a display and a non-root user"]
+async fn live_native_browser_in_toolscript() {
+    let root = tempfile::tempdir().unwrap();
+    let (page, _submissions) = site();
+    let (dsb, dsb_hits, sentinel) = sentinel().await;
+    let stub_bin = stubs(root.path());
+    let source = r#"
+const opened = await tools.call("Browser", {code: "await page.goto(browserUse.args.url); return await page.title()", args: {url: args.url}});
+let vault = "NOT_REFUSED";
+try { await tools.call("Browser", {code: "return 1", args: {p: "vault://site/password"}, ensure_page: false}); }
+catch (error) { vault = String(error.message || error.code || error); }
+return {opened, vault};
+"#;
+    let steps: Vec<String> = vec![
+        responses_tool_call("load", "ToolLoad", json!({"names": ["ToolScript"]})),
+        responses_tool_call(
+            "script",
+            "ToolScript",
+            json!({"source": source, "args": {"url": format!("{page}/form")}}),
+        ),
+        responses_tool_call(
+            "after",
+            "Browser",
+            json!({"code": "return await page.title()", "ensure_page": false}),
+        ),
+        responses_tool_call(
+            "close",
+            "Browser",
+            json!({"code": "await browserUse.close({}); return 'closed'", "ensure_page": false}),
+        ),
+        responses_text("done"),
+    ];
+    static STEPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    STEPS.set(steps).unwrap();
+    let server = ResponsesServer::scripted(|step| {
+        STEPS
+            .get()
+            .unwrap()
+            .get(step - 1)
+            .cloned()
+            .unwrap_or_else(|| responses_text("done"))
+    })
+    .await;
+    write_responses_provider(root.path(), &server.url);
+    let args = [
+        "--provider",
+        "responses-fixture",
+        "--model",
+        "fixture-model",
+        "--allowed-tools",
+        "Browser",
+        "ToolScript",
+        "ToolLoad",
+    ];
+    let mut client = launch(root.path(), &args, &dsb, &stub_bin);
+    client.send(user("Open the form from a script")).await;
+    let result = wait_result(&mut client, 180).await;
+    assert_eq!(result["is_error"], false, "{result}");
+    {
+        let requests = server.requests.lock().unwrap();
+        let out = outputs(&requests);
+        for (i, o) in out.iter().enumerate() {
+            eprintln!("--- output {i}\n{o}");
+        }
+        let script = &out[1];
+        assert!(script.contains("dcl native"), "the script opened the page: {script}");
+        assert!(
+            !script.contains("NOT_REFUSED") && script.contains("Vault"),
+            "no Vault in a script: {script}"
+        );
+        assert!(out[2].contains("dcl native"), "the direct call sees the same page: {}", out[2]);
+        assert!(out[3].contains("closed"), "{}", out[3]);
+    }
+    assert!(client.finish().await.0.success());
+    sentinel.abort();
+    assert_eq!(dsb_hits.load(Ordering::SeqCst), 0);
 }
 
 fn walk(dir: &Path) -> Vec<String> {

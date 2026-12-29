@@ -55,6 +55,8 @@ pub(crate) struct Extras {
     pub(crate) dialog_policy: Mutex<DialogPolicy>,
     pub(crate) dialogs: Mutex<VecDeque<Value>>,
     pub(crate) popups: Mutex<Vec<String>>,
+    /// The page's console messages and uncaught errors (bounded).
+    console: Mutex<VecDeque<Value>>,
     popups_taken: AtomicUsize,
     net: Mutex<VecDeque<Value>>,
     seq: AtomicU64,
@@ -89,9 +91,32 @@ impl Extras {
         if dialogs.len() >= 20 {
             dialogs.pop_front();
         }
-        dialogs
-            .push_back(json!({"type": kind, "message": bounded(message, 500), "action": action}));
+        let seq = self.next();
+        dialogs.push_back(json!({"seq": seq, "type": kind, "message": bounded(message, 500), "action": action}));
     }
+
+    fn note_console(&self, entry: Value) {
+        let mut console = self.console.lock().unwrap();
+        if console.len() >= 200 {
+            console.pop_front();
+        }
+        let mut entry = entry;
+        entry["seq"] = json!(self.next());
+        console.push_back(entry);
+    }
+}
+
+/// The text of console arguments, without object contents.
+fn console_text(args: &[Value]) -> String {
+    let parts: Vec<String> = args
+        .iter()
+        .map(|a| match &a["value"] {
+            Value::String(text) => text.clone(),
+            Value::Null => a["description"].as_str().or(a["type"].as_str()).unwrap_or_default().to_owned(),
+            other => other.to_string(),
+        })
+        .collect();
+    bounded(&parts.join(" "), 300)
 }
 
 /// A URL condition: exact, glob (`*` within a path segment, `**` across)
@@ -179,6 +204,30 @@ impl Driver {
             EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived,
         };
         let _ = self.call("Network.enable", json!({})).await;
+        {
+            use chromiumoxide::cdp::js_protocol::runtime::{EventConsoleApiCalled, EventExceptionThrown};
+            let extras = self.extras.clone();
+            let mut logs = self.page.event_listener::<EventConsoleApiCalled>().await?;
+            let mut errors = self.page.event_listener::<EventExceptionThrown>().await?;
+            self.watchers.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        Some(e) = logs.next() => {
+                            let e = serde_json::to_value(&*e).unwrap_or_default();
+                            let args = e["args"].as_array().cloned().unwrap_or_default();
+                            extras.note_console(json!({"kind": "console", "level": e["type"], "text": console_text(&args)}));
+                        }
+                        Some(e) = errors.next() => {
+                            let e = serde_json::to_value(&*e).unwrap_or_default();
+                            let d = &e["exceptionDetails"];
+                            let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("error");
+                            extras.note_console(json!({"kind": "pageerror", "text": bounded(text.lines().next().unwrap_or(text), 300)}));
+                        }
+                        else => break,
+                    }
+                }
+            }));
+        }
         let extras = self.extras.clone();
         let mut requests = self.page.event_listener::<EventRequestWillBeSent>().await?;
         let mut responses = self.page.event_listener::<EventResponseReceived>().await?;
@@ -270,6 +319,65 @@ impl Driver {
             }
         }));
         Ok(())
+    }
+
+    /// browserUse.events(): what the page did since `since`, oldest first:
+    /// console messages, uncaught errors, requests, responses, failed
+    /// requests, dialogs and downloads. Addresses are masked; no headers,
+    /// bodies or cookies.
+    pub(crate) fn events(&self, types: &[String], since: u64, limit: usize) -> Value {
+        let wants = |t: &str| types.is_empty() || types.iter().any(|w| w == t);
+        let mut out: Vec<Value> = Vec::new();
+        for e in self.extras.console.lock().unwrap().iter() {
+            let kind = e["kind"].as_str().unwrap_or("console");
+            if e["seq"].as_u64().unwrap_or(0) > since && wants(kind) {
+                out.push(e.clone());
+            }
+        }
+        {
+            let net = self.extras.net.lock().unwrap();
+            let url_of = |id: &Value| {
+                net.iter()
+                    .find(|r| r["kind"] == "request" && &r["id"] == id)
+                    .and_then(|r| r["url"].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            for e in net.iter().filter(|e| e["seq"].as_u64().unwrap_or(0) > since) {
+                let item = match e["kind"].as_str() {
+                    Some("request") if wants("request") => json!({"kind": "request", "seq": e["seq"], "method": e["method"], "url": self.show_url(e["url"].as_str().unwrap_or_default()), "resourceType": e["resourceType"]}),
+                    Some("response") if wants("response") => json!({"kind": "response", "seq": e["seq"], "status": e["status"], "url": self.show_url(e["url"].as_str().unwrap_or_default()), "resourceType": e["resourceType"]}),
+                    Some("failed") if wants("requestfailed") => json!({"kind": "requestfailed", "seq": e["seq"], "error": e["error"], "url": self.show_url(&url_of(&e["id"]))}),
+                    _ => continue,
+                };
+                out.push(item);
+            }
+        }
+        if wants("dialog") {
+            for d in self.extras.dialogs.lock().unwrap().iter() {
+                if d["seq"].as_u64().unwrap_or(0) > since {
+                    let mut d = d.clone();
+                    d["kind"] = json!("dialog");
+                    out.push(d);
+                }
+            }
+        }
+        if wants("download") {
+            for d in self.extras.downloads.lock().unwrap().iter() {
+                if d["seq"].as_u64().unwrap_or(0) > since {
+                    out.push(json!({"kind": "download", "seq": d["seq"], "state": d["state"], "suggestedFilename": d["suggestedFilename"], "url": self.show_url(d["url"].as_str().unwrap_or_default())}));
+                }
+            }
+        }
+        out.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+        let total = out.len();
+        let skipped = total.saturating_sub(limit);
+        let list: Vec<Value> = out.into_iter().skip(skipped).collect();
+        let mut reply = json!({"events": list, "next": self.extras.seq.load(Ordering::SeqCst)});
+        if skipped > 0 {
+            reply["omitted"] = json!(skipped);
+        }
+        reply
     }
 
     // ---- network ----

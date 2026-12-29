@@ -1139,6 +1139,72 @@ pub enum BrowserCommands {
         #[arg(long)]
         yes: bool,
     },
+    /// Chrome extensions of persistent Browser profiles. Changes apply when
+    /// the profile's browser next starts; a temporary profile has none.
+    Extensions {
+        #[command(subcommand)]
+        action: BrowserExtensionCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BrowserExtensionCommands {
+    /// Each profile's extension settings.
+    List {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load an unpacked extension folder in a profile (turns extensions on).
+    Add {
+        #[arg(long)]
+        profile: String,
+        folder: std::path::PathBuf,
+    },
+    /// Remove an unpacked extension and its settings from a profile.
+    Remove {
+        #[arg(long)]
+        profile: String,
+        /// The extension's folder or ID.
+        extension: String,
+    },
+    /// Turn an extension on.
+    Enable {
+        #[arg(long)]
+        profile: String,
+        extension: String,
+    },
+    /// Turn an extension off (it stays installed).
+    Disable {
+        #[arg(long)]
+        profile: String,
+        extension: String,
+    },
+    /// Allow an extension in a browser that types Vault values. Without it,
+    /// Vault calls are refused while an extension is on.
+    Trust {
+        #[arg(long)]
+        profile: String,
+        extension: String,
+    },
+    /// Withdraw `trust`.
+    Untrust {
+        #[arg(long)]
+        profile: String,
+        extension: String,
+    },
+    /// Let a profile run extensions without loading one (for extensions the
+    /// person installs from the Chrome Web Store in its browser).
+    On {
+        #[arg(long)]
+        profile: String,
+    },
+    /// Start a profile without extensions; their settings stay in it.
+    Off {
+        #[arg(long)]
+        profile: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

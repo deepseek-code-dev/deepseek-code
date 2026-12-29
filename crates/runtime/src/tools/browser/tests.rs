@@ -1508,3 +1508,81 @@ async fn live_v2_profiles_through_the_tool() -> Result<()> {
     ensure!(!crate::tools::browser_profiles(&root, false)?.contains("shop"));
     Ok(())
 }
+
+/// v2 Task 7 through the Browser tool: screenshots taken in a call come back
+/// as images only when asked for, and page events are readable.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_v2_attachments_and_events() -> Result<()> {
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-v2e", &input, false, None).await }
+    };
+    let plain = run(json!({"code":"await page.goto(browserUse.args.url); await page.screenshot(); return 1","args":{"url":site.url("/form")}})).await?;
+    ensure!(plain.is_string(), "no images unless asked: {plain}");
+    let shown = run(json!({"code":"await page.screenshot(); await page.locator('#name').screenshot(); await page.screenshot(); return 1","ensure_page":false,"attach_images":true})).await?;
+    let images = shown["__browser_images"].as_array().cloned().unwrap_or_default();
+    ensure!(images.len() == 2, "the last two screenshots: {shown}");
+    ensure!(images.iter().all(|i| i["mimeType"] == "image/png"), "{shown}");
+    // A path a script returns is never read as an image.
+    let returned = run(json!({"code":"return {path: '/etc/hostname'}","ensure_page":false,"attach_images":true})).await?;
+    ensure!(returned.is_string(), "{returned}");
+    let events = run(json!({"code":"await page.evaluate(() => console.log('ready')); return (await browserUse.events({types: ['console']})).events.map(e => e.text)","ensure_page":false})).await?;
+    ensure!(events.as_str().unwrap_or_default().contains("ready"), "{events}");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    Ok(())
+}
+
+/// v2 Task 7: the person's `dcl browser extensions` settings reach a
+/// persistent profile's browser, scripts open the extension's pages, and
+/// Vault values stay out of a browser with an extension that is not trusted.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_v2_extensions_through_the_tool() -> Result<()> {
+    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let ext = tmp.path().join("notes");
+    std::fs::create_dir_all(&ext)?;
+    for entry in std::fs::read_dir(browser_fixtures::extension_dir("notes"))?.flatten() {
+        std::fs::copy(entry.path(), ext.join(entry.file_name()))?;
+    }
+    let added = crate::tools::browser_extensions(&root, "add", Some("ext"), Some(ext.to_str().unwrap()), false)?;
+    ensure!(added.contains("Added the extension"), "{added}");
+    let listed = crate::tools::browser_extensions(&root, "list", Some("ext"), None, false)?;
+    ensure!(listed.contains("extensions on") && listed.contains("(on)"), "{listed}");
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-v2x", &input, false, None).await }
+    };
+    let text = |r: &Result<Value>| match r {
+        Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+        Err(e) => format!("{e:#}"),
+    };
+    let note = text(&run(json!({"code":"const list = await browserUse.extensions(); await browserUse.openExtensionPage({id: list.extensions[0].id}); await page.fill('#note', 'kept'); await page.click('#save'); await page.getByText('saved: kept').waitFor(); return list.extensions[0].name","profile":"ext"})).await);
+    ensure!(note.ends_with("Fixture Notes"), "{note}");
+    let vault = Vault::open(&root)?;
+    vault.initialize(Some("fixture passphrase"))?;
+    vault.save(
+        &Entry { name: "login".into(), fields: vec!["token".into()], enabled: true, ..Entry::default() },
+        &Fields::from([("token".into(), Zeroizing::new("fixture-secret".to_owned()))]),
+    )?;
+    let refused = crate::tools::vault::scope(Some(vault), async {
+        text(&run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.t)","args":{"url":site.url("/form"),"t":"vault://login/token"},"ensure_page":false})).await)
+    })
+    .await;
+    ensure!(refused.contains("VAULT_EXTENSIONS") && refused.contains("Fixture Notes") && !refused.contains("fixture-secret"), "{refused}");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    let off = crate::tools::browser_extensions(&root, "off", Some("ext"), None, false)?;
+    ensure!(off.contains("without extensions"), "{off}");
+    let none = text(&run(json!({"code":"return (await browserUse.extensions()).available","profile":"ext"})).await);
+    ensure!(none.ends_with("false"), "{none}");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    Ok(())
+}

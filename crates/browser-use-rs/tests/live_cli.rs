@@ -963,3 +963,110 @@ fn live_cli_frames_popups_network_downloads_and_more() {
     let (code, _) = bu(&["stop", "--delete-profile"], None);
     assert_eq!(code, 0);
 }
+
+/// `--output compact|json|debug`, `snapshot`, `profiles`, `extensions` and
+/// `doctor`; a managed session started again keeps its extensions and their
+/// settings unless `--no-extensions`.
+#[test]
+#[ignore = "needs a real Chrome"]
+fn live_cli_output_modes_doctor_and_extension_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let ext = tempfile::tempdir().unwrap();
+    let from = browser_fixtures::extension_dir("proxy-settings");
+    for entry in std::fs::read_dir(&from).unwrap().flatten() {
+        std::fs::copy(entry.path(), ext.path().join(entry.file_name())).unwrap();
+    }
+    let extension = ext.path().to_str().unwrap();
+    let headless = std::env::var_os("DISPLAY").is_none();
+    let raw = |args: &[&str], stdin: Option<&str>| -> (i32, String) {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env("BROWSER_USE_HOME", home.path())
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(code) = stdin {
+            input.write_all(code.as_bytes()).unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        eprintln!("{args:?} -> {} {text}{}", out.status, String::from_utf8_lossy(&out.stderr));
+        (out.status.code().unwrap(), text)
+    };
+    let bu = |args: &[&str], stdin: Option<&str>| -> (i32, Value) {
+        let (code, text) = raw(args, stdin);
+        (code, serde_json::from_str(text.trim()).unwrap_or(Value::Null))
+    };
+    let mut start = vec!["start", "--extension", extension];
+    if headless {
+        start.push("--headless");
+    }
+    let (code, started) = bu(&start, None);
+    assert_eq!(code, 0, "{started}");
+    let id = started["extensions"][0].as_str().unwrap().to_owned();
+
+    // The default stays one JSON line; compact is the result alone.
+    let site = support::site::start();
+    let (code, json_out) = bu(&["--arg", &format!("u={}", site.url("/form")), "-e", "await page.goto(browserUse.args.u); return await page.title()"], None);
+    assert_eq!((code, json_out["ok"].clone(), json_out["result"].clone()), (0, json!(true), json!("表单测试")));
+    let (code, compact) = raw(&["--compact", "-e", "return await page.title()"], None);
+    assert_eq!((code, compact.as_str()), (0, "表单测试\n"));
+    let (code, nothing) = raw(&["--output", "compact", "-e", "await page.title()"], None);
+    assert_eq!((code, nothing.as_str()), (0, "OK\n"));
+    let (code, failed) = raw(&["--compact", "-e", "await page.click('#missing', {timeout: 300})"], None);
+    assert_eq!(code, 1);
+    assert!(failed.starts_with("FAILED: ") || failed.starts_with("NOT_DISPATCHED"), "{failed}");
+    let (code, debug) = raw(&["--output", "debug", "-e", "return 1"], None);
+    assert_eq!(code, 0);
+    assert!(debug.lines().count() > 3 && debug.contains("\"steps\""), "{debug}");
+    let (code, snapshot) = raw(&["snapshot"], None);
+    assert_eq!(code, 0);
+    assert!(snapshot.contains("表单测试") && snapshot.contains("@"), "{snapshot}");
+
+    // Listing and diagnostics, without page contents or full addresses.
+    let (code, profiles) = bu(&["profiles"], None);
+    assert_eq!(code, 0);
+    assert_eq!(profiles["profiles"][0]["session"], "default");
+    assert_eq!(profiles["profiles"][0]["running"], true);
+    let (code, listed) = bu(&["extensions"], None);
+    assert_eq!(code, 0, "{listed}");
+    assert_eq!(listed["extensions"][0]["id"], id.as_str());
+    assert_eq!(listed["extensions"][0]["pages"]["popup"], "popup.html");
+    let (code, doctor) = bu(&["doctor"], None);
+    assert_eq!(code, 0, "{doctor}");
+    assert_eq!(doctor["session"]["running"], true);
+    assert_eq!(doctor["checks"][0]["check"], "chrome");
+
+    // Change the extension's settings, stop, start again without flags.
+    let set = "await browserUse.openExtensionPage({id: browserUse.args.id}); await page.selectOption('#mode', 'fixed'); await page.fill('#host', '127.0.0.1'); await page.fill('#port', '8899'); await page.click('#save'); await page.getByText('saved: fixed').waitFor(); return 1";
+    let (code, saved) = bu(&["--arg", &format!("id={id}")], Some(set));
+    assert_eq!(code, 0, "{saved}");
+    assert_eq!(bu(&["stop"], None).0, 0);
+    let mut again = vec!["start"];
+    if headless {
+        again.push("--headless");
+    }
+    let (code, restarted) = bu(&again, None);
+    assert_eq!(code, 0);
+    assert_eq!(restarted["extensions"], json!([id]), "{restarted}");
+    let check = "await browserUse.openExtensionPage({id: browserUse.args.id, page: 'popup'}); await page.getByText('proxy 127.0.0.1').waitFor(); return await page.textContent('#current')";
+    let (code, kept) = bu(&["--arg", &format!("id={id}")], Some(check));
+    assert_eq!(code, 0, "{kept}");
+    assert_eq!(kept["result"], "proxy 127.0.0.1:8899");
+    assert_eq!(bu(&["stop"], None).0, 0);
+    let mut plain = vec!["start", "--no-extensions"];
+    if headless {
+        plain.push("--headless");
+    }
+    let (code, bare) = bu(&plain, None);
+    assert_eq!(code, 0);
+    assert!(bare.get("extensions").is_none(), "{bare}");
+    let (_, off) = bu(&[], Some("return await browserUse.extensions()"));
+    assert_eq!(off["result"]["available"], false, "{off}");
+    assert_eq!(bu(&["stop"], None).0, 0);
+}

@@ -440,7 +440,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("not supported by the native Browser"),
+            error.contains("waitForEvent is not supported") && error.contains("browserUse.events"),
             "{error}"
         );
     }

@@ -715,6 +715,24 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 deepseek_code_core::tools::browser_delete_profile(&paths.data_dir, name)?;
                 println!("Deleted the Browser profile {name}.");
             }
+            args::BrowserCommands::Extensions { action } => {
+                use args::BrowserExtensionCommands as E;
+                let (verb, profile, value, json) = match action {
+                    E::List { profile, json } => ("list", profile.clone(), None, *json),
+                    E::Add { profile, folder } => ("add", Some(profile.clone()), Some(folder.to_string_lossy().into_owned()), false),
+                    E::Remove { profile, extension } => ("remove", Some(profile.clone()), Some(extension.clone()), false),
+                    E::Enable { profile, extension } => ("enable", Some(profile.clone()), Some(extension.clone()), false),
+                    E::Disable { profile, extension } => ("disable", Some(profile.clone()), Some(extension.clone()), false),
+                    E::Trust { profile, extension } => ("trust", Some(profile.clone()), Some(extension.clone()), false),
+                    E::Untrust { profile, extension } => ("untrust", Some(profile.clone()), Some(extension.clone()), false),
+                    E::On { profile } => ("on", Some(profile.clone()), None, false),
+                    E::Off { profile } => ("off", Some(profile.clone()), None, false),
+                };
+                println!(
+                    "{}",
+                    deepseek_code_core::tools::browser_extensions(&paths.data_dir, verb, profile.as_deref(), value.as_deref(), json)?
+                );
+            }
         }
         return Ok(());
     }

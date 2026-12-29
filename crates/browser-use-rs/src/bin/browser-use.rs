@@ -40,8 +40,16 @@ USAGE
   browser-use upload FILE... [--name NAME] [--session NAME]
   browser-use upload --stdin --name NAME | --delete NAME
   browser-use uploads [--session NAME]
+  browser-use snapshot [--session NAME] [--output json]
+  browser-use profiles | extensions [--session NAME] | doctor [--session NAME]
   browser-use api
   browser-use --version
+
+OUTPUT (run)
+  --output json (default: one JSON line, unchanged for programs) | compact
+  (the result alone; a failure as KIND: message) | debug (all of the reply,
+  indented). --compact and --json are short forms. serve always speaks JSON
+  lines.
 
 start   Starts a Chrome that keeps running after this command exits (managed
         session NAME, default "default"; persistent profile under
@@ -49,6 +57,8 @@ start   Starts a Chrome that keeps running after this command exits (managed
         Prints {"endpoint":…,"pid":…}. If it is already running, reuses it.
         --extension DIR loads that unpacked extension (repeatable) and lets
         scripts open its chrome-extension:// pages; the reply lists the IDs.
+        Starting the session again loads the same extensions, and the
+        profile keeps their settings (--no-extensions starts without them).
         --upload-dir DIR limits locator.setInputFiles() to files in DIR
         (and the staging area); without it any file may be uploaded except
         keys, credentials, browser profiles and other sensitive files.
@@ -62,6 +72,11 @@ run     Without --endpoint and without DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT,
         An exact repeat of a script whose outcome was unknown is refused.
 stop    Ends the managed Chrome; --delete-profile also removes its profile.
 status  Shows the managed session and whether its Chrome is running.
+snapshot  The managed session's page as browserUse.snapshot() sees it.
+profiles  Every managed session, its profile folder and whether it runs.
+extensions  The managed browser's extensions and their options/popup pages.
+doctor  Chrome, user, display and endpoint checks, and the session's state
+        (profile, tab, page title and masked address); exit 1 on a problem.
 serve   Reads one JSON request per line on stdin and writes one JSON reply per
         line on stdout, in order. Without --endpoint it launches its own Chrome
         (DEEPSEEK_CODE_BROWSER_CHROME, --chrome or PATH; never as root, never
@@ -138,6 +153,10 @@ struct Options {
     allow_routes: bool,
     allow_cookies: bool,
     download_dir: Option<PathBuf>,
+    /// `run`: how the reply is printed (json, the default, compact or debug).
+    output: Option<String>,
+    /// `start`: without the extensions of the session's last start.
+    no_extensions: bool,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
@@ -193,6 +212,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Options> {
             "--allow-cookies" => o.allow_cookies = true,
             "--download-dir" => o.download_dir = Some(value("--download-dir")?.into()),
             "--stdin" => o.stdin_file = true,
+            "--output" => {
+                let mode = value("--output")?;
+                ensure!(matches!(mode.as_str(), "json" | "compact" | "debug"), "--output is json, compact or debug");
+                o.output = Some(mode);
+            }
+            "--compact" => o.output = Some("compact".into()),
+            "--no-extensions" => o.no_extensions = true,
+            "--json" => o.output = Some("json".into()),
+            "--debug" => o.output = Some("debug".into()),
             "--delete" => o.delete = true,
             other if o.command == "upload" && !other.starts_with('-') => {
                 o.positional.push(other.to_owned())
@@ -294,6 +322,8 @@ struct Host {
     /// The browser came from `browser-use start`: refuse downloads while connected.
     managed: bool,
     grants: Grants,
+    /// The managed Chrome runs extensions (`start --extension`).
+    extensions_on: bool,
     _profile: Option<tempfile::TempDir>,
 }
 
@@ -355,6 +385,9 @@ impl Host {
             match ControlledPage::open(&self.source, self.screenshots.clone()).await {
                 Ok(mut page) => {
                     page.set_grants(self.grants.clone());
+                    if self.extensions_on {
+                        page.set_extensions_on();
+                    }
                     if let Some(dir) = &self.grants.download_dir {
                         if let Err(e) = page.enable_downloads(dir).await {
                             page.detach().await;
@@ -539,6 +572,7 @@ fn host(o: &Options) -> Result<Host> {
         lost: false,
         managed: false,
         grants: grants(o, None)?,
+        extensions_on: !o.allow_extensions.is_empty(),
         _profile: profile,
     })
 }
@@ -598,6 +632,44 @@ fn read_code(o: &Options) -> Result<String> {
     })
 }
 
+/// Prints a `run` reply: one JSON line by default (unchanged for programs),
+/// the result alone with `--output compact`, everything with `debug`.
+fn print_reply(o: &Options, reply: &Value) {
+    match o.output.as_deref() {
+        Some("compact") => print!("{}", compact(reply)),
+        Some("debug") => println!("{}", serde_json::to_string_pretty(reply).unwrap_or_default()),
+        _ => println!("{reply}"),
+    }
+}
+
+/// The result, or what failed and whether anything was sent; logs and
+/// notices after it, one per line.
+fn compact(reply: &Value) -> String {
+    let mut out = String::new();
+    if reply["ok"] == true {
+        match &reply["result"] {
+            Value::Null => out.push_str("OK"),
+            Value::String(text) => out.push_str(text),
+            other => out.push_str(&other.to_string()),
+        }
+    } else {
+        let kind = reply["kind"].as_str().unwrap_or("failed").to_ascii_uppercase();
+        out.push_str(&format!("{kind}: {}", reply["error"].as_str().unwrap_or("failed")));
+        if kind == "OUTCOME_UNKNOWN" {
+            out.push_str("\nDo not retry. Verify the result on the page first.");
+        }
+    }
+    out.push('\n');
+    for line in reply["logs"].as_array().into_iter().flatten() {
+        out.push_str(&format!("log: {}\n", line.as_str().map_or_else(|| line.to_string(), str::to_owned)));
+    }
+    for note in reply["notices"].as_array().into_iter().flatten() {
+        let text = note["detail"].as_str().map_or_else(|| note.to_string(), str::to_owned);
+        out.push_str(&format!("note: {text}\n"));
+    }
+    out
+}
+
 fn exit_code(reply: &Value) -> i32 {
     match reply["kind"].as_str() {
         None => 0,
@@ -635,14 +707,14 @@ async fn run(mut o: Options) -> Result<i32> {
                 map.remove("targetId");
             }
         }
-        println!("{reply}");
+        print_reply(&o, &reply);
         return Ok(exit_code(&reply));
     }
     // The managed browser from `browser-use start`.
     let managed = Managed::new(o.session.as_deref())?;
     let Some(_lock) = managed.try_lock()? else {
         let reply = json!({"ok": false, "kind": "busy", "error": "Another browser-use run of this session is in progress; no script sent", "steps": 0});
-        println!("{reply}");
+        print_reply(&o, &reply);
         return Ok(1);
     };
     let mut state = managed.load()?.with_context(|| {
@@ -679,6 +751,7 @@ async fn run(mut o: Options) -> Result<i32> {
     host.uncertain = state.uncertain;
     host.managed = true;
     host.grants = grants(&o, Some(&state))?;
+    host.extensions_on = !state.extensions.is_empty();
     let mut reply = host.execute(&request).await;
     if let Value::Object(map) = &mut reply {
         map.remove("id");
@@ -695,7 +768,7 @@ async fn run(mut o: Options) -> Result<i32> {
         state.target_id = Some(id.to_owned());
     }
     managed.save(&state)?;
-    println!("{reply}");
+    print_reply(&o, &reply);
     Ok(exit_code(&reply))
 }
 
@@ -713,6 +786,10 @@ struct ManagedState {
     /// IDs of the extensions `start --extension` loaded.
     #[serde(default)]
     extensions: Vec<String>,
+    /// Their folders: loaded again when the session's Chrome starts again,
+    /// so the profile keeps its extensions and their settings.
+    #[serde(default, rename = "extensionDirs")]
+    extension_dirs: Vec<PathBuf>,
     #[serde(default, rename = "uploadDir")]
     upload_dir: Option<PathBuf>,
     #[serde(default, rename = "allowRoutes")]
@@ -842,6 +919,7 @@ async fn start(o: Options) -> Result<i32> {
     let managed = Managed::new(o.session.as_deref())?;
     let _lock = managed.wait_lock()?;
     let upload = upload_dir(o.upload_dir.as_ref())?;
+    let mut o = o;
     if let Some(state) = managed.load()? {
         if managed.running(&state) {
             ensure!(
@@ -854,6 +932,17 @@ async fn start(o: Options) -> Result<i32> {
             return Ok(0);
         }
     }
+    // Started again: the extensions it had come back with their settings
+    // (`--no-extensions` starts without them; the profile keeps them).
+    let remembered = managed.file(".extensions");
+    if o.no_extensions {
+        let _ = std::fs::remove_file(&remembered);
+    } else if o.extensions.is_empty() {
+        if let Ok(bytes) = std::fs::read(&remembered) {
+            o.extensions = serde_json::from_slice(&bytes).unwrap_or_default();
+        }
+    }
+    let o = o;
     let mut options = LaunchOptions::discover()?;
     if let Some(path) = &o.chrome {
         ensure!(
@@ -903,12 +992,16 @@ async fn start(o: Options) -> Result<i32> {
         target_id: None,
         uncertain: None,
         extensions: loaded,
+        extension_dirs: o.extensions.iter().filter_map(|d| d.canonicalize().ok()).collect(),
         upload_dir: upload,
         allow_routes: o.allow_routes,
         allow_cookies: o.allow_cookies,
         download_dir: o.download_dir.clone(),
     };
     managed.save(&state)?;
+    if !state.extension_dirs.is_empty() {
+        std::fs::write(&remembered, serde_json::to_vec(&state.extension_dirs)?)?;
+    }
     let mut reply = json!({"ok": true, "started": true, "session": managed.name, "endpoint": state.endpoint, "pid": pid, "headless": o.headless});
     if !state.extensions.is_empty() {
         reply["extensions"] = json!(state.extensions);
@@ -952,6 +1045,7 @@ async fn stop(o: Options) -> Result<i32> {
     }
     let _ = std::fs::remove_file(managed.file(".json"));
     if o.delete_profile {
+        let _ = std::fs::remove_file(managed.file(".extensions"));
         let profile = managed.file("-profile");
         for _ in 0..40 {
             if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
@@ -975,6 +1069,131 @@ async fn status(o: Options) -> Result<i32> {
     };
     println!("{reply}");
     Ok(0)
+}
+
+/// `browser-use profiles`: the managed sessions, each with its persistent
+/// profile. Never reads the profiles' contents.
+fn profiles(o: Options) -> Result<i32> {
+    let home = Managed::new(None)?;
+    let mut list = Vec::new();
+    for entry in std::fs::read_dir(&home.dir)?.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(name) = file.strip_suffix(".json") else { continue };
+        let Ok(managed) = Managed::new(Some(name)) else { continue };
+        let Ok(Some(state)) = managed.load() else { continue };
+        list.push(json!({"session": name, "running": managed.running(&state), "profile": state.profile, "headless": state.headless, "extensions": state.extensions.len()}));
+    }
+    list.sort_by(|a, b| a["session"].as_str().cmp(&b["session"].as_str()));
+    if o.output.as_deref() == Some("compact") {
+        for p in &list {
+            println!("{:<20}{:<10}{}", p["session"].as_str().unwrap_or_default(), if p["running"] == true { "running" } else { "stopped" }, p["profile"].as_str().unwrap_or_default());
+        }
+    } else {
+        println!("{}", json!({"ok": true, "profiles": list}));
+    }
+    Ok(0)
+}
+
+/// `browser-use extensions`: the extensions of the managed session's
+/// browser, with their options and popup pages.
+async fn extensions(o: Options) -> Result<i32> {
+    let managed = Managed::new(o.session.as_deref())?;
+    let state = managed
+        .load()?
+        .filter(|s| managed.running(s))
+        .with_context(|| format!("The managed Chrome of session {:?} is not running: run `browser-use start`", managed.name))?;
+    let endpoint = Endpoint::parse(&state.endpoint, false)?;
+    let ws = endpoint.websocket(CONNECT_TIMEOUT).await?;
+    let list = if state.extensions.is_empty() && state.extension_dirs.is_empty() {
+        Vec::new()
+    } else {
+        browser_use_rs::list_extensions(&ws).await?
+    };
+    println!("{}", json!({"ok": true, "session": managed.name, "extensions": list}));
+    Ok(0)
+}
+
+/// `browser-use doctor`: whether this machine can run the browser, and the
+/// state of the managed sessions. No page contents, cookies or full
+/// addresses.
+async fn doctor(o: Options) -> Result<i32> {
+    let mut checks = Vec::new();
+    let mut ok = true;
+    let chrome = match &o.chrome {
+        Some(path) => Ok(path.clone()),
+        None => LaunchOptions::discover().map(|l| l.executable),
+    };
+    match &chrome {
+        Ok(path) => {
+            let version = std::process::Command::new(path)
+                .arg("--version")
+                .output()
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|v| !v.is_empty());
+            checks.push(json!({"check": "chrome", "ok": true, "path": path, "version": version}));
+        }
+        Err(e) => {
+            ok = false;
+            checks.push(json!({"check": "chrome", "ok": false, "error": format!("{e:#}"), "fix": "install Chrome or Chromium, or set DEEPSEEK_CODE_BROWSER_CHROME to its path"}));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let root = unsafe { libc::geteuid() } == 0;
+        if root {
+            ok = false;
+        }
+        checks.push(json!({"check": "user", "ok": !root, "note": if root { "Chrome is never started as root (its sandbox stays on); run as an ordinary user" } else { "ordinary user; Chrome's sandbox stays on" }}));
+    }
+    let display = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    checks.push(json!({"check": "display", "ok": true, "visible": display, "note": if display { "a visible Chrome can start" } else { "no display: use --headless" }}));
+    match endpoint(&o) {
+        Ok(Some(endpoint)) => {
+            let reach = endpoint.pages(CONNECT_TIMEOUT).await;
+            if reach.is_err() {
+                ok = false;
+            }
+            checks.push(json!({"check": "endpoint", "ok": reach.is_ok(), "endpoint": endpoint.display(), "pages": reach.as_ref().ok().and_then(|p| p.as_array().map(Vec::len)), "error": reach.err().map(|e| format!("{e:#}"))}));
+        }
+        Ok(None) => {}
+        Err(e) => {
+            ok = false;
+            checks.push(json!({"check": "endpoint", "ok": false, "error": format!("{e:#}")}));
+        }
+    }
+    let managed = Managed::new(o.session.as_deref())?;
+    let session = match managed.load()? {
+        Some(state) => {
+            let running = managed.running(&state);
+            let mut info = json!({"session": managed.name, "running": running, "profile": state.profile, "owner": "started by browser-use start", "headless": state.headless, "targetId": state.target_id, "extensions": state.extensions.len(), "uncertain": state.uncertain.is_some()});
+            if running {
+                match Endpoint::parse(&state.endpoint, false)?.pages(CONNECT_TIMEOUT).await {
+                    Ok(pages) => {
+                        let current = pages.as_array().into_iter().flatten().find(|p| state.target_id.as_deref().is_some_and(|id| p["targetId"] == id)).cloned();
+                        info["tabs"] = json!(pages.as_array().map_or(0, Vec::len));
+                        info["page"] = current.map_or(Value::Null, |p| json!({"title": p["title"], "url": p["url"]}));
+                    }
+                    Err(e) => {
+                        ok = false;
+                        info["error"] = json!(format!("{e:#}"));
+                    }
+                }
+            }
+            info
+        }
+        None => json!({"session": managed.name, "running": false, "note": "`browser-use start` starts it"}),
+    };
+    let reply = json!({"ok": ok, "checks": checks, "session": session, "stateDir": managed.dir});
+    if o.output.as_deref() == Some("compact") {
+        for c in &checks {
+            println!("{:<10}{}", c["check"].as_str().unwrap_or_default(), if c["ok"] == true { "ok" } else { "PROBLEM" });
+        }
+        println!("session   {}", if session["running"] == true { "running" } else { "stopped" });
+    } else {
+        println!("{reply}");
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 async fn targets(mut o: Options) -> Result<i32> {
@@ -1134,7 +1353,7 @@ fn main() {
             0
         }
         command @ ("serve" | "run" | "targets" | "api" | "start" | "stop" | "status" | "upload"
-        | "uploads") => {
+        | "uploads" | "profiles" | "extensions" | "doctor" | "snapshot") => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -1148,6 +1367,17 @@ fn main() {
                     "start" => start(options).await,
                     "stop" => stop(options).await,
                     "status" => status(options).await,
+                    "profiles" => profiles(options),
+                    "extensions" => extensions(options).await,
+                    "doctor" => doctor(options).await,
+                    "snapshot" => {
+                        let mut options = options;
+                        options.code = Some("return await browserUse.snapshot()".into());
+                        if options.output.is_none() {
+                            options.output = Some("compact".into());
+                        }
+                        run(options).await
+                    }
                     "upload" | "uploads" => upload(options),
                     _ => api().await,
                 }

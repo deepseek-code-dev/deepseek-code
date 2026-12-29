@@ -2129,8 +2129,19 @@ impl Driver {
                     format!("{selector:?} has no visible box to capture"),
                 ));
             }
-            params["clip"] = json!({"x": r["x"].as_f64().unwrap_or(0.0) + sx, "y": r["y"].as_f64().unwrap_or(0.0) + sy, "width": w, "height": h, "scale": 1});
-            params["captureBeyondViewport"] = json!(true);
+            // Inside a frame the box is relative to the frame's own viewport.
+            let (ox, oy) = self.scoped_frame().map(|s| s.offset).unwrap_or((0.0, 0.0));
+            params["clip"] = json!({"x": r["x"].as_f64().unwrap_or(0.0) + ox + sx, "y": r["y"].as_f64().unwrap_or(0.0) + oy + sy, "width": w, "height": h, "scale": 1});
+            // Capturing beyond the viewport resizes it, which blanks frames
+            // that run in their own process; an element in view needs none.
+            let (vw, vh) = (
+                metrics["cssVisualViewport"]["clientWidth"].as_f64().unwrap_or(0.0),
+                metrics["cssVisualViewport"]["clientHeight"].as_f64().unwrap_or(0.0),
+            );
+            let (x, y) = (r["x"].as_f64().unwrap_or(0.0) + ox, r["y"].as_f64().unwrap_or(0.0) + oy);
+            if x < 0.0 || y < 0.0 || x + w > vw || y + h > vh {
+                params["captureBeyondViewport"] = json!(true);
+            }
         } else if full_page {
             let metrics = self
                 .call("Page.getLayoutMetrics", json!({}))

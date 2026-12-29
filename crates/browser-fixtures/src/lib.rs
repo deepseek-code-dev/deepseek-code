@@ -99,6 +99,7 @@ struct Request {
     query: String,
     cookie: String,
     body: String,
+    proxied: bool,
 }
 
 fn read(stream: &TcpStream) -> Option<Request> {
@@ -107,7 +108,13 @@ fn read(stream: &TcpStream) -> Option<Request> {
     reader.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?.to_owned();
-    let target = parts.next()?.to_owned();
+    let mut target = parts.next()?.to_owned();
+    // A request through this server as an HTTP proxy names the whole address.
+    let proxied = target.starts_with("http://");
+    if proxied {
+        let rest = &target["http://".len()..];
+        target = rest.find('/').map_or_else(|| "/".to_owned(), |at| rest[at..].to_owned());
+    }
     let (path, query) = target
         .split_once('?')
         .map_or((target.clone(), String::new()), |(p, q)| {
@@ -134,6 +141,7 @@ fn read(stream: &TcpStream) -> Option<Request> {
         query,
         cookie,
         body: String::from_utf8_lossy(&body).into_owned(),
+        proxied,
     })
 }
 
@@ -180,6 +188,9 @@ fn login_step(body: &str) -> (&'static str, &'static str) {
 
 fn serve(mut stream: TcpStream, base: String, other: String, state: Arc<Mutex<State>>) {
     let Some(request) = read(&stream) else { return };
+    if request.proxied {
+        *state.lock().unwrap().counts.entry("proxied".to_owned()).or_default() += 1;
+    }
     let fill = |text: &str| text.replace("{{BASE}}", &base).replace("{{OTHER}}", &other);
     if request.method == "POST" {
         if let Some(name) = request.path.strip_prefix("/api/") {
@@ -308,6 +319,12 @@ fn serve(mut stream: TcpStream, base: String, other: String, state: Arc<Mutex<St
 }
 
 /// Starts the site on a free port.
+/// The folder of a test extension shipped with the fixtures: "proxy-settings"
+/// (a proxy switcher with options and popup pages) or "notes".
+pub fn extension_dir(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extensions").join(name)
+}
+
 pub fn start() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fixture site");
     let port = listener.local_addr().unwrap().port();
