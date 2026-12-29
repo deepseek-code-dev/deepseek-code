@@ -356,6 +356,72 @@ impl ExpansionFrame {
     }
 }
 
+/// Inside `$(...)`, a case pattern has a required `)` but an optional `(`.
+/// Observe completed tokens (not raw text), so quoted words, comments and
+/// nested expansions do not look like shell keywords.
+enum CasePart {
+    Subject,
+    In,
+    Pattern,
+    Alternatives,
+    Commands,
+}
+
+#[derive(Default)]
+struct SubstitutionCases {
+    stack: Vec<CasePart>,
+    in_command: bool,
+}
+
+impl SubstitutionCases {
+    fn observe(&mut self, token: &Token, frame: &mut ExpansionFrame) {
+        use CasePart::{Alternatives, Commands, In, Pattern, Subject};
+        let word = token.to_str().trim_start_matches(is_blank);
+        if word.is_empty() {
+            return;
+        }
+        match self.stack.last_mut() {
+            Some(part @ Subject) => *part = In,
+            Some(part @ In) if word == "in" => *part = Pattern,
+            Some(In | Pattern) if word == "\n" => (),
+            Some(Pattern) if word == "esac" => {
+                self.stack.pop();
+                self.in_command = true;
+            }
+            Some(part @ Pattern) => {
+                // An explicit '(' has already been counted by note_unquoted_char.
+                if word != "(" {
+                    frame.closers_needed += 1;
+                }
+                *part = Alternatives;
+            }
+            Some(part @ Alternatives) => {
+                if word == ")" {
+                    *part = Commands;
+                    self.in_command = false;
+                }
+            }
+            Some(part @ Commands) if matches!(word, ";;" | ";&" | ";;&") => {
+                *part = Pattern;
+            }
+            _ => {
+                if !self.in_command && word == "case" {
+                    self.stack.push(Subject);
+                } else if !self.in_command && word == "esac" {
+                    self.stack.pop();
+                }
+                self.in_command = match word {
+                    "\n" | ";" | "&" | "&&" | "||" | "|" | "|&" | "(" => false,
+                    "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" => {
+                        self.in_command
+                    }
+                    _ => true,
+                };
+            }
+        }
+    }
+}
+
 /// Options controlling how the tokenizer operates.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub struct TokenizerOptions {
@@ -948,9 +1014,15 @@ impl<'a, R: ?Sized + std::io::BufRead> Tokenizer<'a, R> {
         expansion: NestedExpansion,
     ) -> Result<(), TokenizerError> {
         let mut bodies = String::new();
+        let mut cases = SubstitutionCases::default();
 
         loop {
             let result = self.next_token()?;
+            if expansion == NestedExpansion::CommandSubstitution {
+                if let Some(token) = &result.token {
+                    cases.observe(token, &mut self.cross_state.frame);
+                }
+            }
 
             match result.reason {
                 // The bodies set aside go after the rest of the line holding their tags.

@@ -2108,6 +2108,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn case_patterns_do_not_close_command_substitutions() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = execute(
+            r#"printf 'brush result: %s\n' "$(case abc in abc) echo yes;; esac)"
+v=$(case b in
+  (a) echo no;;
+  b|c) case x in x) echo nested;; esac;;
+  *) echo no;;
+esac)
+echo "$v:$(echo case a in):$(echo 'case a in x)'):$(case a in esac)"
+echo "$(case x in x) echo $(case z in z) echo inner;; esac);; esac)""#,
+            dir.path(),
+            Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            "brush result: yes\nnested:case a in:case a in x):\ninner\n",
+            "{}",
+            out.stderr
+        );
+    }
+
     /// A model copies `V=$(rg -o ...)` from ripgrep habits, where piped output
     /// carries no line numbers. It still wants them when it reads the matches.
     #[tokio::test]
