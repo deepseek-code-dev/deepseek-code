@@ -85,9 +85,9 @@ export default defineConfig(({ mode }) => {
       },
       // HMR follows the page host; pin it only when TAURI_DEV_HOST names a concrete address.
       hmr: { protocol: 'ws', ...(devHost && !isWildcardHost(devHost) ? { host: devHost } : {}), port: 5201 },
-      // Cargo output, build artifacts and the legacy snapshot hold far more
-      // files than the watcher limit allows and never feed the dev server.
-      watch: { ignored: ['**/src-tauri/**', '**/target/**', '**/artifacts/**', '**/legacy/**'] },
+      // Scratch worktrees can each contain a full copy of the repo. Ignore only
+      // the root scratch directory, not source folders that happen to be named temp.
+      watch: { ignored: [path.resolve(__dirname, 'temp').replace(/\\/g, '/'), '**/src-tauri/**', '**/target/**', '**/artifacts/**', '**/legacy/**'] },
     },
     envPrefix: ['VITE_', 'TAURI_ENV_*'],
     build: {
