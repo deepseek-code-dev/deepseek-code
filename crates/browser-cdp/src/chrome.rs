@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 /// model input, page content or project files.
 pub const CHROME_ENV: &str = "DEEPSEEK_CODE_BROWSER_CHROME";
 
+/// Host-only override for newly launched Chrome. Off leaves Chrome's own
+/// accessibility detection intact. Attached browsers are never reconfigured.
+const ACCESSIBILITY_ENV: &str = "DEEPSEEK_CODE_BROWSER_ACCESSIBILITY";
+
 /// Switches that keep a private automation profile quiet and predictable.
 /// Never `--no-sandbox`, never a fixed debugging port, never a remote address.
 const ARGS: &[&str] = &[
@@ -41,6 +45,46 @@ const ARGS: &[&str] = &[
     "--safebrowsing-disable-auto-update",
     "--window-size=1280,900",
 ];
+
+fn force_accessibility(setting: Option<&str>, headless: bool) -> bool {
+    let setting = setting.unwrap_or_default().trim().to_ascii_lowercase();
+    match setting.as_str() {
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        // Auto (also unset or unrecognized): expose web content to Linux
+        // AT-SPI even when CUA connects after Chrome has already started.
+        _ => cfg!(target_os = "linux") && !headless,
+    }
+}
+
+fn chrome_command(
+    executable: &Path,
+    headless: bool,
+    profile: &Path,
+    allow_extensions: bool,
+) -> std::process::Command {
+    let setting = std::env::var(ACCESSIBILITY_ENV).ok();
+    let mut command = std::process::Command::new(executable);
+    // Extensions only when the host asked for them: then Chrome lets the
+    // launching host load unpacked ones over CDP (Extensions.loadUnpacked).
+    command
+        .args(
+            ARGS.iter()
+                .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
+        )
+        .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(headless.then_some("--headless=new"))
+        .args(
+            force_accessibility(setting.as_deref(), headless)
+                .then_some("--force-renderer-accessibility"),
+        )
+        .arg("about:blank")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
 
 /// Executable names searched on `PATH` when the host names none.
 const NAMES: &[&str] = &[
@@ -233,22 +277,7 @@ impl ChromeProcess {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700))?;
         }
-        let mut command = std::process::Command::new(executable);
-        // A persistent profile the host set up for extensions: Chrome runs
-        // them and lets this host load unpacked ones over CDP. The sandbox
-        // and every other setting stay as they are.
-        command
-            .args(
-                ARGS.iter()
-                    .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
-            )
-            .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .args(headless.then_some("--headless=new"))
-            .arg("about:blank")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut command = chrome_command(executable, headless, &profile, allow_extensions);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -368,21 +397,7 @@ pub fn launch_detached(
     std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700))?;
     let port_file = profile.join("DevToolsActivePort");
     let _ = std::fs::remove_file(&port_file);
-    let mut command = std::process::Command::new(executable);
-    // Extensions only when the host asked for them: then Chrome lets the
-    // launching host load unpacked ones over CDP (Extensions.loadUnpacked).
-    command
-        .args(
-            ARGS.iter()
-                .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
-        )
-        .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .args(headless.then_some("--headless=new"))
-        .arg("about:blank")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut command = chrome_command(executable, headless, profile, allow_extensions);
     // SAFETY: setsid is async-signal-safe and only detaches the child.
     unsafe {
         command.pre_exec(|| {
@@ -482,11 +497,45 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_auto_is_only_for_visible_linux_chrome() {
+        for setting in [None, Some("auto"), Some(""), Some("--no-sandbox")] {
+            assert_eq!(
+                force_accessibility(setting, false),
+                cfg!(target_os = "linux")
+            );
+            assert!(!force_accessibility(setting, true));
+        }
+    }
+
+    #[test]
+    fn accessibility_override_is_independent_of_display_mode() {
+        for headless in [false, true] {
+            for setting in [" on ", "TRUE", "1"] {
+                assert!(force_accessibility(Some(setting), headless));
+            }
+            for setting in ["OFF", "false", "0"] {
+                assert!(!force_accessibility(Some(setting), headless));
+            }
+        }
+    }
+
+    #[test]
     fn launch_arguments_keep_the_sandbox_and_a_loopback_port() {
-        assert!(!ARGS
-            .iter()
-            .any(|a| a.contains("no-sandbox") || a.contains("remote-allow-origins")));
-        assert!(ARGS.contains(&"--remote-debugging-port=0"));
-        assert!(ARGS.contains(&"--remote-debugging-address=127.0.0.1"));
+        let setting = std::env::var(ACCESSIBILITY_ENV).ok();
+        for headless in [false, true] {
+            let command =
+                chrome_command(Path::new("chrome"), headless, Path::new("profile"), false);
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            assert!(!args
+                .iter()
+                .any(|a| a.contains("no-sandbox") || a.contains("remote-allow-origins")));
+            assert!(args.contains(&"--remote-debugging-port=0"));
+            assert!(args.contains(&"--remote-debugging-address=127.0.0.1"));
+            assert_eq!(args.contains(&"--headless=new"), headless);
+            assert_eq!(
+                args.contains(&"--force-renderer-accessibility"),
+                force_accessibility(setting.as_deref(), headless)
+            );
+        }
     }
 }

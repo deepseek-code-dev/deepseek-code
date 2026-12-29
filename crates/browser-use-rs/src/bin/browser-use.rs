@@ -45,6 +45,11 @@ USAGE
   browser-use api
   browser-use --version
 
+DEEPSEEK_CODE_BROWSER_ACCESSIBILITY (start and serve, new Chrome only)
+  auto (default) forces renderer accessibility for visible Linux windows.
+  on/true/1 forces it everywhere; off/false/0 leaves detection to Chrome.
+  Neither setting changes a running or attached browser.
+
 OUTPUT (run)
   --output json (default: one JSON line, unchanged for programs) | compact
   (the result alone; a failure as KIND: message) | debug (all of the reply,
