@@ -651,7 +651,38 @@ impl CuaSession {
                     }
                     // A failed refresh must not leave the old indexes usable.
                     self.invalidate_app(&req.app).await;
-                    let read_tree = self.backend.get_ax_tree(&req);
+                    let read_tree = async {
+                        let mut tree = self.backend.get_ax_tree(&req).await?;
+                        // During a dialog transition even the second AT-SPI walk can
+                        // lose children. Only waiters may resample; never cache a
+                        // partial tree, retry input, or cross a window/root change.
+                        if args["ax_wait"] == true {
+                            for _ in 0..2 {
+                                let snap = &tree.snapshot;
+                                if !snap.tree_truncated
+                                    || tree.nodes.is_empty()
+                                    || tree.nodes.len() != snap.elements.len()
+                                    || tree.nodes.len() >= req.effective_max_nodes()
+                                    || snap.elements.iter().any(|n| n.depth >= req.max_tree_depth)
+                                {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                let next = self.backend.get_ax_tree(&req).await?;
+                                if next.snapshot.pid != snap.pid
+                                    || next.snapshot.window_id != snap.window_id
+                                    || next.nodes.first().and_then(|n| n.get("id"))
+                                        != Some(&tree.nodes[0]["id"])
+                                {
+                                    return Err(CuaError::StaleElement(
+                                        "AX window changed while waiting".into(),
+                                    ));
+                                }
+                                tree = next;
+                            }
+                        }
+                        Ok(tree)
+                    };
                     // One budget covers resolution, registry discovery, traversal,
                     // any stale-window retry and the final identity check.
                     let tree = if let Some(value) = args.get("ax_timeout_ms") {

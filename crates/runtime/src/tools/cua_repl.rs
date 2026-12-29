@@ -136,13 +136,13 @@ const CUA_PRELUDE_JS: &str = r#"
         const snap = await this.getAXState({...opts, fallbackScreenshot: false});
         return {...searchInfo(snap), ax_ready: snap.element_count > 0};
       },
-      async getAXTree(opts = {}) {
+      async getAXTree(opts = {}, waiting = false) {
         const tree = await call('get_app_state', compact({
           app: appName, window_id: resolveWid(opts), structured: true,
           include_ax: true, include_screenshot: false, disable_diffing: true,
           max_tree_nodes: opts.maxTreeNodes, max_tree_depth: opts.maxTreeDepth,
           text_limit: opts.textLimit,
-          ax_timeout_ms: opts.timeoutMs,
+          ax_timeout_ms: opts.timeoutMs, ax_wait: waiting || undefined,
         }));
         if (!Array.isArray(tree.nodes) || !tree.nodes.length || tree.tree_truncated ||
             tree.nodes.length !== tree.element_count) throw Error('Incomplete structured AX tree');
@@ -154,7 +154,7 @@ const CUA_PRELUDE_JS: &str = r#"
         const deadline = Date.now() + timeoutMs;
         let identity;
         while (Date.now() < deadline) {
-          const tree = await this.getAXTree({...opts, timeoutMs: Math.max(1, deadline - Date.now())});
+          const tree = await this.getAXTree({...opts, timeoutMs: Math.max(1, deadline - Date.now())}, true);
           const current = JSON.stringify([tree.pid, tree.window_id, tree.nodes[0].id]);
           if (identity && current !== identity) throw Error('AX window changed while waiting');
           identity = current;
@@ -605,6 +605,29 @@ impl CuaToolHandler {
         Ok(())
     }
 
+    async fn observation_failure(
+        &self,
+        args: &Value,
+        err: deepseek_code_computer_use::CuaError,
+    ) -> String {
+        use deepseek_code_computer_use::CuaError;
+        // A title may change after input. Verify absence by PID and exact
+        // bound window, not by the original title or by the error alone.
+        let disappeared = matches!(&err, CuaError::NotFound(_))
+            || matches!(&err, CuaError::Platform(s) if s.starts_with("X11:") && s.contains("error_kind: Window"));
+        let id = args["window_id"].as_str().unwrap_or_default();
+        let pid = id.split('/').nth(1).filter(|s| s.parse::<u32>().is_ok());
+        if let (true, Some(pid)) = (disappeared && id.starts_with(':'), pid) {
+            let check = self.session.list_windows(pid);
+            if matches!(tokio::time::timeout(Duration::from_millis(500), check).await,
+                Ok(Ok(windows)) if !windows.iter().any(|w| w.window_id == id))
+            {
+                return "[Window after the last input: window_closed]".into();
+            }
+        }
+        format!("[After the last input: {err}]")
+    }
+
     /// Look at the window after the last input of a call, unless the script did
     /// so itself: changed controls as text, or the path of a saved screenshot
     /// for a window without controls. The image itself is never attached.
@@ -621,7 +644,7 @@ impl CuaToolHandler {
             let tree = self.session.dispatch_tool("get_app_state", &args);
             let res = match tokio::time::timeout_at(start + Duration::from_secs(4), tree).await {
                 Ok(Ok(res)) => res,
-                Ok(Err(err)) => return Some(format!("[After the last input: {err}]")),
+                Ok(Err(err)) => return Some(self.observation_failure(&args, err).await),
                 Err(_) => return Some("[After the last input: AX observation timed out]".into()),
             };
             args["window_id"] = res.value["window_id"].clone();
@@ -661,7 +684,7 @@ impl CuaToolHandler {
                 (res.screenshot, !still)
             }
             Err(deepseek_code_computer_use::CuaError::PermissionDenied(_)) => (None, false),
-            Err(err) => return Some(format!("[After the last input: {err}]")),
+            Err(err) => return Some(self.observation_failure(&args, err).await),
         };
         let changed = match (&shot, &before) {
             (Some(shot), Some((window, png))) if *window == args["window_id"] => {
@@ -785,15 +808,18 @@ impl ToolCallHandler for CuaToolHandler {
             VAULT_FILLED.store(false, Ordering::Relaxed);
             self.observe(request.args).await
         } else {
-            if INPUT_TOOLS.contains(&request.name.as_str()) {
-                let mut target = json!({ "app": request.args["app"] });
-                if let Some(id) = request.args.get("window_id") {
-                    target["window_id"] = id.clone();
-                }
-                self.screenshots.lock().unwrap().unseen_input = Some(target);
-            }
-            let res = self.session.dispatch_tool(&request.name, &request.args).await;
+            let res = self
+                .session
+                .dispatch_tool(&request.name, &request.args)
+                .await;
             res.map(|res| {
+                if INPUT_TOOLS.contains(&request.name.as_str()) && res.value["delivered"] == true {
+                    let mut target = json!({ "app": request.args["app"] });
+                    if let Some(id) = request.args.get("window_id") {
+                        target["window_id"] = id.clone();
+                    }
+                    self.screenshots.lock().unwrap().unseen_input = Some(target);
+                }
                 if let Some(shot) = res.screenshot {
                     self.screenshots.lock().unwrap().attach(shot, false);
                 }
@@ -1470,6 +1496,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ax_wait_resamples_only_partial_reads_and_keeps_the_deadline() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let result = rt
+            .eval(
+                r#"
+            const changing = await cua.getApp('Changing');
+            let calls = 0;
+            await changing.waitForAX(t => { calls++; return !t.tree_truncated; });
+            return calls;
+        "#,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["value"], 1, "{result}");
+        for (app, expr, error) in [
+            ("Partial", "getAXTree()", "Incomplete structured AX tree"),
+            (
+                "Partial",
+                "waitForAX(()=>true)",
+                "Incomplete structured AX tree",
+            ),
+            (
+                "Partial",
+                "waitForAX(()=>true,{timeoutMs:20})",
+                "AX wait timed out",
+            ),
+            (
+                "Partial",
+                "waitForAX(()=>true,{maxTreeNodes:1})",
+                "node limit",
+            ),
+            ("Switched", "waitForAX(()=>true)", "AX window changed"),
+        ] {
+            let res = rt
+                .eval(&format!("await (await cua.getApp('{app}')).{expr}"), None)
+                .await
+                .unwrap();
+            assert!(
+                res["error"].as_str().is_some_and(|v| v.contains(error)),
+                "{res}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn ax_wait_interrupts_a_slow_read_and_drops_old_indexes() {
         let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
         let first = rt
@@ -1616,6 +1688,34 @@ mod tests {
         assert!(hidden.get("after_input").is_none(), "{hidden}");
     }
 
+    #[tokio::test]
+    async fn after_input_checks_the_exact_bound_window_before_reporting_closure() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        for (app, id, expected) in [
+            ("Gone", ":2/42/0x2", "window_closed"),
+            ("BadWindow", ":2/42/0x2", "window_closed"),
+            ("Gone", ":2/42/0x1", "target not found"),
+            ("Gone", ":2/43/0x2", "target not found"),
+            ("Gone", "0x2", "target not found"),
+        ] {
+            let res = rt
+                .eval(
+                    &format!(
+                        "await (await cua.getApp('{app}', {{windowId:'{id}'}})).pressKey('Enter')"
+                    ),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                res["after_input"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(expected)),
+                "{res}"
+            );
+        }
+    }
+
     #[test]
     fn kept_screenshots_are_listed_before_the_current_one() {
         let text = format_cua_result_text(
@@ -1640,8 +1740,13 @@ mod tests {
             }])
         }
         async fn list_windows(&self, app: &str) -> CuaResult<Vec<WindowSummary>> {
+            if app == "43" {
+                return Err(deepseek_code_computer_use::CuaError::Platform(
+                    "X11 unavailable".into(),
+                ));
+            }
             Ok(vec![WindowSummary {
-                window_id: "0x1".into(),
+                window_id: if app == "42" { ":2/42/0x1" } else { "0x1" }.into(),
                 title: format!("{app} Window"),
                 pid: 42,
                 app_name: app.into(),
@@ -1652,6 +1757,15 @@ mod tests {
             }])
         }
         async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
+            use deepseek_code_computer_use::CuaError;
+            if req.app == "Gone" {
+                return Err(CuaError::NotFound("gone".into()));
+            }
+            if req.app == "BadWindow" {
+                return Err(CuaError::Platform(
+                    "X11: X11 error X11Error { error_kind: Window }".into(),
+                ));
+            }
             if req.app == "Combined" {
                 assert!(
                     !(req.include_screenshot && req.include_ax),
@@ -1723,8 +1837,24 @@ mod tests {
             if req.app == "Slow" {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
+            let mut snapshot = self.get_app_state(req).await?;
+            match req.app.as_str() {
+                "Changing" => {
+                    static FIRST: AtomicBool = AtomicBool::new(true);
+                    snapshot.tree_truncated = FIRST.swap(false, Ordering::Relaxed);
+                }
+                "Switched" => {
+                    static FIRST: AtomicBool = AtomicBool::new(true);
+                    snapshot.tree_truncated = FIRST.swap(false, Ordering::Relaxed);
+                    if !snapshot.tree_truncated {
+                        snapshot.pid += 1;
+                    }
+                }
+                "Partial" => snapshot.tree_truncated = true,
+                _ => {}
+            }
             Ok(deepseek_code_computer_use::contract::StructuredSnapshot {
-                snapshot: self.get_app_state(req).await?,
+                snapshot,
                 nodes: vec![
                     json!({"id":"one", "index":0, "role":"button", "name":"OK", "enabled":req.app != "Disabled", "primary_action":"click"}),
                 ],

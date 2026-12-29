@@ -14,7 +14,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 | 平台 | 实现技术 | 核心能力 | 当前验证状态 |
 | --- | --- | --- | --- |
 | **Windows** | Win32 + COM `IUIAutomation` + `PrintWindow(PW_RENDERFULLCONTENT)` + UIPI 完整性检查 + `CreateDesktopW` 独立后台桌面 | `list_apps`、`list_windows`、`get_app_state`（含 `include_ax` / `include_screenshot`）、`click`、`perform_secondary_action`、`scroll`、`drag`、`type_text`、`press_key`（支持单键与 `Ctrl+S`/`Ctrl+Shift+Z`/`Alt+F4`/`Win+R` 等组合键）、`set_value`（写后 600ms 校验）、`create_desktop`/`launch_in_desktop`/`close_desktop` | 已在本机 Windows 编译并通过跨平台契约单测 + 独立后台桌面真机实测。 |
-| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX（含文本框和终端的文字）、窗口截图、控件操作、受限的指针与键盘输入和 Vault 密码填写。不支持原生 Wayland。 | 隔离桌面验收见 `crates/core/tests/cua_linux_x11.rs`。 |
+| **Linux** | `zbus`（AT-SPI2 D-Bus）+ `x11rb`（本地 X11、EWMH、Composite、XTEST） | 支持按 PID、`list_windows` 和 `window_id` 选窗、AX（含文本框和终端的文字）、窗口截图、控件操作、受限的指针与键盘输入和 Vault 密码填写。不支持原生 Wayland。 | 隔离桌面验收见 [cua_linux_x11.rs](../crates/runtime/tests/cua_linux_x11.rs)。 |
 | **macOS** | `ApplicationServices`（`AXUIElement` FFI）+ `CoreGraphics`（`CGWindowListCopyWindowInfo`、`CGWindowListCreateImage`、`CGEvent::post_to_pid`）+ `CGVirtualDisplay` Objective-C shim | 核心 10 工具（`press_key` 支持 `Cmd+C`/`Ctrl+Shift+Z` 等组合键）+ 虚拟显示器独立后台桌面 | 跨平台契约与会话逻辑已验证；**未在 macOS 14+ 真机实测**。 |
 
 ---
@@ -78,6 +78,8 @@ return await app.clickAndWait({
 
 只对完整树中唯一、启用且有主动作的精确目标点击一次。预期结果已存在时不点击。`delivered:true` 但 `verified:false` 时先检查界面，不能重放。其他条件用 `waitForAX`；读取控件树也计入等待预算。
 
+弹窗切换时，`waitForAX` 如果读到暂时不完整的控件树，会在原时限内对这次读取最多补读两次，只把完整树交给判断函数。达到节点或深度上限时不补读。进程、窗口或根节点身份改变时停止等待。直接调用 `getAXTree()` 仍会拒绝不完整的树。
+
 需要看画面时用 `settle`，不要猜 `cua.sleep` 的时长：
 
 ```js
@@ -102,6 +104,7 @@ nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
 
 - 窗口有控件树：先读控件，不截图；超过 4000 字符时只提示用 `findMany` 或 `getAXState` 查看。
 - 没有控件树：截图存到数据目录，给出路径和画面有没有变化，图片不发给模型。模型需要时自己用 `Read` 打开。
+- Linux X11：输入已投递但回读时找不到绑定窗口，工具会按 PID 重新列窗。只有确认原 `window_id` 已消失，才会报告 `window_closed`。这不代表应用已退出或操作已成功，不要据此重发输入。
 - `cua.fillFromVault()` 之后，直到模型主动观察窗口前，不自动截图或读取控件。
 
 Linux 按 PID、标题和位置在 AT-SPI 中找窗口。用 AccessKit 的程序（如 egui）不给窗口命名，也没有 `GetRoleName`：此时只接受唯一一个位置吻合的窗口，角色按标准编号取名。

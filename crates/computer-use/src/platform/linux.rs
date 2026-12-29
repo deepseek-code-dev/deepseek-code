@@ -191,12 +191,14 @@ impl LinuxBackend {
         let expected = win.clone();
         let before = self.x11(move |x| x.foreground(&expected)).await?;
         let mut nodes = Vec::new();
-        let (elements, tree_truncated) = tokio::time::timeout(
+        let tree = tokio::time::timeout(
             Duration::from_secs(10),
             ax::structured_tree(&win, addr.as_deref(), req, &mut nodes),
         )
         .await
-        .map_err(|_| CuaError::Platform("structured AX timed out".into()))??;
+        .map_err(|_| CuaError::Platform("structured AX timed out".into()))?;
+        // A resize during the walk may make the AT-SPI root miss the old
+        // bounds. Recheck X11 before treating that miss as a missing target.
         let expected = win.clone();
         let after = self
             .x11(move |x| {
@@ -204,6 +206,7 @@ impl LinuxBackend {
                 x.foreground(&expected)
             })
             .await?;
+        let (elements, tree_truncated) = tree?;
         let s = win.summary;
         Ok(StructuredSnapshot {
             window_focused: before && after,
