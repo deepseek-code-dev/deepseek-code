@@ -1,5 +1,9 @@
 # DeepSeek Code 原生 Browser：QuickJS → Rust → CDP → Chrome
 
+> **Historical record (v1, Dec 28, 2026).** Since 2026-12-29 the dsb backend is removed and the
+> native Browser is the default: `DEEPSEEK_CODE_BROWSER_BACKEND` is no longer needed. Current
+> behaviour: [browser-tool.md](browser-tool.md); v2 work: [v2-progress.md](browser-native/v2-progress.md).
+
 **交给 Claude Code 的实施任务，尚未实现。** 在 `deepseek-code` 仓库内开发，首个交付物是 Linux 上能从真实 `dcl` 调用的原生 Browser。不是另写一个独立演示程序，也不是重写 `deepseek-browser-use`。
 
 ## 1. 执行指令与范围

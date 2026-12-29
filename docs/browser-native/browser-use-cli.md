@@ -4,8 +4,7 @@
 standalone executable. An agent sends Browser JavaScript; QuickJS inside the
 process runs it, and Rust drives Chrome over CDP. No Node.js, Java, Python,
 dsb or MCP service is involved. The script API is the same as the
-`DEEPSEEK_CODE_BROWSER_BACKEND=native` Browser tool in `dcl`
-(`browser-use api` prints it).
+built-in Browser tool in `dcl` (`browser-use api` prints it).
 
 ```sh
 cargo build --release -p deepseek-code-browser-use-rs --bin browser-use
@@ -15,7 +14,7 @@ cargo build --release -p deepseek-code-browser-use-rs --bin browser-use
 On Linux x86-64 the release binary is about 10 MB and links only libc,
 libm and libgcc_s; it needs Chrome, nothing else.
 
-## Quick start (like dsb)
+## Quick start
 
 ```sh
 browser-use start                    # a visible Chrome that keeps running (--headless for none)
@@ -38,6 +37,26 @@ cookies and storage stay in the profile for the next `start`.
 
 The script is not Node.js: it runs in QuickJS with `page`, locators,
 `browserUse`, `console` and `log`, and has no `require`, `fs` or `fetch`.
+
+## Output, diagnostics and listings
+
+- `run` prints one JSON line by default (unchanged for programs).
+  `--output compact` (or `--compact`) prints the result alone (`OK` when the
+  script returns nothing; a failure as `KIND: message`, and
+  `OUTCOME_UNKNOWN` adds "Do not retry"); `--output debug` prints the whole
+  reply indented; `--output json` (or `--json`) is the default. Exit codes:
+  0 success, 1 failure, 3 outcome unknown, 4 human verification.
+- `browser-use snapshot [--session NAME]` prints the managed page as
+  `browserUse.snapshot()` sees it.
+- `browser-use profiles` lists the managed sessions with their profile
+  folder and whether their Chrome runs; `browser-use extensions [--session
+  NAME]` lists the managed browser's extensions and their options/popup
+  pages.
+- `browser-use doctor [--session NAME]` checks Chrome (path and version),
+  the user (never root), the display, a configured endpoint, and reports
+  the session: profile, owner, tab, page title and masked address. Exit 1
+  when something blocks use. No page content, cookies or full addresses.
+- `serve` keeps its JSON-lines protocol.
 
 ## Two other ways to keep a page
 
@@ -150,10 +169,21 @@ no input, until the check is gone (default 120 s) and returns
 - **Keys:** `press` and `keyboard.press` take one key or a combination:
   `Control+A`, `Shift+Tab`, `Alt+F4`, `Meta+K`, `ControlOrMeta+C`; F1-F12
   and Insert too.
+- **Snapshots and references:** `browserUse.snapshot({limit, scope, mode:
+  'full' | 'diff'})`, `@N` references as selectors, `browserUse.observe()`,
+  `page.clickAndObserve(target)`, `page.waitForAny([...])`.
 - **Frames:** `page.frameLocator('#child')` (and `locator.contentFrame()`,
-  chained `frameLocator`) gives locators inside an iframe of the same
-  process. A cross-origin iframe that Chrome runs in its own process fails
-  with `cross_origin_frame`; open its address or use `targets()/attach`.
+  chained `frameLocator`) reaches iframes of the same or another site,
+  including frames Chrome runs in their own process; `browserUse.frames()`
+  lists them. Open shadow roots are searched by CSS and `getBy*`.
+- **Events:** `browserUse.events({types, since, limit})` returns console
+  messages, page errors, requests, responses, failed requests, dialogs and
+  downloads (bounded, masked). `page.on` is not supported.
+- **Tabs:** `browserUse.newTab(url)`, `targets()`, `attach({targetId})`,
+  `closeTab()`, `detach()`, `status()`. If the current tab closes, the next
+  read continues in the remaining tab; an action is not sent then.
+- **Extensions:** `browserUse.extensions()`,
+  `browserUse.openExtensionPage({id, page: 'options' | 'popup'})`.
 - **Waits that start before the action:** `const r =
   page.waitForResponse('**/api/*'); await page.click('#load'); const res =
   await r;` then `res.status()`, `ok()`, `json()`, `text()`;
@@ -186,8 +216,10 @@ Both are off unless the host turns them on; a script cannot.
   `--load-extension`) and prints their IDs as `extensions`. Scripts may then
   open `chrome-extension://ID/...` pages of those IDs only. For a browser
   someone else runs, pass `--allow-extension ID` to `run` or `serve`;
-  browser-use does not install extensions there. The grant lasts until
-  `stop`; a running session refuses new extensions or a new upload folder.
+  browser-use does not install extensions there. A running session refuses
+  new extensions or a new upload folder. A later `start` of the same
+  session loads the same extension folders again, so the profile keeps the
+  extensions and their settings; `start --no-extensions` starts without them.
 - Uploads: `setInputFiles` takes any local file (absolute, or relative to
   the staging area, then to the current directory) except sensitive ones:
   SSH and GPG keys, `.pem/.key/.p12/...`, `.env`, `.netrc`, cloud and
@@ -199,7 +231,7 @@ Both are off unless the host turns them on; a script cannot.
   one. A browser `start` launched gets the paths; any other browser (an
   endpoint, possibly on another machine) gets the bytes through the page,
   as a person's file chooser would.
-- Staging, like dsb's upload endpoint: `browser-use upload FILE... [--name
+- Staging: `browser-use upload FILE... [--name
   NAME]`, `browser-use upload --stdin --name NAME`, `browser-use uploads`,
   `browser-use upload --delete NAME`; `serve` takes
   `{"op":"upload","filename":…,"contentBase64":…}` (or `"content"`),

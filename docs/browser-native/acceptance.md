@@ -1,5 +1,9 @@
 # Native Browser (browser-use-rs) acceptance record
 
+> **Historical record (v1, Dec 28, 2026).** Since 2026-12-29 the dsb backend is removed and the
+> native Browser is the default: `DEEPSEEK_CODE_BROWSER_BACKEND` is no longer needed. Current
+> behaviour: [browser-tool.md](../browser-tool.md); v2 work: [v2-progress.md](v2-progress.md).
+
 Plan: [browser-native-cdp-plan.md](../browser-native-cdp-plan.md). Phases A → B → C → D; E and T are out of scope.
 Branch `feat/browser-use-rs`. Crates `crates/browser-cdp` (package `deepseek-code-browser-cdp`, lib `browser_cdp`: Chrome launch, remote endpoint, CDP page operations) and `crates/browser-use-rs` (package `deepseek-code-browser-use-rs`, lib `browser_use_rs`: QuickJS script layer and session ownership). Phases A–C were written as one crate and split afterwards; the paths in those sections are the pre-split ones.
 
