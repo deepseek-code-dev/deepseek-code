@@ -417,15 +417,39 @@ async fn vault_steer_cannot_inherit_or_grant_foreground_access() -> Result<()> {
     let query = json!({"command":"dc-vault list demo --json", "shell":"brush"});
     shard.enqueue_cli_input(QueueOrigin::TaskNotification, "task completed")?;
     assert_eq!(ex.deliver_queued_inputs(true).await?.len(), 1);
+    assert!(ex.recovery_reminder(0, &[], &[])?.is_none());
+    // Rebuilding the same executor's history is not a new request.
+    ex.reload_history(&shard)?;
     assert!(ex.vault_for_call("Bash", &query, Some("before")).is_some());
+    ex.recovery.pending.insert(Fault::VaultLocked);
     for iteration in 1..=2 {
         shard.enqueue_cli_input(QueueOrigin::User, "continue")?;
         let inputs = ex.deliver_queued_inputs(true).await?;
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].prompt_origin.as_deref(), Some("typed"));
         assert!(ex.vault_for_call("Bash", &query, Some("after")).is_none());
+        if iteration == 1 {
+            let notice = ex.recovery_reminder(1, &inputs, &[])?.unwrap();
+            assert!(notice.contains("mid-turn input ended"), "{notice}");
+            assert!(!notice.contains("unlock /vault"));
+            assert!(ex.recovery_reminder(2, &[], &[])?.is_none());
+            ex.reload_history(&shard)?;
+            for request in [
+                json!({"skill":"dc-vault"}),
+                json!({"skill":"dc-vault","mode":"recall"}),
+            ] {
+                let result = ex.execute_skill_tool(&request).await?;
+                assert_eq!(result["execution"], "unavailable");
+                assert!(result["instructions"].is_null());
+                assert!(result["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("mid-turn input ended"));
+            }
+        }
         let denied = ex.recovery_denial("Bash", &query, "after").unwrap();
         assert!(denied.contains("VAULT_NEEDS_USER_MESSAGE"), "{denied}");
+        assert!(denied.contains("mid-turn input ended"), "{denied}");
         assert!(!denied.contains("did not start") && !denied.contains("unlocked"));
         let hint = ex.recovery_reminder(iteration, &inputs, &[])?.unwrap();
         assert!(

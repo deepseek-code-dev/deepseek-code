@@ -410,8 +410,9 @@ impl ToolLoopExecutor {
                 .any(|input| input.prompt_origin.as_deref() != Some("task_notification"))
         {
             self.vault_frontend = false;
-            self.vault_waits_for_user = true;
+            self.vault_restriction = Some(recovery::Fault::VaultSteer);
             self.login_links = Default::default();
+            self.recovery.note_vault_steer();
         }
     }
 

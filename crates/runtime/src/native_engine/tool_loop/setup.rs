@@ -43,7 +43,7 @@ impl ToolLoopExecutor {
             toolscript_hosts: Vec::new(),
             local_goal_frontend: false,
             vault_frontend: false,
-            vault_waits_for_user: false,
+            vault_restriction: None,
             login_links: Default::default(),
             context_usage: None,
             requested_compaction: None,
@@ -519,7 +519,7 @@ impl ToolLoopExecutor {
     }
 
     pub(crate) fn with_vault_waits_for_user(mut self, waits: bool) -> Self {
-        self.vault_waits_for_user = waits;
+        self.vault_restriction = waits.then_some(recovery::Fault::VaultTurn);
         self
     }
 

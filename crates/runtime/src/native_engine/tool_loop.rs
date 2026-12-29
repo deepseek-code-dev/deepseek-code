@@ -242,7 +242,8 @@ pub struct ToolLoopExecutor {
     toolscript_hosts: Vec<toolscript_approval::HostTask>,
     local_goal_frontend: bool,
     vault_frontend: bool,
-    vault_waits_for_user: bool,
+    /// Diagnostic only. Never reconstruct a capability from the transcript.
+    vault_restriction: Option<recovery::Fault>,
     login_links: crate::tools::login_links::LoginLinks,
     /// Input tokens and window, seeded by the interactive host and refreshed
     /// during the tool loop. `None` keeps CompactContext unavailable.

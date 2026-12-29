@@ -81,8 +81,6 @@ fn batch_inputs(input: &Value) -> Result<Vec<(&str, Action<'_>)>> {
     Ok(calls)
 }
 
-const VAULTLESS: &str = "The Vault cannot be used in this turn, which runs in a worker. Do not call dc-vault, use vault:// references or ask for an unlock. Signing in and other login steps the user asked for stay allowed: use a signed-in browser profile, the login command of the CLI, or a code from the user's mailbox.";
-
 impl ToolLoopExecutor {
     pub(super) async fn prepare_user_skill(&mut self) -> Result<Option<String>> {
         let Some(input) = self.pending_user_skill.take() else {
@@ -240,22 +238,25 @@ impl ToolLoopExecutor {
         let mut results = Vec::with_capacity(calls.len());
         for (name, action) in calls {
             self.ensure_permission_continuation()?;
-            let result = match (skills.get(name), action) {
-                (Some(skill), Action::Recall) => self.recall_skill(name, skill),
-                // Its long guide would only lead to refused calls here.
-                (Some(skill), Action::Invoke(_))
-                    if name == "dc-vault"
+            // A saved guide is not a saved authorization. Check before recall too.
+            let skill = skills.get(name);
+            let unavailable = skill
+                .filter(|s| {
+                    name == "dc-vault"
                         && !self.manual_skill_active
-                        && crate::skills::discovery::is_bundled_path(&skill.path, &root)
-                        && self.on_vaultless_worker() =>
-                {
-                    Ok(json!({"skill":name, "execution":"unavailable", "result":VAULTLESS}))
+                        && crate::skills::discovery::is_bundled_path(&s.path, &root)
+                })
+                .and_then(|_| self.vault_guide_unavailable());
+            let result = match (skill, action, unavailable) {
+                (_, _, Some(reason)) => {
+                    Ok(json!({"skill":name, "execution":"unavailable", "result":reason}))
                 }
-                (Some(skill), Action::Invoke(args)) => {
+                (Some(skill), Action::Recall, _) => self.recall_skill(name, skill),
+                (Some(skill), Action::Invoke(args), _) => {
                     self.execute_one_skill(name, args, skill, &root, &context)
                         .await
                 }
-                (None, _) => {
+                (None, _, _) => {
                     let reason = skipped.reason(&root, Path::new(&self.workspace_cwd), name);
                     Err(anyhow::anyhow!("{reason}"))
                 }

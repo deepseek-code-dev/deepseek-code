@@ -15,6 +15,7 @@ pub(super) enum Fault {
     VaultContext,
     VaultWorker,
     VaultTurn,
+    VaultSteer,
     OutcomeUnknown,
     OriginChecked,
     PageClosed,
@@ -35,7 +36,7 @@ impl Fault {
             Self::VaultLocked => "VAULT_LOCKED",
             Self::VaultContext => "VAULT_CONTEXT_UNAVAILABLE",
             Self::VaultWorker => "VAULT_WORKER_ROUTE",
-            Self::VaultTurn => "VAULT_NEEDS_USER_MESSAGE",
+            Self::VaultTurn | Self::VaultSteer => "VAULT_NEEDS_USER_MESSAGE",
             Self::OutcomeUnknown | Self::OriginChecked | Self::PageClosed => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
             Self::Repeated | Self::RepeatedEdit => "REPEATED_FAILURE",
@@ -43,13 +44,14 @@ impl Fault {
         }
     }
 
-    fn reason(self) -> &'static str {
+    pub(super) fn reason(self) -> &'static str {
         match self {
             Self::SharedService => "Other sessions use the shared Browser service, so it stays running.",
             Self::VaultLocked => "The local Vault is locked.",
             Self::VaultContext => "This call lacks direct local foreground Vault authorization; lock state unknown. Queued input, mid-turn messages and automatic continuations after agent notifications do not grant it. Ask the user to type a new message directly in the idle local terminal.",
             Self::VaultWorker => "This turn runs in a worker without the terminal's Vault capability; lock state unknown.",
-            Self::VaultTurn => "Vault requires a direct local foreground request. Queued messages, mid-turn input and automatic continuations do not carry that authorization.",
+            Self::VaultTurn => "Vault requires a direct local foreground request. Queued turns, automatic follow-ups and retries after context overflow do not carry that authorization.",
+            Self::VaultSteer => "New mid-turn input ended foreground Vault access for the rest of this turn. This does not mean the Vault is locked.",
             Self::OutcomeUnknown | Self::OriginChecked | Self::PageClosed => self.guidance(),
             Self::BrowserBusy => "A Browser controller is busy.",
             Self::RepeatedEdit => "Unchanged Edit retry blocked. Correct the arguments or use another available editing method.",
@@ -65,6 +67,7 @@ impl Fault {
             Self::VaultWorker => "This worker cannot use the Vault in this turn. Only the Vault is affected: signing in and other login steps the user asked for stay allowed. Do not retry, request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultContext => "Stop Vault-dependent operations. Ask the user to type a new message directly in the idle local terminal. Do not request a /vault unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultTurn => "Stop Vault-dependent work. Once the local terminal is idle, ask the user to submit the request directly as a new foreground turn, not while work is running. Do not request an unlock, bypass permissions or ask for secrets. Continue independent work.",
+            Self::VaultSteer => "Skip dc-vault and vault:// references. Only if the Vault is needed, ask for a new direct request when the local terminal is idle. Do not request an unlock or ask for secrets. Continue independent work.",
             Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). If unavailable, stop and report the unknown outcome.",
             Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
             Self::PageClosed => "The page or its browser has closed, so it cannot be checked, and what the last action did is still unknown. Do not resubmit it. In the next response call Browser again (it opens a new page) and verify the result read-only first.",
@@ -120,6 +123,12 @@ struct Failures {
 }
 
 impl Recovery {
+    pub(super) fn note_vault_steer(&mut self) {
+        // A lock notice from the preceding tool batch is no longer actionable.
+        self.pending.remove(&Fault::VaultLocked);
+        self.pending.insert(Fault::VaultSteer);
+    }
+
     fn script_digest(&self, input: &Value) -> u64 {
         let code = input["code"].as_str().unwrap_or_default();
         self.hash
@@ -712,7 +721,9 @@ impl ToolLoopExecutor {
             if previous.contains(fault) {
                 continue;
             }
-            let text = if fault.is_vault_context() || *fault == Fault::VaultTurn {
+            let text = if fault.is_vault_context()
+                || matches!(fault, Fault::VaultTurn | Fault::VaultSteer)
+            {
                 format!("{}\n{}", fault.reason(), advice(fault))
             } else if *fault == Fault::Ssh {
                 let Some(hint) = self.route_hint(Route::Ssh, tools) else {

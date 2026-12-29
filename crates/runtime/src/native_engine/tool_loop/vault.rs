@@ -97,7 +97,7 @@ impl ToolLoopExecutor {
         };
         let call = format!("Skill({{\"skill\": \"{GUIDE}\"}})");
         if !uses_vault
-            || self.on_vaultless_worker()
+            || self.vault_guide_unavailable().is_some()
             || self.turn_context.iter().any(|entry| {
                 entry.skill.as_ref().is_some_and(|skill| skill.name == GUIDE)
                     || entry.blocks.iter().any(|block| block.contains(&call))
@@ -129,13 +129,20 @@ impl ToolLoopExecutor {
             .then_some(Fault::VaultLocked)
     }
 
-    pub(in crate::native_engine) fn on_vaultless_worker(&self) -> bool {
-        !self.vault_frontend && self.vault_context_fault() == Fault::VaultWorker
+    pub(in crate::native_engine) fn vault_guide_unavailable(&self) -> Option<String> {
+        if self.vault_frontend {
+            return None;
+        }
+        match self.vault_context_fault() {
+            Fault::VaultWorker => Some("The Vault cannot be used in this turn, which runs in a worker. Do not call dc-vault, use vault:// references or ask for an unlock. Signing in and other login steps the user asked for stay allowed: use a signed-in browser profile, the login command of the CLI, or a code from the user's mailbox.".into()),
+            fault @ (Fault::VaultTurn | Fault::VaultSteer) => Some(format!("{} {fault}", fault.reason())),
+            _ => None,
+        }
     }
 
     pub(super) fn vault_context_fault(&self) -> Fault {
-        if self.vault_waits_for_user {
-            return Fault::VaultTurn;
+        if let Some(reason) = self.vault_restriction {
+            return reason;
         }
         // Diagnostic only. Use the same validated worker ownership as the CLI;
         // neither a terminal nor a worker control path grants Vault access.
@@ -476,11 +483,11 @@ mod tests {
             json!({"code":"return 1", "args":{"nested":[{"header":"Bearer vault://demo/token"}]}});
         let guard = |ex: &ToolLoopExecutor| ex.vault_guard("Bash", &query, "call");
         assert!(matches!(guard(&executor), Some(Fault::VaultContext)));
-        executor.vault_waits_for_user = true;
+        executor = executor.with_vault_waits_for_user(true);
         assert!(matches!(guard(&executor), Some(Fault::VaultTurn)));
         let denied = executor.recovery_denial("Bash", &query, "call").unwrap();
         assert!(denied.contains("direct local foreground"), "{denied}");
-        executor.vault_waits_for_user = false;
+        executor = executor.with_vault_waits_for_user(false);
         executor.recovery = Default::default();
         executor.vault_frontend = true;
         assert!(guard(&executor).is_none());
