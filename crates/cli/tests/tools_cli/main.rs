@@ -6,6 +6,7 @@ mod applet;
 mod apply_patch_tool;
 mod batch;
 mod github_tool;
+mod handoff;
 mod im_login;
 mod initial_user_message;
 mod magic_docs;

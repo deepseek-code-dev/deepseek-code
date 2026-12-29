@@ -1463,7 +1463,7 @@ pub(crate) fn committed_after_cancel(
 
 /// Wait for an interactive cancel key; keep waiting when no watch is armed or
 /// when the reader stopped without one.
-async fn wait_for_cancel(watch: Option<&mut crate::terminal::input::CancelWatch>) {
+pub(crate) async fn wait_for_cancel(watch: Option<&mut crate::terminal::input::CancelWatch>) {
     match watch {
         Some(watch) => {
             if !watch.wait().await {
@@ -1520,6 +1520,10 @@ pub async fn handle(
     }
     match command {
         "/status" => crate::status_commands::run(session, argument).await?,
+        "/handoff" => {
+            let message = crate::handoff::run(session, argument, input).await?;
+            command_eprintln!("{message}");
+        }
         "/compact" => {
             let compacted = compact(paths, session, argument, "manual", input).await?;
             let report = &compacted.report;
@@ -1542,6 +1546,7 @@ pub async fn handle(
                 session.id,
                 crate::terminal::runs_on(&session.workspace)
             );
+            crate::handoff::startup(session, false, true);
         }
         "/context" => {
             ensure!(argument.trim().is_empty(), "Usage: /context");

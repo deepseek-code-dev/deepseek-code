@@ -103,6 +103,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/compact",
         "Compress context into a summary: [instructions]",
     ),
+    ("/handoff", "Save handoff.md [focus] for the next session, show it or load it"),
     ("/clear", "Start a new session; keep previous history"),
     (
         "/context",

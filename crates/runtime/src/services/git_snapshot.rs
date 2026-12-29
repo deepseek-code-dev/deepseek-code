@@ -15,7 +15,7 @@ const MAX_SUBDIRECTORIES: usize = 64;
 const MAX_SUBDIR_REPOS: usize = 8;
 const MAX_SNAPSHOT_CHARS: usize = 8000;
 
-fn git(cwd: &Path, args: &[&str]) -> Option<String> {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("git").hide_window().arg("--no-optional-locks").args(args).current_dir(cwd).stdin(std::process::Stdio::null()).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
 }
@@ -64,7 +64,7 @@ fn repository(cwd: &Path, status_limit: usize, commit_count: usize, user: bool) 
 
 /// Immediate subdirectories that look like Git work trees (a `.git` directory
 /// or worktree file), sorted by name. Only one level is inspected.
-fn child_repositories(cwd: &Path) -> Vec<std::path::PathBuf> {
+pub(super) fn child_repositories(cwd: &Path) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(cwd) else { return Vec::new() };
     let mut directories: Vec<std::path::PathBuf> = entries
         .flatten()

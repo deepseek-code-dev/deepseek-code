@@ -53,6 +53,7 @@ mod env_init;
 mod extended_commands;
 mod feedback_commands;
 mod help;
+mod handoff;
 mod headless;
 mod headless_commands;
 mod hook_progress;
@@ -566,6 +567,7 @@ async fn prompt_turn(
 fn starts_turn_command(command: &str, argument: &str) -> bool {
     match command {
         "/plan" | "/btw" | "/compact" => true,
+        "/handoff" => argument.trim() != "show",
         "/loop" => {
             let argument = argument.trim();
             !argument.is_empty()
@@ -1802,6 +1804,9 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 repl::show_resumed(&session, display)?;
             }
         }
+        if normal_frontend && !sdk_stream && cli.watch_request.is_none() {
+            handoff::startup(&session, resumed.is_some() && !cli.fork_session, !single);
+        }
         if session.is_missing_workspace() && !prompt.trim().is_empty() {
             command_eprintln!("{}", session.missing_workspace_notice("the prompt"));
             prompt.clear();
@@ -2961,6 +2966,10 @@ async fn run(cli: &mut Cli) -> Result<()> {
             }
             let (command, argument) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
             let command = command_catalog::canonical(command);
+            if scheduled && command == "/handoff" {
+                command_eprintln!("/handoff cannot be scheduled.");
+                continue;
+            }
             if starts_turn_command(command, argument) || (command == "/messages" && argument.trim() != "list") {
                 match observing_session(&session, observe_announced, observe_state) {
                     Ok(true) => {
@@ -3539,6 +3548,8 @@ mod turn_command_tests {
             ("/plan", ""),
             ("/btw", "question"),
             ("/compact", ""),
+            ("/handoff", ""),
+            ("/handoff", "load"),
             ("/goal", "ship it"),
             ("/mcp__fixture__search", ""),
         ] {
@@ -3548,6 +3559,7 @@ mod turn_command_tests {
             ("/status", ""),
             ("/goal", "clear"),
             ("/loop", "list"),
+            ("/handoff", "show"),
             ("/clear", ""),
         ] {
             assert!(!starts_turn_command(command, argument), "{command}");

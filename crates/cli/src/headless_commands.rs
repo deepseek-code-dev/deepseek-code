@@ -9,6 +9,7 @@ use serde_json::json;
 
 enum Builtin<'a> {
     Compact,
+    Handoff,
     Aliases,
     Help,
     Status,
@@ -47,6 +48,7 @@ pub(crate) fn parse<'a>(session: &Session, line: &'a str) -> Result<Option<Comma
     let builtin = match name {
         "/alias" => Builtin::Aliases,
         "/compact" => Builtin::Compact,
+        "/handoff" => Builtin::Handoff,
         "/help" => Builtin::Help,
         "/status" => Builtin::Status,
         "/context" => Builtin::Context,
@@ -86,6 +88,12 @@ pub(crate) async fn run(cli: &Cli, session: &Session, cmd: Command<'_>) -> Resul
     }
     let message = match cmd.builtin {
         Builtin::Compact => manual_compact(session, cmd.argument, stream).await?,
+        Builtin::Handoff => {
+            if cli.input_format == crate::args::InputFormat::StreamJson {
+                bail!("/handoff is not available in SDK mode");
+            }
+            crate::handoff::run(session, cmd.argument, None).await?
+        }
         Builtin::Aliases if cmd.argument.is_empty() => {
             crate::alias_panel::text(&session.paths.data_dir, &session.workspace)?
         }

@@ -55,6 +55,12 @@
 - `skills/discovery.rs`、`native_engine/skill_tool.rs`、`native_engine/engine_core.rs` 的技能发现与模型列表、`cli/skill_commands.rs`：N
 - `services/resource_monitor.rs`、`native_engine/{engine_core,tool_loop}.rs` 的资源告警注入、`crates/cli/src/session.rs` 的监控启动与工作区同步：I43
 
+## `/handoff` 跨会话交接
+
+1. 在临时的受信任本地项目、独立数据目录和可控模型下，先发一条任务，再执行 `/handoff 重点说明未验证的改动`。检查根目录 `handoff.md` 的时间、会话、分支、提交、任务正文、Git 状态和未清空的待办事项。第二次生成应参考原文，不追加整篇历史，不改 `.gitignore` 或暂存区。让模型延迟返回，按 Esc，确认原文件不变、仍能输入。
+2. 重新启动一个新会话，确认自动显示摘要，`/handoff show` 显示全文。启动及查看不发模型请求。第一条普通消息的请求只携带一次标为历史资料的交接内容；文档中的命令不会被执行。`/clear` 后也应显示摘要。
+3. 在外部修改交接文件，恢复原会话：提示变化但不替换已有上下文；`/handoff load` 后下一条消息才带新版。换一个 HEAD 应提示核查过时信息。测试不存在、非 UTF-8、超过 32 KiB 和符号链接的文件，确认终端仍能启动，异常文件不被覆盖。
+
 ## 工具请求异常、跨项目操作与耗时
 
 - `python3 crates/runtime/src/skills/bundled/skills/dc-docs/scripts/test_inspect_dcl.py -v`：用本地 SQLite 和请求记录检查执行耗时与空闲间隔、未计时中断、嵌套工具、显式 `cwd`、各类工具失败以及 WebSocket 增量与全量发送原因。`--last-turn`、`--turn`、`--since` 须同时限定请求、工具、消息和耗时，不匹配时报错而不是显示整个会话。

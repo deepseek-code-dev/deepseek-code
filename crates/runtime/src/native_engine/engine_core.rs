@@ -1917,6 +1917,7 @@ impl QueryEngine {
         let persistent_mode = selected
             .read(|r| r.setting(crate::db::session_store::settings::PERSISTENT_MODE))?
             .unwrap_or(false);
+        let handoff = crate::services::handoff::staged(&selected, &workspace)?;
         if !replay && super_agent_role.is_supervisor() {
             let task = selected.read(|r| r.setting(crate::db::session_store::settings::CHECKPOINT_TASK))?;
             turn_blocks.extend(task.and_then(|task| task.reminder()).map(|block| (block, None)));
@@ -1924,6 +1925,9 @@ impl QueryEngine {
         tokio::task::spawn_blocking(move || -> Result<()> {
             if !replay {
                 let sent = crate::services::turn_context::load(&turn_root, &turn_session)?;
+                if let Some(block) = crate::services::handoff::change(&sent, handoff) {
+                    turn_blocks.push((block, None));
+                }
                 turn_blocks.extend(
                     crate::services::persistent_mode::change(&sent, persistent_mode)
                         .map(|block| (block, None)),
