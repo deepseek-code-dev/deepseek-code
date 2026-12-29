@@ -240,7 +240,8 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
         ensure!(visible.is_string());
         let mismatch = run(json!({"session":"fixture","code":"return 1"})).await.unwrap_err();
         ensure!(mismatch.to_string().contains("SESSION_MISMATCH"));
-        run(json!({"code":"await browserUse.close({})", "ensure_page":false})).await?;
+        let closed = run(json!({"code":"await browserUse.close({})", "ensure_page":false})).await?;
+        ensure!(closed.as_str().is_some_and(|s| s.contains("Closed the native page.") && !s.contains("Detached")), "{closed}");
         let start = cli(&["start", "--headless"])?;
         ensure!(start.status.success(), "{start:?}");
         let state_file = home.join("fixture.json");
@@ -254,7 +255,8 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
         ensure!(format!("{error:#}").contains("endpoint mismatch"), "{error:#}");
         let status = run(json!({"session":"fixture","code":"return await browserUse.status()"})).await?;
         ensure!(status.as_str().is_some_and(|s| s.contains("browser-use session") && s.contains("fixture")), "{status}");
-        run(json!({"code":"await browserUse.detach()", "ensure_page":false})).await?;
+        let detached = run(json!({"code":"await browserUse.detach()", "ensure_page":false})).await?;
+        ensure!(detached.as_str().is_some_and(|s| s.contains("tab was left open") && !s.contains("Closed")), "{detached}");
         let before = cli(&["run", "-e", "await page.evaluate(() => document.title='fixture-tab')"])?;
         ensure!(before.status.success(), "{before:?}");
         let selected = run(json!({"session":"fixture","code":"return await page.title()"})).await?;
@@ -287,7 +289,8 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
     let receipt = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
     ensure!(receipt.as_str().unwrap().contains(secret), "the page itself shows what it got");
     if managed {
-        run(json!({"code":"await browserUse.detach()", "ensure_page":false})).await?;
+        let detached = run(json!({"code":"await browserUse.detach()", "ensure_page":false, "output":"normal"})).await?;
+        ensure!(detached.as_str().is_some_and(|s| s.contains("detached:") && !s.contains("closed:")), "{detached}");
         ensure!(native::binding_hint(&root, "live-vault").contains("page: none"));
         let after = cli(&["run", "-e", "return await page.title()"])?;
         ensure!(after.status.success() && after.stdout == b"native\n", "{after:?}");

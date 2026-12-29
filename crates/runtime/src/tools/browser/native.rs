@@ -786,8 +786,8 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
         deepseek_code_toolscript::Cancellation::new(),
     )
     .await;
-    // A page this call closed holds no profile any more.
-    if outcome.as_ref().is_ok_and(|done| done.closed) {
+    // Either operation releases this controller's profile binding.
+    if outcome.as_ref().is_ok_and(|done| done.closed || done.detached_target.is_some()) {
         let _ = controller.has_live_page().await;
     }
     let (notices, final_state, captures) = {
@@ -876,8 +876,10 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
             if let Some(final_state) = final_state {
                 data["state"] = final_state;
             }
-            if done.closed {
-                data["closed"] = json!("The native page and its Chrome were closed");
+            if done.detached_target.is_some() {
+                data["detached"] = json!("Detached from the browser. The tab was left open.");
+            } else if done.closed {
+                data["closed"] = json!("Closed the native page.");
             }
             json!({"ok": true, "data": data})
         }
@@ -1008,8 +1010,8 @@ fn compact(reply: &Value, binding: Option<String>) -> String {
             other => serde_json::to_string(other).unwrap_or_default(),
         };
         lines.push(body);
-        if data["closed"].is_string() {
-            lines.push("Closed the native page.".into());
+        if let Some(note) = data["detached"].as_str().or_else(|| data["closed"].as_str()) {
+            lines.push(note.to_owned());
         }
         if let Some(state) = data["state"].as_object() {
             lines.push(format!(

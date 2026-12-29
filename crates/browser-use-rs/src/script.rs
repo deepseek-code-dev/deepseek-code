@@ -36,6 +36,8 @@ pub struct ScriptRun {
     pub logs: String,
     pub steps: u64,
     pub closed: bool,
+    /// The controller was released but this tab was left open.
+    pub detached_target: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +144,7 @@ struct Ledger {
     unknown: Option<String>,
     failed_step: Option<Value>,
     closed: bool,
+    detached_target: Option<String>,
 }
 
 /// Executes requests in order. A page-changing request whose answer could not
@@ -166,15 +169,19 @@ async fn executor(
         let mut guard = slot.lock().await;
         let result = if request.name == "close" {
             if let Some(page) = guard.take() {
+                let borrowed = page.borrowed_target();
                 page.close().await;
+                let mut ledger = ledger.lock().unwrap();
+                ledger.closed = borrowed.is_none();
+                ledger.detached_target = borrowed;
             }
-            ledger.lock().unwrap().closed = true;
             Ok(Value::Null)
         } else if request.name == "detach" {
+            let target = guard.as_ref().and_then(ControlledPage::target_id);
             match guard.take() {
                 Some(page) => match page.detach_page().await {
                     Ok(()) => {
-                        ledger.lock().unwrap().closed = true;
+                        ledger.lock().unwrap().detached_target = target;
                         Ok(serde_json::json!({"detached": true}))
                     }
                     Err((page, error)) => {
@@ -343,6 +350,7 @@ pub async fn run(
             logs,
             steps: ledger.steps,
             closed: ledger.closed,
+            detached_target: ledger.detached_target,
         }),
         Err(error) => Err(ScriptFailure::Failed {
             message: describe(&error),

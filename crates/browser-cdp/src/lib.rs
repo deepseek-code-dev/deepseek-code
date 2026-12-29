@@ -1023,6 +1023,14 @@ impl ControlledPage {
         self.driver.as_ref().map(cdp::Driver::target_id)
     }
 
+    /// Closing the controller for a borrowed tab only disconnects from it.
+    pub fn borrowed_target(&self) -> Option<String> {
+        self.driver
+            .as_ref()
+            .filter(|driver| matches!(driver.ownership, cdp::Ownership::Attached))
+            .map(cdp::Driver::target_id)
+    }
+
     /// Disconnects and leaves a tab this host opened in an attached browser
     /// open, so a later process can attach to it by its target id. A Chrome
     /// this host launched still ends here.

@@ -455,6 +455,10 @@ impl Host {
                 if done.closed {
                     body["closed"] = json!(true);
                 }
+                if let Some(target) = done.detached_target {
+                    body["detached"] = json!(true);
+                    body["targetId"] = json!(target);
+                }
                 body
             }
             Err(ScriptFailure::NotRun(message)) => {
@@ -714,7 +718,7 @@ async fn run(mut o: Options) -> Result<i32> {
             map.remove("id");
         }
         host.close(!o.close_tab).await;
-        if o.close_tab {
+        if o.close_tab && reply["detached"] != true {
             if let Value::Object(map) = &mut reply {
                 map.remove("targetId");
             }
@@ -771,7 +775,7 @@ async fn run(mut o: Options) -> Result<i32> {
     let closed = reply["closed"] == true;
     host.close(!o.close_tab).await;
     state.uncertain = host.uncertain;
-    if o.close_tab || closed {
+    if (o.close_tab && reply["detached"] != true) || closed {
         state.target_id = None;
         if let Value::Object(map) = &mut reply {
             map.remove("targetId");

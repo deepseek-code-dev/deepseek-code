@@ -477,6 +477,14 @@ fn live_cli_managed_session_controls_and_human_check() {
     assert_eq!(code, 0);
     assert_eq!(first["result"], "controls");
     let tab = first["targetId"].as_str().unwrap().to_owned();
+    for script in ["await browserUse.detach()", "await browserUse.close({})"] {
+        let (code, released) = bu(&["-e", script], None);
+        assert_eq!(code, 0, "{released}");
+        assert_eq!(released["detached"], true);
+        assert!(released.get("closed").is_none());
+        assert_eq!(released["targetId"], tab.as_str());
+        assert_eq!(bu(&["status"], None).1["targetId"], tab.as_str());
+    }
     let (_, pages) = bu(&["targets"], None);
     assert_eq!(
         pages.as_array().unwrap().len(),
