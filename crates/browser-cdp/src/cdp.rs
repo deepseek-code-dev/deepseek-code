@@ -69,6 +69,8 @@ pub(crate) struct Driver {
     pub(crate) watchers: Vec<tokio::task::JoinHandle<()>>,
     pub(crate) notices: Arc<Mutex<Vec<Notice>>>,
     pub(crate) extras: Arc<crate::page::extras::Extras>,
+    /// The session's URL variables, shared with the page wrapper.
+    pub(crate) mask: Arc<Mutex<crate::privacy::UrlMask>>,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -127,6 +129,7 @@ impl Driver {
             watchers: Vec::new(),
             notices: Arc::default(),
             extras: Arc::default(),
+            mask: Arc::default(),
         };
         driver.watch().await?;
         Ok(driver)
@@ -232,7 +235,7 @@ impl Driver {
                     "targetId": t["targetId"],
                     "type": t["type"],
                     "title": bounded(t["title"].as_str().unwrap_or_default(), 120),
-                    "url": crate::page::redact_url(t["url"].as_str().unwrap_or_default()),
+                    "url": self.show_url(t["url"].as_str().unwrap_or_default()),
                     "current": t["targetId"].as_str() == Some(own.as_str()),
                 })
             })

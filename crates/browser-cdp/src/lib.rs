@@ -11,6 +11,8 @@ mod cdp;
 pub mod chrome;
 pub mod connect;
 mod grants;
+pub mod privacy;
+pub use privacy::mask_text;
 mod page;
 
 pub use cdp::Notice;
@@ -72,6 +74,7 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("waitFor", false),
     ("screenshot", false),
     ("getBrowserState", false),
+    ("signInState", false),
     ("targets", false),
     ("resumeAfterVerification", false),
     ("attach", false),
@@ -283,6 +286,30 @@ impl ControlledPage {
         })
     }
 
+    /// Every address in `text` as the model may see it. Values that the same
+    /// page may need again become `{browser.env.NAME}` variables of this
+    /// session; nothing else in the text changes.
+    pub fn mask_text(&self, text: &str) -> String {
+        match &self.driver {
+            Some(driver) => driver.mask.lock().unwrap().mask_text(text),
+            None => mask_text(text),
+        }
+    }
+
+    /// [`Self::mask_text`] for every string in a JSON value.
+    pub fn mask_value(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                if text.contains("://") {
+                    *text = self.mask_text(text);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.mask_value(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.mask_value(v)),
+            _ => {}
+        }
+    }
+
     pub fn take_notices(&self) -> Vec<Notice> {
         self.driver
             .as_ref()
@@ -319,7 +346,7 @@ impl ControlledPage {
             }
         };
         if chain.is_empty() {
-            return self.run_op(op, args, budget).await;
+            return self.run_read(op, args, budget).await;
         }
         self.driver()?
             .enter_frames(&chain, ACTION_TIMEOUT.min(budget))
@@ -329,6 +356,28 @@ impl ControlledPage {
             driver.leave_frames();
         }
         result
+    }
+
+    /// A fixed read that met a document being replaced (navigation, SPA
+    /// re-render, frame swap) looks again, a few times, within the budget.
+    /// Nothing that can change the page is ever repeated here.
+    async fn run_read(&mut self, op: &str, args: &Value, budget: Duration) -> Result<Value, OpError> {
+        const READS: &[&str] = &["title", "url", "content", "textContent", "read", "count", "getBrowserState", "isVisible"];
+        let deadline = std::time::Instant::now() + budget;
+        let mut tries = 0;
+        loop {
+            let result = self.run_op(op, args, deadline.saturating_duration_since(std::time::Instant::now())).await;
+            let retry = matches!(&result, Err(OpError::Failed { reason: "page_changed", .. }))
+                && READS.contains(&op)
+                && !may_change_page(op)
+                && tries < 3
+                && deadline.saturating_duration_since(std::time::Instant::now()) > Duration::from_millis(400);
+            if !retry {
+                return result;
+            }
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     async fn run_op(&mut self, op: &str, args: &Value, budget: Duration) -> Result<Value, OpError> {
@@ -507,9 +556,14 @@ impl ControlledPage {
                 message: format!("{e:#}"),
             }),
             "goto" => {
+                // `{browser.env.NAME}` stands for a value the model never saw.
+                let url = driver.mask.lock().unwrap().resolve(text("url")?).map_err(|message| OpError::NotSent {
+                    reason: "variable",
+                    message,
+                })?;
                 driver
                     .goto(
-                        text("url")?,
+                        &url,
                         &self.grants.extensions,
                         timeout(NAVIGATION_TIMEOUT)?,
                     )
@@ -649,6 +703,7 @@ impl ControlledPage {
             }
             "content" => driver.content().await,
             "getBrowserState" => driver.browser_state(args["includeElements"] == true).await,
+            "signInState" => driver.sign_in_state(timeout(Duration::from_secs(3))?).await,
             "resumeAfterVerification" => {
                 driver
                     .resume_after_verification(timeout(Duration::from_secs(120))?)

@@ -1296,3 +1296,96 @@ async fn bench_native_latency_and_memory() -> Result<()> {
     ensure!(forms == warm_rounds, "one submission per form round: {forms}");
     Ok(())
 }
+
+/// v2 Task 2 on the fixture site: what the model sees of addresses, field
+/// values, sign-in steps and failures.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
+    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-v2", &input, false, None).await }
+    };
+    let text = |r: &Result<Value>| match r {
+        Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+        Err(e) => format!("{e:#}"),
+    };
+
+    // Addresses: business parameters and routes stay, credentials never show,
+    // in results, page state, logs, failures and spill files alike.
+    let url = site.url("/sensitive?q=rust&page=2&session=SECRETSESSION42&code=SECRETCODE1&state=SECRETSTATE1#access_token=SECRETFRAG9");
+    let seen = run(json!({"code":"await page.goto(browserUse.args.url); const href = await page.url(); console.log(href); return {href, inPage: await page.evaluate(() => location.href), state: await browserUse.getBrowserState(), big: 'x'.repeat(5000) + href}",
+        "args":{"url":url}})).await;
+    let seen = text(&seen);
+    println!("{}", &seen[..seen.len().min(900)]);
+    ensure!(!seen.contains("SECRET"), "no secret in the result: {seen}");
+    ensure!(seen.contains("q=rust&page=2"), "business parameters stay");
+    ensure!(seen.contains("session={browser.env.session}"), "the session became a variable");
+    let spill = seen.split_once("full output: ").map(|(_, p)| p.trim_end_matches(']').to_owned()).context("spilled")?;
+    let saved = std::fs::read_to_string(&spill)?;
+    let leak: Vec<_> = saved.match_indices("SECRET").map(|(i, _)| &saved[i.saturating_sub(120)..(i + 40).min(saved.len())]).collect();
+    ensure!(leak.is_empty(), "nor in the spill file: {leak:?}");
+    let failed = text(&run(json!({"code":"await page.click('#broken'); await page.click('#missing', {timeout: 300})","ensure_page":false})).await);
+    ensure!(!failed.contains("SECRET") && failed.contains("NOT_DISPATCHED"), "{failed}");
+    // The variable takes the real value back to the same page, nowhere else.
+    let back = run(json!({"code":"await page.goto(browserUse.args.url); return await page.evaluate(() => new URLSearchParams(location.search).get('session') === 'SECRETSESSION42')",
+        "args":{"url":site.url("/sensitive?q=go&page=3&session={browser.env.session}")},"ensure_page":false})).await;
+    ensure!(text(&back).contains("result: true"), "{}", text(&back));
+    let elsewhere = text(&run(json!({"code":"await page.goto(browserUse.args.url)",
+        "args":{"url":site.other_url("/sensitive?session={browser.env.session}")},"ensure_page":false})).await);
+    ensure!(elsewhere.contains("VARIABLE_MISUSE") && !elsewhere.contains("SECRET"), "{elsewhere}");
+
+    // A typed value never names its field in the page state.
+    let named = text(&run(json!({"code":"await page.goto(browserUse.args.url); await page.evaluate(() => { const i = document.createElement('input'); i.id = 'bare'; document.body.prepend(i); }); await page.fill('#bare', 'typed-private-value'); return await browserUse.getBrowserState({includeElements:true})",
+        "args":{"url":site.url("/form")},"ensure_page":false})).await);
+    ensure!(named.contains("run_script OK") && !named.contains("typed-private-value"), "{named}");
+
+    // Sign-in steps, as fixed words, without a model reading the page.
+    let state = |code: &'static str| {
+        let run = &run;
+        async move { text(&run(json!({"code": format!("{code}; return await browserUse.signInState()"), "ensure_page": false})).await) }
+    };
+    let s = text(&run(json!({"code":"await page.goto(browserUse.args.url); return await browserUse.signInState()","args":{"url":site.url("/login")},"ensure_page":false})).await);
+    ensure!(s.contains("account_required"), "{s}");
+    let s = state("await page.fill('#account', 'alice'); await page.click('#next'); await page.locator('#password').waitFor()").await;
+    ensure!(s.contains("password_required"), "{s}");
+    let s = state("await page.fill('#password', 'wrong'); await page.click('#signin'); await page.locator('[role=alert]').waitFor()").await;
+    ensure!(s.contains("credentials_rejected"), "{s}");
+    let s = state("await page.fill('#password', 'right-pass'); await page.click('#signin'); await page.locator('.digit').first().waitFor()").await;
+    ensure!(s.contains("sms_verification_required"), "six boxes and a phone: {s}");
+    let s = state("for (let i = 0; i < 6; i++) await page.locator('.digit').nth(i).fill('9'); await page.click('#verify'); await page.locator('[role=alert]').waitFor()").await;
+    ensure!(s.contains("verification_rejected"), "{s}");
+    let s = text(&run(json!({"code":"await page.goto(browserUse.args.url).catch(() => {}); return await browserUse.signInState()","args":{"url":site.url("/challenge")},"ensure_page":false})).await);
+    ensure!(s.contains("human_verification_required"), "{s}");
+    let s = text(&run(json!({"code":"await page.goto(browserUse.args.url); return await browserUse.signInState()","args":{"url":site.url("/list")},"ensure_page":false})).await);
+    ensure!(s.contains("sign_in_form_not_detected"), "never 'signed in' from a missing form: {s}");
+
+    // A Vault call reports where the sign-in stands, and nothing else.
+    let vault = Vault::open(&root)?;
+    vault.initialize(Some("fixture passphrase"))?;
+    vault.save(
+        &Entry { name: "site".into(), fields: vec!["user".into()], enabled: true, ..Entry::default() },
+        &Fields::from([("user".into(), Zeroizing::new("alice".to_owned()))]),
+    )?;
+    let vaulted = crate::tools::vault::scope(Some(vault), async {
+        run(json!({"code":"await page.goto(browserUse.args.url); await page.fill('#account', browserUse.args.u); await page.click('#next'); await page.locator('#password').waitFor()",
+            "args":{"url":site.url("/login"),"u":"vault://site/user"},"ensure_page":false})).await
+    })
+    .await;
+    let vaulted = text(&vaulted);
+    println!("{vaulted}");
+    ensure!(vaulted.contains("Sign-in state: password_required") && !vaulted.contains("alice"), "{vaulted}");
+    ensure!(site.count("login") == 5, "each step was sent once: {}", site.count("login"));
+
+    // A read that fails is a read failure, not an unknown outcome.
+    let read = run(json!({"code":"return await page.locator('#nothing').textContent({timeout: 300})","ensure_page":false})).await;
+    let read_text = text(&read);
+    ensure!(read.as_ref().err().is_some_and(|e| classify_failure(e).is_none()) && read_text.contains("READ_FAILED"), "{read_text}");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    Ok(())
+}

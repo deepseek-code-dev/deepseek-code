@@ -60,6 +60,47 @@ pub enum ScriptFailure {
     },
 }
 
+impl ScriptFailure {
+    /// What is known about the page after this failure, from the executor's
+    /// own record of what it sent, never from reading the script:
+    ///
+    /// - `NOT_RUN`: the script did not start.
+    /// - `NOT_DISPATCHED`: the failing action was not sent (element missing,
+    ///   ambiguous, hidden, covered, the document changed first, refused).
+    ///   Locating again is safe.
+    /// - `READ_FAILED`: a read that changes nothing failed.
+    /// - `HUMAN_REQUIRED`: the page waits for a person.
+    /// - `FAILED`: the action was sent and is known to have failed, or the
+    ///   script threw after its last action.
+    /// - `OUTCOME_UNKNOWN`: an action may have taken effect. Never repeat it.
+    pub fn outcome(&self) -> &'static str {
+        const NOT_SENT: &[&str] = &[
+            "not_found", "several_matches", "not_visible", "covered", "disabled", "not_editable", "not_focused",
+            "page_changed", "invalid_selector", "invalid_argument", "no_page", "timeout", "variable", "not_allowed",
+            "sensitive_file", "outside_upload_dir", "file_not_found", "file_too_large", "uploads_off",
+            "cross_origin_frame", "blocked_after_unknown", "stale_ref", "unsupported",
+        ];
+        match self {
+            Self::NotRun(_) => "NOT_RUN",
+            Self::OutcomeUnknown { .. } => "OUTCOME_UNKNOWN",
+            Self::Failed { failed_step: Some(step), .. } => {
+                let reason = step["reason"].as_str().unwrap_or_default();
+                let method = step["method"].as_str().unwrap_or_default();
+                if reason == "human_verification" {
+                    "HUMAN_REQUIRED"
+                } else if !may_change_page(method) {
+                    "READ_FAILED"
+                } else if NOT_SENT.contains(&reason) {
+                    "NOT_DISPATCHED"
+                } else {
+                    "FAILED"
+                }
+            }
+            Self::Failed { .. } => "FAILED",
+        }
+    }
+}
+
 struct Request {
     name: String,
     args: Value,

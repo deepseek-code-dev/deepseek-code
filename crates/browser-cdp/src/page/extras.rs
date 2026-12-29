@@ -596,7 +596,7 @@ impl Driver {
                 match d["state"].as_str() {
                     Some("completed") if d.get("path").is_some() => {
                         return Ok(
-                            json!({"path": d["path"], "suggestedFilename": d["suggestedFilename"], "bytes": d["bytes"], "url": crate::redact_url(d["url"].as_str().unwrap_or_default())}),
+                            json!({"path": d["path"], "suggestedFilename": d["suggestedFilename"], "bytes": d["bytes"], "url": self.show_url(d["url"].as_str().unwrap_or_default())}),
                         );
                     }
                     Some("canceled") => {

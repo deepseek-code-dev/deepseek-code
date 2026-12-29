@@ -215,12 +215,17 @@ fn cdp_failed(error: anyhow::Error) -> OpError {
     if text.contains("Cannot find context")
         || text.contains("Execution context was destroyed")
         || text.contains("Inspected target navigated")
+        || text.contains("No frame with given id")
+        || text.contains("Frame was detached")
     {
         OpError::failed(
             "page_changed",
             "the page closed or navigated during the call",
         )
-    } else if text.contains("Could not find node") || text.contains("No node with given id") {
+    } else if text.contains("Could not find node")
+        || text.contains("No node with given id")
+        || text.contains("Node is detached")
+    {
         OpError::failed("page_changed", "the element was replaced during the call")
     } else {
         OpError::failed("cdp_error", bounded(&text, 300))
@@ -502,10 +507,18 @@ impl Driver {
                 "filling {selector:?} was sent but not confirmed: {error}"
             ))
         };
+        // Only focus was asked for: if the document went away meanwhile,
+        // nothing was typed.
         let focused = self
             .helper(&world, Some(&element), "focusAndSelect", &[], true)
             .await
-            .map_err(unknown)?;
+            .map_err(|error| match error {
+                OpError::Failed { reason: "page_changed", message } => OpError::Failed {
+                    reason: "page_changed",
+                    message: format!("{message}; nothing was typed into {selector:?}"),
+                },
+                other => unknown(other),
+            })?;
         if focused["value"] != true {
             return Err(OpError::failed(
                 "not_focused",
@@ -576,7 +589,13 @@ impl Driver {
         let focused = self
             .helper(&world, Some(&element), "focus", &[], true)
             .await
-            .map_err(|e| unknown(e.to_string()))?;
+            .map_err(|error| match error {
+                OpError::Failed { reason: "page_changed", message } => OpError::Failed {
+                    reason: "page_changed",
+                    message: format!("{message}; {key} was not pressed"),
+                },
+                other => unknown(other.to_string()),
+            })?;
         if focused["value"] != true {
             return Err(OpError::failed(
                 "not_focused",
@@ -838,6 +857,33 @@ impl Driver {
         found.is_object().then_some(found)
     }
 
+    /// Where a sign-in stands, as one fixed word (see [`sign_in_word`]). It
+    /// never carries page text, a value or an address, so it may be shown
+    /// even after a call that used Vault values. It waits, without input,
+    /// until two looks in a row agree or `wait` runs out.
+    pub(crate) async fn sign_in_state(&self, wait: Duration) -> OpResult<Value> {
+        let deadline = Instant::now() + wait;
+        let mut last: Option<&'static str> = None;
+        loop {
+            let look = async {
+                let world = self.world().await?;
+                let flags = self.helper(&world, None, "signIn", &[], true).await?["value"].clone();
+                Ok::<_, OpError>(sign_in_word(&flags, self.verification().await.is_some()))
+            };
+            let word = match look.await {
+                Ok(word) => word,
+                // The document is being replaced: look again.
+                Err(_) => "redirecting",
+            };
+            let settled = last == Some(word) && word != "redirecting";
+            if settled || Instant::now() >= deadline {
+                return Ok(json!({"state": word}));
+            }
+            last = Some(word);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
     /// Waits, without sending any input, until a person has completed the
     /// page's human verification in this browser.
     pub(crate) async fn resume_after_verification(&self, timeout: Duration) -> OpResult<Value> {
@@ -847,7 +893,7 @@ impl Driver {
                 None => {
                     let url = self.read("location.href").await?;
                     let title = self.read("document.title").await?;
-                    return Ok(json!({"cleared": true, "url": crate::page::redact_url(url.as_str().unwrap_or_default()), "title": title}));
+                    return Ok(json!({"cleared": true, "url": self.show_url(url.as_str().unwrap_or_default()), "title": title}));
                 }
                 Some(check) if Instant::now() >= deadline => {
                     return Err(OpError::failed(
@@ -997,7 +1043,7 @@ impl Driver {
             .await?["value"]
             .clone();
         if let Some(url) = state["url"].as_str() {
-            state["url"] = json!(redact_url(url));
+            state["url"] = json!(self.show_url(url));
         }
         if let Some(check) = verification {
             state["humanVerification"] = check;
@@ -1019,19 +1065,70 @@ impl Driver {
     }
 }
 
-/// Origin and path only: no user info, query or fragment.
+/// The address as the model may see it: business parameters and routes
+/// stay, credentials and user info go (see [`crate::privacy`]). Nothing here
+/// becomes a reusable variable; a page's own driver uses `show_url` for that.
 pub fn redact_url(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
-            let mut text = format!("{}{}", parsed.origin().ascii_serialization(), parsed.path());
-            if parsed.query().is_some() {
-                text.push_str("?…");
-            }
-            text
-        }
-        Ok(parsed) => format!("{}:", parsed.scheme()),
-        Err(_) => String::new(),
+    crate::privacy::mask_url(url)
+}
+
+impl Driver {
+    /// An address of this session's pages as the model may see it.
+    pub(crate) fn show_url(&self, url: &str) -> String {
+        self.mask.lock().unwrap().mask_url(url)
     }
+}
+
+/// The fixed word for a sign-in's flags. A missing form is never reported
+/// as success, and a page with frames that could not be read is `unknown`
+/// rather than "no form".
+pub(crate) fn sign_in_word(flags: &Value, human: bool) -> &'static str {
+    let on = |key: &str| flags[key] == true;
+    if human {
+        return "human_verification_required";
+    }
+    if on("limited") {
+        return "rate_limited";
+    }
+    if on("rejected") && on("code") {
+        return "verification_rejected";
+    }
+    if on("rejected") && (on("password") || on("account")) {
+        return "credentials_rejected";
+    }
+    if on("failed") {
+        return "authentication_failed";
+    }
+    if on("code") {
+        return if on("email") {
+            "email_verification_required"
+        } else if on("sms") {
+            "sms_verification_required"
+        } else if on("app") {
+            "authenticator_required"
+        } else {
+            "verification_required"
+        };
+    }
+    if on("password") && on("account") {
+        return "credentials_required";
+    }
+    if on("password") {
+        return "password_required";
+    }
+    if on("account") {
+        return "account_required";
+    }
+    if on("device") {
+        return "device_approval_required";
+    }
+    if flags["unreached"].as_u64().unwrap_or(0) > 0 {
+        return "unknown";
+    }
+    if on("loading") {
+        return "redirecting";
+    }
+    "sign_in_form_not_detected"
 }
 
 /// The failure a script sees when a page waits for a person.
@@ -1496,7 +1593,7 @@ impl Driver {
                     format!(
                         "the URL did not match {shown} within {} ms (now {})",
                         timeout.as_millis(),
-                        redact_url(now.as_str().unwrap_or_default())
+                        self.show_url(now.as_str().unwrap_or_default())
                     ),
                 ));
             }
@@ -1638,7 +1735,7 @@ impl Driver {
                 if matcher == "toHaveURL" {
                     actual = format!(
                         "{:?}",
-                        redact_url(last["actual"].as_str().unwrap_or_default())
+                        self.show_url(last["actual"].as_str().unwrap_or_default())
                     );
                 }
                 let strict = if last["strict"] == true {
@@ -1948,16 +2045,36 @@ mod tests {
     }
 
     #[test]
-    fn urls_lose_credentials_queries_and_fragments() {
+    fn sign_in_words_never_claim_success() {
+        let w = |flags: Value| sign_in_word(&flags, false);
+        assert_eq!(w(json!({"password": true})), "password_required");
+        assert_eq!(w(json!({"password": true, "account": true})), "credentials_required");
+        assert_eq!(w(json!({"account": true})), "account_required");
+        assert_eq!(w(json!({"code": true, "sms": true})), "sms_verification_required");
+        assert_eq!(w(json!({"code": true, "email": true})), "email_verification_required");
+        assert_eq!(w(json!({"code": true})), "verification_required");
+        assert_eq!(w(json!({"code": true, "rejected": true})), "verification_rejected");
+        assert_eq!(w(json!({"password": true, "rejected": true})), "credentials_rejected");
+        assert_eq!(w(json!({"password": true, "limited": true})), "rate_limited");
+        assert_eq!(w(json!({"failed": true})), "authentication_failed");
+        assert_eq!(w(json!({"device": true})), "device_approval_required");
+        assert_eq!(w(json!({"unreached": 1})), "unknown");
+        assert_eq!(w(json!({"loading": true})), "redirecting");
+        assert_eq!(w(json!({})), "sign_in_form_not_detected");
+        assert_eq!(sign_in_word(&json!({"password": true}), true), "human_verification_required");
+    }
+
+    #[test]
+    fn urls_lose_credentials_and_keep_business_parameters() {
         assert_eq!(
-            redact_url("https://u:p@example.test/a/b?token=1#x"),
-            "https://example.test/a/b?…"
+            redact_url("https://u:p@example.test/a/b?token=1&page=2#x"),
+            "https://example.test/a/b?token=[REDACTED]&page=2#x"
         );
         assert_eq!(
             redact_url("http://127.0.0.1:8080/"),
             "http://127.0.0.1:8080/"
         );
-        assert_eq!(redact_url("about:blank"), "about:");
+        assert_eq!(redact_url("about:blank"), "about:blank");
         assert_eq!(redact_url("data:text/html,secret"), "data:");
     }
 }

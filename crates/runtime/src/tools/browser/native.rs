@@ -470,6 +470,9 @@ pub(crate) async fn execute(
     if !notices.is_empty() {
         data["notices"] = json!(notices);
     }
+    if let Err(failure) = &outcome {
+        data["outcome"] = json!(failure.outcome());
+    }
     let reply = match outcome {
         Ok(done) => {
             data["result"] = done.result;
@@ -488,7 +491,7 @@ pub(crate) async fn execute(
         Err(ScriptFailure::NotRun(message)) => {
             return Err(failure(
                 None,
-                format!("{}\n{message}; no script sent", bound(id)),
+                browser_use_rs::mask_text(&format!("{}\n{message}; no script sent", bound(id))),
             ))
         }
         Err(ScriptFailure::Failed {
@@ -515,11 +518,9 @@ pub(crate) async fn execute(
             if !logs.is_empty() {
                 data["logs"] = json!(logs.lines().collect::<Vec<_>>());
             }
-            let rendered = super::output::render(
-                root,
-                id,
-                &json!({"ok": false, "msg": message, "data": data}),
-            );
+            let mut reply = json!({"ok": false, "msg": message, "data": data});
+            mask(&controller, &mut reply).await;
+            let rendered = super::output::render(root, id, &reply);
             let text = match rendered {
                 Ok(text) => text,
                 Err(error) => error.to_string(),
@@ -527,9 +528,32 @@ pub(crate) async fn execute(
             return Err(unknown(session, id, text));
         }
     };
+    let mut reply = reply;
+    mask(&controller, &mut reply).await;
     super::output::render(root, id, &reply)
         .map(Value::String)
         .map_err(|e| failure(None, e.to_string()))
+}
+
+/// Every address in a reply as the model may see it, before the reply is
+/// shown, saved to a spill file or kept in history. Values the same page may
+/// need again become this session's `{browser.env.NAME}` variables.
+async fn mask(controller: &session::NativeSession, reply: &mut Value) {
+    let slot = controller.slot.lock().await;
+    match slot.as_ref() {
+        Some(page) => page.mask_value(reply),
+        None => mask_value(reply),
+    }
+}
+
+/// The same without a page: nothing becomes a variable.
+fn mask_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = browser_use_rs::mask_text(text),
+        Value::Array(items) => items.iter_mut().for_each(mask_value),
+        Value::Object(map) => map.values_mut().for_each(mask_value),
+        _ => {}
+    }
 }
 
 /// What the page shows after a sign-in step, in fixed words: whether a
@@ -539,15 +563,16 @@ async fn sign_in_note(controller: &session::NativeSession) -> String {
     let Some(page) = slot.as_mut() else {
         return "The page is gone.".into();
     };
-    match page
-        .run("getBrowserState", &json!({}), Duration::from_secs(5))
+    // One fixed word from the page's fields and messages, never their text.
+    let state = page
+        .run("signInState", &json!({}), Duration::from_secs(4))
         .await
-    {
-        Ok(state) if !state["humanVerification"].is_null() => {
-            "The page asks a person to prove they are human: tell the user to complete it in the browser window, then call browserUse.resumeAfterVerification() in a new call.".into()
-        }
-        Ok(_) => "Check the signed-in state in a separate call without Vault args.".into(),
-        Err(_) => "Look at the page in a separate call without Vault args.".into(),
+        .ok()
+        .and_then(|v| v["state"].as_str().map(str::to_owned));
+    match state.as_deref() {
+        Some("human_verification_required") => "Sign-in state: human_verification_required. Tell the user to complete it in the browser window, then call browserUse.resumeAfterVerification() in a new call.".into(),
+        Some(word) => format!("Sign-in state: {word}."),
+        None => "Sign-in state: unknown. Look at the page in a separate call without Vault args.".into(),
     }
 }
 

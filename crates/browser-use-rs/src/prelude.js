@@ -60,7 +60,7 @@
   const SUPPORTED = {
     page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
     locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
-    browserUse: 'args, help, close, getBrowserState, targets, attach, resumeAfterVerification',
+    browserUse: 'args, help, close, getBrowserState, signInState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
 
@@ -438,6 +438,9 @@
       const { includeElements = false } = optionsOf(options);
       return op('getBrowserState', { includeElements: includeElements === true });
     },
+    // Where a sign-in stands, as one fixed word: password_required,
+    // verification_required, credentials_rejected, ... Never text or values.
+    signInState: (options) => op('signInState', timeoutOf(options)).then((r) => r.state),
   });
 
   const write = (...items) => {

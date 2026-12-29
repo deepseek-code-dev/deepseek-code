@@ -461,10 +461,16 @@ impl Host {
         if !notices.is_empty() {
             body["notices"] = json!(notices);
         }
-        if let Some(page) = self.slot.lock().await.as_ref() {
-            if let Some(target) = page.target_id() {
-                body["targetId"] = json!(target);
+        // Addresses keep their business parameters and lose credentials;
+        // values the same page may need again become `{browser.env.NAME}`.
+        match self.slot.lock().await.as_ref() {
+            Some(page) => {
+                page.mask_value(&mut body);
+                if let Some(target) = page.target_id() {
+                    body["targetId"] = json!(target);
+                }
             }
+            None => mask_all(&mut body),
         }
         reply(body)
     }
@@ -664,7 +670,7 @@ async fn run(mut o: Options) -> Result<i32> {
             Some(id) if pages.iter().any(|p| p["targetId"] == id.as_str()) => Some(id.clone()),
             _ if state.target_id.is_none() => pages
                 .iter()
-                .find(|p| p["type"] == "page" && p["url"] == "about:")
+                .find(|p| p["type"] == "page" && matches!(p["url"].as_str(), Some("about:blank" | "about:")))
                 .and_then(|p| p["targetId"].as_str().map(str::to_owned)),
             _ => None,
         };
@@ -1069,6 +1075,16 @@ fn staging_request(o: &Options, request: &Value) -> Value {
     }
 }
 
+/// Masks every address in a reply when no page owns the variables.
+fn mask_all(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = browser_use_rs::mask_text(text),
+        Value::Array(items) => items.iter_mut().for_each(mask_all),
+        Value::Object(map) => map.values_mut().for_each(mask_all),
+        _ => {}
+    }
+}
+
 async fn api() -> Result<i32> {
     let slot: PageSlot = Arc::new(tokio::sync::Mutex::new(None));
     let done = script::run(
@@ -1209,7 +1225,10 @@ mod tests {
         ])
         .unwrap();
         assert!(endpoint(&o).unwrap().unwrap().remote);
+        // TLS endpoints follow the same rule: local is fine, remote needs the flag.
         let o = args(&["run", "--endpoint", "https://127.0.0.1:9222"]).unwrap();
-        assert!(endpoint(&o).is_err(), "no https yet");
+        assert!(!endpoint(&o).unwrap().unwrap().remote);
+        let o = args(&["run", "--endpoint", "wss://198.51.100.7/devtools/browser/x"]).unwrap();
+        assert!(endpoint(&o).is_err());
     }
 }

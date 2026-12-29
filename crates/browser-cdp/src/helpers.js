@@ -262,6 +262,63 @@
     }
     return null;
   },
+  // Where a sign-in stands in this document, as flags only: never a field's
+  // value, a message's text or an address. Open shadow roots and frames this
+  // document can reach are included; frames it cannot reach are counted.
+  signIn() {
+    const roots = [];
+    let unreached = 0;
+    const walk = (root) => {
+      roots.push(root);
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+          let doc = null;
+          try { doc = el.contentDocument; } catch (e) { doc = null; }
+          const box = el.getBoundingClientRect();
+          if (doc && doc.documentElement) walk(doc);
+          else if (box.width > 20 && box.height > 20) unreached++;
+        }
+      }
+    };
+    walk(document);
+    const shown = (el) => {
+      const r = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !el.closest('[hidden],[aria-hidden="true"]');
+    };
+    const inputs = roots.flatMap((r) => [...r.querySelectorAll('input,textarea')]).filter((el) => shown(el) && !el.disabled);
+    const words = (el) => [el.name, el.id, el.getAttribute('autocomplete'), el.getAttribute('aria-label'), el.getAttribute('placeholder'),
+      ...(el.labels ? [...el.labels].map((l) => l.innerText) : [])].filter(Boolean).join(' ').toLowerCase();
+    const type = (el) => (el.getAttribute('type') || 'text').toLowerCase();
+    const password = inputs.some((el) => type(el) === 'password');
+    const codeWords = /\b(code|otp|one[- ]?time|verif\w*|passcode|pin|2fa|mfa|digit)\b|验证码|校验码|动态码/;
+    const singleChar = inputs.filter((el) => el.maxLength === 1 && type(el) !== 'password');
+    const code = singleChar.length >= 4 || inputs.some((el) => type(el) !== 'password'
+      && ((el.getAttribute('autocomplete') || '').includes('one-time-code') || codeWords.test(words(el))));
+    const accountWords = /\b(user(name)?|e-?mail|login|account|phone|mobile|apple ?id|id)\b|账号|用户名|邮箱|手机/;
+    const account = inputs.some((el) => !['password', 'search', 'hidden', 'checkbox', 'radio', 'submit', 'button'].includes(type(el))
+      && el.getAttribute('role') !== 'searchbox' && !codeWords.test(words(el))
+      && (['email', 'tel'].includes(type(el)) || /username|email/.test(el.getAttribute('autocomplete') || '') || accountWords.test(words(el))));
+    const texts = (selector) => roots.flatMap((r) => [...r.querySelectorAll(selector)]).filter(shown).map((el) => (el.innerText || '').toLowerCase()).join(' \n ');
+    const alerts = texts('[role=alert],[aria-live=assertive],.error,.errors,.alert,[class*="error" i],[id*="error" i]')
+      + ' ' + (inputs.some((el) => el.getAttribute('aria-invalid') === 'true') ? 'invalid-field' : '');
+    const near = texts('form,fieldset,legend,h1,h2,h3,label,p,[role=dialog]');
+    const has = (text, re) => re.test(text);
+    const flags = {
+      password, code, account,
+      rejected: has(alerts, /incorrect|wrong|invalid|not (correct|recognized|valid)|doesn['’]t match|didn['’]t match|invalid-field|密码错误|不正确|错误/),
+      limited: has(alerts + ' ' + near, /too many|try again later|rate limit|temporarily (locked|blocked)|稍后再试|次数过多/),
+      failed: has(alerts, /could not sign you in|couldn['’]t sign you in|sign[- ]?in failed|authentication failed|unable to sign in|login failed|登录失败/),
+      email: code && has(near, /e-?mail|inbox|邮箱|邮件/),
+      sms: code && has(near, /\bsms\b|text message|phone|mobile|短信|手机/),
+      app: code && has(near, /authenticator|auth app|authentication app|验证器/),
+      device: !password && !code && has(near, /approve (this )?sign[- ]?in|check your (phone|device)|confirm on your (phone|device)|notification to your|trusted device|在您的设备上确认/),
+      loading: document.readyState !== 'complete',
+      unreached,
+    };
+    return flags;
+  },
   focus() {
     this.focus();
     return document.activeElement === this || this.contains(document.activeElement);
@@ -330,9 +387,13 @@
     const roleOf = (el) => el.getAttribute('role') || ({ a: 'link', button: 'button', select: 'combobox', textarea: 'textbox' })[el.tagName.toLowerCase()]
       || (el.tagName === 'INPUT' ? ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', range: 'slider' })[(el.type || '').toLowerCase()] || 'textbox' : null)
       || (el.isContentEditable ? 'textbox' : 'generic');
+    // A field's name never comes from what is typed in it: a value can be a
+    // password, a code or a key. Only button-like inputs are named by value.
+    const buttonValue = (el) => el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase()) ? el.value : '';
     const nameOf = (el) => {
       const label = el.getAttribute('aria-label') || (el.labels && el.labels[0] && el.labels[0].innerText)
-        || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.innerText || el.value || '';
+        || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt')
+        || (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) ? '' : el.innerText) || buttonValue(el) || '';
       const t = String(label).replace(/\s+/g, ' ').trim();
       return t.length > 80 ? t.slice(0, 80) + '…' : t;
     };
