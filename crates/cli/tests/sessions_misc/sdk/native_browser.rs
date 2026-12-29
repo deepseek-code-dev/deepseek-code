@@ -262,7 +262,7 @@ async fn live_native_browser_without_dsb() {
         );
         assert!(requests.iter().all(|r| r["tools"] == requests[0]["tools"]));
         assert!(
-            out[0].contains("run_script OK")
+            out[0].contains("Task binding: bound")
                 && out[0].contains(&format!("已收到：{}", value.replace('\n', "\\n")))
                 || out[0].contains("已收到：中文"),
             "{}",
@@ -270,7 +270,7 @@ async fn live_native_browser_without_dsb() {
         );
         assert!(out[0].contains("dcl native"), "state:true shows the title");
         assert!(
-            out[1].contains("run_script OK") && out[1].contains("已收到：中文"),
+            !out[1].contains("Task binding") && out[1].contains("已收到：中文"),
             "reuse: {}",
             out[1]
         );

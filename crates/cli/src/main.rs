@@ -698,6 +698,18 @@ async fn run(cli: &mut Cli) -> Result<()> {
     };
     let paths = RuntimePaths::new(absolute(data_dir)?)?;
     deepseek_code_core::subprocess::init(&paths.data_dir);
+    if let Some(Commands::Browser { action }) = &cli.command {
+        ensure!(cli.prompt.is_none(), "Do not pass a prompt with dcl browser.");
+        match action {
+            args::BrowserCommands::Stats { session, json } => {
+                println!(
+                    "{}",
+                    deepseek_code_core::tools::browser_stats(&paths.data_dir, session.as_deref(), *json)?
+                );
+            }
+        }
+        return Ok(());
+    }
     if let Some(Commands::Vault { action }) = &cli.command {
         ensure!(cli.prompt.is_none(), "Do not pass a prompt with dcl vault.");
         return forward_exit(vault_panel::run(&paths, action.as_ref())?);

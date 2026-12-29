@@ -1,0 +1,102 @@
+{
+  "before_v2": {
+    "A sign-in (account, password)": {
+      "calls": 3,
+      "bytes": 1690,
+      "ms": 4845
+    },
+    "B multi-step sign-in through a 6-digit code": {
+      "calls": 4,
+      "bytes": 1873,
+      "ms": 2718
+    },
+    "C contact form with a validation error": {
+      "calls": 3,
+      "bytes": 1066,
+      "ms": 1317
+    },
+    "D checkout facts and the confirm button": {
+      "calls": 3,
+      "bytes": 2049,
+      "ms": 570
+    },
+    "E list, detail and back, 21 pages": {
+      "calls": 21,
+      "bytes": 3179,
+      "ms": 1240
+    }
+  },
+  "old_calls_compact_output": {
+    "A sign-in (account, password)": {
+      "calls": 3,
+      "bytes": 1382,
+      "ms": 1791
+    },
+    "B multi-step sign-in through a 6-digit code": {
+      "calls": 4,
+      "bytes": 1422,
+      "ms": 2893
+    },
+    "C contact form with a validation error": {
+      "calls": 3,
+      "bytes": 760,
+      "ms": 1342
+    },
+    "D checkout facts and the confirm button": {
+      "calls": 3,
+      "bytes": 1741,
+      "ms": 555
+    },
+    "E list, detail and back, 21 pages": {
+      "calls": 21,
+      "bytes": 297,
+      "ms": 1334
+    }
+  },
+  "v2_calls": {
+    "A sign-in (account, password)": {
+      "calls": 2,
+      "bytes": 593,
+      "ms": 1191
+    },
+    "B multi-step sign-in through a 6-digit code": {
+      "calls": 2,
+      "bytes": 439,
+      "ms": 1347
+    },
+    "C contact form with a validation error": {
+      "calls": 3,
+      "bytes": 600,
+      "ms": 1810
+    },
+    "D checkout facts and the confirm button": {
+      "calls": 1,
+      "bytes": 584,
+      "ms": 564
+    },
+    "E list, detail and back, 21 pages": {
+      "calls": 21,
+      "bytes": 297,
+      "ms": 1289
+    }
+  },
+  "probes_v2": {
+    "ambiguous_lists_candidates": true,
+    "cross_site_frame_fill": {
+      "detail": "Task binding: bound (task_id=1634135363601862); omit task_id to reuse it. Binding alone does not guarantee an open page.\nfilled",
+      "ok": true
+    },
+    "failure_hides_url_secrets": true,
+    "missing_element_is_not_unknown": true,
+    "plain_success_bytes": 2,
+    "shadow_dom_click": {
+      "detail": "applied",
+      "ok": true
+    },
+    "state_hides_readonly_api_key": true,
+    "state_hides_typed_values": true,
+    "state_hides_url_secrets": true,
+    "state_keeps_business_query": true,
+    "state_shows_readonly_price": false
+  }
+}

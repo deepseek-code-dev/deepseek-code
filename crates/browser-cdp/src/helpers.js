@@ -278,6 +278,7 @@
       if (el.matches(':disabled')) state += ':d';
       const c = checkedOf(el); if (c !== null) state += ':' + c;
       if (el.getAttribute('aria-invalid') === 'true') state += ':i';
+      try { if (el.matches(':user-invalid')) state += ':u'; } catch (e) { /* older engines */ }
       if (el.getAttribute('aria-expanded') !== null) state += ':' + el.getAttribute('aria-expanded');
       if (el.tagName === 'SELECT') state += ':' + el.value;
       parts.push(state);
@@ -297,13 +298,23 @@
       let done = false;
       let timer = null;
       let pending = null;
-      const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); resolve(value); };
+      // States that change no DOM (form validity, focus) are caught by a
+      // bounded look every 250 ms.
+      const tick = setInterval(() => { if (!pending) look(); }, 250);
+      const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); clearInterval(tick); resolve(value); };
       const look = () => { pending = null; const now = self.signature(); if (now !== sig) finish({ changed: true, sig: now }); };
       const observer = new MutationObserver(() => { if (!pending) pending = setTimeout(look, 50); });
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
       timer = setTimeout(() => { const now = self.signature(); finish(now !== sig ? { changed: true, sig: now } : { changed: false, sig: now }); }, Math.max(0, ms));
       look();
     });
+  },
+  // After a click: the browser's own form check stopped a submission (it
+  // focuses the first invalid field and shows a bubble the DOM lacks).
+  formBlocked() {
+    const el = activeDeep();
+    if (!el || !el.willValidate || el.validity.valid) return null;
+    return { name: nameOf(el).slice(0, 60), message: String(el.validationMessage || '').slice(0, 120) };
   },
   // waitForAny: the first condition that holds, checked now and on every DOM
   // change; {matched: null} after `ms`. Conditions the host watches itself
@@ -317,7 +328,9 @@
         case 'verification-code': return !!self.signIn().code;
         case 'error': {
           const f = self.signIn();
-          return !!(f.rejected || f.failed || f.limited) || css(document, '[role=alert],[aria-invalid=true]').some((el) => visible(el) && (el.getAttribute('aria-invalid') === 'true' || norm(el.textContent)));
+          let native = false;
+          try { native = css(document, 'input,select,textarea').some((el) => el.matches(':user-invalid')); } catch (e) { native = false; }
+          return native || !!(f.rejected || f.failed || f.limited) || css(document, '[role=alert],[aria-invalid=true]').some((el) => visible(el) && (el.getAttribute('aria-invalid') === 'true' || norm(el.textContent)));
         }
         case 'human-verification': return !!self.verification();
         case 'dialog': { let m = null; try { m = document.querySelector('dialog:modal'); } catch (e) { m = null; } return !!m || css(document, '[aria-modal=true],[role=dialog],[role=alertdialog]').some(visible); }
@@ -338,7 +351,8 @@
       let done = false;
       let timer = null;
       let pending = null;
-      const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); resolve(value); };
+      const tick = setInterval(() => { if (!pending) look(); }, 250);
+      const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); clearInterval(tick); resolve(value); };
       const look = () => { pending = null; const i = first(); if (i >= 0) finish({ matched: i }); };
       const observer = new MutationObserver(() => { if (!pending) pending = setTimeout(look, 30); });
       observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -451,8 +465,12 @@
       + ' ' + (inputs.some((el) => el.getAttribute('aria-invalid') === 'true') ? 'invalid-field' : '');
     const near = texts('form,fieldset,legend,h1,h2,h3,label,p,[role=dialog]');
     const has = (text, re) => re.test(text);
+    // A lone account field counts only where the page reads as a sign-in;
+    // a contact form's email field is not one.
+    const context = has((document.title + ' ' + near + ' ' + texts('button,[role=button],a') + ' ' + roots.flatMap((r) => [...r.querySelectorAll('input[type=submit],input[type=button]')]).map((b) => b.value).join(' ')).toLowerCase(),
+      /sign ?in|log ?in|login|sign ?on|identity|authenticat|continue with|登录|登入|身份|帐号|账号/);
     const flags = {
-      password, code, account,
+      password, code, account: account && context,
       rejected: has(alerts, /incorrect|wrong|invalid|not (correct|recognized|valid)|doesn['’]t match|didn['’]t match|invalid-field|密码错误|不正确|错误/),
       // "Try again later" alone also ends ordinary failures, so it counts
       // as a rate limit only when nothing says the sign-in failed.
@@ -543,6 +561,7 @@
         continue;
       }
       if (!rendered(el)) continue;
+      if (!interactive && !norm(el.textContent)) continue;
       if (interactive && insideControl(el, false) && role !== 'option') continue;
       if (modal && !modal.contains(el)) { behind++; continue; }
       let prio;
@@ -580,8 +599,11 @@
         if (el.readOnly) states.push('readonly');
         if (el.required) states.push('required');
         if (el.getAttribute('aria-expanded') !== null) states.push(el.getAttribute('aria-expanded') === 'true' ? 'expanded' : 'collapsed');
-        if (el.getAttribute('aria-invalid') === 'true') states.push('invalid');
-        if (activeDeep() === el) states.push('focused');
+        let userInvalid = false;
+        try { userInvalid = el.matches(':user-invalid'); } catch (e) { userInvalid = false; }
+        // The browser's own form check (a bubble, not part of the page).
+        if (userInvalid && el.validationMessage) states.push('invalid: ' + short(el.validationMessage, 80));
+        else if (el.getAttribute('aria-invalid') === 'true' || userInvalid) states.push('invalid');
         if (!inViewport(el)) states.push('offscreen');
         if (states.length) item.states = states;
         item.el = els.length; els.push(el);

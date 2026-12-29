@@ -241,9 +241,32 @@ impl Driver {
     ) -> OpResult<Value> {
         self.snapshot(&json!({}), Duration::from_secs(10)).await?;
         let clicked = self.click(selector, nth, timeout.min(super::ACTION_TIMEOUT)).await?;
-        let observe = Duration::from_millis(options["observeTimeout"].as_u64().unwrap_or(5000).min(60_000));
+        let mut observe = Duration::from_millis(options["observeTimeout"].as_u64().unwrap_or(5000).min(60_000));
+        // A submission the browser's form check stopped changes nothing on
+        // the page; say so instead of waiting for a change.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let blocked = match self.world().await {
+            Ok(world) => self
+                .helper(&world, None, "formBlocked", &[], true)
+                .await
+                .ok()
+                .map(|v| v["value"].clone())
+                .filter(Value::is_object),
+            Err(_) => None,
+        };
+        if blocked.is_some() {
+            observe = Duration::from_millis(300);
+        }
+        let prefix = match &blocked {
+            Some(b) => format!(
+                "Clicked. The browser's form check stopped the submission: \"{}\": {}",
+                b["name"].as_str().unwrap_or_default(),
+                b["message"].as_str().unwrap_or_default()
+            ),
+            None => "Clicked.".to_owned(),
+        };
         match self.observe(&json!({"until": options["until"]}), observe).await {
-            Ok(Value::String(text)) => Ok(Value::String(format!("Clicked.\n{text}"))),
+            Ok(Value::String(text)) => Ok(Value::String(format!("{prefix}\n{text}"))),
             Ok(other) => Ok(other),
             // The click happened; only the look afterwards failed.
             Err(error) => Ok(json!({

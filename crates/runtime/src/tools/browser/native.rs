@@ -80,13 +80,16 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
     super::super::ToolDefinition {
         name: "Browser".into(),
         summary: Some("Run browser JavaScript in a native, sandboxed QuickJS realm that drives a visible Chrome owned by this session".into()),
-        description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps. Example: await page.goto(browserUse.args.url); await page.fill('#q', browserUse.args.q); await page.click('#go'); await page.locator('#result').waitFor(); return {title: await page.title(), text: await page.locator('#result').textContent()};
-Supported: page.goto(url) (http, https, about:blank), goBack, goForward, reload, title(), url(), content(), page.evaluate(fn, arg) (fn runs in the page and cannot see script variables; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle (chainable, nth(i)/first()/last()), page.frameLocator(css) for iframes (also of other sites), page.frame({name}|{url}), page.frames(), with fill, clear, click, dblclick, hover, press(key or combination such as Control+A, Shift+Tab), type(text), check, uncheck, selectOption(valueOrLabel), setInputFiles(path or [paths]) (any local file except keys, credentials, browser profiles and DeepSeek Code data), dragTo(locator), textContent, innerText, getAttribute, inputValue, isVisible, isEnabled, isChecked, count, waitFor({state}), evaluate(fn(el, arg)), screenshot(); page.keyboard.press/type, waitForURL(url|glob|RegExp), waitForLoadState, waitForTimeout, page.screenshot({fullPage}) and page.pdf() (return a saved file path); start before the action and then await: page.waitForResponse(url|glob|RegExp) (response.status(), ok(), json(), text()), page.waitForRequest, page.waitForDownload() (saved file path, own Chrome only); page.waitForPopup() switches to a tab the page opened; page.handleDialogs({confirm:'accept', prompt:'accept', promptText}) and page.dialogs(); expect(locator|page) with toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle and .not, browserUse.args, browserUse.help(), browserUse.snapshot({limit, scope}) (compact view with @N references usable as selectors: page.click('@3'); STALE_REF after the element is replaced; {mode:'diff'} returns only changes), page.clickAndObserve(selector) (one click, then what changed), browserUse.observe({until}), page.waitForAny([{type:'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout}) instead of fixed sleeps, browserUse.getBrowserState({includeElements:true}) (url, title and visible interactive elements with a unique CSS selector each), browserUse.close({}).
-Human verification: goto fails with reason human_verification when the page asks a person to prove they are human. Never try to solve or click it; tell the user, and after they complete it in the visible Chrome window, call browserUse.resumeAfterVerification({timeout}) in a new call (it waits, default 120 s, and sends no input).
-If the host configured a CDP endpoint (another browser, possibly on a remote Windows or Linux machine), the page is a new tab there; browserUse.targets() lists that browser's pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one (close then only detaches). Addresses are host settings, never script arguments.
-Not supported here and they fail: clicking by element index, page.on/waitForEvent, page.route and context cookies (unless the host sets DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES=1 or DEEPSEEK_CODE_BROWSER_ALLOW_COOKIES=1), uploading sensitive files, profiles, attach_images and solving human checks. Use CSS selectors from getBrowserState instead of indexes. Vault references (vault://name/field) go in args values only; that call's result, logs, messages and dialogs are withheld. To save a newly issued credential on an HTTPS page, the whole script is browserUse.saveToVault() with only args {origin,selector,name,field} and optional description (see dc-vault); to open a login link, the whole script is browserUse.openLoginLink() with args {origin,ref}. Never return secrets.
-Locators must match exactly one element; actions wait up to 6.5 s (option {timeout}) for it to be visible, enabled and not covered, then send real input. Dialogs are answered by the host (alert accepted, others dismissed unless page.handleDialogs says accept) and reported. At most 200 page steps per call. Set state:true to get the final URL and title. ensure_page:false never opens a page.
-Check business results. If an outcome is unknown, never replay; inspect the page first. Never close another task."#.into(),
+        description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps; put values in args (browserUse.args), never in code.
+Typical: await page.goto(browserUse.args.url); return await browserUse.snapshot(); then act on its @refs: await page.fill('@1', browserUse.args.account); return await page.clickAndObserve('@2');
+Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout}) instead of fixed sleeps; page.frameLocator(css) (iframes of other sites too) and page.frames(); browserUse.signInState(); browserUse.close({}).
+More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, addresses.
+Work efficiently: one snapshot per page, then refs and diffs; fill a whole form and submit in one call; return only the fields you need; no fixed sleeps; no full HTML or screenshots unless needed.
+Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (nothing was done), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
+Human verification: never solve or click it; tell the user, and after they complete it in the visible window call browserUse.resumeAfterVerification({timeout}) in a new call.
+Vault references (vault://name/field) go in args values only; that call returns only fixed words. To save a newly issued credential on an HTTPS page, the whole script is browserUse.saveToVault() with only args {origin,selector,name,field} and optional description (see dc-vault); to open a login link, the whole script is browserUse.openLoginLink() with args {origin,ref}. Never return secrets.
+With a host-configured CDP endpoint (possibly a remote Windows or Linux machine) the page is a new tab there; browserUse.targets() lists its pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one. Addresses are host settings, never script arguments.
+Not supported here and they fail: clicking by element index, page.on/waitForEvent, solving human checks, uploading sensitive files, attach_images, named profiles. Payments, deletions, messages and authorizations still need the user's confirmation. Never close another task."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":format!("{} The label and code are visible; never include secrets in either.", super::super::SCRIPT_LABEL_DESCRIPTION)},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB."},
@@ -94,6 +97,7 @@ Check business results. If an outcome is unknown, never replay; inspect the page
             "state":{"type":"boolean","description":"Also return the final page URL (without query) and title."},
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Total time for the script and all its steps; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page if none is open. Default true; false for help, close or a read-only check."},
+            "output":{"type":"string","enum":["compact","normal","debug"],"description":"How much to return; default compact."},
             "task_id":{"description":"Only this session's own native task ID.","anyOf":[{"type":"string"},{"type":"integer"}]}
         }}),
     }
@@ -120,7 +124,7 @@ await page.goto(browserUse.args.url);"#;
 fn validate(
     input: &Value,
     nested: bool,
-) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode)> {
+) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode, Output)> {
     let obj = input.as_object().context("Expected Browser input object")?;
     ensure!(
         obj.keys().all(|key| matches!(
@@ -135,6 +139,7 @@ fn validate(
                 | "task_id"
                 | "ensure_page"
                 | "sensitive"
+                | "output"
         )),
         "Browser expects JavaScript in code, not method/steps or a file"
     );
@@ -216,6 +221,13 @@ fn validate(
         .get("task_id")
         .map(super::binding::number)
         .transpose()?;
+    let output = match obj.get("output").map(Value::as_str) {
+        None => Output::default_from_env(),
+        Some(Some("compact")) => Output::Compact,
+        Some(Some("normal")) => Output::Normal,
+        Some(Some("debug")) => Output::Debug,
+        Some(_) => anyhow::bail!("output must be compact, normal or debug"),
+    };
     Ok((
         code.to_owned(),
         args,
@@ -224,7 +236,29 @@ fn validate(
         Duration::from_millis(ms),
         requested,
         mode,
+        output,
     ))
+}
+
+/// How much of a call's result goes back to the model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Output {
+    /// The result and only what the next step needs (default).
+    Compact,
+    /// The structured fields, binding included.
+    Normal,
+    /// Normal plus steps and this call's timings, masked like the rest.
+    Debug,
+}
+
+impl Output {
+    fn default_from_env() -> Self {
+        match std::env::var("DEEPSEEK_CODE_BROWSER_OUTPUT").ok().as_deref() {
+            Some("normal") => Self::Normal,
+            Some("debug") => Self::Debug,
+            _ => Self::Compact,
+        }
+    }
 }
 
 /// How this host opens a page: a configured CDP endpoint (local or remote)
@@ -270,8 +304,73 @@ pub(crate) async fn execute(
     nested: bool,
     links: Option<&crate::tools::login_links::LoginLinks>,
 ) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let result = call(root, session, input, nested, links).await;
+    // Only calls that reached this session's page count; refusals do not.
+    if !session.is_empty() && session::saved_binding(&paths(root, session)).ok().flatten().is_some() {
+        record(root, session, started.elapsed(), &result).await;
+    }
+    result
+}
+
+/// Adds this call to the session's Browser diagnostics (`dcl browser stats`).
+async fn record(root: &Path, session: &str, took: Duration, result: &Result<Value>) {
+    let paths = paths(root, session);
+    let mut call = session::CallStats {
+        script_ms: took.as_millis() as u64,
+        ..Default::default()
+    };
+    match result {
+        Ok(value) => call.output_bytes = value.as_str().map_or(0, str::len) as u64,
+        Err(error) => {
+            call.output_bytes = format!("{error:#}").len() as u64;
+            call.failed = true;
+            call.unknown = super::classify_failure(error) == Some(BrowserFailure::OutcomeUnknown);
+        }
+    }
+    if let Some(controller) = session::current(&paths) {
+        if let Some(page) = controller.slot.lock().await.as_mut() {
+            call.page = page.stats(true);
+        }
+    }
+    session::record_call(&paths, &call);
+}
+
+/// What `dcl browser stats` shows for the session `session`, or for the
+/// session that used the Browser last.
+pub(crate) fn stats_report(root: &Path, session: Option<&str>, json: bool) -> Result<String> {
+    let stats = match session {
+        Some(session) => session::read_stats(&paths(root, session)),
+        None => {
+            let dir = crate::data_layout::DataLayout::from_root(root).state_dir("browser-native");
+            std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with("-stats.json"))
+                .filter_map(|e| serde_json::from_slice::<session::SessionStats>(&std::fs::read(e.path()).ok()?).ok())
+                .max_by_key(|s| s.updated)
+        }
+    };
+    let Some(stats) = stats else {
+        return Ok("No Browser diagnostics yet: no native Browser call was recorded.".into());
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(&stats)?);
+    }
+    Ok(session::stats_table(&stats))
+}
+
+async fn call(
+    root: &Path,
+    session: &str,
+    input: &Value,
+    nested: bool,
+    links: Option<&crate::tools::login_links::LoginLinks>,
+) -> Result<Value> {
     ensure!(!session.is_empty(), "Browser requires a session");
-    let (code, mut args, state, ensure_page, timeout, requested, mode) =
+    let (code, mut args, state, ensure_page, timeout, requested, mode, output) =
         validate(input, nested)?;
     // Check access before any page is touched or any value is read.
     let vault = match mode {
@@ -293,6 +392,7 @@ pub(crate) async fn execute(
             "task_id {id} is not this session's native task. No script sent"
         );
     }
+    let had = session::saved_binding(&paths).ok().flatten();
     let controller = match session::open(&paths, session) {
         Ok(controller) => controller,
         Err(OpenError::Busy) => {
@@ -459,10 +559,21 @@ pub(crate) async fn execute(
         let look = sign_in_note(&controller).await;
         let mut lines = notes;
         lines.push(format!("{note} {look}"));
+        if output == Output::Compact {
+            if had != Some(id) {
+                lines.insert(0, bound(id));
+            }
+            return super::output::finish(root, lines.join("\n"), ok)
+                .map(Value::String)
+                .map_err(|e| failure(None, e.to_string()));
+        }
         return super::output::render(root, id, &json!({"ok": ok, "msg": lines.join("\n")}))
             .map(Value::String)
             .map_err(|e| failure(None, e.to_string()));
     }
+    // The binding is said when it is new or the page was replaced; after
+    // that the session's reminders carry it.
+    let announce = had != Some(id) || !notes.is_empty();
     let mut data = json!({});
     if !notes.is_empty() {
         data["note"] = json!(notes.join(" "));
@@ -520,7 +631,10 @@ pub(crate) async fn execute(
             }
             let mut reply = json!({"ok": false, "msg": message, "data": data});
             mask(&controller, &mut reply).await;
-            let rendered = super::output::render(root, id, &reply);
+            let rendered = match output {
+                Output::Compact => super::output::finish(root, compact(&reply, announce.then(|| bound(id))), true),
+                _ => super::output::render(root, id, &reply),
+            };
             let text = match rendered {
                 Ok(text) => text,
                 Err(error) => error.to_string(),
@@ -530,9 +644,94 @@ pub(crate) async fn execute(
     };
     let mut reply = reply;
     mask(&controller, &mut reply).await;
-    super::output::render(root, id, &reply)
+    let rendered = match output {
+        Output::Compact => {
+            let ok = reply["ok"] == true;
+            super::output::finish(root, compact(&reply, announce.then(|| bound(id))), ok)
+        }
+        Output::Normal => {
+            if let Some(data) = reply["data"].as_object_mut() {
+                data.remove("steps");
+            }
+            super::output::render(root, id, &reply)
+        }
+        Output::Debug => {
+            if let Some(page) = controller.slot.lock().await.as_mut() {
+                reply["data"]["stats"] = json!(page.stats(false));
+            }
+            super::output::render(root, id, &reply)
+        }
+    };
+    rendered
         .map(Value::String)
         .map_err(|e| failure(None, e.to_string()))
+}
+
+/// The model's view of a call: the result itself, and only what the next
+/// step needs besides it. `reply` is already masked.
+fn compact(reply: &Value, binding: Option<String>) -> String {
+    let data = &reply["data"];
+    let mut lines: Vec<String> = binding.into_iter().collect();
+    if let Some(note) = data["note"].as_str() {
+        lines.push(note.to_owned());
+    }
+    for notice in data["notices"].as_array().into_iter().flatten() {
+        let kind = notice["kind"].as_str().unwrap_or("notice");
+        let detail = notice["detail"].as_str().unwrap_or_default();
+        let detail = if kind == "popup" {
+            "the page opened a new tab (browserUse.waitForPopup() switches to it)"
+        } else {
+            detail
+        };
+        match notice["action"].as_str() {
+            Some(action) => lines.push(format!("{kind}: {detail} ({action})")),
+            None => lines.push(format!("{kind}: {detail}")),
+        }
+    }
+    if reply["ok"] == true {
+        let body = match &data["result"] {
+            Value::Null => "OK".to_owned(),
+            Value::String(text) if text.is_empty() => "OK · \"\"".to_owned(),
+            Value::String(text) => text.clone(),
+            other => serde_json::to_string(other).unwrap_or_default(),
+        };
+        lines.push(body);
+        if data["closed"].is_string() {
+            lines.push("Closed the native page.".into());
+        }
+        if let Some(state) = data["state"].as_object() {
+            lines.push(format!(
+                "Page: \"{}\" {}",
+                state.get("title").and_then(Value::as_str).unwrap_or_default(),
+                state.get("url").and_then(Value::as_str).unwrap_or_default()
+            ));
+        }
+    } else {
+        let outcome = data["outcome"].as_str().unwrap_or("FAILED");
+        let message = reply["msg"].as_str().unwrap_or_default();
+        // "BrowserError [reason]: text" → "text"; the outcome says the rest.
+        let message = message
+            .strip_prefix("BrowserError [")
+            .and_then(|rest| rest.split_once("]: "))
+            .map_or(message, |(_, text)| text);
+        let step = data["failedStep"]["method"]
+            .as_str()
+            .map(|m| format!("{m}: "))
+            .unwrap_or_default();
+        let reason = data["failedStep"]["reason"]
+            .as_str()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        lines.push(format!("{outcome}{reason}: {step}{message}"));
+        if outcome == "OUTCOME_UNKNOWN" {
+            lines.push("Do not retry. Verify the result on the page first.".into());
+        }
+    }
+    if let Some(logs) = data["logs"].as_array().filter(|l| !l.is_empty()) {
+        lines.push("Logs:".into());
+        lines.extend(logs.iter().map(|l| format!("  {}", l.as_str().unwrap_or_default())));
+    }
+    lines.join("\n")
 }
 
 /// Every address in a reply as the model may see it, before the reply is
@@ -768,7 +967,7 @@ mod tests {
         .unwrap();
         let text = text.as_str().unwrap();
         assert!(
-            text.contains("run_script OK") && text.contains("\"backend\":\"native\""),
+            text.contains("Task binding: bound") && text.contains("\"backend\":\"native\""),
             "{text}"
         );
         let id = session::task_id("s2");
@@ -794,7 +993,7 @@ mod tests {
         let closed = execute(dir.path(), "s2", &json!({"code":"await browserUse.close({}); return 'done'","ensure_page":false,"task_id":id.to_string()}), false, None)
             .await
             .unwrap();
-        assert!(closed.as_str().unwrap().contains("result: done"));
+        assert!(closed.as_str().unwrap().starts_with("done"));
     }
 
     #[tokio::test]
@@ -857,7 +1056,8 @@ mod tests {
             "page.goto",
             "page.evaluate",
             "locator",
-            "getBrowserState",
+            "browserUse.snapshot",
+            "browserUse.help(topic)",
             "browserUse.close",
         ] {
             assert!(text.contains(supported), "{supported}");

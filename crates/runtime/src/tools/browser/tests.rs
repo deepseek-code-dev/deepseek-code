@@ -1042,8 +1042,8 @@ async fn live_native_owned_page() -> Result<()> {
         "args":{"url":format!("{base}/form"),"v":"中文 \"q\"\nline"},"state":true})).await?;
     println!("{first}");
     let first = first.as_str().unwrap();
-    ensure!(first.contains("run_script OK") && first.contains("已收到：中文"), "first call");
-    ensure!(first.contains("\"title\":\"native\"") && first.contains("/form"), "state:true shows URL and title");
+    ensure!(first.contains("Task binding: bound") && first.contains("已收到：中文"), "first call");
+    ensure!(first.contains("Page: \"native\"") && first.contains("/form"), "state:true shows URL and title");
     ensure!(submissions.load(Ordering::SeqCst) == 1, "one submission");
     // Reuse: the same page, read-only, no reload and no second submission.
     let second = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
@@ -1089,7 +1089,7 @@ async fn live_native_owned_page() -> Result<()> {
     ensure!(reopened.as_str().unwrap().contains("about:blank"), "fresh page");
     ensure!(submissions.load(Ordering::SeqCst) == 1, "no replay after reopen");
     let closed = run(json!({"code":"await browserUse.close({}); return 'closed'","ensure_page":false})).await?;
-    ensure!(closed.as_str().unwrap().contains("result: closed"), "closed");
+    ensure!(closed.as_str().unwrap().starts_with("closed"), "closed");
     Ok(())
 }
 
@@ -1210,7 +1210,7 @@ async fn bench_native_latency_and_memory() -> Result<()> {
         let start = Instant::now();
         let result = run(session.clone(), json!({"code":"await page.goto(browserUse.args.url); return await page.title()","args":{"url":form_url}})).await;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let ok = result.as_ref().is_ok_and(|v| v.to_string().contains("result: native"));
+        let ok = result.as_ref().is_ok_and(|v| v.to_string().contains("native"));
         cold.push(json!({"ms": ms, "ok": ok}));
         run(session, json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
     }
@@ -1227,8 +1227,8 @@ async fn bench_native_latency_and_memory() -> Result<()> {
     let idle_self = pss_kib(me).context("self pss")?;
     let idle_chrome = group_pss_kib(pid);
     let ops: [(&str, Value, &str); 4] = [
-        ("empty", json!({"code":"return 1","ensure_page":false}), "result: 1"),
-        ("title", json!({"code":"return await page.title()","ensure_page":false}), "result: native"),
+        ("empty", json!({"code":"return 1","ensure_page":false}), "1"),
+        ("title", json!({"code":"return await page.title()","ensure_page":false}), "native"),
         ("form", json!({"code":"await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#go'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()","args":{"url":form_url,"v":"bench"},"ensure_page":false}), "已收到：bench"),
         ("screenshot", json!({"code":"return await page.screenshot()","ensure_page":false}), ".png"),
     ];
@@ -1319,7 +1319,7 @@ async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
     // Addresses: business parameters and routes stay, credentials never show,
     // in results, page state, logs, failures and spill files alike.
     let url = site.url("/sensitive?q=rust&page=2&session=SECRETSESSION42&code=SECRETCODE1&state=SECRETSTATE1#access_token=SECRETFRAG9");
-    let seen = run(json!({"code":"await page.goto(browserUse.args.url); const href = await page.url(); console.log(href); return {href, inPage: await page.evaluate(() => location.href), state: await browserUse.getBrowserState(), big: 'x'.repeat(5000) + href}",
+    let seen = run(json!({"code":"await page.goto(browserUse.args.url); const href = await page.url(); console.log(href); return {href, inPage: await page.evaluate(() => location.href), state: await browserUse.getBrowserState(), zbig: 'x'.repeat(5000) + href}",
         "args":{"url":url}})).await;
     let seen = text(&seen);
     println!("{}", &seen[..seen.len().min(900)]);
@@ -1335,7 +1335,7 @@ async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
     // The variable takes the real value back to the same page, nowhere else.
     let back = run(json!({"code":"await page.goto(browserUse.args.url); return await page.evaluate(() => new URLSearchParams(location.search).get('session') === 'SECRETSESSION42')",
         "args":{"url":site.url("/sensitive?q=go&page=3&session={browser.env.session}")},"ensure_page":false})).await;
-    ensure!(text(&back).contains("result: true"), "{}", text(&back));
+    ensure!(text(&back) == "true", "{}", text(&back));
     let elsewhere = text(&run(json!({"code":"await page.goto(browserUse.args.url)",
         "args":{"url":site.other_url("/sensitive?session={browser.env.session}")},"ensure_page":false})).await);
     ensure!(elsewhere.contains("VARIABLE_MISUSE") && !elsewhere.contains("SECRET"), "{elsewhere}");
@@ -1343,7 +1343,7 @@ async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
     // A typed value never names its field in the page state.
     let named = text(&run(json!({"code":"await page.goto(browserUse.args.url); await page.evaluate(() => { const i = document.createElement('input'); i.id = 'bare'; document.body.prepend(i); }); await page.fill('#bare', 'typed-private-value'); return await browserUse.getBrowserState({includeElements:true})",
         "args":{"url":site.url("/form")},"ensure_page":false})).await);
-    ensure!(named.contains("run_script OK") && !named.contains("typed-private-value"), "{named}");
+    ensure!(named.contains("\"elements\"") && !named.contains("typed-private-value"), "{named}");
 
     // Sign-in steps, as fixed words, without a model reading the page.
     let state = |code: &'static str| {
@@ -1425,6 +1425,52 @@ async fn live_v2_snapshot_refs_and_frames() -> Result<()> {
     let stale = text(&run(json!({"code": format!("await page.goto(browserUse.args.url); await page.click('{agree}')"), "args":{"url":site.url("/checkout")}, "ensure_page": false})).await);
     ensure!(stale.contains("STALE_REF") && stale.contains("NOT_DISPATCHED"), "{stale}");
     ensure!(site.count("order") == 0);
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    Ok(())
+}
+
+
+/// v2 Task 5: compact results by default, more on request, and diagnostics
+/// that count without keeping page content.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_v2_compact_output_and_stats() -> Result<()> {
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-v2c", &input, false, None).await }
+    };
+    let text = |r: &Result<Value>| match r {
+        Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+        Err(e) => format!("{e:#}"),
+    };
+    // The first call names the new binding once; later calls only answer.
+    let first = text(&run(json!({"code":"await page.goto(browserUse.args.url)","args":{"url":site.url("/form")}})).await);
+    ensure!(first.starts_with("Task binding: bound") && first.ends_with("\nOK"), "{first}");
+    let plain = text(&run(json!({"code":"await page.fill('#name', 'x')","ensure_page":false})).await);
+    ensure!(plain == "OK", "{plain}");
+    let title = text(&run(json!({"code":"return await page.title()","ensure_page":false})).await);
+    ensure!(title == "Contact form", "{title}");
+    let data = text(&run(json!({"code":"return {a: 1, b: 'two'}","ensure_page":false})).await);
+    ensure!(data == r#"{"a":1,"b":"two"}"#, "{data}");
+    let missing = text(&run(json!({"code":"await page.click('#missing', {timeout: 300})","ensure_page":false})).await);
+    ensure!(missing.starts_with("NOT_DISPATCHED (not_found): click: ") && !missing.contains("run_script") && !missing.contains("Task binding"), "{missing}");
+    let normal = text(&run(json!({"code":"return 1","ensure_page":false,"output":"normal"})).await);
+    ensure!(normal.contains("run_script OK") && normal.contains("Task binding: bound") && !normal.contains("steps"), "{normal}");
+    let debug = text(&run(json!({"code":"return 1","ensure_page":false,"output":"debug"})).await);
+    ensure!(debug.contains("run_script OK") && debug.contains("stats:") && debug.contains("browser_steps"), "{debug}");
+    let help = text(&run(json!({"code":"return browserUse.help('frames')","ensure_page":false})).await);
+    ensure!(help.contains("frameLocator") && help.contains("other site"), "{help}");
+    let table = crate::tools::browser_stats(&root, Some("live-v2c"), false)?;
+    println!("{table}");
+    ensure!(table.contains("Tool calls") && table.contains("Browser diagnostics"), "{table}");
+    let stats: Value = serde_json::from_str(&crate::tools::browser_stats(&root, None, true)?)?;
+    ensure!(stats["tool_calls"].as_u64() == Some(8), "{stats}");
+    ensure!(stats["failed_calls"].as_u64() == Some(1) && stats["page"]["browser_steps"].as_u64() == Some(4), "{stats}");
+    ensure!(!serde_json::to_string(&stats)?.contains("form"), "no addresses or content: {stats}");
     run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
     Ok(())
 }

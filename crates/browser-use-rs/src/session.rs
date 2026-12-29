@@ -35,6 +35,8 @@ pub struct Paths {
     pub screenshots: PathBuf,
     /// Downloads of a Chrome this host launched.
     pub downloads: PathBuf,
+    /// This session's Browser diagnostics (counts and durations only).
+    pub stats: PathBuf,
     /// Never uploaded: this host's state (profiles included) and whatever
     /// the host adds, such as its data directory.
     pub protected: Vec<PathBuf>,
@@ -49,9 +51,108 @@ impl Paths {
             profile: state.join(format!("{key}-profile")),
             screenshots: screenshots.join(&key[..16]),
             downloads: state.join(format!("{key}-downloads")),
+            stats: state.join(format!("{key}-stats.json")),
             protected: vec![state.to_owned()],
         }
     }
+}
+
+/// A session's Browser diagnostics across its calls: how many there were,
+/// where the time went and how much text went back to the model. Never page
+/// content, input, addresses or credentials.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SessionStats {
+    pub tool_calls: u64,
+    pub failed_calls: u64,
+    pub unknown_calls: u64,
+    pub script_ms: u64,
+    pub output_bytes: u64,
+    pub page: crate::Stats,
+    /// Unix seconds of the last call.
+    pub updated: u64,
+}
+
+/// One finished Browser call, added to the session's totals.
+#[derive(Clone, Debug, Default)]
+pub struct CallStats {
+    pub page: crate::Stats,
+    pub script_ms: u64,
+    pub output_bytes: u64,
+    pub failed: bool,
+    pub unknown: bool,
+}
+
+pub fn read_stats(paths: &Paths) -> Option<SessionStats> {
+    serde_json::from_slice(&std::fs::read(&paths.stats).ok()?).ok()
+}
+
+/// Adds one call to the session's totals (best effort: diagnostics never
+/// fail a call).
+pub fn record_call(paths: &Paths, call: &CallStats) {
+    let mut all = read_stats(paths).unwrap_or_default();
+    all.tool_calls += 1;
+    all.failed_calls += u64::from(call.failed);
+    all.unknown_calls += u64::from(call.unknown);
+    all.script_ms += call.script_ms;
+    all.output_bytes += call.output_bytes;
+    all.page.add(&call.page);
+    all.updated = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let Some(dir) = paths.stats.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(&all) else {
+        return;
+    };
+    let tmp = paths.stats.with_extension(format!("json.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &paths.stats).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// The diagnostics as a short table for people.
+pub fn stats_table(stats: &SessionStats) -> String {
+    let secs = |ms: u64| format!("{:.2}s", ms as f64 / 1000.0);
+    let size = |bytes: u64| {
+        if bytes >= 1024 * 1024 {
+            format!("{:.1} MB", bytes as f64 / 1048576.0)
+        } else if bytes >= 1024 {
+            format!("{:.1} KB", bytes as f64 / 1024.0)
+        } else {
+            format!("{bytes} B")
+        }
+    };
+    let p = &stats.page;
+    let rows = [
+        ("Backend", "native".to_owned()),
+        ("Tool calls", stats.tool_calls.to_string()),
+        ("Browser steps", p.browser_steps.to_string()),
+        ("Browser startup", secs(p.startup_ms)),
+        ("CDP connect", secs(p.connect_ms)),
+        ("Script time", secs(stats.script_ms)),
+        ("Actions", secs(p.action_ms)),
+        ("Element waiting", secs(p.locator_wait_ms)),
+        ("Page waiting", secs(p.navigation_wait_ms)),
+        ("Observation", secs(p.observation_ms)),
+        ("Snapshot generation", secs(p.snapshot_ms)),
+        ("Reads", secs(p.read_ms)),
+        ("Output size", size(stats.output_bytes)),
+        ("Failed calls", stats.failed_calls.to_string()),
+        ("Failed steps", p.failures.to_string()),
+        ("Unknown outcomes", (stats.unknown_calls.max(p.unknown_outcomes)).to_string()),
+        ("Stale references", p.stale_refs.to_string()),
+        ("Automatic retries", p.retries.to_string()),
+    ];
+    let mut out = String::from("Browser diagnostics\n\n");
+    for (name, value) in rows {
+        out.push_str(&format!("{name:<21}{value}\n"));
+    }
+    out
 }
 
 /// The logical task number of a session. Derived from the session, so a

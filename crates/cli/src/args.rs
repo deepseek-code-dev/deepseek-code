@@ -700,6 +700,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<crate::vault_panel::Command>,
     },
+    /// The native Browser: diagnostics.
+    Browser {
+        #[command(subcommand)]
+        action: BrowserCommands,
+    },
     /// Manage and switch modes (MCP server and skill profiles).
     Mode {
         #[command(subcommand)]
@@ -1107,6 +1112,20 @@ pub enum ServiceCommands {
     },
     TeamSync,
     Voice,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BrowserCommands {
+    /// Where the native Browser's time went: calls, steps, waits, output size,
+    /// failures and unknown outcomes. No page content, input or addresses.
+    Stats {
+        /// A session ID; default: the session that used the Browser last.
+        #[arg(long)]
+        session: Option<String>,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

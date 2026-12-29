@@ -55,6 +55,13 @@ pub(super) fn render(root: &Path, id: i64, v: &Value) -> Result<String> {
     if !v["error"].is_null() {
         let _ = writeln!(text, "error: {}", v["error"]);
     }
+    finish(root, text, ok)
+}
+
+/// Bounds a result for the model: past the preview size the whole text is
+/// saved to a file (already masked) and only its start is shown. A failed
+/// call becomes an error.
+pub(super) fn finish(root: &Path, mut text: String, ok: bool) -> Result<String> {
     super::super::login_links::scrub(&mut text);
     if let Some((cut, _)) = text.char_indices().nth(PREVIEW) {
         let dir = crate::data_layout::DataLayout::from_root(root).cache_dir("tool-outputs");

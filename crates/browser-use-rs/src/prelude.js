@@ -443,8 +443,27 @@
     },
   });
 
+  const TOPICS = freeze({
+    snapshot: "browserUse.snapshot({limit = 80, scope: css, mode: 'full' | 'diff'}) returns text: 'Page: \"title\" url', an open dialog first, alerts, controls (@N role \"name\" = value [states] (in section)), headings, short texts, frames (other sites marked) and open shadow roots. Secret-like values show as [hidden]. Use @N as a selector: page.click('@3'), page.fill('@4', v), page.locator('@5'). A reference keeps its number while the element lives; after the element or its document is replaced it fails with STALE_REF and nothing is done: take a new snapshot. mode 'diff' (or browserUse.observe) returns only changes: Removed/Added/Changed lines, URL, Title, Dialog, Sign-in; 'OK · unchanged' when nothing changed; a new document gives the whole page.",
+    locators: "page.locator(css), getByRole(role, {name, exact}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle; chain them (locator.getByRole(...)); nth(i), first(), last(). CSS and the getBy* locators reach into open shadow roots. A locator must match exactly one element: otherwise the action fails with AMBIGUOUS, lists the matches and does nothing. Texts match case-insensitively as substrings unless {exact: true}, or take a RegExp.",
+    actions: "fill, clear, click, dblclick, hover, press(key), type(text), check, uncheck, selectOption(value or label), setInputFiles(paths), dragTo(locator), scrollIntoViewIfNeeded. Actions wait up to 6.5 s ({timeout}) until the element is visible, enabled and not covered, then send real input once. page.clickAndObserve(selector) clicks once and returns what changed. A failed action says whether anything was sent (NOT_DISPATCHED: nothing was done; OUTCOME_UNKNOWN: do not retry, look first).",
+    waiting: "Prefer conditions to sleeps. page.waitForAny([{type: 'password' | 'verification-code' | 'error' | 'navigation' | 'dialog' | 'popup' | 'download' | 'js-dialog' | 'human-verification'}, {type: 'url', url}, {role, name}, {selector}, {text}, {label}, {placeholder}, {testId}], {timeout = 10000}) returns {matched, index} for the first that happens; add {as: 'name'} to name one. locator.waitFor({state}), page.waitForURL(url | glob | RegExp), page.waitForLoadState(state), browserUse.observe({until: 'changed' | 'stable', timeout = 5000}). A changed page does not prove that a business step succeeded: read the result.",
+    frames: "page.frameLocator(css) enters an iframe, also one from another site that runs in its own process (input still goes to the page; nothing is loaded separately). Chain it for nested frames. page.frame({name} | {url}) finds a frame of the page by name or address; await page.frames() lists every frame (nested and other sites too), each usable like a frameLocator with name(), url(), title(), isCrossSite(). browserUse.frames() returns the same list as data. A frame behind an open modal dialog cannot be used until the dialog closes.",
+    network: "Start the wait, act, then await it: const r = page.waitForResponse(url | glob | RegExp); await page.click(...); const res = await r; res.status(), res.ok(), await res.json(), await res.text(). page.waitForRequest likewise. page.route and context.cookies/addCookies/clearCookies work only when the host allows them.",
+    downloads: "const d = page.waitForDownload(); await page.click(...); const file = await d; returns the saved file path. Downloads are saved only in a Chrome this host started (or with a host download folder). page.pdf() and page.screenshot({fullPage}) return saved file paths.",
+    uploads: "locator.setInputFiles(path or [paths]) takes any local file except keys, credentials, browser profiles and DeepSeek Code's own data.",
+    dialogs: "Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm: 'accept', prompt: 'accept', promptText, beforeunload: 'accept'}) says otherwise. page.dialogs() lists what the page showed. A modal <dialog> on the page is shown first by browserUse.snapshot().",
+    popups: "When the page opens a new tab, the result says so. await page.waitForPopup() switches to it ({attach: false} only reports its id). browserUse.targets() lists the browser's tabs; browserUse.attach({targetId}) in a separate call switches to one.",
+    keys: "press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or one character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C. page.keyboard.press(key) and page.keyboard.type(text) act on the focused element.",
+    expect: "expect(locator | page).toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle and .not; retries for up to 5 s ({timeout}) and never acts.",
+    signin: "await browserUse.signInState({timeout}) returns one fixed word: account_required, password_required, credentials_required, verification_required (email_, sms_, authenticator_), device_approval_required, credentials_rejected, verification_rejected, authentication_failed, rate_limited, human_verification_required, redirecting, unknown or sign_in_form_not_detected. It reads identity frames of other sites too and never returns values or page text. It never says 'signed in': check the application's own page for that.",
+    human: "goto fails with human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the visible browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until it is gone and sends no input.",
+    addresses: "Addresses in results keep their route and business parameters; credentials are hidden. A value the same page may need again appears as {browser.env.NAME}: pass it back unchanged in page.goto on the same origin and path and the host puts the real value back (VARIABLE_EXPIRED or VARIABLE_MISUSE otherwise).",
+  });
+
   const HELP = freeze({
     backend: 'native',
+    topics: 'call browserUse.help(topic) with one of: snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, addresses',
     page: SUPPORTED.page.split(', '),
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
@@ -462,7 +481,13 @@
 
   const browserUse = strict('browserUse', {
     args: freeze(args),
-    help: () => HELP,
+    // help() is the overview; help('frames') and the other TOPICS explain one area.
+    help: (topic) => {
+      if (topic === undefined) return HELP;
+      const text = TOPICS[StringCtor(topic)];
+      if (text === undefined) throw new BrowserError('invalid_argument', 'help topics: ' + Object.keys(TOPICS).join(', '));
+      return text;
+    },
     close: (options) => {
       const { closeBrowser } = optionsOf(options);
       if (closeBrowser) {

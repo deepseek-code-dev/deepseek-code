@@ -15,6 +15,20 @@ pub(crate) mod command_kind;
 pub(crate) mod bash_credentials;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
+
+/// `dcl browser stats`: the native Browser's diagnostics for one session, or
+/// for the session that used it last. Counts and durations only.
+pub fn browser_stats(data_root: &std::path::Path, session: Option<&str>, json: bool) -> anyhow::Result<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        browser::native::stats_report(data_root, session, json)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (data_root, session, json);
+        anyhow::bail!("The native Browser is not available on this platform")
+    }
+}
 pub(crate) mod login_links;
 pub(crate) mod brush_mcp;
 pub(crate) mod shell_files;

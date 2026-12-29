@@ -136,6 +136,71 @@ pub struct ControlledPage {
     screenshots: PathBuf,
     shots: u32,
     grants: Grants,
+    stats: Stats,
+}
+
+/// Where this page's time went, for diagnostics only: counts and
+/// durations, never page content, input or addresses.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Stats {
+    pub browser_steps: u64,
+    pub startup_ms: u64,
+    pub connect_ms: u64,
+    pub action_ms: u64,
+    pub locator_wait_ms: u64,
+    pub navigation_wait_ms: u64,
+    pub observation_ms: u64,
+    pub snapshot_ms: u64,
+    pub read_ms: u64,
+    pub failures: u64,
+    pub unknown_outcomes: u64,
+    pub stale_refs: u64,
+    pub retries: u64,
+}
+
+impl Stats {
+    /// Adds `other` to these totals.
+    pub fn add(&mut self, other: &Stats) {
+        self.browser_steps += other.browser_steps;
+        self.startup_ms += other.startup_ms;
+        self.connect_ms += other.connect_ms;
+        self.action_ms += other.action_ms;
+        self.locator_wait_ms += other.locator_wait_ms;
+        self.navigation_wait_ms += other.navigation_wait_ms;
+        self.observation_ms += other.observation_ms;
+        self.snapshot_ms += other.snapshot_ms;
+        self.read_ms += other.read_ms;
+        self.failures += other.failures;
+        self.unknown_outcomes += other.unknown_outcomes;
+        self.stale_refs += other.stale_refs;
+        self.retries += other.retries;
+    }
+
+    fn record(&mut self, op: &str, took: Duration, result: &Result<Value, OpError>) {
+        let ms = took.as_millis() as u64;
+        self.browser_steps += 1;
+        match op {
+            "goto" | "history" | "waitForURL" | "waitForLoadState" | "waitForPopup" | "resumeAfterVerification" => {
+                self.navigation_wait_ms += ms
+            }
+            "observe" | "waitForAny" | "waitFor" | "waitForResponse" | "waitForRequest" | "waitForDownload" | "expect" | "signInState" => {
+                self.observation_ms += ms
+            }
+            "snapshot" | "frames" | "getBrowserState" => self.snapshot_ms += ms,
+            _ if may_change_page(op) => self.action_ms += ms,
+            _ => self.read_ms += ms,
+        }
+        match result {
+            Ok(_) => {}
+            Err(OpError::OutcomeUnknown(_)) => self.unknown_outcomes += 1,
+            Err(error) => {
+                self.failures += 1;
+                if error.reason() == "stale_ref" {
+                    self.stale_refs += 1;
+                }
+            }
+        }
+    }
 }
 
 impl ControlledPage {
@@ -169,6 +234,7 @@ impl ControlledPage {
         timeout: Duration,
         screenshots: PathBuf,
     ) -> Result<Self> {
+        let started = Instant::now();
         let deadline = Instant::now() + timeout;
         let ws = endpoint.websocket(timeout).await?;
         let target = match target {
@@ -189,6 +255,10 @@ impl ControlledPage {
             screenshots,
             shots: 0,
             grants: Grants::default(),
+            stats: Stats {
+                connect_ms: started.elapsed().as_millis() as u64,
+                ..Stats::default()
+            },
         })
     }
 
@@ -243,10 +313,12 @@ impl ControlledPage {
         profile: PathBuf,
         screenshots: PathBuf,
     ) -> Result<Self> {
+        let started = Instant::now();
         let deadline = Instant::now() + options.startup_timeout;
         let chrome =
             chrome::ChromeProcess::launch(&options.executable, options.headless, profile, deadline)
                 .await?;
+        let launched = Instant::now();
         let driver = match tokio::time::timeout_at(
             deadline.into(),
             cdp::Driver::connect(&chrome.ws_url, cdp::Target::Launched),
@@ -271,6 +343,11 @@ impl ControlledPage {
             grants: Grants {
                 files_local: true,
                 ..Grants::default()
+            },
+            stats: Stats {
+                startup_ms: launched.duration_since(started).as_millis() as u64,
+                connect_ms: launched.elapsed().as_millis() as u64,
+                ..Stats::default()
             },
         })
     }
@@ -330,6 +407,31 @@ impl ControlledPage {
     /// Runs one operation. `budget` is what is left of the script's time.
     /// With `frames`, the operation acts inside that chain of iframes.
     pub async fn run(
+        &mut self,
+        op: &str,
+        args: &Value,
+        budget: Duration,
+    ) -> Result<Value, OpError> {
+        let started = Instant::now();
+        let waited = self.driver.as_ref().map(cdp::Driver::locator_wait_ms).unwrap_or(0);
+        let result = self.run_inner(op, args, budget).await;
+        self.stats.record(op, started.elapsed(), &result);
+        if let Some(driver) = &self.driver {
+            self.stats.locator_wait_ms += driver.locator_wait_ms().saturating_sub(waited);
+        }
+        result
+    }
+
+    /// This page's diagnostics so far; `take` also starts them again.
+    pub fn stats(&mut self, take: bool) -> Stats {
+        if take {
+            std::mem::take(&mut self.stats)
+        } else {
+            self.stats.clone()
+        }
+    }
+
+    async fn run_inner(
         &mut self,
         op: &str,
         args: &Value,
@@ -397,6 +499,7 @@ impl ControlledPage {
                 return result;
             }
             tries += 1;
+            self.stats.retries += 1;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }

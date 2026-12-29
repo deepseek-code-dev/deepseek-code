@@ -408,6 +408,21 @@ impl Driver {
         timeout: Duration,
         editable: bool,
     ) -> OpResult<(World, String, f64, f64)> {
+        let started = Instant::now();
+        let result = self.ready_point_inner(selector, nth, timeout, editable).await;
+        self.extras
+            .locator_wait_ms
+            .fetch_add(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    async fn ready_point_inner(
+        &self,
+        selector: &Spec,
+        nth: Option<i64>,
+        timeout: Duration,
+        editable: bool,
+    ) -> OpResult<(World, String, f64, f64)> {
         let deadline = Instant::now() + timeout;
         let mut last;
         let mut detail = String::new();

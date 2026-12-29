@@ -66,6 +66,8 @@ pub(crate) struct Extras {
     pub(crate) refs: Mutex<super::snapshot::Refs>,
     /// The last whole-page snapshot, the base of the next diff.
     pub(crate) baseline: Mutex<Option<super::snapshot::Baseline>>,
+    /// Time spent waiting for elements to become actionable.
+    pub(crate) locator_wait_ms: AtomicU64,
 }
 
 impl Extras {
@@ -858,6 +860,11 @@ impl Driver {
             }
         }
         Ok(Value::Array(out))
+    }
+
+    /// Milliseconds spent waiting for elements so far.
+    pub(crate) fn locator_wait_ms(&self) -> u64 {
+        self.extras.locator_wait_ms.load(Ordering::Relaxed)
     }
 
     /// How many downloads the page has started so far.

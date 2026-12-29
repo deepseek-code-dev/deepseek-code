@@ -69,6 +69,43 @@ pub(super) fn baseline(site: &browser_fixtures::Site) -> Vec<(&'static str, Vec<
     ]
 }
 
+/// The same scenarios as a careful model writes them with the v2 API: one
+/// snapshot per page, predictable steps in one call, waits on outcomes
+/// instead of sleeps, and only the changes back.
+pub(super) fn v2(site: &browser_fixtures::Site) -> Vec<(&'static str, Vec<Call>)> {
+    let snap = "return await browserUse.snapshot()";
+    let navigation = baseline(site).pop().map(|(_, calls)| calls).unwrap_or_default();
+    vec![
+        (
+            "A sign-in (account, password)",
+            vec![
+                call(&format!("await page.goto(browserUse.args.url); {snap}"), json!({"url": site.url("/login")})),
+                call("await page.getByLabel('Email or phone').fill(browserUse.args.a); await page.getByRole('button', {name: 'Continue'}).click(); await page.waitForAny([{type: 'password'}, {type: 'error'}]); await page.getByLabel('Password').fill(browserUse.args.p); return await page.getByRole('button', {name: 'Sign in'}).clickAndObserve()", json!({"a": "alice", "p": "right-pass"})),
+            ],
+        ),
+        (
+            "B multi-step sign-in through a 6-digit code",
+            vec![
+                call(&format!("await page.goto(browserUse.args.url); {snap}"), json!({"url": site.url("/login")})),
+                call("await page.getByLabel('Email or phone').fill(browserUse.args.a); await page.getByRole('button', {name: 'Continue'}).click(); await page.waitForAny([{type: 'password'}, {type: 'error'}]); await page.getByLabel('Password').fill(browserUse.args.p); await page.getByRole('button', {name: 'Sign in'}).click(); const next = await page.waitForAny([{type: 'verification-code'}, {type: 'error'}]); if (next.matched !== 'verification-code') return await browserUse.snapshot({mode: 'diff'}); const d = browserUse.args.c.split(''); for (let i = 0; i < 6; i++) await page.getByLabel('Digit ' + (i + 1)).fill(d[i]); return await page.getByRole('button', {name: 'Verify'}).clickAndObserve()", json!({"a": "alice", "p": "right-pass", "c": "123456"})),
+            ],
+        ),
+        (
+            "C contact form with a validation error",
+            vec![
+                call(&format!("await page.goto(browserUse.args.url); {snap}"), json!({"url": site.url("/form")})),
+                call("await page.getByLabel('Full name').fill('Ada'); await page.getByLabel('Email').fill('not-an-email'); await page.getByLabel('Topic').selectOption('support'); await page.locator('#copy').check(); await page.getByLabel('Message').fill('Hello'); return await page.getByRole('button', {name: 'Send'}).clickAndObserve()", json!({})),
+                call("await page.getByLabel('Email').fill('ada@example.com'); return await page.getByRole('button', {name: 'Send'}).clickAndObserve()", json!({})),
+            ],
+        ),
+        (
+            "D checkout facts and the confirm button",
+            vec![call(&format!("await page.goto(browserUse.args.url); {snap}"), json!({"url": site.url("/checkout")}))],
+        ),
+        ("E list, detail and back, 21 pages", navigation),
+    ]
+}
+
 /// What happened to one scenario.
 pub(super) async fn measure(root: &std::path::Path, session: &str, calls: Vec<Call>) -> Value {
     let mut bytes = 0usize;
@@ -83,6 +120,9 @@ pub(super) async fn measure(root: &std::path::Path, session: &str, calls: Vec<Ca
             Err(error) => format!("{error:#}"),
         };
         failures += usize::from(result.is_err());
+        if std::env::var_os("BROWSER_SCENARIOS_PRINT").is_some() {
+            println!("--- {session} call {}:\n{text}", i + 1);
+        }
         bytes += text.len();
         rows.push(json!({"call": i + 1, "ok": result.is_ok(), "bytes": text.len(), "ms": one.elapsed().as_millis() as u64}));
     }
@@ -137,6 +177,35 @@ pub(super) async fn probes(root: &std::path::Path, site: &browser_fixtures::Site
 
 fn bounded_text(text: &str) -> String {
     text.chars().take(300).collect()
+}
+
+/// The v2 scenarios next to the baseline: same pages and inputs.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Chrome and a display"]
+async fn scenarios_v2() -> Result<()> {
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let mut report = serde_json::Map::new();
+    for (name, calls) in v2(&site) {
+        let session = format!("scenario-v2-{}", &name[..1]);
+        let measured = measure(tmp.path(), &session, calls).await;
+        println!("{name}: {measured}");
+        report.insert(name.into(), measured);
+        native::execute(tmp.path(), &session, &json!({"code":"await browserUse.close({}); return 1","ensure_page":false}), false, None).await?;
+    }
+    let probes = probes(tmp.path(), &site).await;
+    println!("probes: {probes:#}");
+    native::execute(tmp.path(), "probes", &json!({"code":"await browserUse.close({}); return 1","ensure_page":false}), false, None).await?;
+    let report = json!({"scenarios": report, "probes": probes, "orders_placed": site.count("order"), "logins": site.count("login")});
+    if let Ok(out) = std::env::var("BROWSER_SCENARIOS_V2_OUT") {
+        std::fs::write(out, serde_json::to_string_pretty(&report)?)?;
+    }
+    for (name, measured) in report["scenarios"].as_object().unwrap() {
+        ensure!(measured["failures"] == 0, "{name}: every call must succeed: {measured}");
+    }
+    ensure!(site.count("order") == 0, "no order was placed");
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
