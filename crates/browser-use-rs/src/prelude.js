@@ -58,9 +58,9 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
-    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
-    browserUse: 'args, help, close, snapshot, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
+    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, clickAndObserve, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForAny, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
+    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, clickAndObserve, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
+    browserUse: 'args, help, close, snapshot, observe, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
 
@@ -131,6 +131,11 @@
         return done(call(clickCount === 2 ? 'dblclick' : 'click', {}, options));
       },
       dblclick: (options) => done(call('dblclick', {}, options)),
+      // One click, then what changed on the page (see browserUse.observe).
+      clickAndObserve: (options) => {
+        const { timeout, observeTimeout, until } = optionsOf(options);
+        return op('clickAndObserve', { ...target, ...(timeout === undefined ? {} : { timeout }), ...(observeTimeout === undefined ? {} : { observeTimeout }), ...(until === undefined ? {} : { until }) });
+      },
       hover: (options) => done(call('hover', {}, options)),
       press: (key, options) => done(call('press', { key: textOf(key, 'a key name') }, options)),
       type: (text, options) => done(call('type', { text: StringCtor(text) }, options)),
@@ -199,12 +204,24 @@
     return strict('frameLocator', {
       ...inside,
       frameLocator: (selector) => makeFrame([...frames, { by: SPECS.locator(selector) }]),
+      waitForAny: (conditions, options) => op('waitForAny', { conditions: anyConditions(conditions), frames, ...timeoutOf(options) }),
       first: () => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: 0 }]),
       last: () => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: -1 }]),
       nth: (index) => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: nthOf(index) }]),
     });
   }
 
+  const anyConditions = (conditions) => {
+    if (!Array.isArray(conditions)) throw new BrowserError('invalid_argument', 'waitForAny needs a list of conditions');
+    return conditions.map((c) => {
+      if (c === null || typeof c !== 'object') throw new BrowserError('invalid_argument', 'each waitForAny condition is an object');
+      const out = { ...c };
+      for (const key of ['name', 'text', 'label', 'placeholder']) if (out[key] instanceof RegExp) out[key] = textArg(out[key], key);
+      if (out.url !== undefined) out.url = urlPattern(out.url);
+      if (out.url !== undefined && out.type === undefined) out.type = 'url';
+      return out;
+    });
+  };
   const framed = (f) => {
     const base = f.path.length === 0 ? makeLocatorRoot() : makeFrame(f.path);
     return freeze({ ...base, name: () => f.name || '', url: () => f.url || '', title: () => f.title || '', isCrossSite: () => f.process === 'own', index: f.index, parentIndex: f.parent, ...(f.unreachable ? { unreachable: f.unreachable } : {}) });
@@ -358,6 +375,11 @@
     getByTitle: ON_PAGE(SPECS.getByTitle),
     fill: (selector, value, options) => css(selector).fill(value, options),
     click: (selector, options) => css(selector).click(options),
+    clickAndObserve: (selector, options) => css(selector).clickAndObserve(options),
+    // The first of several outcomes, checked together: [{type: 'password'},
+    // {type: 'verification-code'}, {type: 'error'}, {type: 'navigation'},
+    // {role: 'button', name: 'Continue'}, {selector}, {text}, {type: 'url', url}].
+    waitForAny: (conditions, options) => op('waitForAny', { conditions: anyConditions(conditions), ...timeoutOf(options) }),
     dblclick: (selector, options) => css(selector).dblclick(options),
     hover: (selector, options) => css(selector).hover(options),
     press: (selector, key, options) => css(selector).press(key, options),
@@ -433,6 +455,7 @@
     keys: 'press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or a single character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C',
     gated: 'page.route and context cookies work only when the host turns them on (browser-use --allow-routes, --allow-cookies); downloads only with a download folder',
     snapshot: 'browserUse.snapshot({limit, scope}) lists what matters first (an open dialog, alerts, controls in view, headings, short texts), frames of other sites and open shadow roots included; secret-like values show as [hidden]. Each control has an @N reference: use it as a selector (page.click(\'@3\'), page.locator(\'@3\').fill(...)). A reference stays bound to that element; after the element or its document is replaced, using it fails with STALE_REF and nothing is done. A locator that matches several elements fails with AMBIGUOUS and lists them.',
+    waiting: "Instead of fixed sleeps: page.waitForAny([{type: 'password'}, {type: 'verification-code'}, {type: 'error'}, {type: 'navigation'}, {role: 'button', name: 'Continue'}], {timeout}) returns {matched, index} for the first that happens (also: selector, text, label, placeholder, testId, {url}, human-verification, dialog, popup, download, js-dialog; name one with as). page.clickAndObserve('@3') clicks once and returns what changed. browserUse.snapshot({mode: 'diff'}) and browserUse.observe({until: 'changed' | 'stable', timeout}) return only the changes since the last snapshot ('OK · unchanged' when nothing changed). A changed page is not proof that the business step succeeded.",
     frames: 'page.frameLocator(css) enters an iframe, also one of another site that runs in its own process. page.frame({name} or {url}) finds a frame of the page by name or address; page.frames() lists every frame (nested ones too) and each can be used like a frameLocator.',
     notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm, prompt, promptText, beforeunload}) says accept. Start waitForResponse, waitForRequest and waitForDownload before the action that causes them, then await them.',
   });
@@ -452,12 +475,22 @@
     // too) and open shadow roots. Pass {limit} (default 80) or {scope: css}.
     // Use a reference as a selector: page.click('@3'), page.locator('@3').
     snapshot: (options) => {
-      const { limit, scope, timeout } = optionsOf(options);
+      const { limit, scope, timeout, mode } = optionsOf(options);
       const extra = {};
+      if (mode !== undefined) {
+        if (mode !== 'full' && mode !== 'diff') throw new BrowserError('invalid_argument', "snapshot mode is 'full' or 'diff'");
+        extra.mode = mode;
+      }
       if (limit !== undefined) extra.limit = limit;
       if (scope !== undefined) extra.scope = typeof scope === 'string' ? scope : StringCtor(scope);
       if (timeout !== undefined) extra.timeout = timeout;
       return op('snapshot', extra);
+    },
+    // Waits until the page differs from the last snapshot ({until: 'stable'}
+    // also lets it settle), then returns only what changed, or 'OK · unchanged'.
+    observe: (options) => {
+      const { until, timeout } = optionsOf(options);
+      return op('observe', { ...(until === undefined ? {} : { until }), ...(timeout === undefined ? {} : { timeout }) });
     },
     frames: () => op('frames', {}).then((list) => list.map(({ path, ...rest }) => rest)),
     targets: () => op('targets', {}),

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) mod extras;
+pub(crate) mod observe;
 pub(crate) mod snapshot;
 
 const HELPERS: &str = include_str!("helpers.js");

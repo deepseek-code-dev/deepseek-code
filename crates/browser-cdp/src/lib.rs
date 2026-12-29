@@ -79,6 +79,9 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("targets", false),
     ("frames", false),
     ("snapshot", false),
+    ("observe", false),
+    ("waitForAny", false),
+    ("clickAndObserve", true),
     ("resumeAfterVerification", false),
     ("attach", false),
 ];
@@ -722,6 +725,16 @@ impl ControlledPage {
             "content" => driver.content().await,
             "getBrowserState" => driver.browser_state(args["includeElements"] == true).await,
             "snapshot" => driver.snapshot(args, timeout(Duration::from_secs(15))?).await,
+            "observe" => driver.observe(args, timeout(Duration::from_secs(5))?).await,
+            "waitForAny" => {
+                let conds = page::observe::conditions(&args["conditions"])?;
+                driver.wait_for_any(&conds, timeout(Duration::from_secs(10))?).await
+            }
+            "clickAndObserve" => {
+                driver
+                    .click_and_observe(&spec()?, nth, args, timeout(ACTION_TIMEOUT)?)
+                    .await
+            }
             "frames" => driver.frames(timeout(Duration::from_secs(10))?).await,
             "signInState" => driver.sign_in_state(timeout(Duration::from_secs(3))?).await,
             "resumeAfterVerification" => {

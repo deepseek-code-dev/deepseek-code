@@ -100,6 +100,14 @@
     return out;
   };
   const all = (root) => deep(root).filter((el) => !SKIPPED.has(el.tagName));
+  // An element's text without the source of scripts and styles inside it.
+  const textOf = (el) => {
+    if (!el.querySelector('script,style,noscript,template')) return el.textContent;
+    let out = '';
+    const walk = (node) => { for (let c = node.firstChild; c; c = c.nextSibling) { if (c.nodeType === 3) out += c.data; else if (c.nodeType === 1 && !SKIPPED.has(c.tagName)) walk(c); } };
+    walk(el);
+    return out;
+  };
   // CSS matches inside each open shadow root as well as in `root`.
   const css = (root, selector) => {
     const scopes = [root, ...(root.shadowRoot ? [root.shadowRoot] : []), ...deep(root).filter((el) => el.shadowRoot).map((el) => el.shadowRoot)];
@@ -127,7 +135,7 @@
       case 'text': {
         // Innermost elements whose text matches, hidden ones included (as in
         // Playwright); visibility is for the action or assertion to judge.
-        const hits = all(root).filter((el) => matches(el.textContent, value, exact));
+        const hits = all(root).filter((el) => matches(textOf(el), value, exact));
         return hits.filter((el) => !hits.some((other) => other !== el && el.contains(other)));
       }
       case 'role': return all(root).filter((el) => roleOf(el) === value && rendered(el)
@@ -252,6 +260,91 @@
   assessPage(matcher, expected) {
     const actual = matcher === 'toHaveURL' ? location.href : document.title;
     return { pass: matches(actual, expected, !(expected && expected.regex)), actual: actual.slice(0, 300) };
+  },
+  // A short fingerprint of what a person sees and can use: the address,
+  // title, open dialog, alerts, headings and each control's name and state.
+  // Animations, clocks and attribute noise do not change it.
+  signature() {
+    const parts = [location.href, document.title];
+    let modal = null;
+    try { modal = document.querySelector('dialog:modal'); } catch (e) { modal = null; }
+    parts.push(modal ? 'modal:' + norm(labelText(modal)) : '');
+    for (const el of all(document)) {
+      const role = roleOf(el);
+      if (!role || !rendered(el)) continue;
+      if (['alert', 'status', 'heading', 'alertdialog'].includes(role)) { parts.push(role + ':' + norm(el.textContent).slice(0, 120)); continue; }
+      if (!['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'listbox', 'slider', 'spinbutton', 'switch', 'tab', 'menuitem'].includes(role)) continue;
+      let state = role + ':' + nameOf(el).slice(0, 60);
+      if (el.matches(':disabled')) state += ':d';
+      const c = checkedOf(el); if (c !== null) state += ':' + c;
+      if (el.getAttribute('aria-invalid') === 'true') state += ':i';
+      if (el.getAttribute('aria-expanded') !== null) state += ':' + el.getAttribute('aria-expanded');
+      if (el.tagName === 'SELECT') state += ':' + el.value;
+      parts.push(state);
+      if (el.tagName === 'IFRAME') parts.push(el.src);
+    }
+    for (const el of css(document, 'iframe,frame')) if (rendered(el)) parts.push('frame:' + (el.src || '') + ':' + (el.name || ''));
+    let h = 2166136261;
+    const text = parts.join('\n');
+    for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(16) + ':' + parts.length;
+  },
+  // Resolves when the fingerprint is no longer `sig` (checked on every DOM
+  // change, at most every 50 ms), or after `ms` with {changed: false}.
+  changeFrom(sig, ms) {
+    const self = this;
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      let pending = null;
+      const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); resolve(value); };
+      const look = () => { pending = null; const now = self.signature(); if (now !== sig) finish({ changed: true, sig: now }); };
+      const observer = new MutationObserver(() => { if (!pending) pending = setTimeout(look, 50); });
+      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      timer = setTimeout(() => { const now = self.signature(); finish(now !== sig ? { changed: true, sig: now } : { changed: false, sig: now }); }, Math.max(0, ms));
+      look();
+    });
+  },
+  // waitForAny: the first condition that holds, checked now and on every DOM
+  // change; {matched: null} after `ms`. Conditions the host watches itself
+  // (navigation, popup, download, js dialog) are skipped here.
+  anyOf(conds, ms) {
+    const self = this;
+    const seen = (spec) => find(spec).some(visible);
+    const check = (c) => {
+      switch (c.type) {
+        case 'password': return css(document, 'input[type=password]').some(visible);
+        case 'verification-code': return !!self.signIn().code;
+        case 'error': {
+          const f = self.signIn();
+          return !!(f.rejected || f.failed || f.limited) || css(document, '[role=alert],[aria-invalid=true]').some((el) => visible(el) && (el.getAttribute('aria-invalid') === 'true' || norm(el.textContent)));
+        }
+        case 'human-verification': return !!self.verification();
+        case 'dialog': { let m = null; try { m = document.querySelector('dialog:modal'); } catch (e) { m = null; } return !!m || css(document, '[aria-modal=true],[role=dialog],[role=alertdialog]').some(visible); }
+        case 'url': return self.urlMatches(c.url);
+        case 'navigation': case 'popup': case 'download': case 'js-dialog': return false;
+        default: break;
+      }
+      if (c.selector) return seen({ kind: 'css', value: c.selector });
+      if (c.role) return seen({ kind: 'role', value: c.role, name: c.name, exact: c.exact });
+      if (c.text) return seen({ kind: 'text', value: c.text, exact: c.exact });
+      if (c.label) return seen({ kind: 'label', value: c.label, exact: c.exact });
+      if (c.placeholder) return seen({ kind: 'placeholder', value: c.placeholder, exact: c.exact });
+      if (c.testId) return seen({ kind: 'testId', value: c.testId });
+      return false;
+    };
+    const first = () => { for (let i = 0; i < conds.length; i++) { try { if (check(conds[i])) return i; } catch (e) { if (String(e).includes('valid selector')) throw e; } } return -1; };
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      let pending = null;
+      const finish = (value) => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); clearTimeout(pending); resolve(value); };
+      const look = () => { pending = null; const i = first(); if (i >= 0) finish({ matched: i }); };
+      const observer = new MutationObserver(() => { if (!pending) pending = setTimeout(look, 30); });
+      observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      timer = setTimeout(() => finish({ matched: first() >= 0 ? first() : null }), Math.max(0, ms));
+      look();
+    });
   },
   urlMatches(pattern) {
     const url = location.href;

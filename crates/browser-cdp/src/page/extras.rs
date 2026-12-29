@@ -64,6 +64,8 @@ pub(crate) struct Extras {
     pub(crate) download_dir: Mutex<Option<PathBuf>>,
     pub(crate) scope: Mutex<Option<Scope>>,
     pub(crate) refs: Mutex<super::snapshot::Refs>,
+    /// The last whole-page snapshot, the base of the next diff.
+    pub(crate) baseline: Mutex<Option<super::snapshot::Baseline>>,
 }
 
 impl Extras {
@@ -856,6 +858,11 @@ impl Driver {
             }
         }
         Ok(Value::Array(out))
+    }
+
+    /// How many downloads the page has started so far.
+    pub(crate) fn download_count(&self) -> usize {
+        self.extras.downloads.lock().unwrap().len()
     }
 
     pub(crate) fn leave_frames(&self) {

@@ -79,12 +79,127 @@ pub(crate) fn stale(n: u32, why: &str) -> OpError {
 }
 
 struct Walk {
-    lines: Vec<String>,
+    /// (identity, line): a control's identity is its reference.
+    lines: Vec<(String, String)>,
     remaining: usize,
     total: u64,
     shown: u64,
     frames: usize,
     deadline: Instant,
+}
+
+impl Walk {
+    fn push(&mut self, line: String) {
+        self.lines.push((line.clone(), line));
+    }
+}
+
+/// What one snapshot saw, kept as the base of the next `mode: 'diff'`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Baseline {
+    pub(crate) target: String,
+    pub(crate) loader: String,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) dialog: Option<String>,
+    pub(crate) entries: Vec<(String, String)>,
+    pub(crate) footer: Vec<String>,
+    pub(crate) sign_in: String,
+    pub(crate) sig: String,
+}
+
+impl Baseline {
+    /// The whole snapshot as text.
+    pub(crate) fn full(&self, behind: u64) -> String {
+        let mut out = vec![format!("Page: \"{}\" {}", self.title, self.url)];
+        if let Some(dialog) = &self.dialog {
+            out.push(format!(
+                "A dialog \"{dialog}\" is open{}.",
+                if behind > 0 {
+                    format!("; {behind} items behind it cannot be used until it closes")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        if !self.sign_in.is_empty() {
+            out.push(format!("Sign-in: {}", self.sign_in));
+        }
+        out.extend(self.entries.iter().map(|(_, line)| line.clone()));
+        out.extend(self.footer.iter().cloned());
+        out.join("\n")
+    }
+
+    /// What changed since `before`, or `None` when the change is too large
+    /// for a diff to help (the caller then shows the whole snapshot).
+    pub(crate) fn diff(&self, before: &Baseline) -> Option<String> {
+        let old: HashMap<&str, &str> = before.entries.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
+        let new: HashMap<&str, &str> = self.entries.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
+        let mut out = Vec::new();
+        if self.url != before.url {
+            out.push(format!("URL: {}", self.url));
+        }
+        if self.title != before.title {
+            out.push(format!("Title: \"{}\"", self.title));
+        }
+        match (&before.dialog, &self.dialog) {
+            (None, Some(d)) => out.push(format!("Dialog opened: \"{d}\"")),
+            (Some(d), None) => out.push(format!("Dialog closed: \"{d}\"")),
+            (Some(a), Some(b)) if a != b => out.push(format!("Dialog: \"{b}\"")),
+            _ => {}
+        }
+        if self.sign_in != before.sign_in && !self.sign_in.is_empty() {
+            out.push(format!("Sign-in: {}", self.sign_in));
+        }
+        let removed: Vec<&str> = before
+            .entries
+            .iter()
+            .filter(|(k, _)| !new.contains_key(k.as_str()))
+            .map(|(k, l)| if k.starts_with('@') { k.as_str() } else { l.trim() })
+            .collect();
+        let added: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| !old.contains_key(k.as_str()))
+            .map(|(_, l)| l.as_str())
+            .collect();
+        let changed: Vec<(&str, &str)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, l)| old.get(k.as_str()).filter(|o| **o != l.as_str()).map(|o| (*o, l.as_str())))
+            .collect();
+        let moved = removed.len() + added.len() + changed.len();
+        if moved > 12 && moved * 10 > self.entries.len().max(1) * 6 {
+            return None;
+        }
+        if !removed.is_empty() {
+            let mut shown: Vec<&str> = removed.iter().take(20).copied().collect();
+            if removed.len() > 20 {
+                shown.push("…");
+            }
+            out.push(format!("Removed: {}", shown.join(", ")));
+        }
+        if !added.is_empty() {
+            out.push("Added:".into());
+            out.extend(added.iter().take(40).map(|l| l.to_string()));
+            if added.len() > 40 {
+                out.push(format!("… and {} more", added.len() - 40));
+            }
+        }
+        if !changed.is_empty() {
+            out.push("Changed:".into());
+            for (was, now) in changed.iter().take(30) {
+                out.push(format!("{} (was: {})", now, was.trim()));
+            }
+        }
+        if out.is_empty() {
+            return Some("OK · unchanged".into());
+        }
+        if moved > 0 {
+            out.extend(self.footer.iter().filter(|f| f.starts_with("Showing")).cloned());
+        }
+        Some(out.join("\n"))
+    }
 }
 
 impl Driver {
@@ -126,40 +241,95 @@ impl Driver {
             frames: 0,
             deadline,
         };
-        let head = self.document(&mut walk, Vec::new(), None, 0, root).await;
+        let head = self.document(&mut walk, Vec::new(), None, 0, root.clone()).await;
         *self.extras.scope.lock().unwrap() = None;
         let head = head?;
-        let mut out = Vec::new();
-        out.push(format!(
-            "Page: \"{}\" {}",
-            bounded(head["title"].as_str().unwrap_or_default(), 100),
-            self.show_url(head["url"].as_str().unwrap_or_default())
-        ));
-        if let Some(dialog) = head["dialog"].as_str() {
-            let behind = head["behind"].as_u64().unwrap_or(0);
-            out.push(format!(
-                "A dialog \"{dialog}\" is open{}.",
-                if behind > 0 {
-                    format!("; {behind} items behind it cannot be used until it closes")
-                } else {
-                    String::new()
-                }
-            ));
-        }
-        out.append(&mut walk.lines);
+        let mut footer = Vec::new();
         if walk.shown < walk.total {
-            out.push(format!(
+            footer.push(format!(
                 "Showing {} of {}. More: browserUse.snapshot({{limit: 200}}) or {{scope: '<css>'}}.",
                 walk.shown, walk.total
             ));
         }
         if head["closedShadow"].as_u64().unwrap_or(0) > 0 {
-            out.push(format!(
+            footer.push(format!(
                 "{} component(s) may use a closed shadow root, which cannot be read.",
                 head["closedShadow"]
             ));
         }
-        Ok(Value::String(out.join("\n")))
+        let now = Baseline {
+            target: self.target_id(),
+            loader: self.main_loader().await.unwrap_or_default(),
+            url: self.show_url(head["url"].as_str().unwrap_or_default()),
+            title: bounded(head["title"].as_str().unwrap_or_default(), 100),
+            dialog: head["dialog"].as_str().map(str::to_owned),
+            entries: std::mem::take(&mut walk.lines),
+            footer,
+            sign_in: self.quick_sign_in().await,
+            sig: self.signature().await.unwrap_or_default(),
+        };
+        let behind = head["behind"].as_u64().unwrap_or(0);
+        let wants_diff = options["mode"] == "diff";
+        let before = self.extras.baseline.lock().unwrap().clone();
+        // A diff only means something against a snapshot of the same
+        // document of the same tab, taken over the same part of the page.
+        let text = match before {
+            Some(before)
+                if wants_diff
+                    && root.is_null()
+                    && before.target == now.target
+                    && before.loader == now.loader
+                    && !now.loader.is_empty() =>
+            {
+                now.diff(&before).unwrap_or_else(|| format!("Many changes; the whole page:\n{}", now.full(behind)))
+            }
+            Some(before) if wants_diff && before.target == now.target => {
+                format!("New document; the whole page:\n{}", now.full(behind))
+            }
+            _ => now.full(behind),
+        };
+        if root.is_null() {
+            *self.extras.baseline.lock().unwrap() = Some(now);
+        }
+        Ok(Value::String(text))
+    }
+
+    /// The main frame's current document (loader) id.
+    pub(crate) async fn main_loader(&self) -> OpResult<String> {
+        let tree = self
+            .call("Page.getFrameTree", json!({}))
+            .await
+            .map_err(cdp_failed)?;
+        Ok(tree["frameTree"]["frame"]["loaderId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// The page's fingerprint for change detection (see helpers.js).
+    pub(crate) async fn signature(&self) -> OpResult<String> {
+        let world = self.world().await?;
+        Ok(self.helper(&world, None, "signature", &[], true).await?["value"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// The sign-in word of the page itself, without waiting; empty when the
+    /// page shows no sign-in.
+    async fn quick_sign_in(&self) -> String {
+        let Ok(world) = self.world().await else {
+            return String::new();
+        };
+        let Ok(flags) = self.helper(&world, None, "signIn", &[], true).await else {
+            return String::new();
+        };
+        let word = super::sign_in_word(&flags["value"], false);
+        if matches!(word, "sign_in_form_not_detected" | "unknown" | "redirecting") {
+            String::new()
+        } else {
+            word.to_owned()
+        }
     }
 
     /// Lists one document into `walk`; frames are listed where they are.
@@ -220,7 +390,7 @@ impl Driver {
                     let Some(element) = element else { continue };
                     let label = if name.is_empty() { String::new() } else { format!(" \"{name}\"") };
                     if depth >= 5 || walk.frames >= 30 || Instant::now() > walk.deadline {
-                        walk.lines.push(format!("{indent}frame{label} (not listed)"));
+                        walk.push(format!("{indent}frame{label} (not listed)"));
                         continue;
                     }
                     walk.frames += 1;
@@ -236,21 +406,21 @@ impl Driver {
                             let own = inner.as_ref().and_then(|s| s.session.clone());
                             let theirs = scope.as_ref().and_then(|s| s.session.clone());
                             let note = if own.is_some() && own != theirs { " (other site)" } else { "" };
-                            walk.lines.push(format!("{indent}frame{label}{note}:"));
+                            walk.push(format!("{indent}frame{label}{note}:"));
                             let mut child = path.clone();
                             child.push(hop);
                             let listed = self
                                 .document(walk, child, inner, depth + 1, Value::Null)
                                 .await;
                             if let Err(error) = listed {
-                                walk.lines.push(format!(
+                                walk.push(format!(
                                     "{indent}  (could not be read: {})",
                                     error.reason()
                                 ));
                             }
                         }
-                        Ok(()) => walk.lines.push(format!("{indent}frame{label} (not listed)")),
-                        Err(error) => walk.lines.push(format!(
+                        Ok(()) => walk.push(format!("{indent}frame{label} (not listed)")),
+                        Err(error) => walk.push(format!(
                             "{indent}frame{label} (not reachable: {})",
                             error.reason()
                         )),
@@ -297,7 +467,8 @@ impl Driver {
                         line.push_str(&format!(" [{}]", states.join(", ")));
                     }
                 }
-                walk.lines.push(line);
+                let key = line.trim_start().split(' ').next().filter(|k| k.starts_with('@')).map(str::to_owned).unwrap_or_else(|| line.clone());
+                walk.lines.push((key, line));
             }
             Ok(data)
         }
@@ -404,5 +575,40 @@ mod tests {
         assert!(refs.get(4).is_none());
         let message = stale(7, "points to an element that is gone").to_string();
         assert!(message.starts_with("STALE_REF: @7") && message.contains("nothing was done"));
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+
+    fn base(entries: &[(&str, &str)]) -> Baseline {
+        Baseline {
+            target: "T".into(),
+            loader: "L".into(),
+            url: "http://a.test/login".into(),
+            title: "Sign in".into(),
+            entries: entries.iter().map(|(k, l)| (k.to_string(), l.to_string())).collect(),
+            ..Baseline::default()
+        }
+    }
+
+    #[test]
+    fn diffs_name_only_what_changed() {
+        let before = base(&[("@1", "@1 textbox \"Account\" = \"\""), ("@2", "@2 button \"Continue\""), ("heading 1 \"Sign in\"", "heading 1 \"Sign in\"")]);
+        assert_eq!(before.diff(&before).unwrap(), "OK · unchanged");
+        let mut after = base(&[("@2", "@2 button \"Continue\" [disabled]"), ("@3", "@3 textbox \"Password\" = [hidden]"), ("heading 1 \"Sign in\"", "heading 1 \"Sign in\"")]);
+        after.title = "Password".into();
+        after.sign_in = "password_required".into();
+        let diff = after.diff(&before).unwrap();
+        assert_eq!(
+            diff,
+            "Title: \"Password\"\nSign-in: password_required\nRemoved: @1\nAdded:\n@3 textbox \"Password\" = [hidden]\nChanged:\n@2 button \"Continue\" [disabled] (was: @2 button \"Continue\")"
+        );
+        // A page that changed almost entirely is shown whole instead.
+        let many: Vec<(String, String)> = (10..40).map(|i| (format!("@{i}"), format!("@{i} link \"x{i}\""))).collect();
+        let mut replaced = before.clone();
+        replaced.entries = many;
+        assert!(replaced.diff(&before).is_none());
     }
 }
