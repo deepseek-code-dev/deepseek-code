@@ -170,6 +170,41 @@ async fn executor(
             }
             ledger.lock().unwrap().closed = true;
             Ok(Value::Null)
+        } else if request.name == "detach" {
+            match guard.take() {
+                Some(page) => match page.detach_page().await {
+                    Ok(()) => {
+                        ledger.lock().unwrap().closed = true;
+                        Ok(serde_json::json!({"detached": true}))
+                    }
+                    Err((page, error)) => {
+                        *guard = Some(page);
+                        Err(error)
+                    }
+                },
+                None => Err(OpError::NotSent {
+                    reason: "no_page",
+                    message: "no page is open for this task".into(),
+                }),
+            }
+        } else if request.name == "closeTab" {
+            match guard.as_mut() {
+                Some(page) => match page.close_tab().await {
+                    Ok(true) => Ok(serde_json::json!({"closed": "tab"})),
+                    Ok(false) => {
+                        if let Some(page) = guard.take() {
+                            page.close().await;
+                        }
+                        ledger.lock().unwrap().closed = true;
+                        Ok(serde_json::json!({"closed": "page"}))
+                    }
+                    Err(error) => Err(error),
+                },
+                None => Err(OpError::NotSent {
+                    reason: "no_page",
+                    message: "no page is open for this task".into(),
+                }),
+            }
         } else if budget.is_zero() {
             Err(OpError::NotSent {
                 reason: "timeout",

@@ -83,13 +83,14 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
         description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps; put values in args (browserUse.args), never in code.
 Typical: await page.goto(browserUse.args.url); return await browserUse.snapshot(); then act on its @refs: await page.fill('@1', browserUse.args.account); return await page.clickAndObserve('@2');
 Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout}) instead of fixed sleeps; page.frameLocator(css) (iframes of other sites too) and page.frames(); browserUse.signInState(); browserUse.close({}).
-More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, addresses.
+More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses.
+Profiles: without profile the page uses a temporary profile removed on close; profile:'name' keeps sign-ins and cookies across closes and restarts (one task at a time). browserUse.close({}) ends this task's browser, browserUse.closeTab() closes a tab this task may close, browserUse.detach() leaves another browser's tab open.
 Work efficiently: one snapshot per page, then refs and diffs; fill a whole form and submit in one call; return only the fields you need; no fixed sleeps; no full HTML or screenshots unless needed.
 Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (nothing was done), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
 Human verification: never solve or click it; tell the user, and after they complete it in the visible window call browserUse.resumeAfterVerification({timeout}) in a new call.
 Vault references (vault://name/field) go in args values only; that call returns only fixed words. To save a newly issued credential on an HTTPS page, the whole script is browserUse.saveToVault() with only args {origin,selector,name,field} and optional description (see dc-vault); to open a login link, the whole script is browserUse.openLoginLink() with args {origin,ref}. Never return secrets.
 With a host-configured CDP endpoint (possibly a remote Windows or Linux machine) the page is a new tab there; browserUse.targets() lists its pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one. Addresses are host settings, never script arguments.
-Not supported here and they fail: clicking by element index, page.on/waitForEvent, solving human checks, uploading sensitive files, attach_images, named profiles. Payments, deletions, messages and authorizations still need the user's confirmation. Never close another task."#.into(),
+Not supported here and they fail: clicking by element index, page.on/waitForEvent, solving human checks, uploading sensitive files, attach_images. Payments, deletions, messages and authorizations still need the user's confirmation. Never close another task."#.into(),
         input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{
             "description":{"type":"string","description":format!("{} The label and code are visible; never include secrets in either.", super::super::SCRIPT_LABEL_DESCRIPTION)},
             "code":{"type":"string","minLength":1,"description":"Async JavaScript body, up to 1 MiB."},
@@ -98,6 +99,7 @@ Not supported here and they fail: clicking by element index, page.on/waitForEven
             "timeout_ms":{"type":"integer","minimum":1,"maximum":900000,"description":"Total time for the script and all its steps; default 300000."},
             "ensure_page":{"type":"boolean","description":"Open a visible page if none is open. Default true; false for help, close or a read-only check."},
             "output":{"type":"string","enum":["compact","normal","debug"],"description":"How much to return; default compact."},
+            "profile":{"type":"string","description":"A persistent profile name (sign-ins stay), or \"temporary\"; default: this task's last choice, else temporary."},
             "task_id":{"description":"Only this session's own native task ID.","anyOf":[{"type":"string"},{"type":"integer"}]}
         }}),
     }
@@ -124,7 +126,7 @@ await page.goto(browserUse.args.url);"#;
 fn validate(
     input: &Value,
     nested: bool,
-) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode, Output)> {
+) -> Result<(String, Value, bool, bool, Duration, Option<i64>, Mode, Output, Option<session::ProfileChoice>)> {
     let obj = input.as_object().context("Expected Browser input object")?;
     ensure!(
         obj.keys().all(|key| matches!(
@@ -192,10 +194,11 @@ fn validate(
         Mode::Plain
     };
     ensure!(!super::starts_task(code), "browserUse.start() is a dsb call; the native Browser opens its page itself (ensure_page). No script sent");
-    ensure!(
-        !obj.contains_key("profile"),
-        "Named profiles are not supported by the native Browser; no script sent"
-    );
+    let profile = match obj.get("profile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(session::ProfileChoice::parse(name).map_err(|e| anyhow::anyhow!("{e}; no script sent"))?),
+        Some(_) => anyhow::bail!("profile must be a name or \"temporary\"; no script sent"),
+    };
     let flag = |key: &str| {
         obj.get(key).map_or(Ok(None), |v| {
             v.as_bool()
@@ -237,6 +240,7 @@ fn validate(
         requested,
         mode,
         output,
+        profile,
     ))
 }
 
@@ -362,6 +366,28 @@ pub(crate) fn stats_report(root: &Path, session: Option<&str>, json: bool) -> Re
     Ok(session::stats_table(&stats))
 }
 
+/// `dcl browser profiles`: the persistent profiles and whether each is in use.
+pub(crate) fn profiles_report(root: &Path, json: bool) -> Result<String> {
+    let list = session::list_profiles(&paths(root, "profiles"));
+    if json {
+        return Ok(serde_json::to_string_pretty(&list)?);
+    }
+    if list.is_empty() {
+        return Ok("No persistent Browser profiles. A Browser call with profile: \"name\" creates one.".into());
+    }
+    let mut out = String::from("Browser profiles\n\n");
+    for p in list {
+        out.push_str(&format!("{:<24}{}\n", p.name, if p.in_use { "in use" } else { "free" }));
+    }
+    Ok(out)
+}
+
+/// `dcl browser delete-profile NAME --yes`: removes a persistent profile and
+/// its sign-ins. Refused while it is in use.
+pub(crate) fn delete_profile(root: &Path, name: &str) -> Result<()> {
+    session::delete_profile(&paths(root, "profiles"), name)
+}
+
 async fn call(
     root: &Path,
     session: &str,
@@ -370,7 +396,7 @@ async fn call(
     links: Option<&crate::tools::login_links::LoginLinks>,
 ) -> Result<Value> {
     ensure!(!session.is_empty(), "Browser requires a session");
-    let (code, mut args, state, ensure_page, timeout, requested, mode, output) =
+    let (code, mut args, state, ensure_page, timeout, requested, mode, output, profile) =
         validate(input, nested)?;
     // Check access before any page is touched or any value is read.
     let vault = match mode {
@@ -418,7 +444,7 @@ async fn call(
     let mut notes = Vec::new();
     if ensure_page {
         let options = opener()?;
-        match controller.ensure_page(&options).await {
+        match controller.ensure_page_with(&options, profile.clone()).await {
             Ok(Some(note)) => notes.push(note),
             Ok(None) => {}
             Err(e) => {
@@ -509,6 +535,10 @@ async fn call(
         deepseek_code_toolscript::Cancellation::new(),
     )
     .await;
+    // A page this call closed holds no profile any more.
+    if outcome.as_ref().is_ok_and(|done| done.closed) {
+        let _ = controller.has_live_page().await;
+    }
     let (notices, final_state) = {
         let mut slot = controller.slot.lock().await;
         match slot.as_mut() {
@@ -906,9 +936,9 @@ mod tests {
                 "dsb call",
             ),
             (
-                json!({"code":"return 1","profile":"work"}),
+                json!({"code":"return 1","profile":"../work"}),
                 false,
-                "profiles",
+                "A profile name has",
             ),
             (
                 json!({"code":"return 1","attach_images":true}),
@@ -1064,7 +1094,7 @@ mod tests {
         }
         assert!(text.contains("Not supported here"));
         let properties = definition.input_schema["properties"].as_object().unwrap();
-        assert!(!properties.contains_key("profile") && !properties.contains_key("attach_images"));
+        assert!(properties.contains_key("profile") && !properties.contains_key("attach_images"));
         assert_eq!(
             definition.input_schema["properties"]["code"]["description"],
             "Async JavaScript body, up to 1 MiB."

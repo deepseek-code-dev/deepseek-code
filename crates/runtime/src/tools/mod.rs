@@ -16,6 +16,32 @@ pub(crate) mod bash_credentials;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
 
+/// `dcl browser profiles`: persistent Browser profiles and whether each is in use.
+pub fn browser_profiles(data_root: &std::path::Path, json: bool) -> anyhow::Result<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        browser::native::profiles_report(data_root, json)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (data_root, json);
+        anyhow::bail!("The native Browser is not available on this platform")
+    }
+}
+
+/// `dcl browser delete-profile NAME --yes`: deletes a persistent profile.
+pub fn browser_delete_profile(data_root: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        browser::native::delete_profile(data_root, name)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (data_root, name);
+        anyhow::bail!("The native Browser is not available on this platform")
+    }
+}
+
 /// `dcl browser stats`: the native Browser's diagnostics for one session, or
 /// for the session that used it last. Counts and durations only.
 pub fn browser_stats(data_root: &std::path::Path, session: Option<&str>, json: bool) -> anyhow::Result<String> {

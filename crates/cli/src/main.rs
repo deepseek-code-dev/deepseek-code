@@ -707,6 +707,14 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     deepseek_code_core::tools::browser_stats(&paths.data_dir, session.as_deref(), *json)?
                 );
             }
+            args::BrowserCommands::Profiles { json } => {
+                println!("{}", deepseek_code_core::tools::browser_profiles(&paths.data_dir, *json)?);
+            }
+            args::BrowserCommands::DeleteProfile { name, yes } => {
+                ensure!(*yes, "Deleting the profile {name} removes its sign-ins and site data. Run again with --yes to delete it.");
+                deepseek_code_core::tools::browser_delete_profile(&paths.data_dir, name)?;
+                println!("Deleted the Browser profile {name}.");
+            }
         }
         return Ok(());
     }

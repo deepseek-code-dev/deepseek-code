@@ -37,6 +37,11 @@ pub struct Paths {
     pub downloads: PathBuf,
     /// This session's Browser diagnostics (counts and durations only).
     pub stats: PathBuf,
+    /// The persistent profile this session last chose, if any.
+    pub choice: PathBuf,
+    /// Persistent named profiles, shared by the host's sessions (each used
+    /// by one session at a time).
+    pub profiles: PathBuf,
     /// Never uploaded: this host's state (profiles included) and whatever
     /// the host adds, such as its data directory.
     pub protected: Vec<PathBuf>,
@@ -52,6 +57,8 @@ impl Paths {
             screenshots: screenshots.join(&key[..16]),
             downloads: state.join(format!("{key}-downloads")),
             stats: state.join(format!("{key}-stats.json")),
+            choice: state.join(format!("{key}.profile-choice")),
+            profiles: state.join("profiles"),
             protected: vec![state.to_owned()],
         }
     }
@@ -213,6 +220,114 @@ pub enum OpenError {
     Failed(anyhow::Error),
 }
 
+/// Which Chrome profile a launched page uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileChoice {
+    /// A fresh private profile, removed when the page closes (the default).
+    Temporary,
+    /// A persistent named profile: sign-ins, cookies and site storage stay.
+    Named(String),
+}
+
+impl ProfileChoice {
+    /// `temporary`, or a name of 1..40 letters, digits, `-` and `_`.
+    pub fn parse(name: &str) -> Result<Self> {
+        if name == "temporary" {
+            return Ok(Self::Temporary);
+        }
+        anyhow::ensure!(
+            !name.is_empty()
+                && name.len() <= 40
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && name.as_bytes()[0].is_ascii_alphanumeric(),
+            "A profile name has 1 to 40 letters, digits, - or _ (or is \"temporary\")"
+        );
+        Ok(Self::Named(name.to_owned()))
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Temporary => "temporary",
+            Self::Named(name) => name,
+        }
+    }
+}
+
+/// The session's saved profile choice (`Temporary` when it never chose).
+pub fn saved_choice(paths: &Paths) -> ProfileChoice {
+    std::fs::read_to_string(&paths.choice)
+        .ok()
+        .and_then(|text| ProfileChoice::parse(text.trim()).ok())
+        .unwrap_or(ProfileChoice::Temporary)
+}
+
+/// One persistent profile as `dcl browser profiles` lists it.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProfileInfo {
+    pub name: String,
+    pub in_use: bool,
+    /// Unix seconds when Chrome last wrote to it.
+    pub modified: u64,
+}
+
+/// The host's persistent profiles; never reads their contents.
+pub fn list_profiles(paths: &Paths) -> Vec<ProfileInfo> {
+    let mut out: Vec<ProfileInfo> = std::fs::read_dir(&paths.profiles)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            ProfileChoice::parse(&name).ok()?;
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            Some(ProfileInfo {
+                in_use: profile_in_use(paths, &name),
+                name,
+                modified,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Whether a session or another Chrome has the profile `name` open now.
+pub fn profile_in_use(paths: &Paths, name: &str) -> bool {
+    if crate::chrome::profile_owner(&paths.profiles.join(name)).is_some() {
+        return true;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open(paths.profiles.join(format!("{name}.lock")))
+    {
+        Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(_) => false,
+    }
+}
+
+/// Deletes the persistent profile `name` (its sign-ins and site data). Only
+/// for an explicit request of the person; refused while it is in use.
+pub fn delete_profile(paths: &Paths, name: &str) -> Result<()> {
+    let ProfileChoice::Named(name) = ProfileChoice::parse(name)? else {
+        anyhow::bail!("\"temporary\" is not a stored profile");
+    };
+    let dir = paths.profiles.join(&name);
+    anyhow::ensure!(dir.is_dir(), "No profile named {name}");
+    anyhow::ensure!(
+        !profile_in_use(paths, &name),
+        "The profile {name} is in use; close its browser first"
+    );
+    std::fs::remove_dir_all(&dir).with_context(|| format!("Cannot delete the profile {name}"))?;
+    let _ = std::fs::remove_file(paths.profiles.join(format!("{name}.lock")));
+    Ok(())
+}
+
 /// How a session gets a page when it has none.
 #[derive(Clone, Debug)]
 pub enum Opener {
@@ -235,6 +350,8 @@ pub struct NativeSession {
     _lock: File,
     /// Set when a page of this controller ended without being closed.
     lost: Mutex<Option<String>>,
+    /// The profile of the live page, and its lock while it is open.
+    profile: Mutex<Option<(ProfileChoice, Option<File>)>>,
 }
 
 type Registry = Mutex<HashMap<PathBuf, Arc<NativeSession>>>;
@@ -271,6 +388,7 @@ pub fn open(paths: &Paths, session: &str) -> Result<Arc<NativeSession>, OpenErro
         run: tokio::sync::Mutex::new(()),
         _lock: lock,
         lost: Mutex::new(None),
+        profile: Mutex::new(None),
     });
     sessions.insert(paths.lock.clone(), opened.clone());
     Ok(opened)
@@ -300,26 +418,103 @@ impl NativeSession {
             *self.lost.lock().unwrap() =
                 Some("The previous native page ended (its browser exited, crashed or disconnected); what it showed is gone.".into());
         }
+        // No page: no hold on a persistent profile either (the choice itself
+        // is kept for the next page).
+        if let Some((_, hold)) = self.profile.lock().unwrap().as_mut() {
+            hold.take();
+        }
         false
     }
 
     /// Opens a page if none is live. Returns a note when a new page replaced
     /// one that had ended.
     pub async fn ensure_page(&self, opener: &Opener) -> Result<Option<String>> {
-        if self.has_live_page().await {
+        self.ensure_page_with(opener, None).await
+    }
+
+    /// The profile of the live page, if one is open.
+    pub fn page_profile(&self) -> Option<ProfileChoice> {
+        self.profile.lock().unwrap().as_ref().map(|(choice, _)| choice.clone())
+    }
+
+    /// Like [`Self::ensure_page`], with the profile to use: `None` keeps the
+    /// session's saved choice. A live page with another profile is kept and
+    /// the call is refused (the page must be closed first).
+    pub async fn ensure_page_with(
+        &self,
+        opener: &Opener,
+        wanted: Option<ProfileChoice>,
+    ) -> Result<Option<String>> {
+        let live = self.has_live_page().await;
+        let wanted = wanted.unwrap_or_else(|| {
+            self.page_profile().unwrap_or_else(|| saved_choice(&self.paths))
+        });
+        if live {
+            let current = self.page_profile().unwrap_or(ProfileChoice::Temporary);
+            anyhow::ensure!(
+                current == wanted || matches!(opener, Opener::Attach { .. }),
+                "PROFILE_MISMATCH: this task's page uses the profile {}; close it first with browserUse.close({{}}) to use {} (no script sent)",
+                current.label(),
+                wanted.label()
+            );
             return Ok(None);
         }
-        let source = match opener {
-            Opener::Launch(options) => PageSource::Launch {
-                options: options.clone(),
-                profile: self.paths.profile.clone(),
-            },
-            Opener::Attach { endpoint, timeout } => PageSource::Attach {
-                endpoint: endpoint.clone(),
-                target: TargetChoice::NewTab,
-                timeout: *timeout,
-            },
+        // The page is gone: so is its hold on a profile.
+        *self.profile.lock().unwrap() = None;
+        let (source, hold) = match (opener, &wanted) {
+            (Opener::Attach { .. }, ProfileChoice::Named(name)) => anyhow::bail!(
+                "The profile {name} applies to a browser this host starts; with a configured CDP endpoint the browser's own profile is used (no script sent)"
+            ),
+            (Opener::Launch(options), ProfileChoice::Named(name)) => {
+                std::fs::create_dir_all(&self.paths.profiles)?;
+                let lock = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(self.paths.profiles.join(format!("{name}.lock")))?;
+                match lock.try_lock() {
+                    Ok(()) => {}
+                    Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                        "PROFILE_BUSY: another task is using the profile {name}; wait for it, or use another profile (no script sent)"
+                    ),
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                }
+                (
+                    PageSource::LaunchPersistent {
+                        options: options.clone(),
+                        profile: self.paths.profiles.join(name),
+                    },
+                    Some(lock),
+                )
+            }
+            (Opener::Launch(options), ProfileChoice::Temporary) => (
+                PageSource::Launch {
+                    options: options.clone(),
+                    profile: self.paths.profile.clone(),
+                },
+                None,
+            ),
+            (Opener::Attach { endpoint, timeout }, ProfileChoice::Temporary) => (
+                PageSource::Attach {
+                    endpoint: endpoint.clone(),
+                    target: TargetChoice::NewTab,
+                    timeout: *timeout,
+                },
+                None,
+            ),
         };
+        let note = self.open_page(opener, source).await?;
+        if let ProfileChoice::Named(name) = &wanted {
+            if let Some(page) = self.slot.lock().await.as_mut() {
+                page.set_profile_name(Some(name.clone()));
+            }
+        }
+        let _ = std::fs::write(&self.paths.choice, wanted.label());
+        *self.profile.lock().unwrap() = Some((wanted, hold));
+        Ok(note)
+    }
+
+    async fn open_page(&self, opener: &Opener, source: PageSource) -> Result<Option<String>> {
         let mut page = ControlledPage::open(&source, self.paths.screenshots.clone()).await?;
         let launched = matches!(opener, Opener::Launch(_));
         let on = |key: &str| std::env::var(key).is_ok_and(|v| v == "1");

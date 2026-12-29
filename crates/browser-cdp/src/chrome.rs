@@ -102,10 +102,40 @@ pub fn availability() -> Result<PathBuf> {
     find_executable()
 }
 
+/// The process of a Chrome on this machine that has `profile` open, read
+/// from Chrome's own `SingletonLock` (`host-pid`). A lock left by a Chrome
+/// that is gone counts as free; Chrome itself takes such a lock over.
+pub fn profile_owner(profile: &Path) -> Option<u32> {
+    let target = std::fs::read_link(profile.join("SingletonLock")).ok()?;
+    let text = target.to_string_lossy();
+    let (host, pid) = text.rsplit_once('-')?;
+    let pid: u32 = pid.parse().ok()?;
+    let here = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_owned())
+        .unwrap_or_default();
+    if !here.is_empty() && host != here {
+        // Another machine's Chrome (a shared folder): treat it as in use.
+        return Some(pid);
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid as i32, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        alive.then_some(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        Some(pid)
+    }
+}
+
 /// One running Chrome and the private profile it owns.
 pub struct ChromeProcess {
     child: std::process::Child,
     profile: Option<PathBuf>,
+    /// A persistent profile stays when Chrome ends.
+    keep: bool,
     pub(crate) ws_url: String,
     pub(crate) pid: u32,
 }
@@ -163,8 +193,35 @@ impl ChromeProcess {
         profile: PathBuf,
         deadline: Instant,
     ) -> Result<Self> {
+        Self::start(executable, headless, profile, deadline, false).await
+    }
+
+    /// Starts Chrome with the persistent profile at `profile`: its cookies,
+    /// sign-ins and site storage stay after Chrome ends. A profile that
+    /// another Chrome has open is refused; its lock is never touched.
+    pub async fn launch_persistent(
+        executable: &Path,
+        headless: bool,
+        profile: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self> {
+        if let Some(pid) = profile_owner(&profile) {
+            bail!("PROFILE_BUSY: this profile is open in another Chrome (process {pid}); close that browser or use another profile");
+        }
+        // The previous run's port file would point at a port that is gone.
+        let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+        Self::start(executable, headless, profile, deadline, true).await
+    }
+
+    async fn start(
+        executable: &Path,
+        headless: bool,
+        profile: PathBuf,
+        deadline: Instant,
+        keep: bool,
+    ) -> Result<Self> {
         availability()?;
-        if profile.exists() {
+        if profile.exists() && !keep {
             std::fs::remove_dir_all(&profile)
                 .context("Cannot remove the previous native Browser profile")?;
         }
@@ -194,6 +251,7 @@ impl ChromeProcess {
         let mut process = Self {
             child,
             profile: Some(profile),
+            keep,
             ws_url: String::new(),
             pid,
         };
@@ -226,8 +284,18 @@ impl ChromeProcess {
         }
     }
 
-    /// Ends the whole process group and removes the private profile.
+    /// Ends the whole process group and removes the private profile. A
+    /// persistent profile is kept, and Chrome gets a moment to finish its
+    /// own clean exit (started by Browser.close) so sign-ins reach the disk.
     pub async fn shutdown(mut self) {
+        if self.keep {
+            for _ in 0..100 {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         self.kill_group();
         for _ in 0..100 {
             if !matches!(self.child.try_wait(), Ok(None)) {
@@ -236,6 +304,9 @@ impl ChromeProcess {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if let Some(profile) = self.profile.take() {
+            if self.keep {
+                return;
+            }
             // Chrome's helpers can still hold files for a moment after the main process exits.
             for _ in 0..40 {
                 if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {

@@ -60,7 +60,7 @@
   const SUPPORTED = {
     page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, clickAndObserve, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForAny, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
     locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, clickAndObserve, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
-    browserUse: 'args, help, close, snapshot, observe, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
+    browserUse: 'args, help, close, closeTab, detach, status, snapshot, observe, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
 
@@ -458,12 +458,13 @@
     expect: "expect(locator | page).toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle and .not; retries for up to 5 s ({timeout}) and never acts.",
     signin: "await browserUse.signInState({timeout}) returns one fixed word: account_required, password_required, credentials_required, verification_required (email_, sms_, authenticator_), device_approval_required, credentials_rejected, verification_rejected, authentication_failed, rate_limited, human_verification_required, redirecting, unknown or sign_in_form_not_detected. It reads identity frames of other sites too and never returns values or page text. It never says 'signed in': check the application's own page for that.",
     human: "goto fails with human_verification when the page asks a person to prove they are human; nothing is clicked or solved. After a person completes it in the visible browser window, browserUse.resumeAfterVerification({timeout}) waits (default 120 s) until it is gone and sends no input.",
+    profiles: "Pass profile: 'name' to the Browser call (not in code) for a persistent profile whose sign-ins, cookies and site storage stay after the browser closes; one task uses a profile at a time (PROFILE_BUSY otherwise), and a page with another profile must be closed first. Without it the page uses a temporary profile that is removed when it closes. browserUse.status() says which profile, browser and tab are in use. browserUse.close({}) ends a browser this task started (a persistent profile stays), browserUse.closeTab() closes a tab this task may close, browserUse.detach() stops controlling a tab of another browser and leaves it open. browserUse.targets() and browserUse.attach({targetId}) switch tabs; references from before a switch become STALE_REF.",
     addresses: "Addresses in results keep their route and business parameters; credentials are hidden. A value the same page may need again appears as {browser.env.NAME}: pass it back unchanged in page.goto on the same origin and path and the host puts the real value back (VARIABLE_EXPIRED or VARIABLE_MISUSE otherwise).",
   });
 
   const HELP = freeze({
     backend: 'native',
-    topics: 'call browserUse.help(topic) with one of: snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, addresses',
+    topics: 'call browserUse.help(topic) with one of: snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses',
     page: SUPPORTED.page.split(', '),
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
@@ -518,6 +519,14 @@
       return op('observe', { ...(until === undefined ? {} : { until }), ...(timeout === undefined ? {} : { timeout }) });
     },
     frames: () => op('frames', {}).then((list) => list.map(({ path, ...rest }) => rest)),
+    // Stops controlling a tab of a browser this task did not start; the tab
+    // stays open. (A browser this task started ends with close.)
+    detach: () => op('detach', {}).then(() => undefined),
+    // Closes the current tab where this task may (a tab it opened, or one of
+    // several tabs of its own browser); never the user's own tabs.
+    closeTab: () => op('closeTab', {}),
+    // Which profile, browser and tab this task uses now.
+    status: () => op('status', {}),
     targets: () => op('targets', {}),
     attach: (options) => {
       const { targetId, endpoint } = optionsOf(options);

@@ -95,6 +95,22 @@ impl Drop for Remote {
     }
 }
 
+/// The one page of the remote browser that this test did not open.
+async fn theirs_id_again(endpoint: &Endpoint, dir: &std::path::Path) -> String {
+    let mut probe = attach(endpoint, TargetChoice::NewTab, dir).await;
+    let targets = probe.run("targets", &json!({}), BUDGET).await.unwrap();
+    let id = targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["current"] == false)
+        .and_then(|t| t["targetId"].as_str())
+        .unwrap()
+        .to_owned();
+    probe.close().await;
+    id
+}
+
 async fn attach(
     endpoint: &Endpoint,
     target: TargetChoice,
@@ -200,7 +216,20 @@ async fn live_remote_endpoint_new_tab_and_existing_page() {
         .await
         .unwrap_err();
     assert_eq!(error.reason(), "invalid_target");
-    again.close().await;
+    // The user's own tab cannot be closed by closeTab; detach leaves it open.
+    let refused = again.close_tab().await.unwrap_err();
+    assert_eq!(refused.reason(), "not_allowed");
+    let status = again.run("status", &json!({}), BUDGET).await.unwrap();
+    assert_eq!(status["tab"], "attached (not opened by this task)", "{status}");
+    assert!(again.detach_page().await.is_ok());
+    let still = attach(&endpoint, TargetChoice::Existing(theirs_id_again(&endpoint, dir.path()).await), dir.path()).await;
+    assert_eq!(still.target_id().is_some(), true);
+    still.close().await;
+    // A tab this task opened there: closeTab closes it and ends this page.
+    let mut mine = attach(&endpoint, TargetChoice::NewTab, dir.path()).await;
+    assert!(!mine.close_tab().await.unwrap(), "the page ends with its tab");
+    mine.close().await;
+    assert!(remote.child.try_wait().unwrap().is_none(), "the remote browser keeps running");
     assert_eq!(site.count(), 1);
 }
 

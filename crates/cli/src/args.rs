@@ -700,7 +700,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<crate::vault_panel::Command>,
     },
-    /// The native Browser: diagnostics.
+    /// The native Browser: diagnostics and persistent profiles.
     Browser {
         #[command(subcommand)]
         action: BrowserCommands,
@@ -1125,6 +1125,19 @@ pub enum BrowserCommands {
         /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
+    },
+    /// The persistent Browser profiles (sign-ins, cookies, site storage) and
+    /// whether each is in use. Their contents are never read.
+    Profiles {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a persistent Browser profile and everything signed in with it.
+    DeleteProfile {
+        name: String,
+        /// Confirms the deletion; nothing is deleted without it.
+        #[arg(long)]
+        yes: bool,
     },
 }
 

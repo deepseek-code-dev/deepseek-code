@@ -1474,3 +1474,37 @@ async fn live_v2_compact_output_and_stats() -> Result<()> {
     run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
     Ok(())
 }
+
+/// v2 Task 6 through the Browser tool: a persistent profile keeps a sign-in
+/// across close, the session remembers its choice, `dcl browser profiles`
+/// lists it, and deletion waits for an explicit request.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_v2_profiles_through_the_tool() -> Result<()> {
+    let site = browser_fixtures::start();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let run = |input: Value| {
+        let root = root.clone();
+        async move { native::execute(&root, "live-v2p", &input, false, None).await }
+    };
+    let text = |r: &Result<Value>| match r {
+        Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+        Err(e) => format!("{e:#}"),
+    };
+    let set = text(&run(json!({"code":"await page.goto(browserUse.args.url); return (await browserUse.status()).profile","args":{"url":site.url("/cookie/set")},"profile":"shop"})).await);
+    ensure!(set.ends_with("shop"), "{set}");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    let back = text(&run(json!({"code":"await page.goto(browserUse.args.url); return await page.textContent('#cookie')","args":{"url":site.url("/cookie/get")}})).await);
+    ensure!(back == "persisted", "the profile kept the cookie: {back}");
+    let mismatch = text(&run(json!({"code":"return 1","profile":"temporary"})).await);
+    ensure!(mismatch.contains("PROFILE_MISMATCH"), "{mismatch}");
+    let listed = crate::tools::browser_profiles(&root, false)?;
+    ensure!(listed.contains("shop") && listed.contains("in use"), "{listed}");
+    ensure!(crate::tools::browser_delete_profile(&root, "shop").is_err(), "not while in use");
+    run(json!({"code":"await browserUse.close({}); return 1","ensure_page":false})).await?;
+    crate::tools::browser_delete_profile(&root, "shop")?;
+    ensure!(!crate::tools::browser_profiles(&root, false)?.contains("shop"));
+    Ok(())
+}

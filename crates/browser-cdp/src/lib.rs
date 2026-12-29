@@ -84,6 +84,9 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("clickAndObserve", true),
     ("resumeAfterVerification", false),
     ("attach", false),
+    ("detach", false),
+    ("closeTab", true),
+    ("status", false),
 ];
 
 pub fn may_change_page(op: &str) -> bool {
@@ -120,6 +123,12 @@ pub enum PageSource {
         options: LaunchOptions,
         profile: PathBuf,
     },
+    /// Launch Chrome with the persistent profile at `profile`, which stays
+    /// (sign-ins, cookies, site storage) when the page closes.
+    LaunchPersistent {
+        options: LaunchOptions,
+        profile: PathBuf,
+    },
     /// Attach to a configured CDP endpoint, local or remote.
     Attach {
         endpoint: Endpoint,
@@ -137,6 +146,8 @@ pub struct ControlledPage {
     shots: u32,
     grants: Grants,
     stats: Stats,
+    /// The persistent profile this page's browser uses, for status.
+    profile_name: Option<String>,
 }
 
 /// Where this page's time went, for diagnostics only: counts and
@@ -204,6 +215,16 @@ impl Stats {
 }
 
 impl ControlledPage {
+    /// Names the persistent profile of this page's browser (status only).
+    pub fn set_profile_name(&mut self, name: Option<String>) {
+        self.profile_name = name;
+    }
+
+    /// The persistent profile this page's browser uses, if any.
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile_name.as_deref()
+    }
+
     /// What the host allows this page beyond the defaults.
     pub fn set_grants(&mut self, grants: Grants) {
         self.grants = grants;
@@ -217,6 +238,9 @@ impl ControlledPage {
         match source {
             PageSource::Launch { options, profile } => {
                 Self::launch(options, profile.clone(), screenshots).await
+            }
+            PageSource::LaunchPersistent { options, profile } => {
+                Self::launch_with(options, profile.clone(), screenshots, true).await
             }
             PageSource::Attach {
                 endpoint,
@@ -259,6 +283,7 @@ impl ControlledPage {
                 connect_ms: started.elapsed().as_millis() as u64,
                 ..Stats::default()
             },
+            profile_name: None,
         })
     }
 
@@ -313,11 +338,22 @@ impl ControlledPage {
         profile: PathBuf,
         screenshots: PathBuf,
     ) -> Result<Self> {
+        Self::launch_with(options, profile, screenshots, false).await
+    }
+
+    async fn launch_with(
+        options: &LaunchOptions,
+        profile: PathBuf,
+        screenshots: PathBuf,
+        persistent: bool,
+    ) -> Result<Self> {
         let started = Instant::now();
         let deadline = Instant::now() + options.startup_timeout;
-        let chrome =
-            chrome::ChromeProcess::launch(&options.executable, options.headless, profile, deadline)
-                .await?;
+        let chrome = if persistent {
+            chrome::ChromeProcess::launch_persistent(&options.executable, options.headless, profile, deadline).await?
+        } else {
+            chrome::ChromeProcess::launch(&options.executable, options.headless, profile, deadline).await?
+        };
         let launched = Instant::now();
         let driver = match tokio::time::timeout_at(
             deadline.into(),
@@ -349,6 +385,7 @@ impl ControlledPage {
                 connect_ms: launched.elapsed().as_millis() as u64,
                 ..Stats::default()
             },
+            profile_name: None,
         })
     }
 
@@ -559,6 +596,26 @@ impl ControlledPage {
                     timeout(ACTION_TIMEOUT)?,
                 )
                 .await;
+        }
+        if op == "status" {
+            let driver = self.driver()?;
+            let (browser, tab) = match driver.ownership {
+                cdp::Ownership::Browser => ("started by this task", "this task's"),
+                cdp::Ownership::Tab => ("configured by the host", "opened by this task"),
+                cdp::Ownership::Attached => ("configured by the host", "attached (not opened by this task)"),
+            };
+            let profile = match (&self.profile_name, self.chrome.is_some()) {
+                (Some(name), _) => name.clone(),
+                (None, true) => "temporary (removed when the page closes)".into(),
+                (None, false) => "the configured browser's own".into(),
+            };
+            return Ok(json!({
+                "profile": profile,
+                "browser": browser,
+                "tab": tab,
+                "targetId": driver.target_id(),
+                "url": driver.show_url(driver.read("location.href").await.ok().as_ref().and_then(Value::as_str).unwrap_or_default()),
+            }));
         }
         if op == "attach" {
             let id = text("targetId")?.to_owned();
@@ -867,8 +924,67 @@ impl ControlledPage {
         self.close().await;
     }
 
-    /// Closes what this host owns: its Chrome and private profile, or the tab
-    /// it opened. An attached page is only detached.
+    /// browserUse.detach(): stops controlling a page of a browser this host
+    /// did not start; the tab and the browser stay as they are. A browser
+    /// this host started has nothing to detach from (close ends it).
+    pub async fn detach_page(mut self) -> Result<(), (Self, OpError)> {
+        if self.chrome.is_some() {
+            return Err((self, OpError::NotSent {
+                reason: "not_allowed",
+                message: "this task started its own browser; browserUse.close({}) ends it (nothing was detached)".into(),
+            }));
+        }
+        if let Some(mut driver) = self.driver.take() {
+            driver.keep_tab();
+            driver.close().await;
+        }
+        Ok(())
+    }
+
+    /// Closes the current tab where this task may: a tab it opened, or one
+    /// of several tabs of a browser it started (control moves to another of
+    /// them). Returns whether this task still has a page.
+    pub async fn close_tab(&mut self) -> Result<bool, OpError> {
+        let driver = self.driver.as_mut().ok_or(OpError::NotSent {
+            reason: "no_page",
+            message: "the page is closed".into(),
+        })?;
+        match driver.ownership {
+            cdp::Ownership::Attached => Err(OpError::NotSent {
+                reason: "not_allowed",
+                message: "this tab was not opened by this task; browserUse.detach() stops controlling it and leaves it open (nothing was closed)".into(),
+            }),
+            cdp::Ownership::Tab => Ok(false),
+            cdp::Ownership::Browser => {
+                let own = driver.target_id();
+                let others: Vec<String> = driver
+                    .targets()
+                    .await
+                    .map_err(|e| OpError::Failed { reason: "cdp_error", message: format!("{e:#}") })?
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t["type"] == "page" && t["targetId"].as_str() != Some(own.as_str()))
+                    .filter_map(|t| t["targetId"].as_str().map(str::to_owned))
+                    .collect();
+                let Some(next) = others.first() else {
+                    return Ok(false);
+                };
+                driver
+                    .browser_call("Target.closeTarget", json!({"targetId": own}))
+                    .await
+                    .map_err(|e| OpError::OutcomeUnknown(format!("closing the tab was sent but not confirmed: {e:#}")))?;
+                driver
+                    .use_target_keeping(next, true)
+                    .await
+                    .map_err(|e| OpError::Failed { reason: "cdp_error", message: format!("the tab closed; switching to another tab failed: {e:#}") })?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Closes what this host owns: its Chrome (and a temporary profile), or
+    /// the tab it opened. An attached page is only detached.
     pub async fn close(mut self) {
         if let Some(driver) = self.driver.take() {
             driver.close().await;
