@@ -26,10 +26,18 @@ browser-use -e 'return await page.url()'   # same tab as the call before
 browser-use stop                     # clean quit; --delete-profile also removes cookies
 ```
 
-`start` launches a Chrome that outlives the command (its own session, a
-persistent profile under `$BROWSER_USE_HOME`, `$XDG_STATE_HOME/browser-use`
-or `~/.local/state/browser-use`, named by `--session NAME`, default
-`default`). Every later call without `--endpoint` runs in that browser on the
+`start` launches a Chrome that outlives the command. `--session NAME` (default
+`default`) uses the same persistent profile as dcl Browser's `profile: "NAME"`:
+`~/.local/state/browsers/profiles/NAME`. If set, `$XDG_STATE_HOME` replaces
+`~/.local/state`; `$BROWSER_USE_HOME` takes priority and puts profiles in
+`$BROWSER_USE_HOME/profiles/NAME`. CLI session files remain in `browser-use`
+under the state directory or directly under `$BROWSER_USE_HOME`. Before upgrading,
+stop Chrome and move each old `NAME-profile` folder to the new `profiles/NAME`
+without overwriting existing data. On Linux, if a profile used the system keyring,
+keep that store by placing an empty `.use-system-keyring` file in the profile root.
+
+Close one browser before opening the profile in the other host. `--delete-profile`
+removes the data for both. Every later call without `--endpoint` runs in that browser on the
 same tab (`--new-tab` for another), one call at a time per session (a second
 concurrent call gets `kind: "busy"`). Downloads go to
 `<home>/<session>-downloads`. `status` shows the session. `stop` asks Chrome to quit cleanly, so
@@ -48,8 +56,9 @@ The script is not Node.js: it runs in QuickJS with `page`, locators,
   0 success, 1 failure, 3 outcome unknown, 4 human verification.
 - `browser-use snapshot [--session NAME]` prints the managed page as
   `browserUse.snapshot()` sees it.
-- `browser-use profiles` lists the managed sessions with their profile
-  folder and whether their Chrome runs; `browser-use extensions [--session
+- `browser-use profiles` lists shared profile directories even after `stop`.
+  `running` means the CLI controls Chrome; `in_use` includes other owners
+  such as dcl. `browser-use extensions [--session
   NAME]` lists the managed browser's extensions and their options/popup
   pages.
 - `browser-use doctor [--session NAME]` checks Chrome (path and version),

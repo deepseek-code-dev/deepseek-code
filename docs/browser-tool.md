@@ -197,9 +197,16 @@ reference is returned.
 Per session under the data directory: `state/browser-native/<sha256>.json`
 (binding), `.lock` (owner lock), `-profile` (temporary profile, removed on
 close), `-downloads`, `-stats.json` (counts and durations only, see
-`dcl browser stats`); persistent profiles under
-`state/browser-native/profiles/NAME` with `NAME.extensions.json` beside them;
-screenshots and PDFs under `cache/tool-outputs/browser-native/`.
+`dcl browser stats`); screenshots and PDFs under `cache/tool-outputs/browser-native/`.
+
+Persistent profiles live outside the dcl data directory at
+`~/.local/state/browsers/profiles/NAME` (`$XDG_STATE_HOME/browsers/profiles/NAME`
+or, with higher priority, `$BROWSER_USE_HOME/profiles/NAME`). `NAME.extensions.json`
+and `NAME.lock` sit beside the profile. Close the browser before switching
+between `profile: "NAME"` and `browser-use start --session NAME`. They share
+site data, not tabs. Deleting a profile from either host removes it for both.
+For older installations, move `state/browser-native/profiles/NAME` and its
+extension settings while browsers are stopped. Never merge same-name folders.
 
 ## Standalone command
 

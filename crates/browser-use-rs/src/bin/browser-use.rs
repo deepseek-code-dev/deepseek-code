@@ -11,6 +11,7 @@ use browser_use_rs::MAX_UPLOAD_BYTES;
 use browser_use_rs::{
     connect::{ALLOW_REMOTE_ENV, ENDPOINT_ENV},
     script::{self, PageSlot, ScriptFailure},
+    session,
     Cancellation, ControlledPage, Endpoint, Grants, LaunchOptions, PageSource, TargetChoice,
 };
 use serde_json::{json, Value};
@@ -59,8 +60,9 @@ OUTPUT (run)
   lines.
 
 start   Starts a Chrome that keeps running after this command exits (managed
-        session NAME, default "default"; persistent profile under
-        $BROWSER_USE_HOME, $XDG_STATE_HOME/browser-use or ~/.local/state/browser-use).
+        session NAME, default "default"). Shares NAME with dcl Browser at
+        ~/.local/state/browsers/profiles/NAME ($XDG_STATE_HOME/browsers/profiles
+        or $BROWSER_USE_HOME/profiles when set). Only one browser at a time.
         Prints {"endpoint":…,"pid":…}. If it is already running, reuses it.
         --extension DIR loads that unpacked extension (repeatable) and lets
         scripts open its chrome-extension:// pages; the reply lists the IDs.
@@ -77,10 +79,10 @@ run     Without --endpoint and without DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT,
         a second concurrent call gets kind "busy". The code comes from -e,
         --file, or stdin (a heredoc), so `browser-use <<'EOF'` is enough.
         An exact repeat of a script whose outcome was unknown is refused.
-stop    Ends the managed Chrome; --delete-profile also removes its profile.
+stop    Ends the managed Chrome; --delete-profile also removes the shared profile.
 status  Shows the managed session and whether its Chrome is running.
 snapshot  The managed session's page as browserUse.snapshot() sees it.
-profiles  Every managed session, its profile folder and whether it runs.
+profiles  Shared profiles, including stopped ones, and whether they are in use.
 extensions  The managed browser's extensions and their options/popup pages.
 doctor  Chrome, user, display and endpoint checks, and the session's state
         (profile, tab, page title and masked address); exit 1 on a problem.
@@ -268,7 +270,7 @@ fn grants(o: &Options, saved: Option<&ManagedState>) -> Result<Grants> {
     Ok(Grants {
         upload_dir,
         staging_dir: Some(managed.staging().dir),
-        protected: managed.profiles(),
+        protected: managed.protected(),
         uploads_off: false,
         // A browser `start` launched runs on this machine; any other browser
         // gets the files' bytes through the page.
@@ -811,17 +813,14 @@ struct ManagedState {
 struct Managed {
     name: String,
     dir: PathBuf,
+    profiles: PathBuf,
 }
 
 impl Managed {
     fn new(name: Option<&str>) -> Result<Self> {
         let name = name.unwrap_or("default");
         ensure!(
-            !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            session::valid_session_name(name),
             "--session must be 1-64 letters, digits, - or _"
         );
         let dir = match std::env::var_os("BROWSER_USE_HOME").filter(|v| !v.is_empty()) {
@@ -842,6 +841,7 @@ impl Managed {
         Ok(Self {
             name: name.to_owned(),
             dir,
+            profiles: session::shared_profiles_dir().context("No home for browser profiles")?,
         })
     }
 
@@ -860,14 +860,19 @@ impl Managed {
         }
     }
 
-    /// Every managed Chrome profile here: never uploaded.
-    fn profiles(&self) -> Vec<PathBuf> {
+    /// Protect both the shared root and any pre-migration CLI profiles.
+    fn protected(&self) -> Vec<PathBuf> {
         std::fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_dir() && p.to_string_lossy().ends_with("-profile"))
+            .chain(std::iter::once(
+                self.profiles
+                    .canonicalize()
+                    .unwrap_or_else(|_| self.profiles.clone()),
+            ))
             .collect()
     }
 
@@ -939,6 +944,7 @@ async fn start(o: Options) -> Result<i32> {
             return Ok(0);
         }
     }
+    let _profile_lock = session::lock_profile(&managed.profiles, &managed.name)?;
     // Started again: the extensions it had come back with their settings
     // (`--no-extensions` starts without them; the profile keeps them).
     let remembered = managed.file(".extensions");
@@ -964,7 +970,7 @@ async fn start(o: Options) -> Result<i32> {
             "No display for a visible Chrome: set DISPLAY or WAYLAND_DISPLAY, or pass --headless"
         );
     }
-    let profile = managed.file("-profile");
+    let profile = managed.profiles.join(&managed.name);
     let (pid, ws) = browser_use_rs::chrome::launch_detached(
         &options.executable,
         o.headless,
@@ -1052,14 +1058,10 @@ async fn stop(o: Options) -> Result<i32> {
     }
     let _ = std::fs::remove_file(managed.file(".json"));
     if o.delete_profile {
-        let _ = std::fs::remove_file(managed.file(".extensions"));
-        let profile = managed.file("-profile");
-        for _ in 0..40 {
-            if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        if managed.profiles.join(&managed.name).try_exists()? {
+            session::delete_profile_in(&managed.profiles, &managed.name)?;
         }
+        let _ = std::fs::remove_file(managed.file(".extensions"));
     }
     let reply = json!({"ok": true, "session": managed.name, "stopped": was_running, "profileDeleted": o.delete_profile});
     println!("{reply}");
@@ -1078,22 +1080,38 @@ async fn status(o: Options) -> Result<i32> {
     Ok(0)
 }
 
-/// `browser-use profiles`: the managed sessions, each with its persistent
-/// profile. Never reads the profiles' contents.
+/// `stop` removes the CLI session JSON, not the shared profile directory.
 fn profiles(o: Options) -> Result<i32> {
     let home = Managed::new(None)?;
     let mut list = Vec::new();
-    for entry in std::fs::read_dir(&home.dir)?.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        let Some(name) = file.strip_suffix(".json") else { continue };
-        let Ok(managed) = Managed::new(Some(name)) else { continue };
-        let Ok(Some(state)) = managed.load() else { continue };
-        list.push(json!({"session": name, "running": managed.running(&state), "profile": state.profile, "headless": state.headless, "extensions": state.extensions.len()}));
+    for info in session::list_profiles_in(&home.profiles) {
+        let managed = Managed::new(Some(&info.name))?;
+        let profile = home.profiles.join(&info.name);
+        let state = managed
+            .load()?
+            .filter(|s| s.profile == profile && managed.running(s));
+        list.push(json!({
+            "session": info.name, "profile": profile, "running": state.is_some(),
+            "in_use": info.in_use || state.is_some(),
+            "headless": state.as_ref().map(|s| s.headless),
+            "extensions": state.as_ref().map_or(0, |s| s.extensions.len()),
+        }));
     }
-    list.sort_by(|a, b| a["session"].as_str().cmp(&b["session"].as_str()));
     if o.output.as_deref() == Some("compact") {
         for p in &list {
-            println!("{:<20}{:<10}{}", p["session"].as_str().unwrap_or_default(), if p["running"] == true { "running" } else { "stopped" }, p["profile"].as_str().unwrap_or_default());
+            let status = if p["running"] == true {
+                "running"
+            } else if p["in_use"] == true {
+                "in use"
+            } else {
+                "stopped"
+            };
+            println!(
+                "{:<20}{:<10}{}",
+                p["session"].as_str().unwrap_or_default(),
+                status,
+                p["profile"].as_str().unwrap_or_default()
+            );
         }
     } else {
         println!("{}", json!({"ok": true, "profiles": list}));
@@ -1244,7 +1262,7 @@ fn upload(o: Options) -> Result<i32> {
             o.name.is_none() || o.positional.len() == 1,
             "--name renames one file only"
         );
-        let protected = managed.profiles();
+        let protected = managed.protected();
         let files: Vec<Value> = o
             .positional
             .iter()
