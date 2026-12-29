@@ -236,7 +236,9 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
     let conn = &bus.conn;
     let s = &win.summary;
     if win.ambiguous_geometry {
-        return Err(axerr("indistinguishable X11 windows for this PID"));
+        return Err(CuaError::NotFound(
+            "indistinguishable X11 windows for this PID".into(),
+        ));
     }
     let mut matched = None;
     // AccessKit windows have no name of their own. Their position alone decides,
@@ -275,7 +277,9 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
                 continue;
             }
             if matched.replace(window).is_some() {
-                return Err(axerr("multiple matching AT-SPI windows"));
+                return Err(CuaError::NotFound(
+                    "multiple matching AT-SPI windows".into(),
+                ));
             }
         }
     }
@@ -284,7 +288,7 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
     }
     matched.ok_or_else(|| {
         if registered {
-            axerr(format!(
+            CuaError::NotFound(format!(
                 "no unique title and geometry match for PID {} window {}",
                 s.pid, s.window_id
             ))
@@ -374,7 +378,9 @@ async fn observe(
         }
         tree = walk(bus, win, max_nodes, max_depth, true, details).await?;
     }
-    Ok((tree.nodes, tree.truncated))
+    // A second walk may still have lost controls. Do not certify a negative
+    // search result from a tree that changed during the final read.
+    Ok((tree.nodes, tree.truncated || tree.changed))
 }
 
 async fn walk(
@@ -425,11 +431,12 @@ async fn walk_from(
             continue;
         }
         let acc = proxy(conn, &obj, ACCESSIBLE).await?;
-        let base = async {
-            let mut role = String::new();
+        // Read the role alongside the other independent properties. AccessKit
+        // needs numeric roles, so remember its first UnknownMethod response.
+        let read_role = async {
             if !numeric_roles {
-                match acc.call("GetRoleName", &()).await {
-                    Ok(name) => role = name,
+                match acc.call::<_, _, String>("GetRoleName", &()).await {
+                    Ok(name) => return Ok(name),
                     Err(zbus::Error::MethodError(name, ..))
                         if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
                     {
@@ -438,17 +445,18 @@ async fn walk_from(
                     Err(error) => return Err(control_err(error)),
                 }
             }
-            if numeric_roles {
-                role = role_name(acc.call("GetRole", &()).await.map_err(control_err)?).into();
-            }
-            let (name, state, rect, children) = tokio::join!(
+            Ok(role_name(acc.call("GetRole", &()).await.map_err(control_err)?).into())
+        };
+        let base = async {
+            let (role, name, state, rect, children) = tokio::join!(
+                read_role,
                 acc.get_property::<String>("Name"),
                 acc.call::<_, _, Vec<u32>>("GetState", &()),
                 extents(conn, &obj),
                 acc.call::<_, _, Vec<Object>>("GetChildren", &()),
             );
             Ok((
-                role,
+                role?,
                 name.map_err(control_err)?,
                 state.map_err(control_err)?,
                 rect,
@@ -524,10 +532,13 @@ async fn walk_from(
                     nodes[index].actions = names;
                 }
             }
-            if probes.len() < 16 {
-                let (conn, obj, index) = (conn.clone(), obj.clone(), nodes.len() - 1);
-                probes.spawn(async move { (index, action_names(&conn, &obj).await) });
+            if probes.len() >= 16 {
+                if let Some(Ok((index, names))) = probes.join_next().await {
+                    nodes[index].actions = names;
+                }
             }
+            let (conn, obj, index) = (conn.clone(), obj.clone(), nodes.len() - 1);
+            probes.spawn(async move { (index, action_names(&conn, &obj).await) });
         }
         if depth >= max_depth {
             truncated |= !children.is_empty();
@@ -550,7 +561,9 @@ async fn walk_from(
         }
     }
     if nodes.len() <= 1 && !truncated {
-        return Err(axerr("matched window exposes no controls"));
+        return Err(CuaError::Unsupported(
+            "matched window exposes no controls".into(),
+        ));
     }
     while let Some(result) = probes.join_next().await {
         if let Ok((index, names)) = result {
@@ -570,8 +583,35 @@ pub(super) async fn walk_atspi_app(
     max_nodes: usize,
     max_depth: usize,
 ) -> CuaResult<(Vec<ElementNode>, bool)> {
-    let bus = registry(x11, |pid| pid == win.summary.pid).await?;
-    observe(&bus, win, max_nodes, max_depth, None).await
+    read_target(win, x11, max_nodes, max_depth)
+        .await
+        .map_err(|(_, err)| err)
+}
+
+/// Report the stage that failed, rather than inferring target readiness from
+/// another process on the same desktop or parsing a translated error string.
+pub(super) async fn read_target(
+    win: &X11WindowInfo,
+    x11: Option<&str>,
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<(Vec<ElementNode>, bool), (&'static str, CuaError)> {
+    let bus = registry(x11, |pid| pid == win.summary.pid)
+        .await
+        .map_err(|e| ("bus_unavailable", e))?;
+    let registered = bus.apps.iter().any(|(pid, _)| *pid == win.summary.pid);
+    observe(&bus, win, max_nodes, max_depth, None)
+        .await
+        .map_err(|err| {
+            let reason = match err {
+                _ if !registered => "target_not_registered",
+                CuaError::Unsupported(_) => "no_controls",
+                CuaError::StaleElement(_) => "window_changed",
+                CuaError::NotFound(_) => "window_not_matched",
+                _ => "ax_unavailable",
+            };
+            (reason, err)
+        })
 }
 
 pub(super) async fn structured_tree(

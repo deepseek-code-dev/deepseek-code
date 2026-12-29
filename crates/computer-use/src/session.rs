@@ -651,7 +651,22 @@ impl CuaSession {
                     }
                     // A failed refresh must not leave the old indexes usable.
                     self.invalidate_app(&req.app).await;
-                    let tree = self.backend.get_ax_tree(&req).await?;
+                    let read_tree = self.backend.get_ax_tree(&req);
+                    // One budget covers resolution, registry discovery, traversal,
+                    // any stale-window retry and the final identity check.
+                    let tree = if let Some(value) = args.get("ax_timeout_ms") {
+                        let ms = value
+                            .as_u64()
+                            .filter(|ms| (1..=120_000).contains(ms))
+                            .ok_or_else(|| {
+                                CuaError::InvalidArgument("AX timeout must be 1..120000 ms".into())
+                            })?;
+                        tokio::time::timeout(Duration::from_millis(ms), read_tree)
+                            .await
+                            .map_err(|_| CuaError::Platform("AX wait timed out".into()))??
+                    } else {
+                        read_tree.await?
+                    };
                     let read = tree.nodes.len();
                     let limit = req.effective_max_nodes();
                     let reason = if read == 0 || read != tree.snapshot.elements.len() {
@@ -913,7 +928,7 @@ fn outcome_to_dispatch(mut outcome: ActionOutcome) -> CuaResult<ToolDispatchResu
 }
 
 fn snapshot_to_json(snap: &AppSnapshot, screenshot: Option<&ScreenshotPayload>) -> Value {
-    json!({
+    let mut value = json!({
         "app": snap.app,
         "pid": snap.pid,
         "window_id": snap.window_id,
@@ -927,7 +942,21 @@ fn snapshot_to_json(snap: &AppSnapshot, screenshot: Option<&ScreenshotPayload>) 
         "element_count": snap.elements.len(),
         "rendered_tree": snap.rendered_tree,
         "notes": snap.notes,
-    })
+    });
+    if snap.include_ax {
+        let status = if snap.tree_truncated {
+            "truncated"
+        } else if snap.elements.is_empty() {
+            snap.notes
+                .iter()
+                .find_map(|n| n.strip_prefix("ax_status:"))
+                .unwrap_or("unavailable")
+        } else {
+            "ok"
+        };
+        value["ax_status"] = json!(status);
+    }
+    value
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> CuaResult<&'a str> {

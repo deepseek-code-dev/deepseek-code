@@ -244,6 +244,34 @@ async fn content_modified_retries_once_resyncs_and_preserves_pool_and_progress()
 }
 
 #[tokio::test]
+async fn rust_analyzer_waits_for_initial_status_even_if_answer_arrives_first() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sample.rs"), "fn sample() {}").unwrap();
+    let script = SERVER
+        .replace(
+            "capabilities:{}",
+            "capabilities:{},serverInfo:{name:'rust-analyzer'}",
+        )
+        .replace(
+            "if(m.method==='exit')",
+            r#"
+    if(m.method==='textDocument/hover') {
+      if (!global.indexed) {
+        send({id:m.id,result:null});
+        global.indexed=true;
+        send({method:'experimental/serverStatus',params:{quiescent:true}});
+      } else send({id:m.id,result:{contents:'sample'}});
+      continue;
+    }
+    if(m.method==='exit')"#,
+        );
+    let input = json!({"filePath":"sample.rs","server":"node","args":["-e",script],"operation":"hover","line":1,"character":4,"reuse":false});
+    let found = execute(input, dir.path().to_str().unwrap()).await.unwrap();
+    assert_eq!(found["complete"], true);
+    assert_eq!(found["result"]["contents"], "sample");
+}
+
+#[tokio::test]
 async fn an_answer_given_while_indexing_is_asked_again_when_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("sample.ts"), "text").unwrap();
@@ -352,8 +380,30 @@ async fn missing_rust_analyzer_reports_fix_and_original_request_can_be_retried()
 }
 
 #[test]
+fn external_rust_analysis_uses_nearest_manifest_without_overriding_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("session");
+    let project = dir.path().join("external");
+    let file = project.join("src/lib.rs");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(dir.path().join("Cargo.toml"), "[workspace]").unwrap();
+    std::fs::write(project.join("Cargo.toml"), "[package]").unwrap();
+    let mut input = json!({"server":"rust-analyzer","language_id":"rust"});
+    assert_eq!(session::analysis_root(&input, &root, &file), project);
+    assert_eq!(
+        session::analysis_root(&input, dir.path(), &file),
+        dir.path()
+    );
+    input["workspace_folder"] = json!("configured");
+    assert_eq!(session::analysis_root(&input, &root, &file), root);
+    let other = json!({"server":"custom","language_id":"rust"});
+    assert_eq!(session::analysis_root(&other, &root, &file), root);
+}
+
+#[test]
 fn rust_defaults_avoid_compilation_but_allow_reload() {
     let options = servers::initialization_options(servers::by_id("rust").unwrap()).unwrap();
+    assert_eq!(options["cachePriming"]["enable"], false);
     assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
     assert_eq!(options["cargo"]["autoreload"], true);
     assert_eq!(options["procMacro"]["enable"], false);
@@ -521,6 +571,38 @@ async fn plugin_configuration_reuses_server_and_syncs_changed_documents() {
     assert_eq!(change["params"]["textDocument"]["version"], 2);
     assert_eq!(change["params"]["contentChanges"][0]["text"], "changed");
     assert!(protocol.iter().any(|m| m["method"] == "exit"));
+}
+
+#[tokio::test]
+#[ignore = "requires rust-analyzer and an external Rust method call site"]
+async fn installed_rust_analyzer_resolves_external_call() {
+    let cwd = std::env::var("LSP_TEST_WORKSPACE").unwrap();
+    let file = std::env::var("LSP_TEST_FILE").unwrap();
+    let line: u32 = std::env::var("LSP_TEST_LINE").unwrap().parse().unwrap();
+    let character: u32 = std::env::var("LSP_TEST_CHARACTER")
+        .unwrap()
+        .parse()
+        .unwrap();
+    for operation in [
+        "documentSymbol",
+        "goToDefinition",
+        "findReferences",
+        "hover",
+    ] {
+        let input = json!({"filePath":file,"operation":operation,"line":line,"character":character,"reuse":operation!="hover"});
+        let reply = execute(input, &cwd).await.unwrap();
+        if operation != "documentSymbol" {
+            assert_eq!(reply["complete"], true, "{reply}");
+        }
+        let result = &reply["result"];
+        assert!(!result.is_null() && result != &json!([]), "{reply}");
+        if operation != "documentSymbol" {
+            eprintln!(
+                "{operation}: {}",
+                result.to_string().chars().take(480).collect::<String>()
+            );
+        }
+    }
 }
 
 #[tokio::test]

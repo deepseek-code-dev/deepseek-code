@@ -59,6 +59,38 @@ const CUA_PRELUDE_JS: &str = r#"
     return id;
   }
 
+  function searchInfo(snap) {
+    const status = snap.ax_status || (snap.tree_truncated ? 'truncated' : snap.element_count ? 'ok' : 'unavailable');
+    return compact({ status, complete: status === 'ok', scanned: snap.element_count,
+      tree_truncated: !!snap.tree_truncated, notes: snap.notes || [],
+      pid: snap.pid, window_id: snap.window_id, profile: snap.profile });
+  }
+
+  function searchResult(snap, query) {
+    let matches = snap.matches;
+    if (!Array.isArray(matches)) {
+      // Older desktop helpers expose only the password-safe rendered lines.
+      matches = [];
+      for (const raw of (snap.rendered_tree || '').split('\n')) {
+        const line = raw.trim();
+        const m = line.match(/^\[(\d+)\]\s+(\S+)/);
+        if (m && line.toLowerCase().includes(query)) matches.push({index: Number(m[1]), role: m[2], line});
+      }
+    }
+    return {...searchInfo(snap), matches};
+  }
+
+  function waitOptions(opts) {
+    const {timeoutMs = 5000, intervalMs = 150} = opts;
+    for (const [key, value, min, max] of [['timeoutMs', timeoutMs, 1, 120000], ['intervalMs', intervalMs, 50, 5000]]) {
+      if (!Number.isInteger(value) || value < min || value > max) {
+        const received = typeof value === 'number' ? `${value} ms` : typeof value;
+        throw RangeError(`waitForAX ${key}: received ${received}; expected an integer in ${min}..${max} ms`);
+      }
+    }
+    return {timeoutMs, intervalMs};
+  }
+
   function bindApp(appName, defaultWindowId) {
     const resolveWid = (opts) => windowId(opts, defaultWindowId);
     let screenshot;
@@ -84,6 +116,8 @@ const CUA_PRELUDE_JS: &str = r#"
           max_tree_depth: opts.maxTreeDepth || opts.max_tree_depth,
           text_limit: opts.textLimit || opts.text_limit,
           element_query: opts.elementQuery,
+          fallback_screenshot: opts.fallbackScreenshot,
+          profile: opts.profile === true ? true : undefined,
           settle: opts.settle === true ? true : undefined,
           change_ms: opts.changeMs,
           timeout_ms: opts.timeoutMs,
@@ -98,30 +132,29 @@ const CUA_PRELUDE_JS: &str = r#"
       async getAXState(opts = {}) {
         return await this.getState({ ...opts, includeAX: true, includeScreenshot: false });
       },
+      async diagnostics(opts = {}) {
+        const snap = await this.getAXState({...opts, fallbackScreenshot: false});
+        return {...searchInfo(snap), ax_ready: snap.element_count > 0};
+      },
       async getAXTree(opts = {}) {
         const tree = await call('get_app_state', compact({
           app: appName, window_id: resolveWid(opts), structured: true,
           include_ax: true, include_screenshot: false, disable_diffing: true,
           max_tree_nodes: opts.maxTreeNodes, max_tree_depth: opts.maxTreeDepth,
           text_limit: opts.textLimit,
+          ax_timeout_ms: opts.timeoutMs,
         }));
         if (!Array.isArray(tree.nodes) || !tree.nodes.length || tree.tree_truncated ||
             tree.nodes.length !== tree.element_count) throw Error('Incomplete structured AX tree');
         return tree;
       },
       async waitForAX(predicate, opts = {}) {
-        const { timeoutMs = 5000, intervalMs = 150 } = opts;
+        const {timeoutMs, intervalMs} = waitOptions(opts);
         if (typeof predicate !== 'function') throw TypeError('waitForAX requires a predicate function');
-        for (const [key, value, min, max] of [['timeoutMs', timeoutMs, 1, 120000], ['intervalMs', intervalMs, 50, 5000]]) {
-          if (!Number.isInteger(value) || value < min || value > max) {
-            const received = typeof value === 'number' ? `${value} ms` : typeof value;
-            throw RangeError(`waitForAX ${key}: received ${received}; expected an integer in ${min}..${max} ms`);
-          }
-        }
         const deadline = Date.now() + timeoutMs;
         let identity;
         while (Date.now() < deadline) {
-          const tree = await this.getAXTree(opts);
+          const tree = await this.getAXTree({...opts, timeoutMs: Math.max(1, deadline - Date.now())});
           const current = JSON.stringify([tree.pid, tree.window_id, tree.nodes[0].id]);
           if (identity && current !== identity) throw Error('AX window changed while waiting');
           identity = current;
@@ -140,26 +173,58 @@ const CUA_PRELUDE_JS: &str = r#"
       async getAXStateAndScreenshot(opts = {}) {
         return await this.getState({ ...opts, includeAX: true, includeScreenshot: true });
       },
-      async findElements(query, opts = {}) {
+      async findElementsDetailed(query, opts = {}) {
         const q = String(query || '').trim().toLowerCase();
-        const snap = await this.getAXState({ ...opts, disableDiffing: true, elementQuery: q });
-        if (Array.isArray(snap.matches)) return snap.matches;
-        // Older desktop helpers only return the rendered tree.
-        const tree = typeof snap.rendered_tree === 'string' ? snap.rendered_tree : '';
-        const matches = [];
-        for (const rawLine of tree.split('\n')) {
-          const line = rawLine.trim();
-          const m = line.match(/^\[(\d+)\]\s+(\S+)(.*)$/);
-          if (!m) continue;
-          if (!q || line.toLowerCase().includes(q)) {
-            matches.push({
-              index: Number(m[1]),
-              role: m[2],
-              line,
-            });
-          }
+        const snap = await this.getAXState({ ...opts, disableDiffing: true, elementQuery: q,
+          fallbackScreenshot: opts.fallbackScreenshot === true });
+        const result = searchResult(snap, q);
+        if (opts.strict && !result.complete) throw Error(`Incomplete AX search: ${result.status} (${result.scanned} controls)`);
+        return result;
+      },
+      async findElements(query, opts = {}) {
+        const result = await this.findElementsDetailed(query, opts);
+        if (!result.complete) baseWrite(`Incomplete AX search: ${result.status} (${result.scanned} controls); check app.diagnostics()`);
+        return result.matches;
+      },
+      async snapshot(opts = {}) {
+        const {matches, ...info} = await this.findElementsDetailed('', opts);
+        const lines = matches.map(m => m.line.toLowerCase());
+        return Object.freeze({...info, find(query) {
+          const q = String(query || '').trim().toLowerCase();
+          return matches.filter((_, i) => lines[i].includes(q));
+        }});
+      },
+      async findMany(queries, opts = {}) {
+        if (!Array.isArray(queries) || !queries.length || !queries.every(q => typeof q === 'string' && q.trim()))
+          throw TypeError('findMany requires a nonempty array of nonempty strings');
+        const {find, ...info} = await this.snapshot(opts);
+        return {...info, results: queries.map(query => ({query, matches: find(query)}))};
+      },
+      async clickAndWait({target, expect, ...opts}) {
+        // Only act on a unique, exact, enabled primary action in a complete tree.
+        waitOptions(opts);
+        for (const item of [target, expect]) {
+          if (typeof item?.name !== 'string' || !item.name.trim() || typeof item.role !== 'string' || !item.role.trim())
+            throw TypeError('clickAndWait requires target and expect with exact name and role');
         }
-        return matches;
+        const is = item => n => n.name === item.name && n.role === item.role && !n.text_truncated && !n.is_password;
+        const before = await this.getAXTree({...opts, textLimit: 'max'});
+        const hits = before.nodes.filter(is(target));
+        if (hits.length !== 1 || !hits[0].enabled || !hits[0].primary_action || before.nodes.some(is(expect)))
+          return {delivered:false, verified:false, candidates:hits.length, reason:'precondition_failed'};
+        const windowId = before.window_id;
+        const action = await this.click(hits[0].index, {windowId});
+        if (!action.delivered) return {delivered:false, verified:false, reason:'not_delivered'};
+        try {
+          await this.waitForAX(tree => {
+            if (tree.pid !== before.pid || tree.window_id !== windowId || tree.nodes[0].id !== before.nodes[0].id)
+              throw Error('AX window changed after click');
+            return tree.nodes.some(is(expect));
+          }, {...opts, windowId, textLimit:'max'});
+          return {delivered:true, verified:true};
+        } catch (err) {
+          return {delivered:true, verified:false, reason:String(err)};
+        }
       },
       async click(target, opts = {}) {
         const payload = compact({
@@ -430,17 +495,24 @@ impl CuaToolHandler {
     /// Observe once, or with `settle` until the window has reacted and stopped
     /// changing. Works with any desktop helper: only plain captures are sent.
     async fn observe(&self, mut args: Value) -> deepseek_code_computer_use::CuaResult<Value> {
+        let start = tokio::time::Instant::now();
         let mut take = |key: &str| args.as_object_mut().and_then(|map| map.remove(key));
+        let profile = take("profile") == Some(Value::Bool(true));
+        let fallback = take("fallback_screenshot") != Some(Value::Bool(false));
         let settle = take("settle") == Some(Value::Bool(true));
         let keep = take("keep") == Some(Value::Bool(true));
-        let change = take("change_ms").and_then(|v| v.as_u64()).unwrap_or(SETTLE_CHANGE_MS);
-        let timeout = take("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(SETTLE_TIMEOUT_MS);
+        let change = take("change_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(SETTLE_CHANGE_MS);
+        let timeout = take("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(SETTLE_TIMEOUT_MS);
         let mut still = None;
-        let mut frame = None;
-        if settle && args["include_screenshot"] == true {
+        let mut captures = u32::from(args["include_screenshot"] == true);
+        let res = if settle && args["include_screenshot"] == true {
             let mut frame_args = args.clone();
             frame_args["include_ax"] = json!(false);
-            let (last, stopped) = self
+            let (last, stopped, count) = self
                 .wait_for_still_frame(
                     &frame_args,
                     Duration::from_millis(change.min(30_000)),
@@ -448,15 +520,38 @@ impl CuaToolHandler {
                 )
                 .await?;
             still = Some(stopped);
-            frame = Some(last);
-        }
-        let res = match frame {
-            Some(last) if args["include_ax"] != true => last,
-            _ => self.session.dispatch_tool("get_app_state", &args).await?,
+            captures = count;
+            if args["include_ax"] == true {
+                // Return exactly the frame we tested, not an untested third capture.
+                let mut ax_args = args.clone();
+                ax_args["include_screenshot"] = json!(false);
+                ax_args["window_id"] = last.value["window_id"].clone();
+                let mut ax = self
+                    .session
+                    .dispatch_tool("get_app_state", &ax_args)
+                    .await?;
+                Self::check_window(&last.value, &ax.value)?;
+                ax.screenshot = last.screenshot;
+                ax.value["include_screenshot"] = json!(true);
+                ax.value["has_screenshot"] = json!(ax.screenshot.is_some());
+                if let (Some(notes), Some(extra)) = (
+                    ax.value["notes"].as_array_mut(),
+                    last.value["notes"].as_array(),
+                ) {
+                    notes.extend(extra.iter().cloned());
+                }
+                ax
+            } else {
+                last
+            }
+        } else {
+            self.session.dispatch_tool("get_app_state", &args).await?
         };
         let mut value = res.value;
         let mut screenshot = res.screenshot;
-        if args["include_ax"] == true
+        if fallback
+            && args["include_ax"] == true
+            && args["include_screenshot"] != true
             && args["structured"] != true
             && value["element_count"] == 0
             && screenshot.is_none()
@@ -465,8 +560,13 @@ impl CuaToolHandler {
             args["include_ax"] = json!(false);
             args["include_screenshot"] = json!(true);
             args["window_id"] = value["window_id"].clone();
+            captures += 1;
             let shot = self.session.dispatch_tool("get_app_state", &args).await;
-            if let Some(shot) = shot.ok().and_then(|res| res.screenshot) {
+            if let Some(shot) = shot
+                .ok()
+                .filter(|res| Self::check_window(&value, &res.value).is_ok())
+                .and_then(|res| res.screenshot)
+            {
                 value["has_screenshot"] = json!(true);
                 if let Some(notes) = value["notes"].as_array_mut() {
                     notes.push(json!(NO_CONTROLS_NOTE));
@@ -479,13 +579,30 @@ impl CuaToolHandler {
         }
         if let Some(shot) = screenshot {
             // Points come from the image the model sees, not the saved original.
-            let (width, height) = crate::native_engine::image_context::seen_size(shot.width, shot.height);
+            let (width, height) =
+                crate::native_engine::image_context::seen_size(shot.width, shot.height);
             value["screenshot_size"] = json!({ "width": width, "height": height });
             let mut shots = self.screenshots.lock().unwrap();
             shots.last_frame = Some((value["window_id"].clone(), shot.png_bytes.clone()));
             shots.attach(shot, keep);
         }
+        if profile {
+            value["profile"] = json!({"total_ms":start.elapsed().as_millis(),
+                "screenshots":captures, "nodes_scanned":value["element_count"]});
+        }
         Ok(value)
+    }
+
+    fn check_window(first: &Value, next: &Value) -> deepseek_code_computer_use::CuaResult<()> {
+        if ["pid", "window_id", "window_bounds", "window_title"]
+            .iter()
+            .any(|&key| first[key].is_null() || first[key] != next[key])
+        {
+            return Err(deepseek_code_computer_use::CuaError::StaleElement(
+                "window changed between observations; refresh the target".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Look at the window after the last input of a call, unless the script did
@@ -496,8 +613,39 @@ impl CuaToolHandler {
         if VAULT_FILLED.load(Ordering::Relaxed) {
             return None;
         }
-        let before = self.screenshots.lock().unwrap().last_frame.clone();
         let mut args = target;
+        args["include_ax"] = json!(true);
+        args["include_screenshot"] = json!(false);
+        let start = tokio::time::Instant::now();
+        loop {
+            let tree = self.session.dispatch_tool("get_app_state", &args);
+            let res = match tokio::time::timeout_at(start + Duration::from_secs(4), tree).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => return Some(format!("[After the last input: {err}]")),
+                Err(_) => return Some("[After the last input: AX observation timed out]".into()),
+            };
+            args["window_id"] = res.value["window_id"].clone();
+            if res.value["element_count"].as_u64().unwrap_or(0) == 0 {
+                break;
+            }
+            let tree = res.value["rendered_tree"].as_str()?;
+            if tree == "(no accessibility tree changes)"
+                && start.elapsed() < Duration::from_millis(SETTLE_CHANGE_MS)
+            {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                continue;
+            }
+            return Some(if tree.chars().count() <= MAX_AFTER_INPUT_CHARS {
+                format!(
+                    "[Window after the last input: Controls:]\n{}",
+                    tree.trim_end()
+                )
+            } else {
+                "[Window after the last input: Many controls changed; use findMany or getAXState.]"
+                    .into()
+            });
+        }
+        let before = self.screenshots.lock().unwrap().last_frame.clone();
         args["include_ax"] = json!(false);
         args["include_screenshot"] = json!(true);
         let frame = self
@@ -508,7 +656,7 @@ impl CuaToolHandler {
             )
             .await;
         let (shot, moving) = match frame {
-            Ok((res, still)) => {
+            Ok((res, still, _)) => {
                 args["window_id"] = res.value["window_id"].clone();
                 (res.screenshot, !still)
             }
@@ -527,28 +675,8 @@ impl CuaToolHandler {
             (Some(false), _) => "no visible change",
             (None, _) => "settled",
         };
-        args["include_ax"] = json!(true);
-        args["include_screenshot"] = json!(false);
-        let tree = self.session.dispatch_tool("get_app_state", &args);
-        let tree = tokio::time::timeout(Duration::from_secs(4), tree).await;
-        let controls = match tree {
-            Ok(Ok(res)) if res.value["element_count"].as_u64().unwrap_or(0) > 0 => {
-                res.value["rendered_tree"].as_str().map(str::to_owned)
-            }
-            _ => None,
-        };
-        let report = match controls {
-            Some(tree) if tree.chars().count() <= MAX_AFTER_INPUT_CHARS => {
-                format!("[Window after the last input: {state}. Controls:]\n{}", tree.trim_end())
-            }
-            Some(_) => format!(
-                "[Window after the last input: {state}. Many controls changed; use findElements or getAXState.]"
-            ),
-            None => {
-                let path = save_screenshot(shot.as_ref()?).ok()?.0;
-                format!("[Window after the last input: {state}. Screenshot saved, not attached: {path}. Read it only if you need to see it.]")
-            }
-        };
+        let path = save_screenshot(shot.as_ref()?).ok()?.0;
+        let report = format!("[Window after the last input: {state}. Screenshot saved, not attached: {path}. Read it only if you need to see it.]");
         if let Some(shot) = shot {
             self.screenshots.lock().unwrap().last_frame =
                 Some((args["window_id"].clone(), shot.png_bytes));
@@ -563,26 +691,30 @@ impl CuaToolHandler {
         args: &Value,
         change: Duration,
         timeout: Duration,
-    ) -> deepseek_code_computer_use::CuaResult<(ToolDispatchResult, bool)> {
+    ) -> deepseek_code_computer_use::CuaResult<(ToolDispatchResult, bool, u32)> {
         let start = tokio::time::Instant::now();
         let before = self.screenshots.lock().unwrap().last_frame.clone();
         let mut previous: Option<Vec<u8>> = None;
+        let mut count = 0;
+        let mut args = args.clone();
         loop {
-            let res = self.session.dispatch_tool("get_app_state", args).await?;
+            let mut res = self.session.dispatch_tool("get_app_state", &args).await?;
+            count += 1;
+            args["window_id"] = res.value["window_id"].clone();
             let Some(shot) = &res.screenshot else {
-                return Ok((res, false));
+                return Ok((res, false, count));
             };
             let reacted = before.as_ref().is_none_or(|(window, png)| {
                 *window != res.value["window_id"] || *png != shot.png_bytes
             });
             let still = previous.as_ref() == Some(&shot.png_bytes);
             if still && (reacted || start.elapsed() >= change) {
-                return Ok((res, true));
+                return Ok((res, true, count));
             }
             if start.elapsed() >= timeout {
-                return Ok((res, false));
+                return Ok((res, false, count));
             }
-            previous = Some(shot.png_bytes.clone());
+            previous = res.screenshot.take().map(|shot| shot.png_bytes);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -883,7 +1015,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
 If the script ends with input and does not look itself, the result reports the window after the last input: changed controls as text, or the path of a saved screenshot (not attached; `Read` it only if you need to see it). When you already know you must see the result, end with `await app.getScreenshot({settle:true})`, which attaches the image: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
-Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (fast, no screenshot; returns `rendered_tree`; options `disableDiffing: true` for the full tree instead of a diff against the last snapshot, `textLimit: <chars>|'max'` to keep long element text such as a terminal's contents, `maxTreeNodes`, `maxTreeDepth`), `await app.findElements(query)` (check enabled and actions), `await app.getScreenshot()` (preserves indexes for the same window; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
+Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (returns `rendered_tree`; `fallbackScreenshot:false` disables the automatic image for an empty tree; `disableDiffing:true` for the full tree, `textLimit:<chars>|'max'`, `maxTreeNodes`, `maxTreeDepth`), `await app.getScreenshot()` (preserves same-window indexes; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
+Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
@@ -1265,6 +1398,122 @@ mod tests {
 
     struct StubBackend;
 
+    #[tokio::test]
+    async fn searches_distinguish_missing_incomplete_and_unavailable_without_screenshots() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let run = |code: &'static str| rt.eval(code, None);
+        let found = run("var app = await cua.getApp('DemoApp'); return await app.findMany(['OK','absent','button'],{profile:true})").await.unwrap();
+        assert_eq!(
+            found["tool_calls"], 2,
+            "one safety check and one read: {found}"
+        );
+        let batch = &found["value"];
+        assert_eq!(batch["complete"], true);
+        assert_eq!(
+            batch["results"][0]["matches"],
+            batch["results"][2]["matches"]
+        );
+        assert_eq!(batch["results"][0]["matches"][0]["index"], 0);
+        assert_eq!(batch["results"][1]["matches"], json!([]));
+        assert_eq!(batch["profile"]["screenshots"], 0);
+        assert!(!batch.to_string().contains("sensitive fixture"));
+        let partial = run("return await app.findElementsDetailed('absent',{maxTreeNodes:1})")
+            .await
+            .unwrap();
+        assert_eq!(partial["value"]["complete"], false);
+        assert_eq!(partial["value"]["status"], "truncated");
+        let strict = run("await app.findElements('OK',{strict:true,maxTreeNodes:1})")
+            .await
+            .unwrap();
+        assert!(strict["error"].as_str().unwrap().contains("truncated"));
+        let empty = run("var off = await cua.getApp('NoAX'); return [await off.diagnostics(), await off.findElements('OK')]").await.unwrap();
+        assert_eq!(empty["value"][0]["ax_ready"], false);
+        assert_eq!(empty["value"][0]["status"], "target_not_registered");
+        assert_eq!(empty["value"][1], json!([]));
+        assert!(empty.get("screenshot_path").is_none());
+    }
+
+    #[tokio::test]
+    async fn click_and_wait_checks_before_input_and_never_replays_on_timeout() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let result = rt
+            .eval(
+                r#"
+            const target = {name:'OK', role:'button'};
+            const expect = {name:'Next', role:'button'};
+            let clicks = 0;
+            const observe = async name => {
+                const app = await cua.getApp(name);
+                return {...app, click(...args) { clicks++; return app.click(...args); }};
+            };
+            const disabled = await observe('Disabled');
+            const active = await observe('Active');
+            const blocked = await disabled.clickAndWait({target, expect});
+            const already = await active.clickAndWait({target, expect:target});
+            const timeout = await active.clickAndWait({target, expect, timeoutMs:100});
+            return [clicks, blocked.delivered, already.delivered, timeout];
+        "#,
+                None,
+            )
+            .await
+            .unwrap();
+        let values = &result["value"];
+        assert_eq!(values[0], 1, "{result}");
+        assert_eq!(values[1], false);
+        assert_eq!(values[2], false);
+        assert_eq!(values[3]["delivered"], true);
+        assert_eq!(values[3]["verified"], false);
+        assert!(values[3]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("AX wait timed out"));
+    }
+
+    #[tokio::test]
+    async fn ax_wait_interrupts_a_slow_read_and_drops_old_indexes() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let first = rt
+            .eval(
+                "var slow = await cua.getApp('Slow'); return await slow.findElements('OK')",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["value"][0]["index"], 0);
+        let wait = rt.eval("await slow.waitForAX(() => true,{timeoutMs:50})", None);
+        let result = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("AX wait timed out"),
+            "{result}"
+        );
+        let stale = rt.eval("await slow.click(0)", None).await.unwrap();
+        assert!(stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("no active snapshot"));
+    }
+
+    #[tokio::test]
+    async fn combined_observation_returns_the_settled_image_and_rejects_window_changes() {
+        let handler = CuaToolHandler {
+            session: Arc::new(CuaSession::new(Arc::new(StubBackend))),
+            screenshots: Arc::default(),
+        };
+        let args = |app| json!({"app":app, "include_ax":true, "include_screenshot":true, "settle":true, "profile":true});
+        let shot = handler.observe(args("Combined")).await.unwrap();
+        assert_eq!(shot["profile"]["screenshots"], 2);
+        assert_eq!(shot["settled"], true);
+        assert_eq!(shot["has_screenshot"], true);
+        assert_eq!(shot["element_count"], 1);
+        assert!(handler.observe(args("Resized")).await.is_err());
+    }
+
     /// "Frames" shows a scripted reaction, "Busy" never stops changing.
     fn stub_frame(app: &str) -> Option<ScreenshotPayload> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1274,6 +1523,7 @@ mod tests {
             // Unchanged for two more captures, one transition, then still.
             "Frames" => *[1, 1, 1, 2, 3].get(FRAMES.fetch_add(1, Ordering::SeqCst)).unwrap_or(&3),
             "Busy" => BUSY.fetch_add(1, Ordering::SeqCst) as u8,
+            "Combined" | "Resized" => 8,
             _ => return None,
         };
         Some(ScreenshotPayload {
@@ -1344,7 +1594,7 @@ mod tests {
     async fn input_without_a_look_reports_the_controls_and_attaches_no_image() {
         let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
         let run = |code: &'static str| rt.eval(code, None);
-        let typed = run("var app = await cua.getApp('DemoApp'); await app.typeText('hi');")
+        let typed = run("var app = await cua.getApp('AxOnly'); await app.typeText('hi');")
             .await
             .unwrap();
         let text = format_cua_result_text(&typed, true).unwrap();
@@ -1402,33 +1652,83 @@ mod tests {
             }])
         }
         async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
+            if req.app == "Combined" {
+                assert!(
+                    !(req.include_screenshot && req.include_ax),
+                    "unexpected joint capture"
+                );
+            }
+            if matches!(req.app.as_str(), "NoAX" | "AxOnly") {
+                assert!(!req.include_screenshot, "unexpected implicit screenshot");
+            }
+            let no_ax = req.app == "NoAX";
             Ok(AppSnapshot {
                 app: req.app.clone(),
                 pid: 42,
                 window_id: "0x1".into(),
                 window_title: "DemoApp Window".into(),
-                window_bounds: Rect { x: 0, y: 0, width: 800, height: 600 },
+                window_bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: if req.app == "Resized" && req.include_ax {
+                        700
+                    } else {
+                        800
+                    },
+                    height: 600,
+                },
                 include_ax: req.include_ax,
                 include_screenshot: req.include_screenshot,
-                tree_truncated: false,
-                elements: vec![ElementNode {
-                    index: 0,
-                    depth: 0,
-                    role: "button".into(),
-                    name: "OK".into(),
-                    value: Some("sensitive fixture".into()),
-                    automation_id: "ok-btn".into(),
-                    runtime_id: "1.0".into(),
-                    frame: Rect { x: 10, y: 10, width: 80, height: 30 },
-                    actions: vec!["Invoke".into()],
-                    focused: false,
-                    enabled: req.app != "Disabled",
-                    editable: false,
-                    is_password: true,
-                }],
+                tree_truncated: req.max_tree_nodes == 1,
+                elements: if no_ax {
+                    Vec::new()
+                } else {
+                    vec![ElementNode {
+                        index: 0,
+                        depth: 0,
+                        role: "button".into(),
+                        name: "OK".into(),
+                        value: Some("sensitive fixture".into()),
+                        automation_id: "ok-btn".into(),
+                        runtime_id: "1.0".into(),
+                        frame: Rect {
+                            x: 10,
+                            y: 10,
+                            width: 80,
+                            height: 30,
+                        },
+                        actions: vec!["Invoke".into()],
+                        focused: false,
+                        enabled: req.app != "Disabled",
+                        editable: false,
+                        is_password: true,
+                    }]
+                },
                 rendered_tree: String::new(),
-                screenshot: req.include_screenshot.then(|| stub_frame(&req.app)).flatten(),
-                notes: Vec::new(),
+                screenshot: req
+                    .include_screenshot
+                    .then(|| stub_frame(&req.app))
+                    .flatten(),
+                notes: if no_ax {
+                    vec!["ax_status:target_not_registered".into()]
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+        async fn get_ax_tree(
+            &self,
+            req: &ObserveRequest,
+        ) -> CuaResult<deepseek_code_computer_use::contract::StructuredSnapshot> {
+            if req.app == "Slow" {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Ok(deepseek_code_computer_use::contract::StructuredSnapshot {
+                snapshot: self.get_app_state(req).await?,
+                nodes: vec![
+                    json!({"id":"one", "index":0, "role":"button", "name":"OK", "enabled":req.app != "Disabled", "primary_action":"click"}),
+                ],
+                window_focused: true,
             })
         }
         async fn click(&self, _: &ClickRequest, t: Option<&ElementIdentity>, _: Option<Rect>) -> CuaResult<ActionOutcome> {

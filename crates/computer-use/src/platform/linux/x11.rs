@@ -1,17 +1,17 @@
+mod capture;
 mod paste;
 mod xdnd;
 
 use crate::contract::{
-    encode_bgra_to_png, is_denied_password_manager, parse_key_chord, CuaError, CuaResult, KeyChord,
-    Rect, ScreenshotPayload, WindowSummary,
+    is_denied_password_manager, parse_key_chord, CuaError, CuaResult, KeyChord, Rect, WindowSummary,
 };
+pub(super) use capture::CaptureCache;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GetPropertyReply, GrabMode,
-    GrabStatus, ImageFormat, KeyButMask, MapState, Window,
+    GrabStatus, KeyButMask, MapState, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -23,7 +23,7 @@ const ACTIVATE_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(super) struct X11 {
     conn: RustConnection,
     root: Window,
-    display: String,
+    pub(super) display: String,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +335,10 @@ impl X11 {
     }
 
     pub fn recheck(&self, expected: &X11WindowInfo) -> CuaResult<()> {
+        self.rechecked_window(expected).map(|_| ())
+    }
+
+    fn rechecked_window(&self, expected: &X11WindowInfo) -> CuaResult<X11WindowInfo> {
         let live = self.resolve_x11_window(
             &expected.summary.pid.to_string(),
             Some(&expected.summary.window_id),
@@ -348,47 +352,7 @@ impl X11 {
                 "X11 window changed; observe again".into(),
             ));
         }
-        Ok(())
-    }
-
-    pub fn capture(&self, win: &X11WindowInfo) -> CuaResult<ScreenshotPayload> {
-        let bounds = win.summary.bounds;
-        if win.summary.minimized || !bounds.meets_screenshot_threshold() {
-            return Err(xerr("window is unmapped or too small"));
-        }
-        let (width, height) = (bounds.width as u16, bounds.height as u16);
-        let conn = &self.conn;
-        // GetImage on an obscured, unredirected drawable can expose the covering window.
-        // Use the client's own backing pixmap. The short-lived connection owns both resources.
-        conn.composite_query_version(0, 4)
-            .map_err(xerr)?
-            .reply()
-            .map_err(xerr)?;
-        conn.composite_redirect_window(win.window, Redirect::AUTOMATIC)
-            .map_err(xerr)?
-            .check()
-            .map_err(xerr)?;
-        let pixmap = conn.generate_id().map_err(xerr)?;
-        conn.composite_name_window_pixmap(win.window, pixmap)
-            .map_err(xerr)?
-            .check()
-            .map_err(xerr)?;
-        // On a non-composited desktop the newly redirected backing store only
-        // contains visible regions until the client handles its Expose events.
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        self.recheck(win)?;
-        let img = conn
-            .get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, width, height, u32::MAX)
-            .map_err(xerr)?
-            .reply()
-            .map_err(xerr)?;
-        let png_bytes = encode_bgra_to_png(width.into(), height.into(), &img.data)?;
-        Ok(ScreenshotPayload {
-            png_bytes,
-            width: width.into(),
-            height: height.into(),
-            mime_type: "image/png".into(),
-        })
+        Ok(live)
     }
 }
 
@@ -1210,7 +1174,7 @@ mod tests {
         assert!(read(&GetPropertyReply { format: 8, ..list }).is_err());
     }
 
-    fn window(pid: u32, id: &str) -> X11WindowInfo {
+    pub(super) fn window(pid: u32, id: &str) -> X11WindowInfo {
         X11WindowInfo {
             window: 5,
             instance: "browser".into(),

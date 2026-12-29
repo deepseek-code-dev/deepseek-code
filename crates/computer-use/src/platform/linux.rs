@@ -6,26 +6,28 @@ mod x11;
 
 use crate::contract::{
     render_ax_tree, ActionOutcome, AppSnapshot, AppSummary, ClickRequest, CuaError, CuaResult,
-    DragRequest, ElementIdentity, MouseButton, ObserveRequest, PlatformBackend, PressKeyRequest,
-    Rect, ScrollDirection, ScrollRequest, SecondaryActionRequest, SetValueRequest,
-    StructuredSnapshot, TypeTextRequest, WindowSummary,
+    DesktopCloseOutcome, DragRequest, ElementIdentity, MouseButton, ObserveRequest,
+    PlatformBackend, PressKeyRequest, Rect, ScrollDirection, ScrollRequest, SecondaryActionRequest,
+    SetValueRequest, StructuredSnapshot, TypeTextRequest, WindowSummary,
 };
 use async_trait::async_trait;
 pub use secure::{fill_secure_field, SecureTarget};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use x11::{PointerAction, X11WindowInfo, X11};
+use x11::{CaptureCache, PointerAction, X11WindowInfo, X11};
 
 #[derive(Clone)]
 pub struct LinuxBackend {
     display: Option<String>,
+    capture: CaptureCache,
 }
 
 impl LinuxBackend {
     pub fn new() -> Self {
         Self {
             display: std::env::var("DISPLAY").ok(),
+            capture: CaptureCache::default(),
         }
     }
 
@@ -33,6 +35,7 @@ impl LinuxBackend {
         validate_display(display)?;
         Ok(Self {
             display: Some(display.to_owned()),
+            capture: CaptureCache::default(),
         })
     }
 
@@ -122,7 +125,7 @@ impl LinuxBackend {
         let (elements, tree_truncated) = if req.include_ax {
             match tokio::time::timeout(
                 Duration::from_secs(10),
-                ax::walk_atspi_app(
+                ax::read_target(
                     &win,
                     addr.as_deref(),
                     req.effective_max_nodes(),
@@ -133,10 +136,11 @@ impl LinuxBackend {
             {
                 Ok(Ok(tree)) => tree,
                 result => {
-                    let reason = match result {
-                        Ok(Err(err)) => err.to_string(),
-                        _ => "timed out".into(),
+                    let (code, reason) = match result {
+                        Ok(Err((code, err))) => (code, err.to_string()),
+                        _ => ("ax_timeout", "timed out".into()),
                     };
+                    notes.push(format!("ax_status:{code}"));
                     notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check AT_SPI_BUS_ADDRESS, the session bus and application accessibility bridge."));
                     (Vec::new(), false)
                 }
@@ -146,13 +150,17 @@ impl LinuxBackend {
         };
         let rendered_tree = render_ax_tree(&elements, req.text_limit, tree_truncated);
         let expected = win.clone();
-        let capture = req.include_screenshot;
-        let shot = self
+        let display = self
             .x11(move |x| {
                 x.recheck(&expected)?;
-                Ok(capture.then(|| x.capture(&expected)))
+                Ok(x.display.clone())
             })
             .await?;
+        let shot = if req.include_screenshot {
+            Some(self.capture.capture(display, win.clone()).await)
+        } else {
+            None
+        };
         let screenshot = match shot {
             Some(Err(err)) => {
                 notes.push(format!("screenshot unavailable: {err}"));
@@ -235,6 +243,15 @@ fn delivered(summary: &str) -> ActionOutcome {
 
 #[async_trait]
 impl PlatformBackend for LinuxBackend {
+    async fn close_desktop(&self, _terminate_processes: bool) -> CuaResult<DesktopCloseOutcome> {
+        self.capture.clear().await;
+        Ok(DesktopCloseOutcome {
+            closed: false,
+            desktop_name: None,
+            terminated_pids: Vec::new(),
+        })
+    }
+
     fn platform_name(&self) -> &'static str {
         "linux"
     }
@@ -585,7 +602,10 @@ mod tests {
 
     #[tokio::test]
     async fn unset_display_is_not_ready() {
-        let backend = LinuxBackend { display: None };
+        let backend = LinuxBackend {
+            display: None,
+            ..LinuxBackend::new()
+        };
         assert_eq!(backend.diagnostics().await.unwrap()["ready"], false);
         assert!(backend.list_apps().await.is_err());
     }

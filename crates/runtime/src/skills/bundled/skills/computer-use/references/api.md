@@ -2,7 +2,9 @@
 
 `cua_js` executes ES2020+ JavaScript (with top-level `await`) inside an isolated QuickJS REPL sandbox. Plain JavaScript works directly; there is no filesystem, network, or process access outside `cua.*` and `nodeRepl.*`.
 
-On Linux X11, use `getAXTree` to inspect **one** bound window without a screenshot or rendered tree. Check `window_focused`, the root's active state and the target's live flags before input. Password nodes and their descendants omit content. A missing optional attribute is not a negative assertion. `waitForAX` refreshes the same window until a read-only predicate returns exactly `true` (default 150 ms interval, 5 s deadline; allowed 50–5000 ms and 1–120000 ms). An in-flight native read can outlast the deadline. Use a longer outer `timeout_ms`. Each refresh replaces element indexes; never retry input in the predicate. Keep full trees inside JS and return only the needed observation.
+On Linux X11, use `getAXTree` to inspect **one** bound window without a screenshot or rendered tree. Check `window_focused`, the root's active state and the target's live flags before input. Password nodes and their descendants omit content. A missing optional attribute is not a negative assertion. `waitForAX` refreshes the same window until a read-only predicate returns exactly `true` (default 150 ms interval, 5 s deadline; allowed 50–5000 ms and 1–120000 ms). Each native read gets the remaining budget. Keep predicates short and use a longer outer `timeout_ms`. Each refresh replaces element indexes; never retry input in the predicate. Keep full trees inside JS and return only the needed observation.
+
+`cua.diagnostics().ready` concerns the desktop. Use `await app.diagnostics()` to check the actual target. Prefer `findMany` for several queries or `const s = await app.snapshot(); s.find('Save')` for local searches. These search the same password-safe display text as `findElements`. `complete:false` means a missing match is inconclusive; check `status` and `notes`. Re-read after UI changes. `clickAndWait` requires a unique enabled primary action and a new, exact expected name and role in the same window. Never replay an unverified click.
 
 A trusted personal skill can supply a reviewed async function body in `<data-dir>/skills/<name>/scripts/cua.js`. Pass the exact tool input `{"code":"cua.runSkill()","display":":77","skill":"demo","sha256":"<64 lowercase hex digits from the reviewed skill>","args":{"mode":"inspect"}}` on an authorized display. This is a host command, not a JS method. The script runs once in a fresh CUA VM; `args` is JSON data, not source text. No arbitrary paths, links, Vault references or secrets. Do not replace the expected hash on a mismatch. The regular REPL's display and globals are unchanged; refresh its AX indexes after any desktop change.
 
@@ -50,6 +52,8 @@ type AppSnapshot = {
   has_screenshot: boolean;
   screenshot_size?: { width: number; height: number }; // of the attached image; the saved file can be larger
   settled?: boolean; // only with settle: false means still changing at timeoutMs
+  ax_status?: string;
+  profile?: { total_ms: number; screenshots: number; nodes_scanned: number };
   tree_truncated: boolean;
   element_count: number;
   rendered_tree: string;
@@ -78,7 +82,17 @@ type ActionOutcome = {
   snapshot?: AppSnapshot;
 };
 
+type Match = {
+  index: number; role: string; line: string;
+  enabled?: boolean; editable?: boolean; frame?: Rect; actions?: string[];
+};
+type SearchInfo = Pick<AppSnapshot, 'pid' | 'window_id' | 'tree_truncated' | 'notes' | 'profile'> & {
+  scanned: number; complete: boolean; status: string;
+};
+type SearchOptions = ObserveOptions & { strict?: boolean };
 type ObserveOptions = {
+  fallbackScreenshot?: boolean; // empty AX: defaults true in getAXState, false in searches
+  profile?: boolean; // observation costs, not model round trips
   windowId?: string;
   includeAX?: boolean;
   includeScreenshot?: boolean;
@@ -109,11 +123,17 @@ interface AppHandle {
     opts?: ObserveOptions & { intervalMs?: number; timeoutMs?: number }): Promise<AXTree>;
   getScreenshot(opts?: ObserveOptions): Promise<AppSnapshot>;
   getAXStateAndScreenshot(opts?: ObserveOptions): Promise<AppSnapshot>;
-  findElements(query: string, opts?: ObserveOptions): Promise<Array<{
-    index: number; role: string; line: string;
-    // Older desktop helpers only return the three fields above.
-    enabled?: boolean; editable?: boolean; frame?: Rect; actions?: string[];
-  }>>;
+  diagnostics(opts?: ObserveOptions): Promise<SearchInfo & { ax_ready: boolean }>;
+  findElements(query: string, opts?: SearchOptions): Promise<Match[]>;
+  findElementsDetailed(query: string, opts?: SearchOptions): Promise<SearchInfo & { matches: Match[] }>;
+  snapshot(opts?: SearchOptions): Promise<SearchInfo & { find(query: string): Match[] }>;
+  findMany(queries: string[], opts?: SearchOptions): Promise<SearchInfo & {
+    results: Array<{query: string; matches: Match[]}>;
+  }>;
+  // Linux X11; no automatic retry. delivered is not proof of success.
+  clickAndWait(opts: ObserveOptions & {
+    target: {name: string; role: string}; expect: {name: string; role: string}; intervalMs?: number;
+  }): Promise<{ delivered: boolean; verified: boolean; reason?: string; candidates?: number }>;
   click(
     target: number | [number, number] | { element_index?: number; x?: number; y?: number },
     opts?: { windowId?: string; button?: "left" | "right" | "middle"; clickCount?: number },

@@ -829,6 +829,26 @@ impl super::SessionRepository<'_> {
         })
     }
 
+    /// Recorded sums for /status: model requests, time to first token (part of
+    /// request time), and top-level tools. Concurrent calls can overlap.
+    pub fn recorded_durations_ms(&self) -> Result<(Option<u64>, Option<u64>, Option<u64>)> {
+        self.read(|conn, session| {
+            Ok(conn.query_row(
+                "SELECT sum(total_duration_ms), sum(ttft_ms),
+                    (SELECT sum(d.duration_ms) FROM deepseek_code_tool_call_timings d
+                     JOIN deepseek_code_tool_calls t ON t.id=d.tool_call_id
+                     JOIN deepseek_code_messages m ON m.id=t.message_id
+                     LEFT JOIN deepseek_code_model_requests r ON r.id=t.request_id
+                     WHERE m.conversation_id=?1 AND r.origin_session IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM deepseek_code_tool_call_origins o
+                                       WHERE o.tool_call_id=t.id))
+                 FROM deepseek_code_model_requests WHERE conversation_id=?1 AND origin_session IS NULL",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+    }
+
     /// Count durable usage and merge still-live UI snapshots from the same read view.
     pub fn usage_totals(&self, live: &[Value]) -> Result<(Value, u64, u64)> {
         self.read(|c,id| {

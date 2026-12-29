@@ -32,6 +32,11 @@ label, code or input.
   `chromium`, …). It never runs as root and never gets `--no-sandbox` or
   `--disable-web-security`. A visible Chrome needs `DISPLAY` or
   `WAYLAND_DISPLAY`.
+- `DEEPSEEK_CODE_BROWSER_ACCESSIBILITY=auto` (default) adds
+  `--force-renderer-accessibility` to new visible Linux browsers so desktop
+  accessibility tools can read pages. `on` forces it on all launches; `off`
+  leaves detection to Chrome. Existing and attached browsers are unchanged.
+  Linux CUA still needs a shared AT-SPI bus and an accessible X11 window.
 - Another browser instead (Chrome, Edge or WebView2 started with
   `--remote-debugging-port`, local or remote):
   `DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT=http://127.0.0.1:9222`. A non-loopback

@@ -299,7 +299,7 @@ pub fn initialization_options(language: &Language) -> Option<Value> {
     if language.id == "rust" {
         return Some(json!({
             "numThreads":2,
-            "cachePriming":{"numThreads":1},
+            "cachePriming":{"enable":false,"numThreads":1},
             "cargo":{"buildScripts":{"enable":false},"autoreload":true,
                      "extraEnv":{"CARGO_BUILD_JOBS":"1"}},
             "checkOnSave":false,
