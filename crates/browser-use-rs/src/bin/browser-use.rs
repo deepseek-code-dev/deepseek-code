@@ -48,6 +48,8 @@ USAGE
 DEEPSEEK_CODE_BROWSER_ACCESSIBILITY (start and serve, new Chrome only)
   auto (default) forces renderer accessibility for visible Linux windows.
   on/true/1 forces it everywhere; off/false/0 leaves detection to Chrome.
+  Visible Linux launches with the flag also opt the child into AT-SPI
+  unless ACCESSIBILITY_ENABLED or NO_AT_BRIDGE is already set.
   Neither setting changes a running or attached browser.
 
 OUTPUT (run)

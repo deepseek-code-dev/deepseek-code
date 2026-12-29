@@ -64,7 +64,19 @@ fn chrome_command(
     allow_extensions: bool,
 ) -> std::process::Command {
     let setting = std::env::var(ACCESSIBILITY_ENV).ok();
+    let accessibility = force_accessibility(setting.as_deref(), headless);
     let mut command = std::process::Command::new(executable);
+    // Chromium can expose its renderer tree without registering the native
+    // ATK bridge when org.a11y.Status.IsEnabled is false. Opt in only this
+    // child, respecting explicit desktop overrides and leaving D-Bus alone.
+    #[cfg(target_os = "linux")]
+    if accessibility
+        && !headless
+        && std::env::var_os("ACCESSIBILITY_ENABLED").is_none()
+        && std::env::var_os("NO_AT_BRIDGE").is_none()
+    {
+        command.env("ACCESSIBILITY_ENABLED", "1");
+    }
     // Extensions only when the host asked for them: then Chrome lets the
     // launching host load unpacked ones over CDP (Extensions.loadUnpacked).
     command
@@ -75,10 +87,7 @@ fn chrome_command(
         .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(headless.then_some("--headless=new"))
-        .args(
-            force_accessibility(setting.as_deref(), headless)
-                .then_some("--force-renderer-accessibility"),
-        )
+        .args(accessibility.then_some("--force-renderer-accessibility"))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -516,6 +525,27 @@ mod tests {
             for setting in ["OFF", "false", "0"] {
                 assert!(!force_accessibility(Some(setting), headless));
             }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn visible_linux_browser_opts_in_to_atk_without_changing_the_desktop() {
+        let inherited = std::env::var_os("ACCESSIBILITY_ENABLED");
+        let setting = std::env::var(ACCESSIBILITY_ENV).ok();
+        for headless in [false, true] {
+            let command =
+                chrome_command(Path::new("chrome"), headless, Path::new("profile"), false);
+            let override_value = command
+                .get_envs()
+                .find(|(name, _)| *name == "ACCESSIBILITY_ENABLED")
+                .map(|(_, value)| value);
+            let should_enable = !headless
+                && force_accessibility(setting.as_deref(), headless)
+                && inherited.is_none()
+                && std::env::var_os("NO_AT_BRIDGE").is_none();
+            assert_eq!(override_value, should_enable.then_some(Some("1".as_ref())));
+            assert_eq!(std::env::var_os("ACCESSIBILITY_ENABLED"), inherited);
         }
     }
 
