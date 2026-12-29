@@ -13,6 +13,55 @@ use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_browser-use");
 
+#[test]
+fn shared_profiles_survive_stop_and_cannot_be_uploaded_or_deleted_while_busy() {
+    use browser_use_rs::session::{self, Paths};
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .env_remove("BROWSER_USE_HOME")
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .env("XDG_STATE_HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let root = home.path().join("browsers/profiles");
+    let paths = Paths::new(home.path(), home.path(), "test").with_profiles(root.clone());
+    assert!(paths.protected.contains(&root));
+    let profile = root.join("work");
+    std::fs::create_dir_all(&profile).unwrap();
+    let note = profile.join("note.txt");
+    std::fs::write(&note, "private").unwrap();
+    let held = session::lock_profile(&root, "work").unwrap();
+    let list: Value = serde_json::from_slice(&run(&["profiles"]).stdout).unwrap();
+    assert_eq!(list["profiles"][0]["profile"], json!(profile));
+    assert_eq!(list["profiles"][0]["in_use"], true);
+    assert_eq!(list["profiles"][0]["running"], false);
+    for action in ["start", "stop"] {
+        let flag = if action == "stop" {
+            "--delete-profile"
+        } else {
+            "--headless"
+        };
+        let output = run(&[action, "--session", "work", flag]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("PROFILE_BUSY"));
+    }
+    let blocked = run(&["upload", note.to_str().unwrap()]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("never uploaded"));
+    assert!(session::delete_profile(&paths, "work").is_err());
+    assert!(session::lock_profile(&root, "../work").is_err());
+    drop(held);
+    assert!(run(&["stop", "--session", "work"]).status.success());
+    assert!(note.is_file());
+    assert!(run(&["stop", "--session", "work", "--delete-profile"])
+        .status
+        .success());
+    assert!(!profile.exists());
+}
+
 const SUBMIT: &str = "await page.goto(browserUse.args.url); await page.fill('#name', browserUse.args.v); await page.click('#submit'); await page.locator('#receipt').waitFor(); return await page.locator('#receipt').textContent()";
 
 /// Chrome processes whose command line names a `browser-use` profile.
@@ -508,7 +557,7 @@ fn live_cli_managed_session_controls_and_human_check() {
     std::thread::sleep(Duration::from_millis(500));
     let (_, status) = bu(&["status"], None);
     assert_eq!(status["running"], false);
-    let profile = home.path().join("default-profile");
+    let profile = home.path().join("profiles/default");
     assert!(!profile.exists(), "profile removed");
     let left = std::fs::read_dir("/proc")
         .into_iter()
@@ -1033,6 +1082,11 @@ fn live_cli_output_modes_doctor_and_extension_restart() {
     assert_eq!(code, 0);
     assert_eq!(profiles["profiles"][0]["session"], "default");
     assert_eq!(profiles["profiles"][0]["running"], true);
+    assert_eq!(profiles["profiles"][0]["in_use"], true);
+    assert_eq!(
+        profiles["profiles"][0]["profile"],
+        json!(home.path().join("profiles/default"))
+    );
     let (code, listed) = bu(&["extensions"], None);
     assert_eq!(code, 0, "{listed}");
     assert_eq!(listed["extensions"][0]["id"], id.as_str());

@@ -75,10 +75,39 @@ async fn live_profiles_keep_sign_ins_and_are_used_once() {
     }
     assert_eq!(closed["closed"], "page");
     assert!(!b.has_live_page().await);
-    // After A closes, the profile is free and can be deleted on request.
+    // A detached CLI browser and the native tool take turns on the same data.
     script(&a, "await browserUse.close({}); return 1", json!({})).await.unwrap();
     assert!(!a.has_live_page().await);
     assert!(session::list_profiles(&paths("x")).iter().any(|p| p.name == "work" && !p.in_use));
+    let cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_browser-use"))
+            .env("BROWSER_USE_HOME", &state)
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .args(args)
+            .args(["--session", "work"])
+            .output()
+            .unwrap()
+    };
+    let start = cli(&["start", "--headless"]);
+    assert!(start.status.success(), "{start:?}");
+    let read = cli(&[
+        "run",
+        "--compact",
+        "--arg",
+        &format!("url={}", site.url("/cookie/get")),
+        "-e",
+        "await page.goto(browserUse.args.url); return await page.textContent('#cookie')",
+    ]);
+    let blocked = a.ensure_page_with(&opener, work()).await;
+    let stopped = cli(&["stop"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&read.stdout).trim(),
+        "persisted",
+        "{read:?}"
+    );
+    assert!(blocked.unwrap_err().to_string().contains("PROFILE_BUSY"));
+    assert!(state.join("profiles/work").is_dir());
     session::delete_profile(&paths("x"), "work").unwrap();
     assert!(!state.join("profiles/work").exists());
     assert!(ProfileChoice::parse("../etc").is_err());

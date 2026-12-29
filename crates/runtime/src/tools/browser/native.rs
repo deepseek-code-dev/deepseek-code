@@ -53,6 +53,11 @@ fn paths(root: &Path, session: &str) -> Paths {
         &layout.cache_dir("tool-outputs").join("browser-native"),
         session,
     );
+    // Unit tests own and delete profiles inside their temporary data roots.
+    #[cfg(not(test))]
+    if let Some(profiles) = session::shared_profiles_dir() {
+        paths = paths.with_profiles(profiles);
+    }
     // DeepSeek Code's own data (Vault, sessions, settings) is never uploaded.
     paths.protected.push(root.to_owned());
     paths

@@ -20,6 +20,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The two hosts keep separate session state, but open the same named Chrome
+/// profiles. BROWSER_USE_HOME also isolates profiles for tests and other users.
+pub fn shared_profiles_dir() -> Option<PathBuf> {
+    let dir = |key| {
+        std::env::var_os(key)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(home) = dir("BROWSER_USE_HOME") {
+        return Some(home.join("profiles"));
+    }
+    let state = dir("XDG_STATE_HOME")
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|h| h.join(".local/state")))?;
+    Some(state.join("browsers/profiles"))
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Binding {
     backend: String,
@@ -61,6 +78,12 @@ impl Paths {
             profiles: state.join("profiles"),
             protected: vec![state.to_owned()],
         }
+    }
+
+    pub fn with_profiles(mut self, profiles: PathBuf) -> Self {
+        self.protected.push(profiles.clone());
+        self.profiles = profiles;
+        self
     }
 }
 
@@ -229,18 +252,24 @@ pub enum ProfileChoice {
     Named(String),
 }
 
+/// A managed CLI session name is also a single profile directory component.
+pub fn valid_session_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl ProfileChoice {
-    /// `temporary`, or a name of 1..40 letters, digits, `-` and `_`.
+    /// `temporary`, or a name of 1..64 letters, digits, `-` and `_`.
     pub fn parse(name: &str) -> Result<Self> {
         if name == "temporary" {
             return Ok(Self::Temporary);
         }
         anyhow::ensure!(
-            !name.is_empty()
-                && name.len() <= 40
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                && name.as_bytes()[0].is_ascii_alphanumeric(),
-            "A profile name has 1 to 40 letters, digits, - or _ (or is \"temporary\")"
+            valid_session_name(name),
+            "A profile name has 1 to 64 letters, digits, - or _ (or is \"temporary\")"
         );
         Ok(Self::Named(name.to_owned()))
     }
@@ -272,14 +301,21 @@ pub struct ProfileInfo {
 
 /// The host's persistent profiles; never reads their contents.
 pub fn list_profiles(paths: &Paths) -> Vec<ProfileInfo> {
-    let mut out: Vec<ProfileInfo> = std::fs::read_dir(&paths.profiles)
+    // `temporary` names a disposable page here, not a CLI session.
+    let mut profiles = list_profiles_in(&paths.profiles);
+    profiles.retain(|p| p.name != "temporary");
+    profiles
+}
+
+pub fn list_profiles_in(root: &Path) -> Vec<ProfileInfo> {
+    let mut out: Vec<ProfileInfo> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            ProfileChoice::parse(&name).ok()?;
+            valid_session_name(&name).then_some(())?;
             let modified = e
                 .metadata()
                 .and_then(|m| m.modified())
@@ -287,7 +323,7 @@ pub fn list_profiles(paths: &Paths) -> Vec<ProfileInfo> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
             Some(ProfileInfo {
-                in_use: profile_in_use(paths, &name),
+                in_use: in_use(root, &name),
                 name,
                 modified,
             })
@@ -299,15 +335,51 @@ pub fn list_profiles(paths: &Paths) -> Vec<ProfileInfo> {
 
 /// Whether a session or another Chrome has the profile `name` open now.
 pub fn profile_in_use(paths: &Paths, name: &str) -> bool {
-    if crate::chrome::profile_owner(&paths.profiles.join(name)).is_some() {
+    in_use(&paths.profiles, name)
+}
+
+fn in_use(root: &Path, name: &str) -> bool {
+    if crate::chrome::profile_owner(&root.join(name)).is_some() {
         return true;
     }
     match std::fs::OpenOptions::new()
         .write(true)
-        .open(paths.profiles.join(format!("{name}.lock")))
+        .open(root.join(format!("{name}.lock")))
     {
         Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         Err(_) => false,
+    }
+}
+
+fn ensure_profiles_dir(root: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(root)?;
+    Ok(())
+}
+
+/// Serialize both launchers and deletion. After the CLI exits, a detached
+/// Chrome holds its own SingletonLock until it has finished writing data.
+pub fn lock_profile(root: &Path, name: &str) -> Result<File> {
+    anyhow::ensure!(valid_session_name(name), "Invalid profile name");
+    ensure_profiles_dir(root)?;
+    let dir = root.join(name);
+    anyhow::ensure!(!dir.is_symlink(), "A profile cannot be a symbolic link");
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(format!("{name}.lock")))?;
+    match lock.try_lock() {
+        Ok(()) if crate::chrome::profile_owner(&dir).is_none() => Ok(lock),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        _ => anyhow::bail!(
+            "PROFILE_BUSY: the profile {name} is in use; close its browser or use another profile (no script sent)"
+        ),
     }
 }
 
@@ -317,15 +389,16 @@ pub fn delete_profile(paths: &Paths, name: &str) -> Result<()> {
     let ProfileChoice::Named(name) = ProfileChoice::parse(name)? else {
         anyhow::bail!("\"temporary\" is not a stored profile");
     };
-    let dir = paths.profiles.join(&name);
+    delete_profile_in(&paths.profiles, &name)
+}
+
+pub fn delete_profile_in(root: &Path, name: &str) -> Result<()> {
+    let _lock = lock_profile(root, name)?;
+    let dir = root.join(name);
     anyhow::ensure!(dir.is_dir(), "No profile named {name}");
-    anyhow::ensure!(
-        !profile_in_use(paths, &name),
-        "The profile {name} is in use; close its browser first"
-    );
     std::fs::remove_dir_all(&dir).with_context(|| format!("Cannot delete the profile {name}"))?;
-    let _ = turn_off_extensions(paths, &name);
-    let _ = std::fs::remove_file(paths.profiles.join(format!("{name}.lock")));
+    let _ = std::fs::remove_file(root.join(format!("{name}.extensions.json")));
+    // Keep the lock inode: another launcher may already have opened it.
     Ok(())
 }
 
@@ -363,7 +436,7 @@ pub fn change_profile_extensions(
         None => return Ok(None),
     };
     change(&mut setup)?;
-    std::fs::create_dir_all(&paths.profiles)?;
+    ensure_profiles_dir(&paths.profiles)?;
     let file = extensions_file(paths, &name);
     let temp = file.with_extension(format!("json.{}", std::process::id()));
     std::fs::write(&temp, serde_json::to_vec_pretty(&setup)?)?;
@@ -546,19 +619,7 @@ impl NativeSession {
                 "The profile {name} applies to a browser this host starts; with a configured CDP endpoint the browser's own profile is used (no script sent)"
             ),
             (Opener::Launch(options), ProfileChoice::Named(name)) => {
-                std::fs::create_dir_all(&self.paths.profiles)?;
-                let lock = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(self.paths.profiles.join(format!("{name}.lock")))?;
-                match lock.try_lock() {
-                    Ok(()) => {}
-                    Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-                        "PROFILE_BUSY: another task is using the profile {name}; wait for it, or use another profile (no script sent)"
-                    ),
-                    Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-                }
+                let lock = lock_profile(&self.paths.profiles, name)?;
                 let mut options = options.clone();
                 options.extensions = profile_extensions(&self.paths, name)?;
                 (

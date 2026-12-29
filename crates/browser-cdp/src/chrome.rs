@@ -42,6 +42,17 @@ const ARGS: &[&str] = &[
     "--window-size=1280,900",
 ];
 
+/// Imported Linux profiles may already use the desktop keyring. Forcing the
+/// basic store on those profiles would make Chrome forget their sign-ins.
+fn launch_args(profile: &Path, allow_extensions: bool) -> impl Iterator<Item = &'static str> {
+    let system_store = cfg!(target_os = "linux") && profile.join(".use-system-keyring").is_file();
+    ARGS.iter().copied().filter(move |arg| match *arg {
+        "--disable-extensions" => !allow_extensions,
+        "--password-store=basic" => !system_store,
+        _ => true,
+    })
+}
+
 /// Executable names searched on `PATH` when the host names none.
 const NAMES: &[&str] = &[
     "google-chrome",
@@ -238,10 +249,7 @@ impl ChromeProcess {
         // them and lets this host load unpacked ones over CDP. The sandbox
         // and every other setting stay as they are.
         command
-            .args(
-                ARGS.iter()
-                    .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
-            )
+            .args(launch_args(&profile, allow_extensions))
             .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
             .arg(format!("--user-data-dir={}", profile.display()))
             .args(headless.then_some("--headless=new"))
@@ -372,10 +380,7 @@ pub fn launch_detached(
     // Extensions only when the host asked for them: then Chrome lets the
     // launching host load unpacked ones over CDP (Extensions.loadUnpacked).
     command
-        .args(
-            ARGS.iter()
-                .filter(|a| !(allow_extensions && **a == "--disable-extensions")),
-        )
+        .args(launch_args(profile, allow_extensions))
         .args(allow_extensions.then_some("--enable-unsafe-extension-debugging"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(headless.then_some("--headless=new"))
@@ -479,6 +484,17 @@ mod tests {
         assert!(parse_active_port("80\n/devtools/page/ab\n").is_none());
         assert!(parse_active_port("80\n/devtools/browser/@evil.test/x\n").is_none());
         assert!(parse_active_port("80\n").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn imported_profiles_keep_their_password_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = || launch_args(dir.path(), false).collect::<Vec<_>>();
+        assert!(args().contains(&"--password-store=basic"));
+        std::fs::write(dir.path().join(".use-system-keyring"), "").unwrap();
+        assert!(!args().contains(&"--password-store=basic"));
+        assert!(args().contains(&"--disable-extensions"));
     }
 
     #[test]

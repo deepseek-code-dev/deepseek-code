@@ -102,7 +102,8 @@ return await page.waitForAny([
 
 - 默认是临时 profile，关闭后删除。要保留登录状态，在调用里传 `"profile":"名字"`（和 `code` 并列，不写在代码里）。同一个 profile 一次只能被一个任务用，否则报 `PROFILE_BUSY`；已有页面用的是别的 profile 时报 `PROFILE_MISMATCH`，先 `browserUse.close({})`。
 - `browserUse.status()` 说明当前用的 profile、浏览器和标签。`browserUse.close({})` 结束这个任务启动的浏览器（持久 profile 保留）；`closeTab()` 只关这个任务能关的标签；`detach()` 断开接管的别人的标签，不关闭它。
-- 用户在终端里管理：`dcl browser profiles`、`dcl browser delete-profile 名字 --yes`。不要替用户删除 profile。
+- 持久 profile 和独立命令 `browser-use start --session 名字` 共用 `~/.local/state/browsers/profiles/名字`（设置了 `XDG_STATE_HOME` 时为其下的 `browsers/profiles/名字`，`BROWSER_USE_HOME` 优先，使用其下的 `profiles/名字`）。切换入口前先关闭原浏览器，不能同时占用。同名共用登录状态，不共用标签页；独立命令默认 `default`，内置工具仍默认临时。
+- 用户在终端里管理：`dcl browser profiles`、`browser-use profiles`。`dcl browser delete-profile 名字 --yes` 和独立命令的 `stop --delete-profile` 删除的是同一份资料。不要替用户删除 profile。
 
 ## Chrome 扩展
 
