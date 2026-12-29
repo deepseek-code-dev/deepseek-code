@@ -57,7 +57,14 @@ pub(crate) fn validate_public_input(input: &Value) -> Result<()> {
         ensure!(
             matches!(
                 key.as_str(),
-                "operation" | "filePath" | "line" | "character" | "query" | "pythonEnv" | "raw"
+                "operation"
+                    | "filePath"
+                    | "line"
+                    | "character"
+                    | "query"
+                    | "pythonEnv"
+                    | "raw"
+                    | "timeout_secs"
             ),
             "Unknown LSP argument: {key}"
         );
@@ -84,6 +91,12 @@ pub(crate) fn validate_public_input(input: &Value) -> Result<()> {
         input.get("raw").is_none_or(Value::is_boolean),
         "raw must be boolean"
     );
+    if let Some(timeout) = input.get("timeout_secs") {
+        ensure!(
+            timeout.as_u64().is_some_and(|n| (1..=120).contains(&n)),
+            "LSP timeout_secs must be an integer from 1 to 120"
+        );
+    }
     for key in ["line", "character"] {
         if !POSITION_OPTIONAL.contains(&op) || object.contains_key(key) {
             ensure!(
@@ -102,7 +115,7 @@ pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Ask a language server for definitions, references or diagnostics about a file".into()),
         name:"LSP".into(),
-        description:"Query a file's language server for definitions, references, implementations, hover, symbols, diagnostics or call hierarchy. Supply 1-based line and UTF-16 character except for documentSymbol, workspaceSymbol (use query) and diagnostics. Locations are 1-based unless raw:true. Waits for indexing within the timeout. When complete:false it is still in progress; retry before treating empty results as definitive. The file extension selects the server. Run dcl lsp to check availability and dcl lsp install LANGUAGE --yes to install. Starting a server needs execution approval. Default timeout: 30 seconds.".into(),
+        description:"Query a file's language server for definitions, references, implementations, hover, symbols, diagnostics or call hierarchy. Supply 1-based line and UTF-16 character except for documentSymbol, workspaceSymbol (use query) and diagnostics. Locations are 1-based unless raw:true. Waits for indexing within the timeout. When complete:false it is still in progress; retry before treating empty results as definitive. The file extension selects the server. Run dcl lsp to check availability and dcl lsp install LANGUAGE --yes to install. Starting a server needs execution approval.".into(),
         input_schema:json!({"type":"object","properties":{
             "operation":{"type":"string","enum":OPERATIONS},
             "filePath":{"description":"Path relative to the working directory or absolute.","type":"string","minLength":1},
@@ -110,6 +123,7 @@ pub(super) fn definition() -> super::ToolDefinition {
             "character":{"type":"integer","minimum":1,"maximum":u32::MAX},
             "query":{"description":"Text to match in workspaceSymbol.","type":"string"},
             "raw":{"description":"Return the original protocol result with 0-based positions.","type":"boolean"},
+            "timeout_secs":{"description":"Total deadline including indexing and retries. Defaults to 30s, or 90s for rust-analyzer findReferences, goToImplementation, incomingCalls and workspaceSymbol.","type":"integer","minimum":1,"maximum":120},
             "pythonEnv":{"description":"Python virtual environment when automatic selection is ambiguous.","type":"string","minLength":1}
         },"required":["operation","filePath"],"if":{"properties":{"operation":{"enum":POSITION_OPTIONAL}}},"else":{"required":["line","character"]},"additionalProperties":false})
     }
@@ -118,6 +132,26 @@ pub(super) fn definition() -> super::ToolDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeout_bounds_match_public_schema() {
+        let schema = definition().input_schema;
+        for value in [
+            json!(1),
+            json!(120),
+            json!(0),
+            json!(121),
+            json!(1.5),
+            json!("1"),
+            Value::Null,
+        ] {
+            let valid = value == 1 || value == 120;
+            let input =
+                json!({"operation":"documentSymbol", "filePath":"a.rs", "timeout_secs":value});
+            assert_eq!(validate_public_input(&input).is_ok(), valid, "{input}");
+            assert_eq!(jsonschema::is_valid(&schema, &input), valid, "{input}");
+        }
+    }
+
     #[test]
     fn public_lsp_inputs_exclude_process_options_and_validate_positions() {
         let schema = definition().input_schema;

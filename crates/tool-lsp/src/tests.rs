@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn rust_workspace_searches_get_more_time_without_overriding_explicit_deadlines() {
+    use session::request_timeout_secs;
+    let mut input = json!({"server":"bin/rust-analyzer","language_id":"rust"});
+    for op in [
+        "references",
+        "findReferences",
+        "goToImplementation",
+        "incomingCalls",
+        "workspaceSymbol",
+    ] {
+        input["operation"] = json!(op);
+        assert_eq!(request_timeout_secs(&input).unwrap(), 90);
+    }
+    input["operation"] = json!("documentSymbol");
+    assert_eq!(request_timeout_secs(&input).unwrap(), 30);
+    input["operation"] = json!("findReferences");
+    input["server"] = json!("another-server");
+    assert_eq!(request_timeout_secs(&input).unwrap(), 30);
+    input["server"] = json!("rust-analyzer.exe");
+    for seconds in [1, 30, 120] {
+        input["timeout_secs"] = json!(seconds);
+        assert_eq!(request_timeout_secs(&input).unwrap(), seconds);
+    }
+    for value in [json!(0), json!(121), json!(1.5), json!("30"), Value::Null] {
+        input["timeout_secs"] = value;
+        assert!(request_timeout_secs(&input).is_err());
+    }
+}
+
 // Passive feedback deliberately skips busy pool locks and waits only a few
 // milliseconds for push notifications. Synchronize on the observable
 // diagnostic, not scheduler timing, while retaining a hard failure bound.

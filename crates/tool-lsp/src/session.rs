@@ -77,20 +77,49 @@ pub(super) async fn execute_in(
             .checked_sub(position_base)
             .context("One-based positions must be at least 1")?);
     }
-    let seconds = input["timeout_secs"].as_u64().unwrap_or(30);
-    if !(1..=120).contains(&seconds) {
-        bail!("LSP timeout must be 1–120 seconds");
-    }
-    let mut result = tokio::time::timeout(
-        std::time::Duration::from_secs(seconds),
-        session(runtime, input, cwd),
+    let seconds = request_timeout_secs(&input)?;
+    let start = tokio::time::Instant::now();
+    // Reserve the last quarter for repeating an incomplete query after indexing.
+    let settle_by = start + Duration::from_millis(seconds * 750);
+    let mut result = tokio::time::timeout_at(
+        start + Duration::from_secs(seconds),
+        session(runtime, input, cwd, settle_by),
     )
     .await
-    .context("Language server request timed out (total timeout_secs deadline)")??;
+    .with_context(|| {
+        format!("Language server request timed out after {seconds}s (total timeout_secs deadline)")
+    })??;
     if let Some(note) = note {
         result["note"] = json!(note);
     }
     Ok(result)
+}
+
+pub(super) fn request_timeout_secs(input: &Value) -> Result<u64> {
+    if let Some(value) = input.get("timeout_secs") {
+        return value
+            .as_u64()
+            .filter(|seconds| (1..=120).contains(seconds))
+            .context("LSP timeout_secs must be an integer from 1 to 120");
+    }
+    // With eager cache priming disabled, rust-analyzer can spend more than
+    // 30s resolving workspace-wide uses *after* it reports quiescence.
+    if is_rust_analyzer(input)
+        && matches!(
+            input["operation"].as_str(),
+            Some(
+                "findReferences"
+                    | "references"
+                    | "goToImplementation"
+                    | "incomingCalls"
+                    | "workspaceSymbol"
+            )
+        )
+    {
+        Ok(90)
+    } else {
+        Ok(30)
+    }
 }
 
 /// Point the server at the project's virtual environment. Without it a server
@@ -169,10 +198,12 @@ pub(super) fn analysis_root<'a>(
         .unwrap_or(root)
 }
 
-pub(super) async fn session(runtime: &Arc<Runtime>, input: Value, cwd: &str) -> Result<Value> {
-    // The rest of the total deadline is left for asking again.
-    let seconds = input["timeout_secs"].as_u64().unwrap_or(30);
-    let settle_by = tokio::time::Instant::now() + Duration::from_millis(seconds * 750);
+async fn session(
+    runtime: &Arc<Runtime>,
+    input: Value,
+    cwd: &str,
+    settle_by: tokio::time::Instant,
+) -> Result<Value> {
     let executable = input["server"]
         .as_str()
         .filter(|s| !s.is_empty())

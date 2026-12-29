@@ -59,12 +59,13 @@ fn aliases_and_native_names_have_the_same_one_based_input() {
 
 #[test]
 fn native_json_rebases_both_paths_and_rejects_private_options() {
-    let mut input = json!({"operation":"hover","filePath":"a.py","line":1,"character":2,"pythonEnv":".venv","raw":true});
+    let mut input = json!({"operation":"hover","filePath":"a.py","line":1,"character":2,"pythonEnv":".venv","raw":true,"timeout_secs":120});
     let (_, parsed) = request(&["--json", &input.to_string()]).parse().unwrap();
     let cwd = std::env::current_dir().unwrap();
     assert_eq!(parsed["filePath"], json!(cwd.join("a.py")));
     assert_eq!(parsed["pythonEnv"], json!(cwd.join(".venv")));
     assert_eq!(parsed["raw"], true);
+    assert_eq!(parsed["timeout_secs"], 120);
     for key in [
         "server",
         "env",
@@ -91,6 +92,10 @@ fn native_json_rebases_both_paths_and_rejects_private_options() {
         request(&["search", "a.rs"]),
         request(&["unknown", "a.rs"]),
         request(&["symbols", ""]),
+        request(&[
+            "--json",
+            r#"{"operation":"symbols","filePath":"a.rs","timeout_secs":121}"#,
+        ]),
         request(&[
             "--json",
             r#"{"operation":"symbols","filePath":"a.rs","raw":{}}"#,

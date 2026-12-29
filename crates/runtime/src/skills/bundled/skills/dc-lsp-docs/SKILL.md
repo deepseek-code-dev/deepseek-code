@@ -51,7 +51,9 @@ return {complete:r.complete, first:(r.result ?? []).slice(0, 5)};
 
 Shortcuts parse JSON; `await tools.call('LSP', args)` returns JSON text. `dcl lsp` distinguishes PATH discovery from Rust's `--version` probe. If that fails, it checks `rustup which rust-analyzer`. In the terminal, `/lsp status` shows the current session worker's server PIDs, indexing, idle time and Linux RSS. If no worker can report, it labels the frontend-only view instead of starting a worker.
 
-Rust defaults to two main worker threads, one cache-priming thread and one Cargo build job for the language server only. Build scripts, procedural macros and check-on-save are off. Set plugin `initializationOptions` to override these defaults. `DEEPSEEK_CODE_LSP_MAX_SERVERS` (8), `DEEPSEEK_CODE_LSP_IDLE_TIMEOUT_SECS` (60) and `DEEPSEEK_CODE_LSP_MIN_FREE_MB` (512, Linux; 0 disables) control capacity and idle eviction.
+The total deadline includes indexing and retries. It defaults to 30 seconds, or 90 for rust-analyzer `findReferences`, `goToImplementation`, `incomingCalls` and `workspaceSymbol`. To override it, pass `timeout_secs` (integer, 1–120) to `LSP`, `tools.lsp` or `dc-lsp --json`.
+
+Rust defaults to two main worker threads and one Cargo build job for the language server only. Eager cache priming, build scripts, procedural macros and check-on-save are off. Set plugin `initializationOptions` to override these defaults. `DEEPSEEK_CODE_LSP_MAX_SERVERS` (8), `DEEPSEEK_CODE_LSP_IDLE_TIMEOUT_SECS` (60) and `DEEPSEEK_CODE_LSP_MIN_FREE_MB` (512, Linux; 0 disables) control capacity and idle eviction.
 
 ## Python packages
 
@@ -71,7 +73,7 @@ If several fit, the result has a `note` with their paths. Repeat the call with t
 | Definition is empty for a package, but works for project code | Check the `note`, pass `pythonEnv`, and check that the package is installed in that environment. |
 | `complete:false` or `indexing:true` | Results may be partial. Retry after indexing before concluding no matches. |
 | `broken` Rust executable | Check `rustup which rust-analyzer` for the active toolchain; a rustup shim alone is not a server. |
-| `timed out` | Repeat once for a slow first start, then check `dcl lsp`. |
+| `timed out` | A timeout discards the server. For a slow workspace search, retry once with a larger `timeout_secs` (at most 120), then check `dcl lsp`. |
 | `exceeded maxRestarts` | The server keeps crashing. Report its path and the error; do not keep retrying. |
 
 When LSP stays unavailable, continue with `Grep` and `Read`, and say so.

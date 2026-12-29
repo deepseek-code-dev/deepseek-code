@@ -55,6 +55,9 @@ pub(crate) fn safe_input(input: &Value) -> Value {
     if let Some(raw) = input["raw"].as_bool() {
         shown["raw"] = Value::from(raw);
     }
+    if let Some(seconds) = input["timeout_secs"].as_u64() {
+        shown["timeout_secs"] = Value::from(seconds);
+    }
     if positioned(operation(input)) {
         for key in ["line", "character", "position_base"] {
             if let Some(n) = input[key].as_u64() {
@@ -313,7 +316,7 @@ mod tests {
     #[test]
     fn lsp_labels_and_details_share_safe_fields_across_layouts() {
         let root = std::env::temp_dir().join("workspace");
-        let input = json!({"filePath":root.join("src/app.py"), "line":12, "character":4, "operation":"goToDefinition", "pythonEnv":".venv", "args":["private"], "server":"private", "env":{"key":"private"}, "settings":"private", "query":{"unexpected":"private"}});
+        let input = json!({"filePath":root.join("src/app.py"), "line":12, "character":4, "operation":"goToDefinition", "pythonEnv":".venv", "timeout_secs":60, "args":["private"], "server":"private", "env":{"key":"private"}, "settings":"private", "query":{"unexpected":"private"}});
         let uri = reqwest::Url::from_file_path(root.join("src/other file.py")).unwrap();
         let output = json!({"result":[{"targetUri":uri.as_str(), "targetSelectionRange":{"start":{"line":2,"character":6}}}]}).to_string();
         for name in ["LSP", "lsp"] {
@@ -345,6 +348,7 @@ mod tests {
                     assert!(
                         text.contains("pythonEnv")
                             && text.contains(".venv")
+                            && text.contains("timeout_secs")
                             && !text.contains("private"),
                         "{text}"
                     );
