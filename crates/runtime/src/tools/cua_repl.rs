@@ -105,6 +105,11 @@ const CUA_PRELUDE_JS: &str = r#"
         screenshot = undefined;
         return await call('activate_window', { app: appName, window_id: defaultWindowId });
       },
+      async fitWindow() {
+        if (!defaultWindowId) throw TypeError('fitWindow requires a bound windowId');
+        screenshot = undefined;
+        return await call('fit_window', { app: appName, window_id: defaultWindowId });
+      },
       async getState(opts = {}) {
         const state = await call('get_app_state', compact({
           app: appName,
@@ -1078,7 +1083,7 @@ Every call is a model round trip of several seconds, while one UI step takes wel
 If the script ends with input and does not look itself, the result reports the window after the last input: changed controls as text, or the path of a saved screenshot (not attached; `Read` it only if you need to see it). When you already know you must see the result, end with `await app.getScreenshot({settle:true})`, which attaches the image: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (returns `rendered_tree`; `fallbackScreenshot:false` disables the automatic image for an empty tree; `disableDiffing:true` for the full tree, `textLimit:<chars>|'max'`, `maxTreeNodes`, `maxTreeDepth`), `await app.getScreenshot()` (preserves same-window indexes; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
 Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
-If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels.\n\
+If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels. On Linux X11, for an off-screen point call `await app.fitWindow()` on a bound non-menu window, then take a fresh screenshot.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
 On Linux X11 only, `await app.insertText(elementIndex, text)` inserts non-secret UTF-8 once into a focused empty editable non-password entry via AT-SPI EditableText or a directed plain-text drop on supported Chromium. Only for trusted editors where a drop is authorized; the page may act on it. No clipboard or Enter. Verifies exact readback. Observe on failure, never replay.\n\
@@ -2005,6 +2010,11 @@ mod tests {
                 "intervalMs: received 49 ms; expected an integer in 50..5000 ms",
             ),
             ("await app.activateWindow()", "bound windowId"),
+            ("await app.fitWindow()", "bound windowId"),
+            (
+                "await (await cua.getApp('DemoApp', {windowId:'abc'})).fitWindow()",
+                "fitWindow requires Linux X11",
+            ),
             (
                 "await (await cua.getApp('DemoApp', {windowId:'abc'})).activateWindow()",
                 "window activation requires Linux X11",
@@ -2184,6 +2194,10 @@ mod tests {
                 let app = req.args["app"].as_str().unwrap();
                 Ok(match req.name.as_str() {
                     "__assert_app_allowed" => json!({"allowed":true}),
+                    "fit_window" => {
+                        assert_eq!(req.args["window_id"], "w1");
+                        json!({"window_id":"w1", "bounds":bounds})
+                    }
                     "get_app_state" => json!({
                         "pid":42, "window_id":"w1", "window_bounds":bounds,
                         "has_screenshot":req.args["include_screenshot"],
@@ -2231,6 +2245,7 @@ mod tests {
         .unwrap();
         for (code, expected) in [
             ("var fresh = await cua.getApp('Demo'); await fresh.clickScreenshot([1,1])", "getScreenshot"),
+            ("var bound = await cua.getApp('Demo', {windowId:'w1'}); await bound.getScreenshot(); await bound.fitWindow(); await bound.clickScreenshot([1,1])", "getScreenshot"),
             ("await app.getScreenshot(); await app.clickScreenshot([2300,0])", "inside"),
             ("await app.clickScreenshot([1,1],{width:100,height:100})", "uncropped"),
             ("await app.clickScreenshot([1,1],{windowId:'w2'})", "window changed"),

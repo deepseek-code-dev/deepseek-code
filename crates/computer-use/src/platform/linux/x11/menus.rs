@@ -153,6 +153,10 @@ async fn gtk_menu_input() {
         let win = host.resolve_x11_window(&pid, None).unwrap();
         let id = &win.summary.window_id;
         assert!(win.menu && win.summary.title.starts_with("[Menu]"));
+        assert!(matches!(
+            host.fit_window(&pid, id),
+            Err(CuaError::SafetyDenied(_))
+        ));
         assert!(host
             .input_feedback("click", &pid)
             .note

@@ -340,6 +340,12 @@ impl PlatformBackend for LinuxBackend {
             .collect())
     }
 
+    async fn fit_window(&self, app: &str, id: &str) -> CuaResult<Rect> {
+        let app = app.to_owned();
+        let id = id.to_owned();
+        self.x11(move |x| x.fit_window(&app, &id)).await
+    }
+
     async fn activate_window(&self, app: &str, id: &str) -> CuaResult<ActionOutcome> {
         let app = app.to_owned();
         let id = id.to_owned();

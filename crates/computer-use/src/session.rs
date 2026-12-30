@@ -603,7 +603,7 @@ impl CuaSession {
                     screenshot: None,
                 })
             }
-            "activate_window" => {
+            "activate_window" | "fit_window" => {
                 let app = req_str(args, "app")?;
                 let id = req_str(args, "window_id")?;
                 if app.trim().is_empty() || id.trim().is_empty() {
@@ -613,6 +613,13 @@ impl CuaSession {
                 }
                 Self::check_safety(app)?;
                 self.invalidate_app(app).await;
+                if name == "fit_window" {
+                    let bounds = self.backend.fit_window(app, id).await?;
+                    return Ok(ToolDispatchResult {
+                        value: json!({"window_id":id, "bounds":bounds}),
+                        screenshot: None,
+                    });
+                }
                 outcome_to_dispatch(self.backend.activate_window(app, id).await?)
             }
             "get_app_state" => {

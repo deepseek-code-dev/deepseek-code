@@ -113,6 +113,8 @@ interface AppHandle {
   readonly app: string;
   readonly windowId: string | null;
   listWindows(): Promise<{ app: string; windows: WindowSummary[] }>;
+  // Linux X11 only, explicitly bound non-menu window. Refresh screenshots afterwards.
+  fitWindow(): Promise<{ window_id: string; bounds: Rect }>;
   getState(opts?: ObserveOptions): Promise<AppSnapshot>;
   getAXState(opts?: ObserveOptions): Promise<AppSnapshot>;
   // Linux X11, AX only. Throws on missing/incomplete trees. Use textLimit:'max'

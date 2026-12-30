@@ -1,4 +1,5 @@
 mod capture;
+mod fit;
 #[cfg(test)]
 mod menus;
 mod paste;
@@ -438,7 +439,7 @@ impl X11 {
     }
 
     pub(super) fn visible_point(&self, win: &X11WindowInfo, p: Point) -> CuaResult<(i16, i16)> {
-        let (x, y) = absolute(win.summary.bounds, p)?;
+        let (x, y) = self.screen_point(win, p)?;
         // Walk the actual topmost child chain, including WM frames and override-redirect popups.
         let mut parent = self.root;
         let mut inside = false;
@@ -462,7 +463,7 @@ impl X11 {
             parent = reply.child;
         }
         Err(CuaError::SafetyDenied(
-            "X11 target point is covered or off screen".into(),
+            "X11 target point is covered".into(),
         ))
     }
 
@@ -582,6 +583,20 @@ impl X11 {
             self.grab_menu(&found)?;
             found
         } else {
+            // Don't raise an unrelated background window for an impossible point.
+            // visible_point checks again under the server grab after activation.
+            if !found.summary.focused {
+                let b = found.summary.bounds;
+                match action {
+                    PointerAction::Buttons(p, _, _) => {
+                        self.screen_point(&found, p.unwrap_or((b.width / 2, b.height / 2)))?;
+                    }
+                    PointerAction::Drag(start, end) => {
+                        self.screen_point(&found, start)?;
+                        self.screen_point(&found, end)?;
+                    }
+                }
+            }
             self.activate(&found)?;
             let live = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
             self.grab_focused(&live)?;

@@ -638,6 +638,12 @@ pub trait PlatformBackend: Send + Sync {
         ))
     }
 
+    async fn fit_window(&self, _app: &str, _id: &str) -> CuaResult<Rect> {
+        Err(CuaError::Unsupported(
+            "fitWindow requires Linux X11 and an EWMH window manager".into(),
+        ))
+    }
+
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot>;
 
     async fn get_ax_tree(&self, _req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
