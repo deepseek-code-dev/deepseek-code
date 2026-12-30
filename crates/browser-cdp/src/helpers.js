@@ -699,7 +699,7 @@
   },
   // Short descriptions of what `spec` matches, for an AMBIGUOUS error.
   candidates(spec) {
-    return find(spec).slice(0, 5).map((el) => {
+    const seen = find(spec).slice(0, 5).map((el) => {
       const role = roleOf(el) || el.tagName.toLowerCase();
       let ctx = '';
       for (let node = el.parentNode || el.host; node && !ctx; node = node.parentNode || node.host) {
@@ -707,7 +707,16 @@
         if (['dialog', 'region', 'form', 'navigation'].includes(roleOf(node)) || node.tagName === 'SECTION' || node.tagName === 'FIELDSET') ctx = labelText(node) || norm((node.querySelector('h1,h2,h3,legend') || {}).textContent || '');
       }
       const name = norm(nameOf(el)).slice(0, 60);
-      return role + ' "' + name + '"' + (ctx ? ' in ' + ctx.slice(0, 40) : '') + (visible(el) ? '' : ' (hidden)');
+      return { el, name, text: role + ' "' + name + '"' + (ctx ? ' in ' + ctx.slice(0, 40) : '') + (visible(el) ? '' : ' (hidden)') };
+    });
+    // Two equal lines say nothing about which is which: an icon's own text
+    // and the place in the view tell them apart.
+    return seen.map(({ el, name, text }) => {
+      if (seen.filter((other) => other.text === text).length < 2) return text;
+      const shown = norm(el.innerText).slice(0, 40);
+      const box = el.getBoundingClientRect();
+      return text + (shown === name ? '' : shown ? ' showing "' + shown + '"' : ' without text')
+        + ` at x=${Math.round(box.x)} y=${Math.round(box.y)}, ${Math.round(box.width)}x${Math.round(box.height)}`;
     });
   },
   focus() {

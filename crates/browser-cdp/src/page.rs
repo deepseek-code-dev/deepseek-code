@@ -851,9 +851,17 @@ impl Driver {
                 ),
             ));
         }
+        let before = tokio::time::timeout(Duration::from_secs(2), self.main_loader())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|id| !id.is_empty());
         let navigate = self.call("Page.navigate", json!({"url": url}));
         let reply = match tokio::time::timeout(timeout, navigate).await {
             Ok(Ok(reply)) => reply,
+            // A slow server can outlast the command's own limit. The page is
+            // only read here; nothing is sent again.
+            Ok(Err(_)) if self.arrived(&parsed, before.as_deref()).await => json!({}),
             Ok(Err(error)) => {
                 return Err(OpError::OutcomeUnknown(format!(
                     "navigation was sent but not confirmed: {}",
@@ -915,6 +923,36 @@ impl Driver {
             return Err(human_check(&check));
         }
         Ok(Value::Null)
+    }
+
+    /// Whether a navigation that got no answer still opened a new, fully
+    /// loaded document of the requested origin. A redirect to another origin
+    /// stays unconfirmed.
+    async fn arrived(&self, wanted: &url::Url, before: Option<&str>) -> bool {
+        let Some(before) = before else {
+            return false;
+        };
+        let look = async {
+            loop {
+                if self.main_loader().await.is_ok_and(|now| !now.is_empty() && now != before) {
+                    let state = self
+                        .call(
+                            "Runtime.evaluate",
+                            json!({"expression": "[location.origin, document.readyState]", "returnByValue": true}),
+                        )
+                        .await
+                        .unwrap_or_default();
+                    let state = &state["result"]["value"];
+                    if state[0] == wanted.origin().ascii_serialization() && state[1] == "complete" {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), look)
+            .await
+            .is_ok()
     }
 
     /// The human verification the page shows, if any. Reads only.

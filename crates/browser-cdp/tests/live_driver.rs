@@ -255,3 +255,86 @@ async fn live_driver_dialogs_popups_and_downloads() {
         .contains("file.bin")));
     page.close().await;
 }
+
+/// Equal names get a place and an icon's own text, so that the error itself
+/// tells which one to pick; different names stay short.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_driver_tells_equal_matches_apart() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = page(dir.path()).await;
+    page.run("goto", &json!({"url": site.url("/form")}), BUDGET)
+        .await
+        .unwrap();
+    let error = |r: Result<serde_json::Value, OpError>| r.unwrap_err().to_string();
+    let named = error(
+        page.run(
+            "click",
+            &json!({"selector": ".dup", "timeout": 700}),
+            BUDGET,
+        )
+        .await,
+    );
+    assert!(
+        named.contains("nth=1: button \"B\"") && !named.contains(" at x="),
+        "{named}"
+    );
+    let source = r#"() => { document.body.innerHTML = '<button aria-label=Back style="position:fixed;left:10px;top:20px;width:40px;height:40px">arrow_back</button><button style="position:fixed;left:300px;top:200px;width:80px;height:30px">Back</button>'; }"#;
+    page.run("evaluate", &json!({"source": source}), BUDGET)
+        .await
+        .unwrap();
+    let equal = error(
+        page.run(
+            "click",
+            &json!({"selector": "button", "timeout": 700}),
+            BUDGET,
+        )
+        .await,
+    );
+    assert!(
+        equal.contains("nth=0: button \"Back\" showing \"arrow_back\" at x=10 y=20, 40x40")
+            && equal.contains("nth=1: button \"Back\" at x=300 y=200, 80x30"),
+        "{equal}"
+    );
+    page.close().await;
+}
+
+/// A server that answers only after the navigation command's own limit.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display; takes over 30 s"]
+async fn live_driver_confirms_a_late_navigation() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/late", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let count = count.clone();
+            std::thread::spawn(move || {
+                let mut head = [0; 2048];
+                let read = stream.read(&mut head).unwrap_or(0);
+                if head[..read].starts_with(b"GET /late") {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_secs(31));
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>late</title>");
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = page(dir.path()).await;
+    let started = std::time::Instant::now();
+    let opened = page
+        .run("goto", &json!({"url": url, "timeout": 45_000}), BUDGET)
+        .await;
+    eprintln!("late navigation after {:?}: {opened:?}", started.elapsed());
+    opened.unwrap();
+    assert_eq!(
+        page.run("title", &json!({}), BUDGET).await.unwrap(),
+        json!("late")
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    page.close().await;
+}
