@@ -240,6 +240,83 @@ exit "$code"
 '''
 
 
+def child_status(path):
+    try:
+        with open(path, encoding="ascii") as handle:
+            code = int(handle.read())
+        return code if 0 <= code <= 255 else None
+    except (OSError, ValueError):
+        return None
+
+
+def pane_processes(pgid):
+    # Never include command arguments, environment or other groups.
+    try:
+        output = subprocess.check_output(
+            ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,comm="],
+            stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    members = []
+    for line in output.splitlines():
+        fields = line.split(None, 4)
+        if len(fields) < 3 or fields[2] != str(pgid):
+            continue
+        if len(fields) < 4 or not fields[0].isdigit() or not fields[1].isdigit():
+            return None
+        name = os.path.basename(fields[4]) if len(fields) == 5 else ""
+        members.append(dict(pid=int(fields[0]), ppid=int(fields[1]), state=fields[3], name=name))
+    return members
+
+
+def exit_phase(code, pid, members):
+    # The wrapper writes the CLI status before exiting. tmux must reap that
+    # wrapper, but a different member can still keep the group alive.
+    if members is not None and not any(p["pid"] == pid for p in members):
+        return "process_group" if members else "deadline"
+    if code is None:
+        return "cli_exit"
+    if members and any(p["pid"] != pid for p in members):
+        return "process_group"
+    return "tmux_reap"
+
+
+def only_dead_wrapper(pid, members):
+    return bool(members and len(members) == 1 and members[0]["pid"] == pid
+                and members[0]["state"].startswith("Z"))
+
+
+def wait_for_group(pid, status, timeout, release_wrapper, pidfd=None):
+    started = time.monotonic()
+    deadline = started + timeout
+    probe_at = started + 0.1
+    if pidfd is not None:
+        poll = select.poll()
+        poll.register(pidfd, select.POLLIN)
+        poll.poll(math.ceil(timeout * 1000))
+    # A readable pidfd means the wrapper exited, not that tmux reaped it
+    # or that its descendants exited. Require the group to actually vanish.
+    while True:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        # Signal zero also finds zombies. Only close our private tmux server
+        # early when the CLI reported its status and no live member remains.
+        if release_wrapper and now >= probe_at and child_status(status) is not None:
+            members = pane_processes(pid)
+            if only_dead_wrapper(pid, members):
+                release_wrapper(members[0])
+                release_wrapper = None
+            probe_at = now + 1
+            continue
+        time.sleep(min(0.1, deadline - now))
+
+
 def composer_line(screen, cursor):
     lines = screen.split("\n")
     row = cursor["cursor_y"]
@@ -308,27 +385,19 @@ def run_tmux(args, argv, cwd):
                     if composer_line(*snapshot()) == f"❯ {step}":
                         call("send-keys", "C-m")
 
+        def release_wrapper(wrapper):
+            call("kill-server", check=False)
+            report["tmux_reap"] = wrapper
+
         def wait_dead(timeout):
-            deadline = time.monotonic() + timeout
-            if pidfd is not None:
-                poll = select.poll()
-                poll.register(pidfd, select.POLLIN)
-                if not poll.poll(int(timeout * 1000)):
-                    return False
-            # tmux must also have reaped the shell. Check its entire group,
-            # including on systems without pidfd_open (macOS, older Linux).
-            while time.monotonic() < deadline:
-                try:
-                    os.killpg(pid, 0)
-                except ProcessLookupError:
-                    return True
-                time.sleep(0.1)
-            return False
+            release = None if "tmux_reap" in report else release_wrapper
+            return wait_for_group(pid, status, timeout, release, pidfd)
 
         report = {"steps": [], "exit_code": None, "forced": False, "reaped": False}
         success = False
         pid = None
         pidfd = None
+        phase = "startup"
         try:
             pid = int(call("new-session", "-d", "-P", "-F", "#{pane_pid}", "-c", cwd,
                            "-x", str(args.cols), "-y", str(args.rows),
@@ -341,6 +410,7 @@ def run_tmux(args, argv, cwd):
                     pass  # The kernel may predate pidfds or the child already exited.
             prompt = "Type / to browse"
             _, report["startup"] = wait_screen(snapshot, prompt, args.startup_timeout, 0)
+            phase = "screen"
             for index, step in enumerate(args.steps, start=1):
                 send(step)
                 needle = args.expected.get(index, "[Overview]" if step == "/project" else "")
@@ -353,17 +423,29 @@ def run_tmux(args, argv, cwd):
                 print(f"{path}: {cursor}")
 
             # Do not type an exit command into an input field or append it to a draft.
+            phase = "exit_prompt"
             if not composer_line(*snapshot()).startswith("❯"):
                 send("@Esc")
                 time.sleep(0.3)
             send("@Ctrl+U")
             wait_screen(snapshot, "@prompt", args.exit_timeout, 0.1)
             send("exit")
-            if not wait_dead(args.exit_timeout):
-                raise TimeoutError("dcl did not exit")
-            success = True
+            phase = "exit"
+            started = time.monotonic()
+            success = wait_dead(args.exit_timeout)
+            report["exit_wait_seconds"] = round(time.monotonic() - started, 3)
+            if not success:
+                raise TimeoutError(f"exit timed out after {args.exit_timeout:g}s")
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
-            print(error, file=sys.stderr)
+            if pid and isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+                code = child_status(status)
+                members = pane_processes(pid)
+                if phase == "exit":
+                    phase = exit_phase(code, pid, members)
+                report["timeout"] = dict(phase=phase, pgid=pid, exit_code=code, processes=members)
+                print(f"{error} ({phase}, pgid={pid}, exit_code={code}); see tmux.json", file=sys.stderr)
+            else:
+                print(error, file=sys.stderr)
         finally:
             if pid and not wait_dead(0.2):
                 report["forced"] = True
@@ -378,12 +460,11 @@ def run_tmux(args, argv, cwd):
             report["reaped"] = bool(pid and wait_dead(1))
             if pidfd is not None:
                 os.close(pidfd)
-            if report["reaped"] and os.path.exists(status):
-                with open(status, encoding="ascii") as handle:
-                    report["exit_code"] = int(handle.read())
-            else:
+            report["exit_code"] = child_status(status)
+            if report["exit_code"] is None or not report["reaped"]:
                 report["pane_status"] = call("display-message", "-p", "#{pane_dead_status} #{pane_dead_signal}", check=False).strip()
-            call("kill-server", check=False)
+            if "tmux_reap" not in report:
+                call("kill-server", check=False)
             with open(os.path.join(args.outdir, "tmux.json"), "w", encoding="utf-8") as handle:
                 json.dump(report, handle, indent=2)
             print(f"exit_code={report['exit_code']} forced={report['forced']} reaped={report['reaped']}")
@@ -416,7 +497,7 @@ def main():
     parser.add_argument("--expect", action="append", default=[], metavar="N:TEXT",
                         help="tmux: wait for literal TEXT or @prompt on step N (1-based, repeat for other steps)")
     parser.add_argument("--step-timeout", type=float, default=30.0, help="tmux: seconds per screen")
-    parser.add_argument("--exit-timeout", type=float, default=10.0, help="tmux: seconds to exit")
+    parser.add_argument("--exit-timeout", type=float, default=30.0, help="tmux: seconds to exit (default: 30)")
     parser.add_argument("--quiet", type=float, default=1.0)
     parser.add_argument("--no-seed-trust", action="store_true")
     args = parser.parse_args()

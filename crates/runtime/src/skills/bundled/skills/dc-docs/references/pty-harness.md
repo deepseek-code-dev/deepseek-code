@@ -59,7 +59,16 @@ records the child code separately from tmux's optional dead-pane status, and
 waits for the pane process group to disappear. A passing run requires driver
 status 0, `exit_code: 0`, `forced: false` and `reaped: true`. A timeout, missing
 child code or forced cleanup is not a successful exit. `--exit-timeout` defaults
-to 10 seconds. These checks do not cover detached services or Windows ConPTY.
+to 30 seconds. These checks do not cover detached services or Windows ConPTY.
+
+`exit_wait_seconds` measures the wait after submitting `exit`. If the CLI has
+returned and only the zombie wrapper remains, the driver closes its private
+tmux server early and still verifies the group is gone (`tmux_reap` in the
+report). On timeout, check `timeout.phase`: `cli_exit` means the child has not
+reported an exit code, `tmux_reap` means the wrapper is still present after
+the child exited, and `process_group` indicates other group members. The
+`timeout` snapshot records the group ID, child status and process list before
+cleanup (`null` if unavailable); the top-level fields describe the final result.
 
 ## Win32 input mode
 
