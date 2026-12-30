@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-const KEEP_LIMIT: usize = 8000;
+const KEEP_LIMIT: usize = 12_000;
 
 /// The stored request. Overwriting the row replaces an earlier request.
 #[derive(Serialize, Deserialize)]
@@ -149,15 +149,15 @@ mod tests {
     #[test]
     fn keep_limit_counts_characters_without_truncating_the_focus() {
         let schema = definition().input_schema;
-        assert_eq!(schema["properties"]["keep"]["maxLength"], 8000);
-        for n in [1, 2000, 2117, 2467, 8000] {
+        assert_eq!(schema["properties"]["keep"]["maxLength"], 12_000);
+        for n in [1, 2000, 2117, 2467, 8000, 8083, 8777, 12_000] {
             validate(&"留".repeat(n), 71, 100, 10).unwrap();
         }
         assert!(validate("  \n", 71, 100, 10).is_err());
-        let error = validate(&"留".repeat(8001), 71, 100, 10)
+        let error = validate(&"留".repeat(12_001), 71, 100, 10)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("8001") && error.contains("8000"));
+        assert!(error.contains("12001") && error.contains("12000"));
     }
 
     #[test]
