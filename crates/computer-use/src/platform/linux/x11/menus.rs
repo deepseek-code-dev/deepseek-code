@@ -179,8 +179,7 @@ async fn gtk_menu_input() {
         assert!(host.list_x11_windows().unwrap().is_empty());
     }
 
-    // No menu: a grab on another connection must still block an otherwise
-    // focused, uncovered ordinary target (including secure keyboard input).
+    // A focused ordinary window with an autocomplete popup.
     let other = connect();
     let app = std::process::id().to_string();
     let win = conn.generate_id().unwrap();
@@ -195,7 +194,7 @@ async fn gtk_menu_input() {
         0,
         WindowClass::INPUT_OUTPUT,
         0,
-        &CreateWindowAux::new(),
+        &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
     )
     .unwrap();
     conn.change_property32(
@@ -223,6 +222,48 @@ async fn gtk_menu_input() {
         .unwrap();
     let target = host.resolve_x11_window(&app, None).unwrap();
     assert!(host.foreground(&target).unwrap());
+    let id = Some(target.summary.window_id.as_str());
+    let popup = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        popup,
+        host.root,
+        0,
+        200,
+        250,
+        80,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().override_redirect(1),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    for kind in [
+        b"_NET_WM_WINDOW_TYPE_MENU".as_slice(),
+        b"_NET_WM_WINDOW_TYPE_COMBO",
+    ] {
+        conn.change_property32(
+            PropMode::REPLACE,
+            popup,
+            host.atom(b"_NET_WM_WINDOW_TYPE").unwrap(),
+            AtomEnum::ATOM,
+            &[host.atom(kind).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(host.menu_windows().unwrap(), [popup]);
+    }
+    connect().press_key(&app, id, "a").unwrap();
+    // Mapping notifications can precede the key event.
+    let mut recipients = Vec::new();
+    while let Some(event) = conn.poll_for_event().unwrap() {
+        if let x11rb::protocol::Event::KeyPress(key) = event {
+            recipients.push(key.event);
+        }
+    }
+    assert_eq!(recipients, [win]);
+
+    // The same COMBO stays visible, but another connection now grabs input.
     let mode = GrabMode::ASYNC;
     assert_eq!(
         other
@@ -253,15 +294,25 @@ async fn gtk_menu_input() {
             .status,
         GrabStatus::SUCCESS
     );
-    assert!(connect()
-        .pointer(&app, None, None, PointerAction::Buttons(None, 1, 1))
-        .unwrap_err()
-        .to_string()
-        .contains("pointer is grabbed"));
-    assert!(connect()
-        .press_key(&app, None, "Enter")
-        .unwrap_err()
-        .to_string()
-        .contains("holds the keyboard"));
-    assert!(connect().type_secret(&target, "fixture").is_err());
+    let assert_grab_blocks_input = |id: Option<&str>| {
+        assert!(connect()
+            .pointer(&app, id, None, PointerAction::Buttons(None, 1, 1))
+            .unwrap_err()
+            .to_string()
+            .contains("pointer is grabbed"));
+        assert!(connect()
+            .press_key(&app, id, "Enter")
+            .unwrap_err()
+            .to_string()
+            .contains("holds the keyboard"));
+        assert!(connect()
+            .type_secret(&target, "fixture")
+            .unwrap_err()
+            .to_string()
+            .contains("holds the keyboard"));
+    };
+    assert_grab_blocks_input(id);
+    conn.unmap_window(popup).unwrap().check().unwrap();
+    assert!(host.menu_windows().unwrap().is_empty());
+    assert_grab_blocks_input(None);
 }

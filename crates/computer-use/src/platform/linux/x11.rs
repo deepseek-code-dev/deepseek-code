@@ -530,7 +530,9 @@ impl X11 {
             .map_err(xerr)?
             .check()
             .map_err(xerr)?;
-        if win.menu || !self.menu_windows()?.is_empty() {
+        // An autocomplete popup can be visible without grabbing input.
+        // Ordinary targets still have to pass the device grab probe.
+        if win.menu {
             return Err(CuaError::SafetyDenied(grab_message(
                 "X11 menu open; ordinary input refused",
                 self.open_menu(),
@@ -693,6 +695,7 @@ impl X11 {
     fn menu_windows(&self) -> CuaResult<Vec<Window>> {
         let kind = self.atom(b"_NET_WM_WINDOW_TYPE")?;
         let menus = [
+            self.atom(b"_NET_WM_WINDOW_TYPE_MENU")?,
             self.atom(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
             self.atom(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
             self.atom(b"_NET_WM_WINDOW_TYPE_COMBO")?,
