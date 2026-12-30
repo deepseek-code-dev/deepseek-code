@@ -190,6 +190,10 @@ one fixed word for the sign-in step. Vault values need the user's own
 foreground turn: ToolScript, subagents, background jobs and
 `host:"remote"` never get them.
 
+`page.waitForAny([{type:'account'}, {type:'password'}, {type:'verification-code'}, {type:'error'}], {frames:'all', timeout:10000})` includes nested identity frames (up to 30, six levels). The result adds the `frame` path and, when available, a page-level `ref`. Otherwise waits stay in the selected document. Inspect a field without its value via `await page.inspect('@2')` or `await locator.inspect()`. `visible` is not `actionable`: check `aria_hidden`, `inert`, `covered`, `offscreen`, `enabled` and `readonly`. A negative `tab_index` alone is not a blocker. Live frame locators support `await frame.url()`, `await frame.title()` and `await frame.name()`. Check both HTTPS origins before entering credentials.
+
+Protected failures include a fixed diagnostic with the one-based `failed_step`, `method`, `reason`, `completed_steps`, `action_dispatched` for that step, `outcome` and `sign_in_state` when known. Earlier actions may already have succeeded. Never repeat an uncertain submission. For personal verification use the open browser, or focus an empty single HTTPS code field and type `/otp` alone at the idle local CLI. Verify both origins, then enter 4–10 digits in the private panel; Esc cancels. The site may auto-submit. Complete verification and send a new message to continue, never a code in chat.
+
 Check `(await page.url()).startsWith('https://example.com/')` with the trusted
 origin before filling, including after a redirect. A trailing `:visible` in a
 CSS locator filters hidden matches before strict resolution or `nth()`. It

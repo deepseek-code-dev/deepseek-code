@@ -513,6 +513,20 @@ impl ToolLoopExecutor {
         self
     }
 
+    pub(crate) fn with_vault_hint(
+        mut self,
+        hint: Option<crate::services::session_worker::VaultHint>,
+    ) -> Self {
+        use crate::services::session_worker::VaultHint;
+        if !self.vault_frontend && self.vault_restriction.is_none() {
+            self.vault_restriction = hint.map(|hint| match hint {
+                VaultHint::Locked => recovery::Fault::VaultLocked,
+                VaultHint::NotConfigured => recovery::Fault::VaultNotConfigured,
+            });
+        }
+        self
+    }
+
     pub(crate) fn with_vault_frontend(mut self, enabled: bool) -> Self {
         self.vault_frontend = enabled;
         self

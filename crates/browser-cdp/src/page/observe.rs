@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 /// Condition types the host watches itself, not the page's helpers.
 const HOST_KINDS: &[&str] = &["navigation", "popup", "download", "js-dialog"];
 const PAGE_KINDS: &[&str] = &[
+    "account",
     "password",
     "verification-code",
     "error",
@@ -118,7 +119,12 @@ fn label(condition: &Value, index: usize) -> String {
 
 impl Driver {
     /// The first of `conds` that holds within `timeout`, checked together.
-    pub(crate) async fn wait_for_any(&self, conds: &[Value], timeout: Duration) -> OpResult<Value> {
+    pub(crate) async fn wait_for_any(
+        &self,
+        conds: &[Value],
+        all_frames: bool,
+        timeout: Duration,
+    ) -> OpResult<Value> {
         let deadline = Instant::now() + timeout;
         let loader = self.main_loader().await.unwrap_or_default();
         let url = self.read("location.href").await.ok();
@@ -167,6 +173,20 @@ impl Driver {
             let left = deadline.saturating_duration_since(Instant::now());
             let chunk = left.min(CHUNK);
             let look = async {
+                if all_frames {
+                    let mut result = self.probe_frames(json!(page_conds), deadline).await?;
+                    if let Some(i) = result["index"].as_u64() {
+                        result["matched"] = json!(label(&conds[i as usize], i as usize));
+                    } else {
+                        tokio::time::sleep(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(150)),
+                        )
+                        .await;
+                    }
+                    return Ok(json!({"value": result}));
+                }
                 let world = self.world().await?;
                 self.helper(
                     &world,
@@ -179,6 +199,9 @@ impl Driver {
             };
             match tokio::time::timeout(chunk + Duration::from_secs(5), look).await {
                 Ok(Ok(reply)) => {
+                    if all_frames && reply["value"]["index"].is_u64() {
+                        return Ok(reply["value"].clone());
+                    }
                     if let Some(i) = reply["value"]["matched"].as_u64() {
                         return found(i as usize);
                     }

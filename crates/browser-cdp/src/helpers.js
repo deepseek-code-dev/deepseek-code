@@ -196,6 +196,9 @@
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
       && (typeof el.checkVisibility !== 'function' || el.checkVisibility());
   };
+  const codeWords = /\b(code|otp|one[- ]?time|verif\w*|passcode|pin|2fa|mfa|digit)\b|验证码|校验码|动态码/i;
+  const words = (el) => [el.name, el.id, el.getAttribute('autocomplete'), labelText(el), el.getAttribute('placeholder')].filter(Boolean).join(' ').replace(/_/g, ' ').toLowerCase();
+  const isCode = (el) => el.type !== 'password' && codeWords.test(words(el));
   const valueOf = (el) => (el.isContentEditable ? el.innerText : el.value);
   const checkedOf = (el) => {
     if (el.type === 'checkbox' || el.type === 'radio') return el.checked;
@@ -218,7 +221,38 @@
     return { by: { kind: 'css', value: 'iframe,frame' }, nth: frames.indexOf(el) };
   };
 
-  return ({
+  // Geometry alone includes fields staged for the next sign-in step. Report
+  // the reason separately: tabindex=-1 alone does not prevent interaction.
+  const inspect = (el) => {
+    if (!el.isConnected) return { connected: false };
+    const tag = el.tagName.toLowerCase();
+    const text = tag === 'textarea' || (tag === 'input' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden', 'range', 'color'].includes(el.type));
+    let aria_hidden = false, inert = false, hidden = false, disabled = el.matches(':disabled');
+    for (let n = el; n; n = n.parentElement || n.getRootNode().host) {
+      aria_hidden ||= n.getAttribute('aria-hidden') === 'true';
+      inert ||= !!n.inert;
+      hidden ||= !!n.hidden;
+      disabled ||= n.getAttribute('aria-disabled') === 'true';
+    }
+    const shown = visible(el) && !hidden && (!el.checkVisibility || el.checkVisibility({ opacityProperty: true }));
+    const r = el.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+    const offscreen = x < 0 || y < 0 || x >= innerWidth || y >= innerHeight;
+    const covered = shown && !offscreen && !helpers.hits.call(el, x, y).ok;
+    const enabled = !disabled && !inert;
+    const editable = enabled && ((text && !el.readOnly) || el.isContentEditable);
+    return { connected: true, tag, role: roleOf(el), input_type: tag === 'input' ? el.type : null,
+      visible: shown, enabled, editable, readonly: !!el.readOnly, focused: activeDeep() === el,
+      aria_hidden, inert, covered, offscreen, tab_index: el.tabIndex,
+      actionable: shown && !aria_hidden && enabled && !covered && !offscreen && (!text || editable) };
+  };
+  let matchedElement;
+  const frameShown = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 20 || r.height <= 20) return false;
+    const info = inspect(el);
+    return info.visible && !info.inert && !info.aria_hidden && !info.covered;
+  };
+  const helpers = ({
   // Without `nth` the spec must match exactly one element; with `nth`
   // (negative counts from the end) it picks that match or reports 0.
   resolve(spec, nth) {
@@ -359,14 +393,17 @@
   // (navigation, popup, download, js dialog) are skipped here.
   anyOf(conds, ms) {
     const self = this;
-    const seen = (spec) => find(spec).some(visible);
+    const seen = (spec) => (matchedElement = find(spec).find(visible));
     // Reuse the same DOM walk for code and error checks within one observation.
     let flags;
-    const signIn = () => flags ??= self.signIn();
+    const fields = {};
+    const signIn = () => flags ??= self.signIn(fields);
     const check = (c) => {
       switch (c.type) {
-        case 'password': return css(document, 'input[type=password]').some(visible);
-        case 'verification-code': return !!signIn().code;
+        case 'account': case 'password': case 'verification-code': {
+          const key = c.type === 'verification-code' ? 'code' : c.type;
+          return signIn()[key] && (matchedElement = fields[key]);
+        }
         case 'error': {
           const f = signIn();
           let native = false;
@@ -390,10 +427,12 @@
     const first = () => {
       flags = undefined;
       for (let i = 0; i < conds.length; i++) {
+        matchedElement = null;
         try { if (check(conds[i])) return i; } catch (e) { if (String(e).includes('valid selector')) throw e; }
       }
       return null;
     };
+    if (ms === null) return first();
     return new Promise((resolve) => {
       let done = false;
       let timer = null;
@@ -419,20 +458,22 @@
     return html.length > 500000 ? html.slice(0, 500000) + '<!--[truncated]-->' : html;
   },
 
-  // Runs with `this` bound to the element.
-  inspect() {
-    const el = this;
-    if (!el.isConnected) return { connected: false };
-    const style = getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden'
-      && (typeof el.checkVisibility !== 'function' || el.checkVisibility());
-    const disabled = typeof el.matches === 'function' && el.matches(':disabled');
-    const tag = el.tagName.toLowerCase();
-    const textInput = (tag === 'input' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden', 'range', 'color'].includes((el.type || '').toLowerCase()))
-      || tag === 'textarea';
-    const editable = !disabled && ((textInput && !el.readOnly) || el.isContentEditable);
-    return { connected: true, visible, enabled: !disabled, editable, tag };
+  inspect() { return inspect(this); },
+  // Only the local terminal calls these. Bind the confirmation to the original
+  // element, not to a selector or whichever field happens to be focused later.
+  otpTarget() {
+    if (location.protocol !== 'https:' || self.origin !== location.origin || !isSecureContext || helpers.verification()) return null;
+    const el = activeDeep();
+    if (!el || !inspect(el).actionable) return null;
+    if (el.matches('iframe,frame')) return el;
+    if (!el.matches('input') || el.value || !['text', 'tel', 'number'].includes(el.type)) return null;
+    const otp = /one[- ]?time|\botp\b|verif\w*|passcode|2fa|mfa|验证码|校验码|动态码/.test(words(el));
+    return otp && (el.maxLength < 0 || el.maxLength >= 4) ? el : null;
+  },
+  otpOrigin() { return helpers.otpTarget() === this ? location.origin : null; },
+  enterOtp(origin, code) {
+    if (helpers.otpOrigin.call(this) !== origin || (this.maxLength >= 0 && this.maxLength < code.length)) return false;
+    return document.execCommand('insertText', false, code);
   },
   hits(x, y) {
     let hit = document.elementFromPoint(x, y);
@@ -469,23 +510,21 @@
     }
     return null;
   },
-  // Where a sign-in stands in this document, as flags only: never a field's
-  // value, a message's text or an address. Open shadow roots and frames this
-  // document can reach are included; frames it cannot reach are counted.
-  signIn() {
+  // One isolated world per document, regardless of process or site.
+  probe(conditions) {
+    const matched = conditions ? helpers.anyOf(conditions, null) : null;
+    const frames = matched === null ? css(document, 'iframe,frame').filter(frameShown) : [];
+    const flags = conditions ? null : { ...helpers.signIn(), unreached: frames.length, human: !!helpers.verification() };
+    return { flags, matched, hops: frames.slice(0, 30).map(hopFor) };
+  },
+  matchedElement() { return matchedElement; },
+  // Flags only. The matched controls stay in the isolated world.
+  signIn(fields = {}) {
     const roots = [];
-    let unreached = 0;
     const walk = (root) => {
       roots.push(root);
       for (const el of root.querySelectorAll('*')) {
         if (el.shadowRoot) walk(el.shadowRoot);
-        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
-          let doc = null;
-          try { doc = el.contentDocument; } catch (e) { doc = null; }
-          const box = el.getBoundingClientRect();
-          if (doc && doc.documentElement) walk(doc);
-          else if (box.width > 20 && box.height > 20) unreached++;
-        }
       }
     };
     walk(document);
@@ -494,17 +533,18 @@
       const style = getComputedStyle(el);
       return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !el.closest('[hidden],[aria-hidden="true"]');
     };
-    const inputs = roots.flatMap((r) => [...r.querySelectorAll('input,textarea')]).filter((el) => shown(el) && !el.disabled);
-    const words = (el) => [el.name, el.id, el.getAttribute('autocomplete'), el.getAttribute('aria-label'), el.getAttribute('placeholder'),
-      ...(el.labels ? [...el.labels].map((l) => l.innerText) : [])].filter(Boolean).join(' ').toLowerCase();
+    const inputs = roots.flatMap((r) => [...r.querySelectorAll('input,textarea')]).filter((el) => {
+      const info = inspect(el);
+      return info.actionable && info.editable;
+    });
     const type = (el) => (el.getAttribute('type') || 'text').toLowerCase();
-    const password = inputs.some((el) => type(el) === 'password');
-    const codeWords = /\b(code|otp|one[- ]?time|verif\w*|passcode|pin|2fa|mfa|digit)\b|验证码|校验码|动态码/;
+    fields.password = inputs.find((el) => type(el) === 'password');
+    const password = !!fields.password;
     const singleChar = inputs.filter((el) => el.maxLength === 1 && type(el) !== 'password');
-    const code = singleChar.length >= 4 || inputs.some((el) => type(el) !== 'password'
-      && ((el.getAttribute('autocomplete') || '').includes('one-time-code') || codeWords.test(words(el))));
+    fields.code = singleChar.length >= 4 ? singleChar[0] : inputs.find(isCode);
+    const code = !!fields.code;
     const accountWords = /\b(user(name)?|e-?mail|login|account|phone|mobile|apple ?id|id)\b|账号|用户名|邮箱|手机/;
-    const account = inputs.some((el) => !['password', 'search', 'hidden', 'checkbox', 'radio', 'submit', 'button'].includes(type(el))
+    fields.account = inputs.find((el) => !['password', 'search', 'hidden', 'checkbox', 'radio', 'submit', 'button'].includes(type(el))
       && el.getAttribute('role') !== 'searchbox' && !codeWords.test(words(el))
       && (['email', 'tel'].includes(type(el)) || /username|email/.test(el.getAttribute('autocomplete') || '') || accountWords.test(words(el))));
     const texts = (selector) => roots.flatMap((r) => [...r.querySelectorAll(selector)]).filter(shown).map((el) => (el.innerText || '').toLowerCase()).join(' \n ');
@@ -521,7 +561,7 @@
     // Some providers put the reason in a plain div below the sign-in error.
     const unsupported = /this browser or app may not be secure|(?:此|这个)浏览器或应用可能不安全/i;
     const flags = {
-      password, code, account: account && context,
+      password, code, account: !!fields.account && (context || password || fields.account.autocomplete === 'username'),
       browserRejected: has(alerts, unsupported) || ((failed || has(near, failure)) && has(norm(document.body?.innerText), unsupported)),
       rejected: has(alerts, /incorrect|wrong|invalid|not (correct|recognized|valid)|doesn['’]t match|didn['’]t match|invalid-field|密码错误|不正确|错误/),
       // "Try again later" alone also ends ordinary failures, so it counts
@@ -534,7 +574,6 @@
       app: code && has(near, /authenticator|auth app|authentication app|验证器/),
       device: !password && !code && has(near, /approve (this )?sign[- ]?in|check your (phone|device)|confirm on your (phone|device)|notification to your|trusted device|在您的设备上确认/),
       loading: document.readyState !== 'complete',
-      unreached,
     };
     return flags;
   },
@@ -570,7 +609,7 @@
       const v = String(valueOf(el) == null ? '' : valueOf(el));
       if (!v) return { value: '' };
       const words = [el.getAttribute('name'), el.id, el.getAttribute('autocomplete'), labelText(el), el.getAttribute('placeholder')].join(' ');
-      if (type === 'password' || SECRET_WORDS.test(words) || /cc-|one-time-code|password/.test(el.getAttribute('autocomplete') || '') || looksSecret(v)) return { hidden: true };
+      if (type === 'password' || el.maxLength === 1 || isCode(el) || SECRET_WORDS.test(words) || /cc-|one-time-code|password/.test(el.getAttribute('autocomplete') || '') || looksSecret(v)) return { hidden: true };
       return { value: scrub(short(v, 60)) };
     };
     const contextOf = (el) => {
@@ -656,7 +695,13 @@
         // The browser's own form check (a bubble, not part of the page).
         if (userInvalid && el.validationMessage) states.push('invalid: ' + short(el.validationMessage, 80));
         else if (el.getAttribute('aria-invalid') === 'true' || userInvalid) states.push('invalid');
-        if (!inViewport(el)) states.push('offscreen');
+        const info = inspect(el);
+        if (info.aria_hidden) states.push('aria-hidden');
+        if (info.inert) states.push('inert');
+        if (info.covered) states.push('covered');
+        if (!info.visible) states.push('hidden');
+        if (info.offscreen) states.push('offscreen');
+        if (!info.actionable) states.push('not-actionable');
         if (states.length) item.states = states;
         item.el = els.length; els.push(el);
       }
@@ -814,4 +859,5 @@
     return out;
   },
 });
+return helpers;
 })()

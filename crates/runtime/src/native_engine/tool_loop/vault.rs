@@ -129,12 +129,32 @@ impl ToolLoopExecutor {
             .then_some(Fault::VaultLocked)
     }
 
+    pub(in crate::native_engine) fn vault_skill_state(&self) -> &'static str {
+        if self.vault_frontend {
+            if let Some(db) = self.goal_db.as_ref() {
+                if let Ok(state) = Vault::frontend(db.data_dir()).and_then(|vault| vault.state()) {
+                    return match state {
+                        deepseek_code_vault::State::Unlocked => "VAULT_UNLOCKED",
+                        deepseek_code_vault::State::Locked => "VAULT_LOCKED",
+                        deepseek_code_vault::State::New => "VAULT_NOT_CONFIGURED",
+                    };
+                }
+            }
+            return "VAULT_STATE_UNKNOWN";
+        }
+        match self.vault_restriction {
+            Some(fault @ (Fault::VaultLocked | Fault::VaultNotConfigured)) => fault.code(),
+            _ => "VAULT_UNAUTHORIZED_CONTEXT",
+        }
+    }
+
     pub(in crate::native_engine) fn vault_guide_unavailable(&self) -> Option<String> {
         if self.vault_frontend {
             return None;
         }
         match self.vault_context_fault() {
             Fault::VaultWorker => Some("The Vault cannot be used in this turn, which runs in a worker. Do not call dc-vault, use vault:// references or ask for an unlock. Signing in and other login steps the user asked for stay allowed: use a signed-in browser profile, the login command of the CLI, or a code from the user's mailbox.".into()),
+            fault @ (Fault::VaultLocked | Fault::VaultNotConfigured) => Some(format!("[{}] {} {fault}", fault.code(), fault.reason())),
             fault @ (Fault::VaultTurn | Fault::VaultSteer) => Some(format!("{} {fault}", fault.reason())),
             _ => None,
         }
@@ -412,6 +432,22 @@ mod tests {
         let guide = runtime.block_on(ex.execute_skill_tool(&load))?;
         assert_eq!(guide["execution"], "unavailable");
         assert!(guide.to_string().len() < 600 && guide.to_string().contains("Signing in"));
+        use crate::services::session_worker::VaultHint;
+        for (hint, code) in [
+            (VaultHint::Locked, "VAULT_LOCKED"),
+            (VaultHint::NotConfigured, "VAULT_NOT_CONFIGURED"),
+        ] {
+            ex = ex.with_vault_hint(Some(hint));
+            let guide = runtime.block_on(ex.execute_skill_tool(&load))?;
+            assert_eq!(guide["vault_state"], code);
+            assert!(guide["result"].as_str().unwrap().contains("/vault"));
+            assert!(ex.vault_for_call("Bash", &query, Some("denied")).is_none());
+            assert_eq!(
+                ex.vault_guard("Bash", &query, "denied").unwrap().code(),
+                code
+            );
+            ex.vault_restriction = None;
+        }
         ex.vault_frontend = true;
         let guide = runtime.block_on(ex.execute_skill_tool(&load))?;
         assert!(guide["instructions"].as_str().unwrap().len() > 5000, "{guide}");

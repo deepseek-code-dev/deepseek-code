@@ -78,6 +78,7 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("signInState", false),
     ("targets", false),
     ("frames", false),
+    ("frameInfo", false),
     ("snapshot", false),
     ("observe", false),
     ("waitForAny", false),
@@ -614,9 +615,14 @@ impl ControlledPage {
         if chain.is_empty() {
             return self.run_read(op, args, budget).await;
         }
-        self.driver()?
+        if let Err(error) = self
+            .driver()?
             .enter_frames(&chain, ACTION_TIMEOUT.min(budget))
-            .await?;
+            .await
+        {
+            self.driver()?.leave_frames();
+            return Err(error);
+        }
         let result = self.run_op(op, args, budget).await;
         if let Ok(driver) = self.driver() {
             driver.leave_frames();
@@ -1016,7 +1022,13 @@ impl ControlledPage {
             "observe" => driver.observe(args, timeout(Duration::from_secs(5))?).await,
             "waitForAny" => {
                 let conds = page::observe::conditions(&args["conditions"])?;
-                driver.wait_for_any(&conds, timeout(Duration::from_secs(10))?).await
+                driver
+                    .wait_for_any(
+                        &conds,
+                        args["allFrames"] == true,
+                        timeout(Duration::from_secs(10))?,
+                    )
+                    .await
             }
             "clickAndObserve" => {
                 driver
@@ -1024,6 +1036,7 @@ impl ControlledPage {
                     .await
             }
             "frames" => driver.frames(timeout(Duration::from_secs(10))?).await,
+            "frameInfo" => driver.frame_info().await,
             "signInState" => driver.sign_in_state(timeout(Duration::from_secs(3))?).await,
             "resumeAfterVerification" => {
                 driver

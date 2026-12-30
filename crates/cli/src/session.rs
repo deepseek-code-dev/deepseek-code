@@ -272,6 +272,7 @@ pub struct Session {
     /// session temporarily suspended them.
     host_lifecycle_owned: bool,
     pub(crate) local_vault_input: bool,
+    pub(crate) worker_vault_hint: Option<deepseek_code_core::services::session_worker::VaultHint>,
     remote_relay: std::sync::Mutex<Option<deepseek_code_core::services::remote_control::Relay>>,
     /// Registry incarnation owned by this session; closed on resume or teardown.
     pub(crate) coordination:
@@ -347,7 +348,7 @@ pub(crate) enum TurnOrigin<'a> {
 }
 
 impl<'a> TurnOrigin<'a> {
-    fn permits_local_vault(self, explicit_local_input: bool, retry: bool) -> bool {
+    pub(crate) fn permits_local_vault(self, explicit_local_input: bool, retry: bool) -> bool {
         // A typed queue row or App wrapper is not proof of terminal ownership.
         // A compaction retry can already contain steers from other producers.
         explicit_local_input && !retry && matches!(self, Self::User(_))

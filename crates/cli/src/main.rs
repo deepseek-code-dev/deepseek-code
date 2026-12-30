@@ -2627,15 +2627,27 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 && input.as_ref().is_some_and(|reader| !reader.is_fixture())
                 && io::stdin().is_terminal() && io::stderr().is_terminal();
             if vault_panel::is_command(&line) {
-                if line.trim() != "/vault" || composer.is_pending() || !local_line
+                if !matches!(line.trim(), "/vault" | "/otp") || composer.is_pending() || !local_line
                 {
                     command_eprintln!("{}", vault_panel::LOCAL_ONLY);
                 } else if worker_frontend::Shutdown::dispatch(action).is_ok() {
                     idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                    if line.trim() == "/otp" {
+                        match vault_panel::otp(&paths, &session.id).await {
+                            Ok(true) => command_eprintln!("Code filled. Finish verification in the browser, then send ‘Continue’."),
+                            Ok(false) => command_eprintln!("Cancelled. No code sent."),
+                            Err(error) => command_eprintln!("Verification: {error}"),
+                        }
+                        continue;
+                    }
+                    let was_locked = vault_panel::hint(&paths) == Some(deepseek_code_core::services::session_worker::VaultHint::Locked);
                     if let Err(error) = vault_panel::run_interactive(&paths) {
                         command_eprintln!("Vault: {error}");
                     }
                     session.attach_vault_frontend();
+                    if was_locked && deepseek_code_vault::Vault::frontend(&paths.data_dir).is_ok_and(|v| v.available_to_frontend()) {
+                        command_eprintln!("Vault unlocked. Send a new message such as ‘Continue the previous task’ to resume. No action was replayed.");
+                    }
                 }
                 continue;
             }

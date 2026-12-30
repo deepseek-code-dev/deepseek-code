@@ -13,7 +13,7 @@ use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
 pub const LOCAL_ONLY: &str =
-    "Type /vault alone in the local terminal. Never send credentials in chat.";
+    "Type /vault alone in the local terminal. Use /otp alone between turns. Never send credentials or codes in chat.";
 /// Each process unlocks a master password for itself, so this one being locked
 /// says nothing about a running session.
 const OWN_LOCK: &str = "Only this separate process is locked; a dcl session may have the Vault unlocked. Inside a session, run `dc-vault` directly by name in the built-in shell.";
@@ -21,14 +21,64 @@ const UNLOCKED_DURING_TURN: &str = "Vault unlocked. If the running turn still ca
 pub const REJECTED: &str = "/vault [arguments rejected]";
 
 pub fn is_command(text: &str) -> bool {
-    text.split_whitespace().next() == Some("/vault")
+    matches!(text.split_whitespace().next(), Some("/vault" | "/otp"))
+}
+
+/// Only the originating local terminal may diagnose its lock. An error or a
+/// concurrent unlock is not evidence that another executor can use the Vault.
+pub(crate) fn hint(
+    paths: &RuntimePaths,
+) -> Option<deepseek_code_core::services::session_worker::VaultHint> {
+    use deepseek_code_core::services::session_worker::VaultHint;
+    if std::env::var_os(crate::remote_host::HOST_ENV).is_some()
+        || std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV)
+            .is_some()
+    {
+        return None;
+    }
+    let vault = Vault::frontend(&paths.data_dir).ok()?;
+    if vault.available_to_frontend() {
+        return None;
+    }
+    match vault.state().ok()? {
+        State::Locked => Some(VaultHint::Locked),
+        State::New => Some(VaultHint::NotConfigured),
+        State::Unlocked => None,
+    }
 }
 
 // Discard arguments before rendering, saving a draft or taking an undo snapshot.
 pub fn has_arguments(chars: &[char]) -> bool {
     let chars = &chars[chars.iter().take_while(|ch| ch.is_whitespace()).count()..];
-    matches!(chars, ['/', 'v', 'a', 'u', 'l', 't', separator, tail @ ..]
+    matches!(chars, ['/', 'v', 'a', 'u', 'l', 't', separator, tail @ ..] | ['/', 'o', 't', 'p', separator, tail @ ..]
         if separator.is_whitespace() && tail.iter().any(|c| !c.is_whitespace()))
+}
+
+pub async fn otp(paths: &RuntimePaths, session: &str) -> Result<bool> {
+    ensure!(
+        std::env::var_os(crate::remote_host::HOST_ENV).is_none()
+            && std::env::var_os(deepseek_code_core::services::background_sessions::CONTROL_ENV)
+                .is_none(),
+        "{LOCAL_ONLY}"
+    );
+    let mut panel = Panel::open()?;
+    deepseek_code_core::tools::browser_frontend::enter_otp(&paths.data_dir, session, |top, field| {
+        let mut code = Zeroizing::new(String::new());
+        loop {
+            let rows = [format!("Page: {top}"), format!("Send to: {field}"), masked_input("Code: ", &code, true)];
+            // Never ask the user to approve an origin whose suffix is clipped.
+            let event = panel.next("Verify both origins", &rows, (2, rows[2].width()),
+                &["Enter fill once (site may submit) · Esc cancel"]).ok()??;
+            if confirmed(&event) {
+                let (width, height) = crate::terminal::size();
+                if height < 10 || width < 50 || rows.iter().any(|row| row.width() + 6 >= width as usize) {
+                    return None;
+                }
+                return Some(code);
+            }
+            input(&mut code, event, false);
+        }
+    }).await
 }
 
 fn public_name(name: &str) -> Result<String, &'static str> {

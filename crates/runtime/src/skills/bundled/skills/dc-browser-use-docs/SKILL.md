@@ -27,7 +27,7 @@ description: Browser 工具和 browser-use 命令使用指南。dcl 内置原生
 - 能预期的步骤写在一次调用里：打开、填写、提交、等待结果、读取回执。
 - 只返回需要的字段，不要返回整页 HTML。默认输出很短：成功又没有返回值时只有 `OK`。需要更多信息时加 `"output":"normal"` 或 `"debug"`。
 
-用 `page.waitForAny()` 等密码框、验证码、错误或导航，不用固定延时。定位有多个匹配时从候选引用中选一个；`page.evaluate(fn, arg)` 的函数在页面内运行。
+用 `page.waitForAny([{type:'account'},{type:'password'},{type:'verification-code'},{type:'error'}], {frames:'all',timeout:10000})` 跨框架等登录步骤，返回 `matched`、`index`、框架路径 `frame` 和可用时的 `ref`。普通等待默认只看当前文档。用 `await page.inspect('@3')` 或 `await locator.inspect()` 查可操作性、遮挡和焦点，不读值。`page.evaluate(fn, arg)` 的函数在页面内运行。
 
 ## 结果未知与恢复
 
@@ -42,6 +42,7 @@ description: Browser 工具和 browser-use 命令使用指南。dcl 内置原生
 - 凭据写成 `args` 里的 `vault://名称/字段`，脚本用 `browserUse.args` 取值。这次调用的结果、日志、报错和对话框都不回传，只说成功或第几步失败，并附一行固定的 `Sign-in state:` 说明页面接下来要什么。之后用不带 Vault 参数的调用查看页面。
 - `page.url()` 是异步调用，填写前用 `(await page.url()).startsWith('https://example.com/')` 核对实际可信来源，跳转后重新核对。CSS 选择器末尾的 `:visible` 在严格匹配和 `nth()` 之前过滤隐藏元素，不排除遮挡。多种可能结果用 `page.waitForAny()`，不是 `locator.or()`。
 - `browserUse.signInState()` 返回固定词（如 `password_required`、`verification_required`、`credentials_rejected`），不返回页面文字。`browser_rejected` 表示网站拒绝当前浏览器，不是密码错误。停止重试，请用户用受支持的普通浏览器（不启用远程调试）手动登录，不要修改安全设置或自动关闭用户窗口。
+- 内嵌登录先核实主页面和 `await page.frame({name:'login'}).url()` 的 HTTPS 来源；`title()`、`name()` 也要 `await`。只填当前可操作的字段，按步骤等待，不逐个试点。需要本人验证时保留页面，不索要聊天验证码；用户确认后只读核对业务结果再继续。
 - `browserUse.saveToVault()` 和 `browserUse.openLoginLink()` 只能在 HTTPS 页面上、由用户直接发起的调用里用，详见 dc-vault。
 - ToolScript、子代理和远程主机（`host:"remote"`）里不能用 Vault。浏览器里有用户没信任的扩展时会报 `VAULT_EXTENSIONS`。
 

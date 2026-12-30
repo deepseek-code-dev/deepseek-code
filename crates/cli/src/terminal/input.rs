@@ -875,6 +875,8 @@ mod recall_tests {
         let mut input = TerminalInput::from(mpsc::unbounded_channel().1);
         input.queue_prompt("/vault".into());
         input.queue_prompt("/vault add private-value".into());
+        input.queue_prompt("/otp".into());
+        input.queue_prompt("/otp 123456".into());
         assert!(input.queued.is_empty());
     }
 

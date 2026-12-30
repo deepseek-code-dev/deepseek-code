@@ -227,6 +227,105 @@ struct World {
     context: i64,
 }
 
+// Restore the caller's scope even if a read is cancelled mid-frame.
+struct RestoreScope<'a>(&'a Driver, Option<extras::Scope>);
+
+impl Drop for RestoreScope<'_> {
+    fn drop(&mut self) {
+        *self.0.extras.scope.lock().unwrap() = self.1.take();
+    }
+}
+
+impl crate::ControlledPage {
+    /// Foreground terminal only. Not an operation in the script dispatch table.
+    /// Hold the exact isolated-world handles across the user's confirmation.
+    pub async fn enter_otp<S: std::ops::Deref<Target = String>>(
+        &self,
+        prompt: impl FnOnce(&str, &str) -> Option<S>,
+    ) -> Result<bool, &'static str> {
+        const FOCUS: &str = "Focus an empty, single verification-code field on HTTPS, or complete verification in the browser.";
+        const CHANGED: &str = "The page or focus changed. No code was sent.";
+        const UNSAFE: &str =
+            "Cannot verify browser extensions. Complete verification in the browser.";
+        if !self
+            .untrusted_extensions()
+            .await
+            .map_err(|_| UNSAFE)?
+            .is_empty()
+        {
+            return Err(UNSAFE);
+        }
+        let driver = self.driver().map_err(|_| FOCUS)?;
+        let _restore = RestoreScope(driver, driver.scoped_frame());
+        driver.leave_frames();
+        let mut chain = Vec::new();
+        loop {
+            if chain.len() > 6 || driver.scoped_frame().is_some_and(|s| s.blocked.is_some()) {
+                return Err(FOCUS);
+            }
+            let world = driver.world().await.map_err(|_| FOCUS)?;
+            let node = driver
+                .helper(&world, None, "otpTarget", &[], false)
+                .await
+                .map_err(|_| FOCUS)?;
+            let el = node["objectId"].as_str().ok_or(FOCUS)?;
+            let origin = driver
+                .helper(&world, Some(el), "otpOrigin", &[], true)
+                .await
+                .map_err(|_| FOCUS)?;
+            let origin = origin["value"]
+                .as_str()
+                .filter(|s| s.starts_with("https://"))
+                .ok_or(FOCUS)?;
+            let info = driver
+                .helper(&world, Some(el), "inspect", &[], true)
+                .await
+                .map_err(|_| FOCUS)?;
+            chain.push((
+                driver.scoped_frame(),
+                world,
+                el.to_owned(),
+                origin.to_owned(),
+            ));
+            if info["value"]["tag"] == "input" {
+                break;
+            }
+            driver
+                .scope_frame(el, "verification frame", false)
+                .await
+                .map_err(|_| FOCUS)?;
+        }
+        let (_, world, el, origin) = chain.last().unwrap();
+        let Some(code) = prompt(&chain[0].3, origin) else { return Ok(false) };
+        if !(4..=10).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Expected 4–10 digits. No code was sent.");
+        }
+        driver.leave_frames();
+        if !self
+            .untrusted_extensions()
+            .await
+            .map_err(|_| UNSAFE)?
+            .is_empty()
+        {
+            return Err(UNSAFE);
+        }
+        for (scope, w, element, expected) in &chain {
+            *driver.extras.scope.lock().unwrap() = scope.clone();
+            let now = driver
+                .helper(w, Some(element), "otpOrigin", &[], true)
+                .await
+                .map_err(|_| CHANGED)?;
+            if now["value"].as_str() != Some(expected) {
+                return Err(CHANGED);
+            }
+        }
+        match driver.helper(world, Some(el), "enterOtp", &[json!(origin), json!(code.as_str())], true).await {
+            Ok(result) if result["value"] == true => Ok(true),
+            _ => Err("Cannot confirm insertion. Check the browser before doing anything else; do not replay."),
+        }
+    }
+}
+
 fn cdp_failed(error: anyhow::Error) -> OpError {
     let text = format!("{error:#}");
     if text.contains("Cannot find context")
@@ -974,20 +1073,8 @@ impl Driver {
         let deadline = Instant::now() + wait;
         let mut last: Option<&'static str> = None;
         loop {
-            let look = async {
-                let world = self.world().await?;
-                let mut flags = self.helper(&world, None, "signIn", &[], true).await?["value"].clone();
-                if flags["unreached"].as_u64().unwrap_or(0) > 0 {
-                    // Frames of other sites (an identity provider's form)
-                    // are read through their own sessions.
-                    let inner = self.other_site_sign_in(&world).await;
-                    self.leave_frames();
-                    merge_sign_in(&mut flags, &inner);
-                }
-                Ok::<_, OpError>(sign_in_word(&flags, self.verification().await.is_some()))
-            };
-            let word = match look.await {
-                Ok(word) => word,
+            let word = match self.probe_frames(Value::Null, deadline).await {
+                Ok(flags) => sign_in_word(&flags, flags["human"] == true),
                 // The document is being replaced: look again.
                 Err(_) => "redirecting",
             };
@@ -1000,35 +1087,90 @@ impl Driver {
         }
     }
 
-    /// The sign-in flags of the page's frames that run in their own process.
-    async fn other_site_sign_in(&self, top: &World) -> Vec<Value> {
-        let mut out = Vec::new();
-        let Ok(hops) = self.helper(top, None, "frameHops", &[], true).await else {
-            return out;
-        };
-        for hop in hops["value"].as_array().cloned().unwrap_or_default().into_iter().take(8) {
-            if hop["visible"] == false {
-                continue;
-            }
-            self.leave_frames();
-            let entered = async {
-                let link = json!({"by": hop["by"], "nth": hop["nth"]});
-                let spec = Spec::parse(&link)?;
-                let world = self.world().await?;
-                let element = self.unique(&world, &spec, link["nth"].as_i64(), Instant::now()).await?;
-                self.enter_frame_element(&element, "the frame").await?;
-                if self.scoped_frame().and_then(|s| s.session).is_none() {
-                    return Ok(None);
+    /// Read each visible frame once. Cross-origin documents can share a
+    /// renderer; a separate CDP session is not a test for reachability.
+    async fn probe_frames(&self, conditions: Value, deadline: Instant) -> OpResult<Value> {
+        let _restore = RestoreScope(self, self.scoped_frame());
+        let mut pending = std::collections::VecDeque::from([(None, Vec::<Value>::new())]);
+        let mut flags = json!({});
+        let mut remaining = 30;
+        while let Some((parent, path)) = pending.pop_front() {
+            *self.extras.scope.lock().unwrap() = parent;
+            let probe = async {
+                if let Some(hop) = path.last() {
+                    let spec = Spec::parse(hop)?;
+                    let world = self.world().await?;
+                    let element = self
+                        .unique(&world, &spec, hop["nth"].as_i64(), Instant::now())
+                        .await?;
+                    self.scope_frame(&element, "the frame", false).await?;
                 }
                 let world = self.world().await?;
-                Ok::<_, OpError>(Some(self.helper(&world, None, "signIn", &[], true).await?["value"].clone()))
+                let data = self
+                    .helper(
+                        &world,
+                        None,
+                        "probe",
+                        std::slice::from_ref(&conditions),
+                        true,
+                    )
+                    .await?;
+                Ok::<_, OpError>((world, data["value"].clone()))
             }
             .await;
-            if let Ok(Some(flags)) = entered {
-                out.push(flags);
+            let (world, data) = match probe {
+                Ok(pair) => pair,
+                Err(e) if path.is_empty() || e.reason() == "invalid_selector" => return Err(e),
+                Err(_) => continue,
+            };
+            if let Some(index) = data["matched"].as_u64() {
+                let mut found = json!({"index": index, "frame": path});
+                let node = self
+                    .helper(&world, None, "matchedElement", &[], false)
+                    .await?;
+                if let Some(el) = node["objectId"].as_str() {
+                    let frame_id = match self.scoped_frame() {
+                        Some(s) => s.frame_id,
+                        None => self.main_frame_id().await?,
+                    };
+                    if let Some(n) = self.element_ref(el, &path, &frame_id).await {
+                        found["ref"] = json!(format!("@{n}"));
+                    }
+                }
+                return Ok(found);
+            }
+            if conditions.is_null() {
+                if path.is_empty() {
+                    flags = data["flags"].clone();
+                } else {
+                    merge_sign_in(&mut flags, &data["flags"]);
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if path.len() < 6 {
+                for hop in data["hops"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(remaining)
+                {
+                    let mut child = path.clone();
+                    child.push(hop.clone());
+                    pending.push_back((self.scoped_frame(), child));
+                    remaining -= 1;
+                }
             }
         }
-        out
+        Ok(flags)
+    }
+
+    pub(crate) async fn frame_info(&self) -> OpResult<Value> {
+        let world = self.world().await?;
+        let mut info = self.helper(&world, None, "frameInfo", &[], true).await?["value"].clone();
+        info["url"] = json!(self.show_url(info["url"].as_str().unwrap_or_default()));
+        Ok(info)
     }
 
     /// Waits, without sending any input, until a person has completed the
@@ -1226,28 +1368,21 @@ impl Driver {
     }
 }
 
-/// The fixed word for a sign-in's flags. A missing form is never reported
-/// as success, and a page with frames that could not be read is `unknown`
-/// rather than "no form".
-/// Adds what frames of other sites show to the page's own sign-in flags.
-fn merge_sign_in(flags: &mut Value, inner: &[Value]) {
-    let reached = inner.len() as u64;
-    for other in inner {
-        if let Some(map) = other.as_object() {
-            for (key, value) in map {
-                if value == &Value::Bool(true) {
-                    flags[key.as_str()] = json!(true);
-                }
+/// One frame was read. Its own children still need to be reached.
+fn merge_sign_in(flags: &mut Value, child: &Value) {
+    if let Some(map) = child.as_object() {
+        for (key, value) in map {
+            if value == &Value::Bool(true) {
+                flags[key.as_str()] = json!(true);
             }
         }
-        if other["unreached"].as_u64().unwrap_or(0) > 0 {
-            flags["unreached"] = json!(flags["unreached"].as_u64().unwrap_or(0) + 1);
-        }
     }
-    let left = flags["unreached"].as_u64().unwrap_or(0).saturating_sub(reached);
-    flags["unreached"] = json!(left);
+    let left = flags["unreached"].as_u64().unwrap_or(0).saturating_sub(1);
+    flags["unreached"] = json!(left + child["unreached"].as_u64().unwrap_or(0));
 }
 
+/// A missing form is never reported as success, and a page with frames that
+/// could not be read is `unknown` rather than "no form".
 pub(crate) fn sign_in_word(flags: &Value, human: bool) -> &'static str {
     let on = |key: &str| flags[key] == true;
     if human {
@@ -1435,6 +1570,7 @@ impl Driver {
                 | "isVisible"
                 | "isEnabled"
                 | "isChecked"
+                | "inspect"
                 | "boundingBox"
         ) {
             return Err(OpError::not_sent(
@@ -1457,6 +1593,17 @@ impl Driver {
             }) if what == "isVisible" => return Ok(json!(false)),
             Err(error) => return Err(error),
         };
+        if what == "inspect" {
+            let mut info = self
+                .helper(&world, Some(&element), "inspect", &[], true)
+                .await?["value"]
+                .clone();
+            if self.scoped_frame().is_some_and(|s| s.blocked.is_some()) {
+                info["covered"] = json!(true);
+                info["actionable"] = json!(false);
+            }
+            return Ok(info);
+        }
         Ok(self
             .helper(
                 &world,
@@ -2262,7 +2409,10 @@ mod tests {
     #[test]
     fn frames_of_other_sites_add_to_the_sign_in_flags() {
         let mut flags = json!({"password": false, "failed": true, "unreached": 1});
-        merge_sign_in(&mut flags, &[json!({"password": true, "unreached": 0})]);
+        merge_sign_in(&mut flags, &json!({"unreached": 2}));
+        assert_eq!(flags["unreached"], 2);
+        merge_sign_in(&mut flags, &json!({"password": true, "unreached": 0}));
+        merge_sign_in(&mut flags, &json!({"unreached": 0}));
         assert_eq!(flags["password"], true);
         assert_eq!(flags["failed"], true);
         assert_eq!(flags["unreached"], 0);

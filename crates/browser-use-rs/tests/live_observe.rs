@@ -40,6 +40,173 @@ return await page.waitForAny([
 ], { timeout: 10000 });"#;
 
 #[tokio::test]
+#[ignore = "needs Chrome"]
+async fn live_private_code_confirmation_is_bound_to_the_focused_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = LaunchOptions::discover().unwrap();
+    options.headless = true;
+    let mut page = ControlledPage::launch(
+        &options,
+        dir.path().join("profile"),
+        dir.path().join("shots"),
+    )
+    .await
+    .unwrap();
+    // Only this test host grants routes. No DNS, account or certificate needed.
+    page.set_grants(browser_use_rs::Grants {
+        routes: true,
+        ..Default::default()
+    });
+    let slot = Arc::new(tokio::sync::Mutex::new(Some(page)));
+    script(&slot, r#"
+        await page.route('https://login.invalid/**', {fulfill:{contentType:'text/html',
+          body:'<input autocomplete=one-time-code oninput="window.typed++"><input id=other><script>window.typed=0;document.querySelector("input").focus()</script>'}});
+        await page.goto('https://login.invalid/');
+    "#, json!({})).await.unwrap();
+    {
+        let guard = slot.lock().await;
+        let page = guard.as_ref().unwrap();
+        assert!(!page.enter_otp::<Box<String>>(|_, _| None).await.unwrap());
+        assert!(page
+            .enter_otp(|_, _| Some(Box::new("abc".to_owned())))
+            .await
+            .is_err());
+        assert!(page
+            .enter_otp(|top, field| {
+                assert_eq!(top, "https://login.invalid");
+                assert_eq!(top, field);
+                Some(Box::new("678321".to_owned()))
+            })
+            .await
+            .unwrap());
+        assert!(page
+            .enter_otp::<Box<String>>(|_, _| panic!())
+            .await
+            .is_err());
+    }
+    let result = script(&slot, r#"
+        const snap = await browserUse.snapshot();
+        return [await page.evaluate(() => [window.typed, document.querySelector('input').value.length]), snap];
+    "#, json!({})).await.unwrap();
+    assert_eq!(result[0], json!([1, 6]));
+    assert!(result[1].as_str().unwrap().contains("[hidden]"));
+    assert!(!result.to_string().contains("678321"));
+    close(slot).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chrome"]
+async fn live_login_scoped_wait_and_inspection() {
+    let site = browser_fixtures::start();
+    let idp = browser_fixtures::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = LaunchOptions::discover().unwrap();
+    options.headless = true;
+    let page = ControlledPage::launch(
+        &options,
+        dir.path().join("profile"),
+        dir.path().join("shots"),
+    )
+    .await
+    .unwrap();
+    let slot = Arc::new(tokio::sync::Mutex::new(Some(page)));
+    for (url, process) in [(idp.url("/auth"), "page"), (idp.other_url("/auth"), "own")] {
+        let result = script(&slot, r##"
+            await page.goto(browserUse.args.top);
+            await page.evaluate(url => {
+              document.body.innerHTML = '<iframe name="outer" style="width:600px;height:350px"></iframe>';
+              const frame = document.createElement('iframe');
+              frame.name = 'login'; frame.width = 450; frame.height = 225; frame.src = url;
+              document.querySelector('iframe').contentDocument.body.append(frame);
+            }, browserUse.args.url);
+            const wait = type => page.waitForAny([{type}], {frames:'all', timeout:4000});
+            const first = await wait('account');
+            const outer = page.frame({name:'outer'}), inner = outer.frameLocator('iframe');
+            const meta = [await outer.name(), await inner.url(), await inner.title(), await inner.name()];
+            const snap = await browserUse.snapshot();
+            const state = await browserUse.signInState();
+            const account = await page.inspect(first.ref);
+            await page.fill(first.ref, 'alice');
+            await inner.locator('#next').click();
+            const second = await wait('password');
+            const pw = await page.inspect(second.ref);
+            return [first.frame.length, first.matched, account.actionable, meta, snap.includes('Sign-in: account_required'),
+              state, second.matched, pw.input_type, pw.actionable, await browserUse.signInState(),
+              (await page.frames()).find(f => f.name() === 'login').isCrossSite()];
+        "##, json!({"top": site.url("/list"), "url": url})).await.unwrap();
+        assert_eq!(
+            result,
+            json!([
+                2,
+                "account",
+                true,
+                ["outer", url, "Identity", "login"],
+                true,
+                "account_required",
+                "password",
+                "password",
+                true,
+                "password_required",
+                process == "own"
+            ])
+        );
+    }
+    assert_eq!(idp.count("auth"), 2);
+    let result = script(&slot, r##"
+        await page.evaluate(() => {
+          document.body.innerHTML = `<h1>Sign in</h1><input autocomplete=username id=user>
+            <div aria-hidden=true><input type=password tabindex=-1 id=p required value=hiddenExample></div>
+            <button id=next onclick="document.querySelector('div').removeAttribute('aria-hidden')">Continue</button>
+            <div style="position:relative"><input id=covered><span style="position:absolute;inset:0"></span></div>`;
+        });
+        const info = await page.locator('#p').inspect();
+        const snap = await browserUse.snapshot();
+        const covered = await page.inspect('#covered');
+        const before = await page.waitForAny([{type:'password'},{type:'account'}]);
+        await page.click('#next');
+        const both = await browserUse.signInState();
+        const pw = await page.inspect('#p');
+        await page.evaluate(() => { document.body.innerHTML = '<h2>Verification</h2><input autocomplete=one-time-code value=673429>'; });
+        const otp = await page.waitForAny([{type:'verification-code'}], {frames:'all'});
+        return [info.visible, info.aria_hidden, info.actionable, info.tab_index, 'value' in info,
+          snap.includes('not-actionable'), snap.includes('hiddenExample'), covered.covered, covered.actionable,
+          before.matched, both, pw.actionable, otp.matched, await browserUse.signInState(),
+          (await browserUse.snapshot()).includes('673429')];
+    "##, json!({})).await.unwrap();
+    assert_eq!(
+        result,
+        json!([
+            true,
+            true,
+            false,
+            -1,
+            false,
+            true,
+            false,
+            true,
+            false,
+            "account",
+            "credentials_required",
+            true,
+            "verification-code",
+            "verification_required",
+            false
+        ])
+    );
+    script(&slot, "await page.evaluate(() => { const el = document.querySelector('input'); el.value=''; el.focus(); })", json!({})).await.unwrap();
+    // HTTP must not even open the private prompt.
+    assert!(slot
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .enter_otp::<Box<String>>(|_, _| panic!())
+        .await
+        .is_err());
+    close(slot).await;
+}
+
+#[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_observe_wait_for_any_returns_the_first_outcome() {
     let site = browser_fixtures::start();

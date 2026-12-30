@@ -98,6 +98,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/orchestration", "Choose how this session coordinates others, and their models: [list|use off|super-agent|checkpoint]"),
     ("/provider", "Inspect/configure providers: [ID|list|refresh [ID]|add|edit ID]"),
     ("/vault", "Manage credentials locally in a private terminal panel"),
+    ("/otp", "Fill a focused HTTPS verification code field from a private local panel"),
     ("/model", "Inspect/switch models: [ID|list|refresh]"),
     ("/test", "Test provider with an isolated request"),
     (

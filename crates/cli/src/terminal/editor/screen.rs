@@ -586,7 +586,7 @@ pub(super) fn opens_panel(text: &str) -> bool {
         command,
         "/config" | "/cost" | "/usage" | "/status"
             | "/skills" | "/plugins" | "/tools" | "tools" | ".tools" | "/provider"
-            | "/agents" | "/subagents" | "/mode" | "/orchestration" | "/vault" | "/alias" | "/skill-doctor"
+            | "/agents" | "/subagents" | "/mode" | "/orchestration" | "/vault" | "/otp" | "/alias" | "/skill-doctor"
             | "/db-config" | "/ssh-config"
             | "/experience-doctor" | "/doctor skill" | "/doctor experience"
             | "/" | "/help" | "help" | ".help" | ":h"

@@ -16,10 +16,8 @@ impl Session {
         compaction_gate: &deepseek_code_core::services::compaction::AutoCompactionGate,
     ) -> Result<()> {
         let hook_wake = origin == TurnOrigin::HookWake;
-        let from_user = origin.permits_local_vault(
-            self.local_vault_input,
-            completion.admitted_message.is_some(),
-        );
+        let retry = completion.admitted_message.is_some();
+        let from_user = origin.permits_local_vault(self.local_vault_input, retry);
         let content = match origin {
             TurnOrigin::Queue(_, content) => Some(content),
             _ => self.sdk_content.as_ref(),
@@ -175,6 +173,14 @@ impl Session {
             && Self::local_vault(&self.paths);
         self.engine.set_vault_frontend(vault && from_user);
         self.engine.set_vault_waits_for_user(vault && !from_user);
+        let hint = if from_user && !vault && self.remote_relay().is_none() {
+            crate::vault_panel::hint(&self.paths)
+        } else if origin.permits_local_vault(true, retry) {
+            self.worker_vault_hint
+        } else {
+            None
+        };
+        self.engine.set_vault_hint(hint);
         chat_request.context_boundary = context_boundary;
         chat_request.assistant_message_id = Some(assistant_id.clone());
         chat_request.messages = history;

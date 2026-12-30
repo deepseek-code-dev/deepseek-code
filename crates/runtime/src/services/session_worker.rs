@@ -177,6 +177,13 @@ pub struct RequestLaunch {
     pub max_tokens: Option<u32>,
 }
 
+/// A foreground observation, not an authorization. No unlock or entry data crosses IPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VaultHint {
+    Locked,
+    NotConfigured,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
@@ -219,6 +226,8 @@ pub enum Request {
     ForegroundSubmit {
         #[serde(default)]
         browser_frontend: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_hint: Option<VaultHint>,
         id: String,
         prompt: String,
         arguments: Vec<String>,

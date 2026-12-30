@@ -264,7 +264,7 @@ impl Driver {
             dialog: head["dialog"].as_str().map(str::to_owned),
             entries: std::mem::take(&mut walk.lines),
             footer,
-            sign_in: self.quick_sign_in().await,
+            sign_in: self.quick_sign_in(deadline).await,
             sig: self.signature().await.unwrap_or_default(),
         };
         let behind = head["behind"].as_u64().unwrap_or(0);
@@ -316,14 +316,11 @@ impl Driver {
 
     /// The sign-in word of the page itself, without waiting; empty when the
     /// page shows no sign-in.
-    async fn quick_sign_in(&self) -> String {
-        let Ok(world) = self.world().await else {
+    async fn quick_sign_in(&self, deadline: Instant) -> String {
+        let Ok(flags) = self.probe_frames(Value::Null, deadline).await else {
             return String::new();
         };
-        let Ok(flags) = self.helper(&world, None, "signIn", &[], true).await else {
-            return String::new();
-        };
-        let word = super::sign_in_word(&flags["value"], false);
+        let word = super::sign_in_word(&flags, flags["human"] == true);
         if matches!(word, "sign_in_form_not_detected" | "unknown" | "redirecting") {
             String::new()
         } else {
@@ -375,7 +372,6 @@ impl Driver {
             };
             walk.total += data["total"].as_u64().unwrap_or(0);
             let indent = "  ".repeat(depth);
-            let target = self.target_id();
             for item in data["items"].as_array().cloned().unwrap_or_default() {
                 let role = item["role"].as_str().unwrap_or("text");
                 let name = item["name"].as_str().unwrap_or_default();
@@ -398,7 +394,7 @@ impl Driver {
                         .await
                         .map(|v| v["value"].clone())
                         .unwrap_or(Value::Null);
-                    let entered = self.enter_frame_element(&element, "the frame").await;
+                    let entered = self.scope_frame(&element, "the frame", false).await;
                     let inner = self.scoped_frame();
                     match entered {
                         Ok(()) if !hop.is_null() => {
@@ -433,16 +429,8 @@ impl Driver {
                 line.push_str(&indent);
                 if item["kind"] == "control" {
                     if let Some(element) = &element {
-                        if let Ok(node) = self.call("DOM.describeNode", json!({"objectId": element})).await {
-                            if let Some(backend) = node["node"]["backendNodeId"].as_i64() {
-                                let n = self.extras.refs.lock().unwrap().number(Ref {
-                                    path: path.clone(),
-                                    frame_id: frame_id.clone(),
-                                    backend,
-                                    target: target.clone(),
-                                });
-                                line.push_str(&format!("@{n} "));
-                            }
+                        if let Some(n) = self.element_ref(element, &path, &frame_id).await {
+                            line.push_str(&format!("@{n} "));
                         }
                     }
                 }
@@ -472,6 +460,25 @@ impl Driver {
             Ok(data)
         }
         .boxed()
+    }
+
+    pub(super) async fn element_ref(
+        &self,
+        element: &str,
+        path: &[Value],
+        frame_id: &str,
+    ) -> Option<u32> {
+        let node = self
+            .call("DOM.describeNode", json!({"objectId": element}))
+            .await
+            .ok()?;
+        let backend = node["node"]["backendNodeId"].as_i64()?;
+        Some(self.extras.refs.lock().unwrap().number(Ref {
+            path: path.to_vec(),
+            frame_id: frame_id.to_owned(),
+            backend,
+            target: self.target_id(),
+        }))
     }
 
     async fn properties(&self, object: &str) -> OpResult<HashMap<String, Value>> {

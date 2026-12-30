@@ -386,6 +386,7 @@ pub struct QueryEngine {
     local_goal_frontend: std::sync::atomic::AtomicBool,
     vault_frontend: std::sync::atomic::AtomicBool,
     vault_waits_for_user: std::sync::atomic::AtomicBool,
+    vault_hint: std::sync::Mutex<Option<crate::services::session_worker::VaultHint>>,
     /// The active history's estimated tokens and the model window, snapshotted
     /// by an interactive host. `None` keeps CompactContext unavailable.
     context_usage: std::sync::Mutex<Option<(u64, u64)>>,
@@ -855,6 +856,7 @@ impl QueryEngine {
             local_goal_frontend: std::sync::atomic::AtomicBool::new(false),
             vault_frontend: std::sync::atomic::AtomicBool::new(false),
             vault_waits_for_user: std::sync::atomic::AtomicBool::new(false),
+            vault_hint: Default::default(),
             context_usage: std::sync::Mutex::new(None),
             bundled_resources: Arc::default(),
             owned_children: Default::default(),
@@ -957,6 +959,9 @@ impl QueryEngine {
     pub fn set_vault_waits_for_user(&self, waits: bool) {
         self.vault_waits_for_user
             .store(waits, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn set_vault_hint(&self, hint: Option<crate::services::session_worker::VaultHint>) {
+        *self.vault_hint.lock().unwrap() = hint;
     }
     /// Only an interactive host that can show the next prompt sets this.
     pub fn set_context_usage(&self, usage: Option<(u64, u64)>) {
@@ -2311,6 +2316,7 @@ impl QueryEngine {
             self.vault_waits_for_user
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+        .with_vault_hint(*self.vault_hint.lock().unwrap())
         .with_context_usage(
             *self
                 .context_usage

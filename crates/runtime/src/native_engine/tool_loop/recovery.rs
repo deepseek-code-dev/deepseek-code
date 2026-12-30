@@ -12,6 +12,7 @@ use std::hash::BuildHasher;
 pub(super) enum Fault {
     SharedService,
     VaultLocked,
+    VaultNotConfigured,
     VaultContext,
     VaultWorker,
     VaultTurn,
@@ -35,6 +36,7 @@ impl Fault {
         match self {
             Self::SharedService => "PROTECTED_BROWSER_SERVICE",
             Self::VaultLocked => "VAULT_LOCKED",
+            Self::VaultNotConfigured => "VAULT_NOT_CONFIGURED",
             Self::VaultContext => "VAULT_CONTEXT_UNAVAILABLE",
             Self::VaultWorker => "VAULT_WORKER_ROUTE",
             Self::VaultTurn | Self::VaultSteer => "VAULT_NEEDS_USER_MESSAGE",
@@ -50,6 +52,7 @@ impl Fault {
         match self {
             Self::SharedService => "Other sessions use the shared Browser service, so it stays running.",
             Self::VaultLocked => "The local Vault is locked.",
+            Self::VaultNotConfigured => "The local terminal reported no configured Vault.",
             Self::VaultContext => "This call lacks direct local foreground Vault authorization; lock state unknown. Queued input, mid-turn messages and automatic continuations after agent notifications do not grant it. Ask the user to type a new message directly in the idle local terminal.",
             Self::VaultWorker => "This turn runs in a worker without the terminal's Vault capability; lock state unknown.",
             Self::VaultTurn => "Vault requires a direct local foreground request. Queued turns, automatic follow-ups and retries after context overflow do not carry that authorization.",
@@ -66,7 +69,8 @@ impl Fault {
     fn guidance(self) -> &'static str {
         match self {
             Self::SharedService => "Do not stop or restart a shared browser service (such as a dsb server another program runs) unless this session started it. The Browser tool needs no service: it starts its own Chrome, and Browser with profile: \"NAME\" picks a persistent profile. For a service this session started, run `dsb server stop` or `dsb server restart` without `--force`; dsb refuses while tasks are active, so close your own tasks first. If a service you did not start is stuck, start your own on another port (`dsb server start --port N`). Leave other controllers and profiles intact.",
-            Self::VaultLocked => "Ask the user to unlock /vault locally before retrying. Stop Vault-dependent operations and wait for the user. Do not create a temporary Vault or run unrelated diagnostics. Never request plaintext credentials or switch shells to bypass the lock.",
+            Self::VaultLocked => "Ask the user to unlock /vault locally, then send a new message to continue. Keep any login page open. Do not retry in this turn, request secrets or switch shells to bypass the lock.",
+            Self::VaultNotConfigured => "No credentials were read. If needed, ask the user to configure /vault locally or sign in on the open page. Never ask for secrets in chat.",
             Self::VaultWorker => "This worker cannot use the Vault in this turn. Only the Vault is affected: signing in and other login steps the user asked for stay allowed. Do not retry, request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultContext => "Stop Vault-dependent operations. Ask the user to type a new message directly in the idle local terminal. Do not request a /vault unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultTurn => "Stop Vault-dependent work. Once the local terminal is idle, ask the user to submit the request directly as a new foreground turn, not while work is running. Do not request an unlock, bypass permissions or ask for secrets. Continue independent work.",
@@ -130,6 +134,7 @@ impl Recovery {
     pub(super) fn note_vault_steer(&mut self) {
         // A lock notice from the preceding tool batch is no longer actionable.
         self.pending.remove(&Fault::VaultLocked);
+        self.pending.remove(&Fault::VaultNotConfigured);
         self.pending.insert(Fault::VaultSteer);
     }
 

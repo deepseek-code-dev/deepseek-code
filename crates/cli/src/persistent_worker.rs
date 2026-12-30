@@ -321,6 +321,10 @@ pub async fn run_from_env() -> Result<bool> {
                     });
                     let foreground = matches!(&request, Request::ForegroundSubmit { .. });
                     let browser_frontend = matches!(&request, Request::ForegroundSubmit { browser_frontend: true, .. });
+                    let vault_hint = match &request {
+                        Request::ForegroundSubmit { browser_frontend: true, vault_hint, .. } => *vault_hint,
+                        _ => None,
+                    };
                     let submitting = foreground || matches!(&request, Request::Submit { .. });
                     if submitting || matches!(&request, Request::Shutdown) {
                             // The supervisor publishes a turn's completion before this
@@ -514,7 +518,7 @@ pub async fn run_from_env() -> Result<bool> {
                                 let task_worker=worker.clone();let task_id=turn_id.clone();let task_mode_target=mode_target.clone();
                                 let result=tokio::spawn(async move {
                                     let _frontend = browser_stream.map(|stream| deepseek_code_core::tools::browser_frontend::route(stream, &task_worker.root, &task_worker.session_id));
-                                    execute(&task_worker,&task_id,arguments,environment,binding,sessions,task_mode_target,bash_target,mcp_target).await
+                                    execute(&task_worker,&task_id,arguments,environment,binding,sessions,task_mode_target,bash_target,mcp_target,vault_hint).await
                                 }).await;
                                 let error=match result {Ok(result)=>result.err().map(|error|format!("{error:#}")),Err(error)=>{fatal.store(true,Ordering::Release);Some(format!("Session turn panicked: {error}"))}};
                                 if let Some(error)=&error {let _=service::emit_event(&serde_json::json!({"type":"error","error":error}));}
@@ -588,6 +592,7 @@ async fn execute(
     mode_target: ModeTarget,
     bash_target: BashTarget,
     mcp_target: WorkerMcp,
+    vault_hint: Option<service::VaultHint>,
 ) -> Result<()> {
     service::check_turn_start(worker, id)?;
     let _wal = service::worker_session(worker).ok().and_then(|selected| selected.hold_wal());
@@ -725,6 +730,7 @@ async fn execute(
     );
     use crate::worker_frontend::WorkerInput;
     service::check_turn_start(worker, id)?;
+    session.worker_vault_hint = vault_hint;
     let result = match input_kind {
         Some(WorkerInput::Images(paths)) => {
             let content =

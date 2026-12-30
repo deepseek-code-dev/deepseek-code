@@ -18,6 +18,20 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Never sent over the worker stream. No page creation, script, or history.
+pub async fn enter_otp(
+    root: &Path,
+    session: &str,
+    prompt: impl FnOnce(&str, &str) -> Option<deepseek_code_vault::Zeroizing<String>>,
+) -> Result<bool> {
+    let controller = browser_use_rs::session::current(&native::paths(root, session))
+        .context("No local Browser session. Complete verification in the browser.")?;
+    let _running = controller.begin().context("Browser is busy.")?;
+    let slot = controller.slot.lock().await;
+    let page = slot.as_ref().context("No page is open.")?;
+    page.enter_otp(prompt).await.map_err(anyhow::Error::msg)
+}
+
 #[derive(Serialize, Deserialize)]
 enum Request {
     Run(Value),

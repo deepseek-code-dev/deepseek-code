@@ -505,6 +505,8 @@ async fn prepare_turn(
             environment.push((crate::worker_binding::SNAPSHOT_ENV.into(), serde_json::to_string(state.as_ref())?));
             let request = Request::ForegroundSubmit {
                 browser_frontend: true,
+                vault_hint: origin.permits_local_vault(session.local_vault_input, false)
+                    .then(|| crate::vault_panel::hint(&session.paths)).flatten(),
                 id: id.clone(),
                 prompt: prompt.into(),
                 arguments,

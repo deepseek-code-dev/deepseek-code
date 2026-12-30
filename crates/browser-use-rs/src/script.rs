@@ -141,6 +141,7 @@ impl ToolCallHandler for Handler {
 #[derive(Default)]
 struct Ledger {
     steps: u64,
+    completed: u64,
     unknown: Option<String>,
     failed_step: Option<Value>,
     closed: bool,
@@ -233,10 +234,23 @@ async fn executor(
             match &result {
                 Err(OpError::OutcomeUnknown(message)) => ledger.unknown = Some(message.clone()),
                 Err(error) => {
-                    ledger.failed_step =
-                        Some(serde_json::json!({"method": request.name, "reason": error.reason()}));
+                    // A protected script can choose its arguments and throw any
+                    // text. Keep only executor counters and known operation names.
+                    let method = crate::OPERATIONS
+                        .iter()
+                        .find(|(op, _)| *op == request.name)
+                        .map_or("unknown", |(op, _)| *op);
+                    ledger.failed_step = Some(serde_json::json!({
+                        "method": method, "reason": error.reason(), "failed_step": ledger.steps,
+                        "completed_steps": ledger.completed,
+                    }));
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    ledger.completed += 1;
+                    // A caught failure followed by a successful action must not
+                    // make a later script exception look safe to replay.
+                    ledger.failed_step = None;
+                }
             }
         }
         // The script stopped listening (ended, threw, timed out or was cancelled)
@@ -494,7 +508,10 @@ mod tests {
                 ..
             } => {
                 assert!(message.contains("no_page"), "{message}");
-                assert_eq!(failed_step.unwrap()["reason"], "no_page");
+                let step = failed_step.unwrap();
+                assert_eq!(step["reason"], "no_page");
+                assert_eq!(step["failed_step"], 1);
+                assert_eq!(step["completed_steps"], 0);
             }
             other => panic!("{other}"),
         }

@@ -854,6 +854,15 @@ impl Driver {
     /// own process; it is reached through its own session, never by loading
     /// its address in the page.
     pub(crate) async fn enter_frame_element(&self, element: &str, label: &str) -> OpResult<()> {
+        self.scope_frame(element, label, true).await
+    }
+
+    pub(super) async fn scope_frame(
+        &self,
+        element: &str,
+        label: &str,
+        scroll: bool,
+    ) -> OpResult<()> {
         let node = self
             .call("DOM.describeNode", json!({"objectId": element}))
             .await
@@ -874,9 +883,11 @@ impl Driver {
                 format!("{label} has no loaded frame yet"),
             ));
         };
-        let _ = self
-            .call("DOM.scrollIntoViewIfNeeded", json!({"objectId": element}))
-            .await;
+        if scroll {
+            let _ = self
+                .call("DOM.scrollIntoViewIfNeeded", json!({"objectId": element}))
+                .await;
+        }
         let world = self.world().await?;
         let blocked = self
             .helper(&world, Some(element), "blockedBy", &[], true)

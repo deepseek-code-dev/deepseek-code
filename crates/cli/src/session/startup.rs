@@ -584,6 +584,7 @@ impl Session {
             lifecycle_owned: false,
             host_lifecycle_owned: false,
             local_vault_input: false,
+            worker_vault_hint: None,
             remote_relay: Default::default(),
             coordination: None,
             coordination_context: None,

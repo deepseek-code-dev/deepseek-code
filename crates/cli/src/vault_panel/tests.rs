@@ -77,6 +77,10 @@ fn vault_commands_accept_only_metadata_and_hide_parse_errors() {
     assert_eq!(catalog[hits[0]].0, "/vault");
     assert!(is_command(" /vault "));
     assert!(!is_command("/vaults"));
+    assert!(is_command(" /otp "));
+    assert!(!is_command("/otps"));
+    assert!(has_arguments(&"/otp 123456".chars().collect::<Vec<_>>()));
+    assert!(!has_arguments(&"/otp ".chars().collect::<Vec<_>>()));
     assert!(!has_arguments(&"/vault ".chars().collect::<Vec<_>>()));
     assert!(has_arguments(
         &" \t/vault\nprivate-value".chars().collect::<Vec<_>>()

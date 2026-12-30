@@ -1444,9 +1444,10 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 
 改动范围：`native_engine/skill_tool.rs`、`tools/browser/http.rs`、`native_engine/toolscript_bridge.rs`。
 
-1. Worker 会话中让模型加载 `dc-vault`，结果应只有一句“不可用”和其他登录方式，不含整份说明。
+1. Worker 会话中让模型加载 `dc-vault`。只有本地终端直接提交且确认锁定或未配置时，分别提示 `VAULT_LOCKED` 或 `VAULT_NOT_CONFIGURED`。没有前台提示的 Worker 返回 `VAULT_UNAUTHORIZED_CONTEXT`，不要求解锁；三者都拿不到凭据。解锁后直接发“继续”，核对页面标记、凭据查询和提交次数，不重放。
 2. 用 `Browser` 的 `profile:"NAME"` 打开页面后，再次带同一个 `profile` 调用应成功；换成另一个名字应被拒绝，页面保持打开。
 3. 用 ToolScript 读取含随机密钥的文件并写到别处。写入内容完整，会话记录和界面中的内部调用只显示 `[REDACTED]`。
+4. 隔离测试库中用内置 Browser 打开可信 HTTPS 模拟站，聚焦空的单个验证码框。空闲时输入 `/otp`，检查两个来源、掩码、Esc 取消、切换焦点后拒填、确认只填一次而不按回车。检查普通聊天、模型请求和历史不含测试码。HTTP、分格框、排队输入、`/otp 参数` 均不得填写。
 
 ### I66. `!` 命令边运行边显示输出
 

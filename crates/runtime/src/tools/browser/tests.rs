@@ -264,7 +264,7 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
             "args":{"url":format!("{base}/form"),"t":"vault://login/token"},"state":true})).await;
         let thrown = run(json!({"code":"await page.evaluate((t) => alert(t), browserUse.args.t); throw new Error(browserUse.args.t)",
             "args":{"t":"vault://login/token"},"ensure_page":false})).await;
-        let echoed = run(json!({"code":"await page.click('#missing', {timeout: 300})",
+        let echoed = run(json!({"code":"await page.title(); await page.click('#missing', {timeout: 300})",
             "args":{"t":"vault://login/token"},"ensure_page":false})).await;
         (typed, thrown, echoed)
     })
@@ -279,6 +279,10 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
     ensure!(thrown.contains("withheld") && !thrown.contains(secret), "{thrown}");
     let echoed = format!("{:#}", echoed.unwrap_err());
     ensure!(echoed.contains("Step click failed (not_found)") && !echoed.contains(secret), "{echoed}");
+    let step = echoed.lines().find_map(|line| serde_json::from_str::<Value>(line).ok()).unwrap();
+    ensure!(step["failed_step"] == 2 && step["completed_steps"] == 1 && step["method"] == "click");
+    ensure!(step["outcome"] == "NOT_DISPATCHED" && step["action_dispatched"] == false);
+    ensure!(step["sign_in_state"].is_string());
     // A later call without Vault args sees the page as it is.
     let receipt = run(json!({"code":"return await page.locator('#receipt').textContent()","ensure_page":false})).await?;
     ensure!(receipt.as_str().unwrap().contains(secret), "the page itself shows what it got");

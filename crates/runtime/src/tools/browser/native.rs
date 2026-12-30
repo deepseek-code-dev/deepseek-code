@@ -45,7 +45,7 @@ pub(crate) fn is_selected() -> bool {
     matches!(selected(), Ok(Kind::Native))
 }
 
-fn paths(root: &Path, session: &str) -> Paths {
+pub(super) fn paths(root: &Path, session: &str) -> Paths {
     let layout = crate::data_layout::DataLayout::from_root(root);
     let mut paths = Paths::new(
         &layout.state_dir("browser-native"),
@@ -134,12 +134,12 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
         summary: Some("Run browser JavaScript in a native, sandboxed QuickJS realm that drives a visible Chrome owned by this session".into()),
         description: r#"Run one async JavaScript body against this session's own visible Chrome page (native backend). Pass code directly, not a file or steps; put values in args (browserUse.args), never in code.
 Typical: await page.goto(browserUse.args.url); return await browserUse.snapshot(); then act on its @refs: await page.fill('@1', browserUse.args.account); return await page.clickAndObserve('@2');
-Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout}) instead of fixed sleeps; page.frameLocator(css) (iframes of other sites too) and page.frames(); browserUse.signInState(); browserUse.close({}).
+Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, inspect(selector) (actionable, covered, focused; no values), expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'account'|'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout,frames:'all'}) for nested frames (matched, index, frame path, ref when available); page.frameLocator(css) (iframes of other sites too) and page.frames(); await page.frame({name}).url(); browserUse.signInState(); browserUse.close({}).
 More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses.
 Profiles: without profile the page uses a temporary profile removed on close; profile:'name' keeps sign-ins and cookies across closes and restarts (one task at a time). browserUse.close({}) ends this task's browser, browserUse.closeTab() closes a tab this task may close, browserUse.detach() leaves another browser's tab open.
 SSH: for a user-authorized running local browser-use CLI session, use session:'NAME' instead of profile on the first plain call (return await browserUse.status()). CLI run reports BUSY until browserUse.detach(); reuse this page without session, including for foreground Vault with ensure_page:false after checking the HTTPS origin. No raw endpoint. For a new Chrome use display:':N' only on the user's verified local X11 desktop; never guess a display.
 Work efficiently: one snapshot per page, then refs and diffs; fill a whole form and submit in one call; return only the fields you need; no fixed sleeps; no full HTML or screenshots unless needed.
-Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (nothing was done), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
+Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (that step was not sent; check earlier steps), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
 Human verification: never solve or click it; tell the user, and after they complete it in the visible window call browserUse.resumeAfterVerification({timeout}) in a new call.
 Vault references (vault://name/field) go in args values only; that call returns only fixed words. To save a newly issued credential on an HTTPS page, the whole script is browserUse.saveToVault() with only args {origin,selector,name,field} and optional description (see dc-vault); to open a login link, the whole script is browserUse.openLoginLink() with args {origin,ref}. Never return secrets.
 With a host-configured CDP endpoint (possibly a remote Windows or Linux machine) the page is a new tab there; browserUse.targets() lists its pages and, in a separate call with ensure_page:false, browserUse.attach({targetId}) switches to one. Addresses are host settings, never script arguments.
@@ -894,7 +894,7 @@ async fn call(
                     "Sign-in outcome unknown. Do not resubmit the link.".into(),
                 ));
             }
-            let check = sign_in_note(&controller, None).await;
+            let (_, check) = sign_in_note(&controller, None).await;
             return Ok(Value::String(format!("Login link opened once. {check}")));
         }
         Mode::Vault => {
@@ -975,8 +975,26 @@ async fn call(
         let mark = login_mark
             .as_ref()
             .filter(|_| matches!(&outcome, Err(ScriptFailure::Failed { .. })));
-        let look = sign_in_note(&controller, mark).await;
+        let (state, look) = sign_in_note(&controller, mark).await;
         let mut lines = notes;
+        if let Err(error) = &outcome {
+            let mut diagnostic = match error {
+                ScriptFailure::Failed {
+                    failed_step: Some(step),
+                    ..
+                } => step.clone(),
+                _ => json!({}),
+            };
+            let outcome = error.outcome();
+            diagnostic["outcome"] = json!(outcome);
+            diagnostic["sign_in_state"] = json!(state);
+            diagnostic["action_dispatched"] = match outcome {
+                "NOT_RUN" | "NOT_DISPATCHED" | "READ_FAILED" | "HUMAN_REQUIRED" => json!(false),
+                "FAILED" if diagnostic["failed_step"].is_number() => json!(true),
+                _ => Value::Null,
+            };
+            lines.push(diagnostic.to_string());
+        }
         lines.push(format!("{note} {look}"));
         if output == Output::Compact {
             return super::output::finish(root, lines.join("\n"), ok)
@@ -1203,10 +1221,13 @@ fn mask_value(value: &mut Value) {
 
 /// What the page shows after a sign-in step, in fixed words: whether a
 /// person must complete a check, never the URL or page text.
-async fn sign_in_note(controller: &session::NativeSession, mark: Option<&(String, u64)>) -> String {
+async fn sign_in_note(
+    controller: &session::NativeSession,
+    mark: Option<&(String, u64)>,
+) -> (String, String) {
     let mut slot = controller.slot.lock().await;
     let Some(page) = slot.as_mut() else {
-        return "The page is gone.".into();
+        return ("unknown".into(), "The page is gone.".into());
     };
     // One fixed word from the page's fields and messages, never their text.
     let state = page
@@ -1220,15 +1241,16 @@ async fn sign_in_note(controller: &session::NativeSession, mark: Option<&(String
             Some("account_required" | "credentials_required" | "password_required")
         ) && page.login_rejected_since(mark).await
         {
-            return "The site rejected this sign-in (HTTP 403 or 429). Do not retry. Ask the user to handle sign-in in the browser window.".into();
+            return ("authentication_failed".into(), "The site rejected this sign-in (HTTP 403 or 429). Do not retry. Ask the user to handle sign-in in the browser window.".into());
         }
     }
-    match state.as_deref() {
+    let note = match state.as_deref() {
         Some("human_verification_required") => "Sign-in state: human_verification_required. Tell the user to complete it in the browser window, then call browserUse.resumeAfterVerification() in a new call.".into(),
         Some("browser_rejected") => "Sign-in state: browser_rejected. Do not retry credentials. Ask the user to sign in manually in a supported regular browser without remote debugging.".into(),
         Some(word) => format!("Sign-in state: {word}."),
         None => "Sign-in state: unknown. Look at the page in a separate call without Vault args.".into(),
-    }
+    };
+    (state.unwrap_or_else(|| "unknown".into()), note)
 }
 
 /// The fixed recovery look: the origin of this session's live native page in

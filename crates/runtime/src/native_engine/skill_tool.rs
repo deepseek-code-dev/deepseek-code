@@ -240,14 +240,15 @@ impl ToolLoopExecutor {
             self.ensure_permission_continuation()?;
             // A saved guide is not a saved authorization. Check before recall too.
             let skill = skills.get(name);
-            let unavailable = skill
-                .filter(|s| {
-                    name == "dc-vault"
-                        && !self.manual_skill_active
-                        && crate::skills::discovery::is_bundled_path(&s.path, &root)
-                })
-                .and_then(|_| self.vault_guide_unavailable());
-            let result = match (skill, action, unavailable) {
+            let vault = name == "dc-vault"
+                && !self.manual_skill_active
+                && skill.is_some_and(|s| crate::skills::discovery::is_bundled_path(&s.path, &root));
+            let unavailable = if vault {
+                self.vault_guide_unavailable()
+            } else {
+                None
+            };
+            let mut result = match (skill, action, unavailable) {
                 (_, _, Some(reason)) => {
                     Ok(json!({"skill":name, "execution":"unavailable", "result":reason}))
                 }
@@ -261,6 +262,11 @@ impl ToolLoopExecutor {
                     Err(anyhow::anyhow!("{reason}"))
                 }
             };
+            if vault {
+                if let Ok(value) = &mut result {
+                    value["vault_state"] = json!(self.vault_skill_state());
+                }
+            }
             // Store each inline result for compaction, not the batch envelope.
             // Slash commands record theirs with the user message in prepare_user_skill.
             if !self.manual_skill_active {

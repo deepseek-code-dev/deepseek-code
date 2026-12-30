@@ -58,8 +58,8 @@
   };
 
   const SUPPORTED = {
-    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, clickAndObserve, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, isVisible, isChecked, setInputFiles, waitForSelector, waitForAny, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
-    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, clickAndObserve, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
+    page: 'goto, goBack, goForward, reload, title, url, content, evaluate, locator, frameLocator, frame, frames, mainFrame, dragAndDrop, waitForResponse, waitForRequest, waitForDownload, waitForPopup, handleDialogs, dialogs, route, unroute, pdf, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, click, clickAndObserve, dblclick, hover, press, type, check, uncheck, selectOption, textContent, innerText, getAttribute, inputValue, inspect, isVisible, isChecked, setInputFiles, waitForSelector, waitForAny, waitForURL, waitForLoadState, waitForTimeout, keyboard, screenshot',
+    locator: 'locator, getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, fill, clear, click, clickAndObserve, dblclick, hover, press, type, pressSequentially, check, uncheck, setChecked, selectOption, setInputFiles, dragTo, frameLocator, contentFrame, count, textContent, innerText, innerHTML, getAttribute, inputValue, inspect, isVisible, isHidden, isEnabled, isDisabled, isChecked, boundingBox, waitFor, evaluate, scrollIntoViewIfNeeded, screenshot, nth, first, last',
     browserUse: 'args, help, close, closeTab, newTab, detach, status, events, extensions, openExtensionPage, snapshot, observe, frames, getBrowserState, signInState, targets, attach, resumeAfterVerification',
     expect: 'toBeVisible, toBeHidden, toBeEnabled, toBeDisabled, toBeChecked, toBeFocused, toBeEditable, toBeEmpty, toBeAttached, toHaveText, toContainText, toHaveValue, toHaveCount, toHaveAttribute, toHaveClass, toHaveURL, toHaveTitle, not',
   };
@@ -164,6 +164,7 @@
       innerHTML: (options) => read('innerHTML', undefined, options),
       getAttribute: (name, options) => read('getAttribute', textOf(name, 'an attribute name'), options),
       inputValue: (options) => read('inputValue', undefined, options),
+      inspect: (options) => read('inspect', undefined, options),
       isVisible: () => read('isVisible'),
       isHidden: async () => !(await read('isVisible')),
       isEnabled: () => read('isEnabled'),
@@ -194,8 +195,7 @@
 
   const ON_PAGE = (build) => (...args) => makeLocator(build(...args));
 
-  // An iframe: locators made from it act inside it. Frames from another
-  // site that run in their own process are reported, not entered.
+  // A live frame locator, unlike the metadata returned by page.frames().
   function makeFrame(frames) {
     const inside = {};
     for (const [name, build] of Object.entries(SPECS)) {
@@ -203,6 +203,9 @@
     }
     return strict('frameLocator', {
       ...inside,
+      url: async () => (await op('frameInfo', { frames })).url,
+      title: async () => (await op('frameInfo', { frames })).title,
+      name: async () => (await op('frameInfo', { frames })).name,
       frameLocator: (selector) => makeFrame([...frames, { by: SPECS.locator(selector) }]),
       waitForAny: (conditions, options) => op('waitForAny', { conditions: anyConditions(conditions), frames, ...timeoutOf(options) }),
       first: () => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: 0 }]),
@@ -379,7 +382,7 @@
     // The first of several outcomes, checked together: [{type: 'password'},
     // {type: 'verification-code'}, {type: 'error'}, {type: 'navigation'},
     // {role: 'button', name: 'Continue'}, {selector}, {text}, {type: 'url', url}].
-    waitForAny: (conditions, options) => op('waitForAny', { conditions: anyConditions(conditions), ...timeoutOf(options) }),
+    waitForAny: (conditions, options) => op('waitForAny', { conditions: anyConditions(conditions), allFrames: options?.frames === 'all', ...timeoutOf(options) }),
     dblclick: (selector, options) => css(selector).dblclick(options),
     hover: (selector, options) => css(selector).hover(options),
     press: (selector, key, options) => css(selector).press(key, options),
@@ -392,6 +395,7 @@
     innerText: (selector, options) => css(selector).innerText(options),
     getAttribute: (selector, name, options) => css(selector).getAttribute(name, options),
     inputValue: (selector, options) => css(selector).inputValue(options),
+    inspect: (selector, options) => css(selector).inspect(options),
     isVisible: (selector) => css(selector).isVisible(),
     isChecked: (selector) => css(selector).isChecked(),
     waitForSelector: (selector, options) => css(selector).waitFor(options),
@@ -451,10 +455,10 @@
 
   const TOPICS = freeze({
     snapshot: "browserUse.snapshot({limit = 80, scope: css, mode: 'full' | 'diff'}) returns text: 'Page: \"title\" url', an open dialog first, alerts, controls (@N role \"name\" = value [states] (in section)), headings, short texts, frames (other sites marked) and open shadow roots. Secret-like values show as [hidden]. Use @N as a selector: page.click('@3'), page.fill('@4', v), page.locator('@5'). A reference keeps its number while the element lives; after the element or its document is replaced it fails with STALE_REF and nothing is done: take a new snapshot. mode 'diff' (or browserUse.observe) returns only changes: Removed/Added/Changed lines, URL, Title, Dialog, Sign-in; 'OK · unchanged' when nothing changed; a new document gives the whole page.",
-    locators: "page.locator(css), getByRole(role, {name, exact}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle; chain them (locator.getByRole(...)); nth(i), first(), last(). CSS and the getBy* locators reach into open shadow roots. End a CSS selector with :visible to filter before nth or strict matching, e.g. input:visible. A locator must match exactly one element: otherwise the action fails with AMBIGUOUS, lists the matches and does nothing. Texts match case-insensitively as substrings unless {exact: true}, or take a RegExp.",
+    locators: "await page.inspect('@1') or locator.inspect() reports actionable, visible, editable, covered, aria_hidden, inert and focused without values. page.locator(css), getByRole(role, {name, exact}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle; chain them (locator.getByRole(...)); nth(i), first(), last(). CSS and the getBy* locators reach into open shadow roots. End a CSS selector with :visible to filter before nth or strict matching, e.g. input:visible. A locator must match exactly one element: otherwise the action fails with AMBIGUOUS, lists the matches and does nothing. Texts match case-insensitively as substrings unless {exact: true}, or take a RegExp.",
     actions: "fill, clear, click, dblclick, hover, press(key), type(text), check, uncheck, selectOption(value or label), setInputFiles(paths), dragTo(locator), scrollIntoViewIfNeeded. Actions wait up to 6.5 s ({timeout}) until the element is visible, enabled and not covered, then send real input once. page.clickAndObserve(selector) clicks once and returns what changed. A failed action says whether anything was sent (NOT_DISPATCHED: nothing was done; OUTCOME_UNKNOWN: do not retry, look first).",
-    waiting: "Prefer conditions to sleeps. page.waitForAny([{type: 'password' | 'verification-code' | 'error' | 'navigation' | 'dialog' | 'popup' | 'download' | 'js-dialog' | 'human-verification'}, {type: 'url', url}, {role, name}, {selector}, {text}, {label}, {placeholder}, {testId}], {timeout = 10000}) returns {matched, index} for the first that happens; add {as: 'name'} to name one. locator.waitFor({state}), page.waitForURL(url | glob | RegExp), page.waitForLoadState(state), browserUse.observe({until: 'changed' | 'stable', timeout = 5000}). A changed page does not prove that a business step succeeded: read the result.",
-    frames: "page.frameLocator(css) enters an iframe, also one from another site that runs in its own process (input still goes to the page; nothing is loaded separately). Chain it for nested frames. page.frame({name} | {url}) finds a frame of the page by name or address; await page.frames() lists every frame (nested and other sites too), each usable like a frameLocator with name(), url(), title(), isCrossSite(). browserUse.frames() returns the same list as data. A frame behind an open modal dialog cannot be used until the dialog closes.",
+    waiting: "Prefer conditions to sleeps. page.waitForAny([{type: 'account' | 'password' | 'verification-code' | 'error' | 'navigation' | 'dialog' | 'popup' | 'download' | 'js-dialog' | 'human-verification'}, {type: 'url', url}, {role, name}, {selector}, {text}, {label}, {placeholder}, {testId}], {timeout = 10000}) returns {matched, index} (add frames:'all' in options for nested frames, a frame path and ref when available) for the first that happens; add {as: 'name'} to name one. locator.waitFor({state}), page.waitForURL(url | glob | RegExp), page.waitForLoadState(state), browserUse.observe({until: 'changed' | 'stable', timeout = 5000}). A changed page does not prove that a business step succeeded: read the result.",
+    frames: "await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one from another site that runs in its own process (input still goes to the page; nothing is loaded separately). Chain it for nested frames. page.frame({name} | {url}) finds a frame of the page by name or address; await page.frames() lists every frame (nested and other sites too), each usable like a frameLocator with name(), url(), title(), isCrossSite(). browserUse.frames() returns the same list as data. A frame behind an open modal dialog cannot be used until the dialog closes.",
     network: "Start the wait, act, then await it: const r = page.waitForResponse(url | glob | RegExp); await page.click(...); const res = await r; res.status(), res.ok(), await res.json(), await res.text(). page.waitForRequest likewise. page.route and context.cookies/addCookies/clearCookies work only when the host allows them.",
     downloads: "const d = page.waitForDownload(); await page.click(...); const file = await d; returns the saved file path. Downloads are saved only in a Chrome this host started (or with a host download folder). page.pdf() and page.screenshot({fullPage}) return saved file paths.",
     uploads: "locator.setInputFiles(path or [paths]) takes any local file except keys, credentials, browser profiles and DeepSeek Code's own data.",
@@ -483,8 +487,8 @@
     keys: 'press takes one key (Enter, Tab, Escape, Backspace, Delete, Insert, arrows, Home, End, PageUp, PageDown, Space, F1-F12 or a single character), optionally with modifiers: Control+A, Shift+Tab, Alt+F4, Meta+K, ControlOrMeta+C',
     gated: 'page.route and context cookies work only when the host turns them on (browser-use --allow-routes, --allow-cookies); downloads only with a download folder',
     snapshot: 'browserUse.snapshot({limit, scope}) lists what matters first (an open dialog, alerts, controls in view, headings, short texts), frames of other sites and open shadow roots included; secret-like values show as [hidden]. Each control has an @N reference: use it as a selector (page.click(\'@3\'), page.locator(\'@3\').fill(...)). A reference stays bound to that element; after the element or its document is replaced, using it fails with STALE_REF and nothing is done. A locator that matches several elements fails with AMBIGUOUS and lists them.',
-    waiting: "Instead of fixed sleeps: page.waitForAny([{type: 'password'}, {type: 'verification-code'}, {type: 'error'}, {type: 'navigation'}, {role: 'button', name: 'Continue'}], {timeout}) returns {matched, index} for the first that happens (also: selector, text, label, placeholder, testId, {url}, human-verification, dialog, popup, download, js-dialog; name one with as). page.clickAndObserve('@3') clicks once and returns what changed. browserUse.snapshot({mode: 'diff'}) and browserUse.observe({until: 'changed' | 'stable', timeout}) return only the changes since the last snapshot ('OK · unchanged' when nothing changed). A changed page is not proof that the business step succeeded.",
-    frames: 'page.frameLocator(css) enters an iframe, also one of another site that runs in its own process. page.frame({name} or {url}) finds a frame of the page by name or address; page.frames() lists every frame (nested ones too) and each can be used like a frameLocator.',
+    waiting: "Instead of fixed sleeps: page.waitForAny([{type: 'account'}, {type: 'password'}, {type: 'verification-code'}, {type: 'error'}, {type: 'navigation'}, {role: 'button', name: 'Continue'}], {timeout}) returns {matched, index} (add frames:'all' in options for nested frames, a frame path and ref when available) for the first that happens (also: selector, text, label, placeholder, testId, {url}, human-verification, dialog, popup, download, js-dialog; name one with as). page.clickAndObserve('@3') clicks once and returns what changed. browserUse.snapshot({mode: 'diff'}) and browserUse.observe({until: 'changed' | 'stable', timeout}) return only the changes since the last snapshot ('OK · unchanged' when nothing changed). A changed page is not proof that the business step succeeded.",
+    frames: 'await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one of another site that runs in its own process. page.frame({name} or {url}) finds a frame of the page by name or address; page.frames() lists every frame (nested ones too) and each can be used like a frameLocator.',
     notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm, prompt, promptText, beforeunload}) says accept. Start waitForResponse, waitForRequest and waitForDownload before the action that causes them, then await them.',
   });
 
