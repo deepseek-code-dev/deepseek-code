@@ -183,12 +183,24 @@ pub fn profile_owner(profile: &Path) -> Option<u32> {
         // SAFETY: signal 0 only checks that the process exists.
         let alive = unsafe { libc::kill(pid as i32, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        alive.then_some(pid)
+        (alive && !ended(pid)).then_some(pid)
     }
     #[cfg(not(unix))]
     {
         Some(pid)
     }
+}
+
+/// Whether `pid` has exited and only waits for its parent to collect it. A
+/// restart replaces the dcl process in place, so a Chrome it had started stays
+/// its child but nobody waits for it any more: signal 0 still succeeds.
+#[cfg(unix)]
+fn ended(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        // The name in brackets can itself contain brackets and spaces.
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| matches!(rest.trim_start().chars().next(), Some('Z' | 'X')))
+    })
 }
 
 /// One running Chrome and the private profile it owns.
@@ -521,6 +533,35 @@ pub fn parse_active_port(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a restart the old Chrome is an uncollected child: its lock must
+    /// not keep the profile busy, while a running owner still does.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_exited_uncollected_chrome_frees_its_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::os::unix::fs::symlink(
+            format!("{}-{pid}", host.trim()),
+            dir.path().join("SingletonLock"),
+        )
+        .unwrap();
+        assert_eq!(profile_owner(dir.path()), Some(pid));
+        child.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ended(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: signal 0 only checks that the process entry still exists.
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
+        assert_eq!(profile_owner(dir.path()), None);
+        child.wait().unwrap();
+    }
 
     #[test]
     fn active_port_accepts_only_a_loopback_browser_target() {
