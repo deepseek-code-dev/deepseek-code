@@ -101,10 +101,20 @@ fn resolve_sandboxed_path(workspace_root: &Path, raw_path: &str) -> Result<PathB
         }
     }
     if !normalized.starts_with(&root_canon) {
-        let hint = if normalized.parent().is_some_and(|p| p.ends_with("data/memory/deploy")) {
+        let hint = if normalized
+            .ancestors()
+            .any(|p| p.ends_with("cache/tool-outputs"))
+        {
+            "; for a Saved tool result from this session use await tools.read_output(path), not fs"
+        } else if normalized.ancestors().any(|p| p.ends_with("tasks/shell")) {
+            "; for shell tasks use await tools.task_get(taskId) or await tools.task_list(), not fs"
+        } else if normalized
+            .parent()
+            .is_some_and(|p| p.ends_with("data/memory/deploy"))
+        {
             "; for deployment memory use tools.read(path) and tools.apply_patch(patch) when available, not fs"
         } else {
-            ""
+            "; fs is workspace-only; use await tools.read(path) if permitted"
         };
         return Err(format!(
             "access denied: '{raw_path}' escapes the workspace directory{hint}"

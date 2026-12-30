@@ -53,6 +53,7 @@ pub fn definition() -> super::ToolDefinition {
             "type": "object",
             "properties": {
                 "file_path": {"description": "Path to a single file; relative paths resolve against the working directory.", "type": "string"},
+                "saved_output": {"description":"For a Saved tool result from this session only: return unnumbered UTF-8 text up to 1 MiB. Pass only file_path and saved_output.","type":"boolean"},
                 "select": structured::schema(),
                 "start_seconds": {"type":"number", "minimum":0},
                 "end_seconds": {"description":"Up to 60s except scans.","type":"number", "exclusiveMinimum":0},
@@ -402,6 +403,21 @@ fn executable_type(
 
 /// Resolves, authorizes and (for ordinary files) renders a Read exactly once.
 fn prepare_read(input: Value, cwd: &str, session: Option<&SessionDb>) -> Result<PreparedRead> {
+    if input["saved_output"] == true {
+        anyhow::ensure!(
+            input.as_object().is_some_and(|fields| fields.len() == 2),
+            "Use saved_output with file_path alone"
+        );
+        let path = input["file_path"]
+            .as_str()
+            .ok_or_else(|| anyhow!("file_path required"))?;
+        let session =
+            session.ok_or_else(|| anyhow!("Saved tool results require a bound session"))?;
+        let content = crate::native_engine::tool_loop::saved_output::read(session, path, cwd)?;
+        return Ok(PreparedRead::Done(
+            json!({"content":content, "saved_output":true}),
+        ));
+    }
     if input.get("files").is_some_and(|v| !v.is_null()) {
         anyhow::ensure!(input.get("select").is_none(), "Set select per files entry");
         anyhow::ensure!(

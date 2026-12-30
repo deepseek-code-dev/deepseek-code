@@ -439,6 +439,15 @@ async fn namespaced_nested_read_uses_normal_permissions() {
     let caught = format!("try {{ {source} }} catch(e) {{ return e.code }}");
     let result = run(&mut h, &caught, Value::Null, "deny").await.unwrap();
     assert_eq!(result.value, "permission_denied");
+    let saved = run(
+        &mut h,
+        "try { await tools.read_output('a.txt') } catch (e) { return e.code }",
+        Value::Null,
+        "deny-saved-output",
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.value, "permission_denied");
 }
 
 #[tokio::test]

@@ -627,6 +627,13 @@
     bash: (input, options) => Array.isArray(input)
       ? invoke('Bash', { ...options, commands: input }) : bash(input, options),
     read: shortcut('Read', 'file_path'),
+    read_output: async path => {
+      const result = await invoke('Read', { file_path: path, saved_output: true });
+      if (result?.saved_output !== true || typeof result.content !== 'string') {
+        throw new ToolScriptError('invalid_result', 'Read did not return a saved tool result');
+      }
+      return result.content;
+    },
     write: (input, content) => invoke('Write', typeof input === 'string'
       ? { file_path: input, content } : input),
     edit: (input, oldText, newText) => invoke('Edit', typeof input === 'string'

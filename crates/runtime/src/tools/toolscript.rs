@@ -24,12 +24,12 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 - Await shortcuts with the tool's native argument object.\n\
 - Discover shortcuts with `await tools.list()` (name, shortcut, loaded, nested); `await tools.has('SQLite')` tests nested availability, not approval. `return await tools.schema('SQLite')` gives native input JSON Schema or null. Discovery, LSP, MCP, Agent and messaging need the owning session. On-demand shortcuts need no ToolLoad, including via tools.call; they do not load tools for later model requests.\n\
 - Shortcuts parse JSON results automatically and otherwise return text. `tools.call(name, args)` keeps the raw result string. Both throw on failure. \
-`Read` adds line numbers to its `content`; use `fs.readFileSync` for plain file text.\n\
+`fs.readFileSync` is workspace-only, even with full access. For other paths use Read if permitted (numbered `content`). For shell task logs use TaskGet.\n\
 - `[REDACTED]` means data was changed; never treat it as raw bytes or decode it as base64. Nested history may mask more than the script result.\n\
 - Return only the data you need, not whole tool envelopes. Strings and console logs are shown as text; objects remain JSON.\n\
 - Each call runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
-One call's arguments are limited to 256 KiB. The script itself is limited to 64 KiB: load a larger patch or file with `fs.readFileSync`.\n\
+One call's arguments are limited to 256 KiB. The script itself is limited to 64 KiB: load a larger workspace file with `fs.readFileSync`.\n\
 - On desktop, set `run_in_background: true` to return a durable task id immediately (use TaskGet / TaskStop). \
 The script cannot call ToolScript, ToolLoad, Workflow, interactive lifecycle tools, or a managed background Bash, Python, Node or SSH."
             .into(),
@@ -71,13 +71,18 @@ mod tests {
             assert!(description.contains(&format!("tools.{method}")));
         }
         assert!(!description.contains("tools.write"));
+        assert!(description.contains("workspace-only"));
+        assert!(!description.contains("tools.read_output"));
     }
 
     #[test]
     fn the_definition_is_discoverable_and_requires_a_source() {
         let definition = definition();
         assert_eq!(definition.name, NAME);
-        assert_eq!(definition.input_schema["required"], serde_json::json!(["source"]));
+        assert_eq!(
+            definition.input_schema["required"],
+            serde_json::json!(["source"])
+        );
         assert_eq!(
             definition.input_schema["properties"]["run_in_background"]["default"],
             serde_json::json!(false)

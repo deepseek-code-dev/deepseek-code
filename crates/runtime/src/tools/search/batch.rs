@@ -140,6 +140,7 @@ pub(crate) fn join(
         sections[0].insert_str(0, "partial_success: true\n");
     }
     let mut content = sections.join("\n\n");
+    let mut saved_digest = None;
     if content.len() > MODEL_TOOL_OUTPUT_BYTES {
         let save = || -> Result<String> {
             let fallback;
@@ -152,10 +153,18 @@ pub(crate) fn join(
             };
             Ok(save_tool_output_note(root, &content)?)
         };
-        let note = save().unwrap_or_else(|_| {
-            "\nCould not save full search results; rerun the cut groups with narrower options."
-                .into()
-        });
+        let note = match save() {
+            Ok(note) => {
+                // The original sections are not retained in the transcript.
+                use sha2::{Digest, Sha256};
+                saved_digest = Some(format!("{:x}", Sha256::digest(content.as_bytes())));
+                note
+            }
+            Err(_) => {
+                "\nCould not save full search results; rerun the cut groups with narrower options."
+                    .into()
+            }
+        };
         let mut room =
             MODEL_TOOL_OUTPUT_BYTES.saturating_sub(note.len() + 2 * (sections.len() - 1));
         // Satisfy short groups first; split the rest fairly without changing
@@ -185,6 +194,9 @@ pub(crate) fn join(
         .flatten()
         .collect();
     let mut result = json!({"content":content, "files":files, "truncated":truncated});
+    if let Some(digest) = saved_digest {
+        result["saved_output_sha256"] = json!(digest);
+    }
     if partial_success {
         result["partial_success"] = json!(true);
     }

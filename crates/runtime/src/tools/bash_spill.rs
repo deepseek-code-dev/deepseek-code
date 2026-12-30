@@ -1,4 +1,5 @@
 //! Per-call recovery files, independent of the head/tail capture and managed task logs.
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -13,6 +14,8 @@ pub(crate) struct SavedStream {
     pub(crate) file: String,
     pub(crate) bytes: usize,
     pub(crate) capped: bool,
+    #[serde(default)]
+    pub(crate) sha256: Option<String>,
 }
 
 struct Stream {
@@ -22,6 +25,7 @@ struct Stream {
     prefix: Vec<u8>,
     overlap: Vec<u8>,
     file: Option<NamedTempFile>,
+    digest: Sha256,
 }
 
 impl Stream {
@@ -58,6 +62,7 @@ impl Stream {
                 .suffix(".txt")
                 .tempfile_in(&self.directory)?;
             file.write_all(&self.prefix)?;
+            self.digest.update(&self.prefix);
             self.prefix.clear();
             self.file = Some(file);
         }
@@ -75,6 +80,7 @@ impl Stream {
                 self.prefix.extend_from_slice(&bytes[..keep]);
             } else {
                 self.open()?.write_all(&bytes[..keep])?;
+                self.digest.update(&bytes[..keep]);
             }
         }
         Ok(())
@@ -87,6 +93,7 @@ impl Stream {
             file: path.file_name().unwrap().to_str().unwrap().to_owned(),
             bytes: self.total.min(self.cap),
             capped: self.total > self.cap,
+            sha256: Some(format!("{:x}", self.digest.finalize())),
         })
     }
 }
@@ -137,6 +144,7 @@ impl Pending {
                 prefix: Vec::new(),
                 overlap: Vec::new(),
                 file: None,
+                digest: Sha256::new(),
             })))
         }))
     }

@@ -910,6 +910,7 @@ fn toolscript_shortcuts_follow_settings_not_load_order() {
         ]);
         let text = description(&executor);
         assert!(!text.contains("tools.write") && !text.contains("tools.edit"));
+        assert!(text.contains("tools.read_output(path)"));
         assert_eq!(text.contains("tools.apply_patch"), patch);
         executor.loaded_tools.insert("SQLite".into());
         assert_eq!(description(&executor), text);
@@ -921,6 +922,8 @@ fn toolscript_shortcuts_follow_settings_not_load_order() {
         assert_eq!(reason.contains("ApplyPatch"), patch);
         assert!(!reason.contains("Bash"));
     }
+    write_switches(root.path(), &[("Read", false, false)]);
+    assert!(!description(&executor).contains("tools.read_output"));
 }
 
 #[test]

@@ -1563,6 +1563,10 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
 
         let escapeBlocked = false;
         try { fs.readFileSync('../etc/passwd', 'utf8'); } catch (_) { escapeBlocked = true; }
+        const hints = [];
+        for (const file of ['../cache/tool-outputs/file.txt', '../tasks/shell/session/job/out']) {
+          try { await fs.promises.readFile(file); } catch (e) { hints.push(e.message); }
+        }
         let writeBlocked = false;
         try { fs.writeFileSync('sub/x.txt', 'nope'); } catch (e) { writeBlocked = e.code === 'fs_read_only'; }
         let npmBlocked = false;
@@ -1586,6 +1590,7 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
             entries,
             isFile: st.isFile(),
             escapeBlocked,
+            hints,
             writeBlocked,
             npmBlocked,
             timerFired,
@@ -1611,6 +1616,14 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
     assert_eq!(outcome.value["uuidLen"], json!(36));
     assert_eq!(outcome.value["randHexLen"], json!(16));
     assert_eq!(outcome.value["content"], json!("hello toolscript"));
+    assert!(outcome.value["hints"][0]
+        .as_str()
+        .unwrap()
+        .contains("tools.read_output"));
+    assert!(outcome.value["hints"][1]
+        .as_str()
+        .unwrap()
+        .contains("tools.task_get"));
     assert_eq!(outcome.value["entries"], json!(["sub"]));
     assert_eq!(outcome.value["isFile"], json!(true));
     assert_eq!(outcome.value["escapeBlocked"], json!(true));

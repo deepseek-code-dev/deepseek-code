@@ -666,6 +666,72 @@ async fn gpt_deployment_record_acknowledges_only_a_successful_managed_save() {
 }
 
 #[tokio::test]
+async fn toolscript_saved_output_survives_resume_but_not_a_session_change() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let ws = root.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    std::fs::create_dir_all(data.join("config")).unwrap();
+    std::fs::write(
+        data.join("config/settings.json"),
+        json!({"permissions":{"allow":["ToolScript","Read"]}}).to_string(),
+    )
+    .unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let make = r#"return JSON.stringify({instructions: '段落 '.repeat(3500) + 'middle-marker' + ' line'.repeat(3500)})"#;
+    let (mock, base, _server) = serve("openai", vec![("ToolScript", json!({"source":make}))]).await;
+    let mut command = cli_command(&data, &ws, &base, "openai", "dontAsk", "gpt-5");
+    command.args(["--session-id", &id, "--", "Produce a long JSON result"]);
+    finish(command).await;
+    let path = {
+        let requests = mock.requests.lock().unwrap();
+        let preview = tool_result(&requests, 0);
+        assert!(!preview.contains("middle-marker"));
+        preview
+            .lines()
+            .find_map(|line| line.strip_prefix("Saved tool result (")?.split_once("): "))
+            .expect("saved result path")
+            .1
+            .to_owned()
+    };
+    let source = r#"
+        try { fs.readFileSync(args.path); return 'fs escaped'; }
+        catch (e) { if (!e.message.includes('tools.read_output')) throw e; }
+        try {
+            const text = await tools.read_output(args.path);
+            return JSON.parse(text).instructions.includes('middle-marker') ? 'recovered-json' : 'incomplete';
+        } catch (e) {
+            if (e.message.includes('Not a saved tool result from this session')) return 'session-denied';
+            throw e;
+        }
+    "#;
+    for (resume, expected) in [(true, "recovered-json"), (false, "session-denied")] {
+        let (reader, base, _server) = serve(
+            "openai",
+            vec![("ToolScript", json!({"source":source,"args":{"path":path}}))],
+        )
+        .await;
+        let mut command = cli_command(&data, &ws, &base, "openai", "dontAsk", "gpt-5");
+        if resume {
+            command.args(["--resume", &id]);
+        }
+        command.args(["--", "Check the saved JSON result"]);
+        finish(command).await;
+        let requests = reader.requests.lock().unwrap();
+        let result = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(result.contains(expected), "{result}");
+    }
+}
+
+#[tokio::test]
 async fn toolscript_deploy_memory_uses_owner_not_fs() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
