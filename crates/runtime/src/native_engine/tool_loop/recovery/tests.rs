@@ -232,6 +232,20 @@ fn edit_retry_counts_only_matching_errors_and_resets_after_a_write() {
 
 
 #[tokio::test]
+async fn browser_owner_errors_do_not_add_redundant_system_reminders() -> Result<()> {
+    let (backend, _) = crate::tools::browser::tests::mock().await;
+    let mut recovery = Recovery::default();
+    for (code, expected) in [("foreign", "BROWSER_OWNED_ELSEWHERE"), ("busy", "BROWSER_BUSY")] {
+        let input = json!({"code":code});
+        let result = backend.execute(std::path::Path::new("."), "session", &input).await;
+        let (error, _) = crate::tools::browser::unpack_failure(&crate::tools::browser::pack_failure(result.as_ref().unwrap_err(), false));
+        assert_eq!(recovery.observe("Browser", &input, ".", &Err(error)).unwrap().code(), expected);
+        assert!(!recovery.has_feedback());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");

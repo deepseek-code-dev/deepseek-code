@@ -620,9 +620,8 @@ async fn browser_startup_causes_reach_model_before_binding() {
             .await;
         let (text, failed) = engine.finish_builtin("Browser", &input, "open", result);
         assert!(failed, "{text}");
-        let (cause, _) = text
-            .split_once("Task binding:")
-            .unwrap_or_else(|| panic!("{text}"));
+        assert!(!text.contains("Task binding:"));
+        let cause = &text;
         assert_eq!(cause.contains("No display is available"), display, "{text}");
         assert_eq!(cause.contains("PROFILE_BUSY"), busy, "{text}");
         assert_eq!(cause.contains("SESSION_NOT_RUNNING"), cli, "{text}");

@@ -29,7 +29,7 @@ type Calls = Arc<Mutex<Vec<Value>>>;
 
 /// A CDP endpoint that never yields a browser: each Browser call reaches it
 /// (and runs `on_call` while the tool runs), then fails before any page
-/// opens. The result still carries the session's task binding.
+/// opens. The model should see only the startup error.
 pub(super) async fn cdp(on_call: impl Fn(usize) + Clone + Send + Sync + 'static) -> (String, Calls) {
     let calls = Calls::default();
     let seen = calls.clone();
@@ -115,11 +115,9 @@ impl Session {
             .count()
     }
 
-    /// The binding every Browser result names; each call reached the endpoint.
-    fn binding(&self, scripts: usize) -> String {
+    fn assert_browser_calls(&self, scripts: usize) {
         let calls = self.calls.lock().unwrap();
         assert!(calls.len() >= scripts, "{calls:?}");
-        "Task binding: bound (task_id=".into()
     }
 }
 
@@ -164,7 +162,7 @@ async fn exercise(mode: &str) {
             .await,
         2
     );
-    let binding = session.binding(2);
+    session.assert_browser_calls(2);
     let dir = session
         .root
         .path()
@@ -216,9 +214,10 @@ async fn exercise(mode: &str) {
             assert!(send.body.get("previous_response_id").is_none());
             assert_eq!(send.body["input"], request["input"]);
         }
+        assert!(!request["input"].to_string().contains("Task binding:"));
         if matches!(i, 1 | 2) {
             assert!(suffix.iter().any(|v| v["type"] == "function_call_output"
-                && v["output"].to_string().contains(&binding)));
+                && v["output"].to_string().contains("Could not open a native page")));
         }
         prefix = input.clone();
         prefix.extend(
@@ -329,18 +328,12 @@ async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {
             .await,
         2
     );
-    let binding = session.binding(2);
+    session.assert_browser_calls(2);
     let log = session.server.log.lock().unwrap();
     assert_eq!(log.sends.len(), 6);
     let after = &log.sends[2].body;
     assert!(after["input"].to_string().contains("fixture-context"));
-    assert!(after["input"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()
-        .to_string()
-        .contains(&binding));
+    assert!(!after["input"].to_string().contains("Task binding:"));
     assert_deep_policy(&after["input"]);
     let wake = &log.sends[5].body;
     assert!(wake["input"].to_string().contains("<task-notification>"));
@@ -350,7 +343,7 @@ async fn notification_after_mid_turn_compaction_keeps_the_new_prefix() {
 }
 
 #[tokio::test]
-async fn carried_notification_precedes_binding_after_compaction_and_restart() {
+async fn carried_notification_survives_without_binding_after_compaction_and_restart() {
     let mut bind = browser(3);
     bind[3]["response"]["usage"]["input_tokens"] = json!(125000);
     bind[3]["response"]["usage"]["total_tokens"] = json!(125007);
@@ -364,7 +357,7 @@ async fn carried_notification_precedes_binding_after_compaction_and_restart() {
     ])
     .await;
     assert_eq!(session.run("http", false, "Run the job").await, 2);
-    let binding = session.binding(1);
+    session.assert_browser_calls(1);
     assert_eq!(session.run("http", true, "Continue").await, 1);
     let log = session.server.log.lock().unwrap();
     assert_eq!(log.sends.len(), 6);
@@ -376,7 +369,7 @@ async fn carried_notification_precedes_binding_after_compaction_and_restart() {
             .unwrap()
     };
     assert!(position("fixture-context") < position("<task-notification>"));
-    assert!(position("<task-notification>") < position(&binding));
+    assert!(resumed.iter().all(|v| !v.to_string().contains("Task binding:")));
     assert!(
         resumed.starts_with(live),
         "post-cut prefix changed on resume"
@@ -385,7 +378,7 @@ async fn carried_notification_precedes_binding_after_compaction_and_restart() {
 
 
 #[tokio::test]
-async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
+async fn restart_and_native_compaction_keep_deep_rule_without_browser_reminders() {
     let session = Session::new(vec![
         browser(0),
         mock::answer(),
@@ -402,7 +395,7 @@ async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
     session.run("http", true, "Read the title again.").await;
     session.run("http", true, "/compact").await;
     session.run("http", true, "Check again.").await;
-    let binding = session.binding(3);
+    session.assert_browser_calls(3);
     let log = session.server.log.lock().unwrap();
     assert_eq!(log.sends.len(), 7);
     let initial = &log.sends[0].body;
@@ -436,12 +429,9 @@ async fn binding_and_deep_rule_survive_restart_and_native_compaction() {
     }
     let compacted = &log.sends[5].body;
     assert!(compacted["input"].to_string().contains("fixture-context"));
-    // The result of the first turn still shows the binding; a compaction cut it.
-    for (i, reminded) in [(2, false), (5, true)] {
+    for i in [2, 5] {
         let request = &log.sends[i].body;
         assert!(request["tools"] == initial["tools"]);
-        assert!(request["input"].to_string().contains(&binding), "missing binding on restart {i}");
-        let last = request["input"].as_array().unwrap().last().unwrap().to_string();
-        assert_eq!(last.contains(&binding), reminded, "restart {i}");
+        assert!(!request["input"].to_string().contains("Task binding:"), "restart {i}");
     }
 }

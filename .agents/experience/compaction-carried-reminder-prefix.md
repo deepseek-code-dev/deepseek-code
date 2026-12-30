@@ -17,4 +17,4 @@ Keep the cue at the boundary. Anchor subsequent reminders to the actual last del
 
 ## Verification
 
-CLI diagnostics `carried_notification_precedes_binding_after_compaction_and_restart` failed with `post-cut prefix changed on resume` before the change and passed after it. Core `reminder_follows_the_last_delivery_without_leaking_across_cuts` checks repeated cuts, a late input, an unrecorded input and both provider renderers. These compare request contents, not provider billing.
+The original diagnostic failed with `post-cut prefix changed on resume`. Its successor `carried_notification_survives_without_binding_after_compaction_and_restart` checks that the notice remains in the same position without a routine Browser reminder. Core `reminder_follows_the_last_delivery_without_leaking_across_cuts` checks repeated cuts, a late input, an unrecorded input and both provider renderers. These compare request contents, not provider billing.

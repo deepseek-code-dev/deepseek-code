@@ -217,6 +217,8 @@ pub enum Request {
         revoke: bool,
     },
     ForegroundSubmit {
+        #[serde(default)]
+        browser_frontend: bool,
         id: String,
         prompt: String,
         arguments: Vec<String>,
@@ -702,8 +704,9 @@ pub async fn acknowledge_attachment(mut stream: LocalStream, id: &str) -> Result
 }
 
 /// The frontend already holds the published attachment when it sends this grant.
-pub async fn grant_turn_start(mut stream: LocalStream, id: &str) -> Result<()> {
-    write_attachment_ack(&mut stream, id).await
+pub async fn grant_turn_start(mut stream: LocalStream, id: &str) -> Result<LocalStream> {
+    write_attachment_ack(&mut stream, id).await?;
+    Ok(stream)
 }
 
 async fn write_attachment_ack(stream: &mut LocalStream, id: &str) -> Result<()> {

@@ -15,6 +15,8 @@ pub(crate) mod command_kind;
 pub(crate) mod bash_credentials;
 pub(crate) mod bash_spill;
 pub(crate) mod browser;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use browser::frontend as browser_frontend;
 
 /// Fixed REPL operations only. The worker never accepts JavaScript or CDP URLs here.
 #[derive(Serialize, Deserialize)]
@@ -33,14 +35,14 @@ impl BrowserCommand {
             use serde_json::json;
             browser::native::selected()?;
             let input = match self {
-                Self::Status => return Ok(browser::binding_hint(root, session)),
+                Self::Status => return Ok(browser::native::binding_hint(root, session)),
                 Self::Connect(name) => json!({"session": name, "code":"return 1"}),
                 Self::Display(display) => json!({"display": display, "code":"return 1"}),
                 Self::Disconnect => json!({"ensure_page":false, "code":"await browserUse.detach()"}),
                 Self::Close => json!({"ensure_page":false, "code":"await browserUse.close({})"}),
             };
             browser::native::execute(root, session, &input, false, None).await?;
-            Ok(browser::binding_hint(root, session))
+            Ok(browser::native::binding_hint(root, session))
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {

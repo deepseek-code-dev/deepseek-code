@@ -300,11 +300,6 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = prepared;
-            self.recall_browser_binding(&request_messages);
-            if let Some(reminder) = self.browser_binding_reminder(&tools) {
-                self.push_openai_reminder(&mut conversation_messages, reminder.clone());
-                request_messages.push(rendering::openai_user_text(reminder));
-            }
             let root = self.tool_root().to_owned();
             let writes = self
                 .turn_writes

@@ -710,7 +710,12 @@ impl Shutdown {
         let target = Attachment::admit(session, &job, self).await?;
         self.arm(&target);
         let stream = self.submit(ipc::acknowledge_attachment(stream, id)).await?;
-        self.grant(stream, id).await?;
+        let stream = self.grant(stream, id).await?;
+        tokio::spawn(deepseek_code_core::tools::browser_frontend::serve(
+            stream,
+            session.paths.data_dir.clone(),
+            session.id.clone(),
+        ));
         Ok(target)
     }
 
@@ -718,7 +723,7 @@ impl Shutdown {
         &self,
         stream: deepseek_code_core::services::session_worker::LocalStream,
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<deepseek_code_core::services::session_worker::LocalStream> {
         // Even an error from flush can mean the worker received all sixteen bytes.
         self.request.send_modify(|state| state.may_run = true);
         self.submit(deepseek_code_core::services::session_worker::grant_turn_start(stream, id))
@@ -1233,7 +1238,7 @@ mod owner_tests {
         let error = owner
             .grant(Box::new(stream), &id.to_string())
             .await
-            .unwrap_err();
+            .err().expect("flush failed");
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::BrokenPipe
@@ -1256,7 +1261,7 @@ mod owner_tests {
             tokio::pin!(grant);
             tokio::select! {
                 biased;
-                result = &mut grant => panic!("premature grant: {result:?}"),
+                _ = &mut grant => panic!("premature grant"),
                 result = peer.read_exact(&mut bytes) => result.unwrap(),
             };
             assert_eq!(&bytes, &id.as_bytes()[..prefix]);

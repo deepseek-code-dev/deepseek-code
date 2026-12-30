@@ -2,6 +2,8 @@
 //! over CDP (`browser-use-rs`). There is no other backend.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) mod native;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod frontend;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) mod native {
     //! The native Browser is not built for mobile targets.
@@ -10,9 +12,6 @@ pub(crate) mod native {
     }
     pub(crate) fn is_selected() -> bool {
         false
-    }
-    pub(crate) fn binding_hint(_root: &std::path::Path, _session: &str) -> String {
-        super::UNBOUND.into()
     }
     pub(crate) fn definition() -> super::super::ToolDefinition {
         super::super::ToolDefinition {
@@ -40,20 +39,21 @@ use std::path::Path;
 pub(crate) const ORIGIN_CHECK: &str = "return await page.evaluate(() => location.origin)";
 
 /// Pin recovery to the original page, not whatever a later call might open.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BrowserTarget {
     base: String,
     session: String,
     id: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum BrowserFailure {
     OutcomeUnknown,
     Busy,
+    OwnedElsewhere,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, serde::Serialize, serde::Deserialize)]
 #[error("{message}")]
 struct BrowserError {
     kind: Option<BrowserFailure>,
@@ -73,7 +73,7 @@ pub(crate) trait CheckOrigin {
 }
 
 /// What the fixed look at a page after an uncertain action found.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum OriginCheck {
     Checked,
     /// The page is gone, so no later check of it can succeed either.
@@ -83,7 +83,7 @@ pub(crate) enum OriginCheck {
 
 /// Fixed messages only: neither the origin nor a CDP error may be returned
 /// after a script that could have handled credentials.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub(crate) enum OriginFailure {
     #[error("The saved Browser binding does not match the original task")]
     Binding,
@@ -126,6 +126,7 @@ pub(crate) fn pack_failure(error: &anyhow::Error, checked: bool) -> String {
     let kind = match classify_failure(error) {
         Some(BrowserFailure::OutcomeUnknown) => "outcome_unknown",
         Some(BrowserFailure::Busy) => "busy",
+        Some(BrowserFailure::OwnedElsewhere) => "owned_elsewhere",
         None => "failed",
     };
     json!({"browser_failure":kind,"checked":checked,"message":format!("{error:#}")}).to_string()
@@ -136,6 +137,7 @@ pub(crate) fn unpack_failure(text: &str) -> (anyhow::Error, bool) {
     let value: Value = serde_json::from_str(text).unwrap_or_default();
     let kind = match value["browser_failure"].as_str() {
         Some("busy") => Some(BrowserFailure::Busy),
+        Some("owned_elsewhere") => Some(BrowserFailure::OwnedElsewhere),
         Some("failed") => None,
         _ => Some(BrowserFailure::OutcomeUnknown),
     };
@@ -165,13 +167,6 @@ fn starts_task(code: &str) -> bool {
     START.is_match(code)
 }
 
-pub(crate) const UNBOUND: &str = "Task binding: unbound. Send page code directly; the first call allocates and binds a new task.";
-
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
-fn bound(id: i64) -> String {
-    format!("Task binding: bound (task_id={id}); omit task_id to reuse it. Binding alone does not guarantee an open page.")
-}
-
 /// A task ID as the model may send it: a positive number or its decimal text.
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub(super) fn task_number(v: &Value) -> Result<i64> {
@@ -179,47 +174,6 @@ pub(super) fn task_number(v: &Value) -> Result<i64> {
         .or_else(|| v.as_str()?.parse().ok())
         .filter(|n| *n > 0)
         .context("Expected a positive numeric Browser task ID")
-}
-
-pub(crate) fn binding_hint(root: &Path, session: &str) -> String {
-    native::binding_hint(root, session)
-}
-
-/// Whether the last binding that a model message reports is the one in `hint`.
-/// Text of the user or the model does not count.
-pub(crate) fn last_binding(row: &Value, hint: &str) -> Option<bool> {
-    fn texts<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
-        match value {
-            Value::String(text) => found.push(text),
-            Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
-            Value::Object(item) => {
-                if let Some(value) = item.get("text").or_else(|| item.get("content")) {
-                    texts(value, found);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut found = Vec::new();
-    match row["role"].as_str()? {
-        "tool" => texts(&row["content"], &mut found),
-        "user" => {
-            let blocks = row["content"].as_array().map_or(std::slice::from_ref(&row["content"]), Vec::as_slice);
-            for block in blocks {
-                let mut inner = Vec::new();
-                texts(block, &mut inner);
-                if block["type"] != "tool_result" {
-                    inner.retain(|text| text.starts_with("<system-reminder>\nBrowser: "));
-                }
-                found.extend(inner);
-            }
-        }
-        _ => {}
-    }
-    found
-        .iter()
-        .rev()
-        .find_map(|text| Some(text[text.rfind("Task binding: ")?..].starts_with(hint)))
 }
 
 fn has_reference(value: &Value) -> Result<bool> {

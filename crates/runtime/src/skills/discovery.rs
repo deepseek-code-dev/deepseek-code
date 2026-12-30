@@ -1322,10 +1322,10 @@ mod tests {
         assert!(creators[0].listed());
         assert!(!found.contains_key("vault"));
         let instructions = vault.render("", "session").unwrap();
-        assert!(instructions.contains("$(dc-vault get github token)"));
-        assert!(instructions.contains("vault://github/token"));
+        assert!(!instructions.contains("$(dc-vault get github token)"));
+        assert!(instructions.contains("exact trusted HTTPS origin"));
         assert!(instructions.contains("dc-vault list cloudflare --json"));
-        assert!(instructions.contains("dc-vault set NAME FIELD --stdin"));
+        assert!(instructions.contains("references/create-and-save.md"));
         assert!(instructions.contains("browserUse.saveToVault()"));
         let dingtalk = &found["dc-im-dingtalk-docs"];
         assert!(dingtalk.listed() && dingtalk.model_invocable() && dingtalk.user_invocable);

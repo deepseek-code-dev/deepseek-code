@@ -3712,7 +3712,7 @@ async fn responses_compact_outputs_survive_resume() {
 }
 
 #[tokio::test]
-async fn responses_offline_browser_loads_with_binding_hint() {
+async fn responses_offline_browser_loads_without_binding_hint() {
     let root = tempfile::tempdir().unwrap();
     let server = ResponsesServer::scripted(|step| match step {
         1 => responses_tool_call("load", "ToolLoad", json!({"names":["Browser"]})),
@@ -3734,7 +3734,7 @@ async fn responses_offline_browser_loads_with_binding_hint() {
     assert!(requests[0].to_string().contains("Browser"));
     assert!(responses_tool_names(&requests[1]).iter().any(|n| n == "Browser"));
     assert!(!requests[1]["tools"].to_string().contains("Task binding:"));
-    assert!(requests[1]["input"].to_string().contains("Task binding: unbound"));
+    assert!(!requests[1]["input"].to_string().contains("Task binding:"));
 }
 
 

@@ -20,6 +20,7 @@ pub(super) enum Fault {
     OriginChecked,
     PageClosed,
     BrowserBusy,
+    BrowserOwnedElsewhere,
     RepeatedEdit,
     Repeated,
     Ssh,
@@ -39,6 +40,7 @@ impl Fault {
             Self::VaultTurn | Self::VaultSteer => "VAULT_NEEDS_USER_MESSAGE",
             Self::OutcomeUnknown | Self::OriginChecked | Self::PageClosed => "OUTCOME_UNKNOWN",
             Self::BrowserBusy => "BROWSER_BUSY",
+            Self::BrowserOwnedElsewhere => "BROWSER_OWNED_ELSEWHERE",
             Self::Repeated | Self::RepeatedEdit => "REPEATED_FAILURE",
             Self::Ssh => "SSH_ALTERNATIVE",
         }
@@ -53,7 +55,8 @@ impl Fault {
             Self::VaultTurn => "Vault requires a direct local foreground request. Queued turns, automatic follow-ups and retries after context overflow do not carry that authorization.",
             Self::VaultSteer => "New mid-turn input ended foreground Vault access for the rest of this turn. This does not mean the Vault is locked.",
             Self::OutcomeUnknown | Self::OriginChecked | Self::PageClosed => self.guidance(),
-            Self::BrowserBusy => "A Browser controller is busy.",
+            Self::BrowserBusy => "Another Browser call is running.",
+            Self::BrowserOwnedElsewhere => "Another process controls this Browser.",
             Self::RepeatedEdit => "Unchanged Edit retry blocked. Correct the arguments or use another available editing method.",
             Self::Repeated => "Retry limit reached or another retry is already pending.",
             Self::Ssh => "Shell command using ssh failed.",
@@ -71,7 +74,8 @@ impl Fault {
             Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). You may repeat this read-only check later on the same task. If still unavailable, report the unknown outcome.",
             Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
             Self::PageClosed => "The page or its browser has closed, so it cannot be checked, and what the last action did is still unknown. Do not resubmit it. In the next response call Browser again (it opens a new page) and verify the result read-only first.",
-            Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
+            Self::BrowserBusy => "Wait for the current Browser call to finish.",
+            Self::BrowserOwnedElsewhere => "Use the owning terminal; do not retry here or force a restart.",
             Self::RepeatedEdit => "The same Edit failed twice with the same error. Do not repeat it unchanged. Check the exact file text and supply both old_string and new_string, or use edits with complete replacement pairs.",
             Self::Repeated => "The same operation failed twice. Inspect the cause or change the input instead of retrying unchanged.",
             Self::Ssh => "A shell command using ssh failed. Prefer the dedicated tool:",
@@ -322,10 +326,9 @@ impl Recovery {
                         self.pending.insert(fault);
                         return Some(fault);
                     }
-                    Some(BrowserFailure::Busy) => {
-                        self.pending.insert(Fault::BrowserBusy);
-                        classified = Some(Fault::BrowserBusy);
-                    }
+                    // The tool error already gives the action. No extra system reminder.
+                    Some(BrowserFailure::Busy) => classified = Some(Fault::BrowserBusy),
+                    Some(BrowserFailure::OwnedElsewhere) => classified = Some(Fault::BrowserOwnedElsewhere),
                     None => {}
                 }
             }

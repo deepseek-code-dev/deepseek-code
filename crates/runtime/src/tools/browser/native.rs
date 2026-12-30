@@ -7,7 +7,7 @@
 //! falls back to them. Vault references are expanded only inside a Vault
 //! scope and their results withheld. Named CLI sessions stay locked while attached.
 
-use super::{bound, failure, BrowserError, BrowserFailure, BrowserTarget, OriginCheck, OriginFailure};
+use super::{failure, frontend::{self, Tickets}, BrowserError, BrowserFailure, BrowserTarget, OriginCheck, OriginFailure};
 use anyhow::{ensure, Context, Result};
 use browser_use_rs::script::{self, ScriptFailure};
 use browser_use_rs::session::{self, OpenError, Paths};
@@ -73,30 +73,58 @@ pub(crate) fn available() -> bool {
     }
 }
 
+enum State {
+    Connected(Option<String>),
+    Disconnected,
+    Busy,
+    OwnedElsewhere,
+    Unknown,
+}
+
+fn local_state(controller: &session::NativeSession) -> State {
+    let Some(_run) = controller.begin() else { return State::Busy };
+    let Ok(mut slot) = controller.slot.try_lock() else { return State::Busy };
+    match slot.as_mut().and_then(|page| page.alive().then_some(page)) {
+        Some(page) => State::Connected(page.cli_session().map(str::to_owned)),
+        None => State::Disconnected,
+    }
+}
+
+pub(super) fn active(root: &Path, session: &str) -> bool {
+    session::current(&paths(root, session)).is_some_and(|c| matches!(local_state(&c), State::Connected(_) | State::Busy))
+}
+
+// A saved ID tells us nothing about the page in another process. Probe the
+// existing lock without creating a binding, starting Chrome or stealing it.
+fn state(paths: &Paths) -> State {
+    if let Some(controller) = session::current(paths) {
+        return local_state(&controller);
+    }
+    match std::fs::OpenOptions::new().write(true).open(&paths.lock) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => State::Disconnected,
+            Err(std::fs::TryLockError::WouldBlock) => State::OwnedElsewhere,
+            Err(_) => State::Unknown,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Disconnected,
+        Err(_) => State::Unknown,
+    }
+}
+
 pub(crate) fn binding_hint(root: &Path, session: &str) -> String {
-    // A restart drops the controller. An already disconnected page hasn't
-    // changed state, so keep the same hint for history comparison.
-    const DISCONNECTED: &str = "Browser: not connected; page: none.";
     let paths = paths(root, session);
+    let status = match state(&paths) {
+        State::Connected(Some(name)) => format!("Browser: connected; page: open. CLI session: {name}."),
+        State::Connected(None) => "Browser: connected; page: open.".into(),
+        State::Busy => "Browser: busy; page: not checked.".into(),
+        State::OwnedElsewhere => "Browser: controlled by another process; page: unknown.".into(),
+        State::Unknown => "Browser: owner unavailable; page: unknown.".into(),
+        State::Disconnected => "Browser: not connected; page: none.".into(),
+    };
     match session::saved_binding(&paths) {
-        Ok(Some(id)) => {
-            let status = match session::current(&paths) {
-                None => DISCONNECTED.to_owned(),
-                Some(controller) => match controller.slot.try_lock() {
-                    Err(_) => "Browser: busy; page: not checked.".to_owned(),
-                    Ok(mut slot) => match slot.as_mut().and_then(|page| page.alive().then_some(page)) {
-                        Some(page) => match page.cli_session() {
-                            Some(name) => format!("Browser: connected; page: open. CLI session: {name}."),
-                            None => "Browser: connected; page: open.".to_owned(),
-                        },
-                        None => DISCONNECTED.to_owned(),
-                    },
-                },
-            };
-            format!("Task binding: bound (task_id={id}); omit task_id to reuse it. {status}")
-        }
-        Ok(None) => super::UNBOUND.into(),
-        Err(e) => format!("Task binding unavailable: {e}"),
+        Ok(Some(id)) => format!("{status} task_id={id}"),
+        Ok(None) => status,
+        Err(e) => format!("{status} Task binding unavailable: {e}"),
     }
 }
 
@@ -297,7 +325,7 @@ fn validate(
 enum Output {
     /// The result and only what the next step needs (default).
     Compact,
-    /// The structured fields, binding included.
+    /// The structured fields without the step log.
     Normal,
     /// Normal plus steps and this call's timings, masked like the rest.
     Debug,
@@ -408,8 +436,6 @@ fn startup_error(
     mode: Mode,
     stage: &str,
     cause: anyhow::Error,
-    root: &Path,
-    session: &str,
 ) -> anyhow::Error {
     if mode != Mode::Plain {
         return failure(
@@ -417,13 +443,7 @@ fn startup_error(
             format!("{stage}; no script sent. Details withheld for this protected call."),
         );
     }
-    failure(
-        None,
-        format!(
-            "{stage}: {cause:#}\nNo script sent.\n{}",
-            binding_hint(root, session)
-        ),
-    )
+    failure(None, format!("{stage}: {cause:#}\nNo script sent."))
 }
 
 #[cfg(unix)]
@@ -459,6 +479,22 @@ pub(crate) async fn execute(
     input: &Value,
     nested: bool,
     links: Option<&crate::tools::login_links::LoginLinks>,
+) -> Result<Value> {
+    if let Some(client) = frontend::client(root, session) {
+        let (_, _, _, _, _, _, mode, ..) = validate(input, nested)?;
+        ensure!(!matches!(mode, Mode::Vault | Mode::Save), "Browser Vault access requires an authorized local foreground turn; no script sent");
+        ensure!(mode != Mode::Login || links.is_some(), "Protected login links require a direct Browser call");
+        return client.run(input, links).await;
+    }
+    execute_here(root, session, input, nested, links.map(Tickets::Local)).await
+}
+
+pub(super) async fn execute_here(
+    root: &Path,
+    session: &str,
+    input: &Value,
+    nested: bool,
+    links: Option<Tickets<'_>>,
 ) -> Result<Value> {
     let started = std::time::Instant::now();
     let result = call(root, session, input, nested, links).await;
@@ -691,12 +727,16 @@ Extensions installed from the Chrome Web Store in a profile's browser are listed
     }
 }
 
+pub(super) fn busy() -> anyhow::Error {
+    failure(Some(BrowserFailure::Busy), "Another Browser call of this session is running; wait for it to finish. No script sent")
+}
+
 async fn call(
     root: &Path,
     session: &str,
     input: &Value,
     nested: bool,
-    links: Option<&crate::tools::login_links::LoginLinks>,
+    links: Option<Tickets<'_>>,
 ) -> Result<Value> {
     ensure!(!session.is_empty(), "Browser requires a session");
     let (code, mut args, state, ensure_page, timeout, requested, mode, output, profile, attach) =
@@ -721,13 +761,12 @@ async fn call(
             "task_id {id} is not this session's native task. No script sent"
         );
     }
-    let had = session::saved_binding(&paths).ok().flatten();
     let controller = match session::open(&paths, session) {
         Ok(controller) => controller,
         Err(OpenError::Busy) => {
             return Err(failure(
-                Some(BrowserFailure::Busy),
-                OpenError::Busy.to_string(),
+                Some(BrowserFailure::OwnedElsewhere),
+                "Another process owns this session's Browser. Use the owning terminal; do not retry here or force a restart. No script sent",
             ))
         }
         Err(OpenError::Failed(e)) => {
@@ -735,20 +774,12 @@ async fn call(
                 mode,
                 "Cannot open the native Browser session",
                 e,
-                root,
-                session,
             ))
         }
     };
     let id = controller.id;
     let Some(_running) = controller.begin() else {
-        return Err(failure(
-            Some(BrowserFailure::Busy),
-            format!(
-                "{}\nAnother Browser call of this session is running; no script sent",
-                bound(id)
-            ),
-        ));
+        return Err(busy());
     };
     let mut notes = Vec::new();
     let cli = input.get("session").and_then(Value::as_str);
@@ -772,7 +803,7 @@ async fn call(
         {
             let page = connect_cli(&paths, name)
                 .await
-                .map_err(|e| startup_error(mode, "Cannot attach CLI session", e, root, session))?;
+                .map_err(|e| startup_error(mode, "Cannot attach CLI session", e))?;
             *controller.slot.lock().await = Some(page);
             notes.extend(controller.take_lost());
         }
@@ -780,7 +811,7 @@ async fn call(
         anyhow::bail!("Local CLI session {name} needs Unix; no script sent");
     } else if ensure_page {
         let options = opener(display, &paths, profile.as_ref())
-            .map_err(|e| startup_error(mode, "Could not open a native page", e, root, session))?;
+            .map_err(|e| startup_error(mode, "Could not open a native page", e))?;
         match controller.ensure_page_with(&options, profile).await {
             Ok(Some(note)) => notes.push(note),
             Ok(None) => {}
@@ -789,8 +820,6 @@ async fn call(
                     mode,
                     "Could not open a native page",
                     e,
-                    root,
-                    session,
                 ))
             }
         }
@@ -806,9 +835,7 @@ async fn call(
         };
         ensure!(
             untrusted.is_empty(),
-            "{}
-VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on the page ({}). Use a profile without extensions, or the person trusts one with `dcl browser extensions trust --profile NAME ID`. No script sent",
-            bound(id),
+            "VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on the page ({}). Use a profile without extensions, or the person trusts one with `dcl browser extensions trust --profile NAME ID`. No script sent",
             untrusted.join(", ")
         );
     }
@@ -816,8 +843,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
         Mode::Save => {
             ensure!(
                 controller.has_live_page().await,
-                "{}\nVault save requires an active page",
-                bound(id)
+                "Vault save requires an active page"
             );
             let access = vault.as_ref().expect("checked above");
             let plan = super::save::SavePlan::new(args, access)?;
@@ -838,7 +864,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
                 Err(_) => return Err(failure(None, super::save::SAVE_FAILED)),
             };
             let saved = plan.finish(&result, access)?;
-            return Ok(Value::String(format!("{saved}\n{}", bound(id))));
+            return Ok(Value::String(saved));
         }
         Mode::Login => {
             let links = links.expect("checked above");
@@ -846,14 +872,13 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
             let reference = args["ref"].as_str().context("Missing login reference")?.to_owned();
             ensure!(
                 controller.has_live_page().await,
-                "{}\nOpen the sign-in page first",
-                bound(id)
+                "Open the sign-in page first"
             );
             ensure!(
                 controller.origin().await.flatten().as_deref() == Some(origin.as_str()),
                 "Open the authorized sign-in origin first; login link not used"
             );
-            let url = links.take(&origin, &reference)?;
+            let url = links.take(&origin, &reference).await?;
             let done = script::run(
                 controller.slot.clone(),
                 LOGIN_NAVIGATE,
@@ -870,10 +895,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
                 ));
             }
             let check = sign_in_note(&controller, None).await;
-            return Ok(Value::String(format!(
-                "{}\nLogin link opened once. {check}",
-                bound(id)
-            )));
+            return Ok(Value::String(format!("Login link opened once. {check}")));
         }
         Mode::Vault => {
             let access = vault.as_ref().expect("checked above");
@@ -945,7 +967,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
                 return Err(unknown(
                     session,
                     id,
-                    format!("{}\nBrowser Vault script outcome unknown; do not replay", bound(id)),
+                    "Browser Vault script outcome unknown; do not replay".into(),
                 ))
             }
         };
@@ -957,20 +979,14 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
         let mut lines = notes;
         lines.push(format!("{note} {look}"));
         if output == Output::Compact {
-            if had != Some(id) {
-                lines.insert(0, bound(id));
-            }
             return super::output::finish(root, lines.join("\n"), ok)
                 .map(Value::String)
                 .map_err(|e| failure(None, e.to_string()));
         }
-        return super::output::render(root, id, &json!({"ok": ok, "msg": lines.join("\n")}))
+        return super::output::render(root, &json!({"ok": ok, "msg": lines.join("\n")}))
             .map(Value::String)
             .map_err(|e| failure(None, e.to_string()));
     }
-    // The binding is said when it is new or the page was replaced; after
-    // that the session's reminders carry it.
-    let announce = had != Some(id) || !notes.is_empty();
     let mut data = json!({});
     if !notes.is_empty() {
         data["note"] = json!(notes.join(" "));
@@ -1001,7 +1017,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
         Err(ScriptFailure::NotRun(message)) => {
             return Err(failure(
                 None,
-                browser_use_rs::mask_text(&format!("{}\n{message}; no script sent", bound(id))),
+                browser_use_rs::mask_text(&format!("{message}; no script sent")),
             ))
         }
         Err(ScriptFailure::Failed {
@@ -1031,8 +1047,8 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
             let mut reply = json!({"ok": false, "msg": message, "data": data});
             mask(&controller, &mut reply).await;
             let rendered = match output {
-                Output::Compact => super::output::finish(root, compact(&reply, announce.then(|| binding_hint(root, session))), true),
-                _ => super::output::render(root, id, &reply),
+                Output::Compact => super::output::finish(root, compact(&reply), true),
+                _ => super::output::render(root, &reply),
             };
             let text = match rendered {
                 Ok(text) => text,
@@ -1046,19 +1062,20 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
     let rendered = match output {
         Output::Compact => {
             let ok = reply["ok"] == true;
-            super::output::finish(root, compact(&reply, announce.then(|| binding_hint(root, session))), ok)
+            super::output::finish(root, compact(&reply), ok)
         }
         Output::Normal => {
             if let Some(data) = reply["data"].as_object_mut() {
                 data.remove("steps");
             }
-            super::output::render(root, id, &reply)
+            super::output::render(root, &reply)
         }
         Output::Debug => {
+            reply["data"]["task_id"] = json!(id);
             if let Some(page) = controller.slot.lock().await.as_mut() {
                 reply["data"]["stats"] = json!(page.stats(false));
             }
-            super::output::render(root, id, &reply)
+            super::output::render(root, &reply)
         }
     };
     let text = rendered.map_err(|e| failure(None, e.to_string()))?;
@@ -1098,9 +1115,9 @@ fn image_blocks(captures: &[std::path::PathBuf]) -> Vec<Value> {
 
 /// The model's view of a call: the result itself, and only what the next
 /// step needs besides it. `reply` is already masked.
-fn compact(reply: &Value, binding: Option<String>) -> String {
+fn compact(reply: &Value) -> String {
     let data = &reply["data"];
-    let mut lines: Vec<String> = binding.into_iter().collect();
+    let mut lines = Vec::<String>::new();
     if let Some(note) = data["note"].as_str() {
         lines.push(note.to_owned());
     }
@@ -1287,7 +1304,12 @@ impl super::CheckOrigin for Native {
     ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a {
         // Type-erased, like the native execute future (see builtins.rs).
         let check: std::pin::Pin<Box<dyn std::future::Future<Output = OriginCheck> + Send + 'a>> =
-            Box::pin(check_origin(root, session, target, explicit));
+            Box::pin(async move {
+                if let Some(client) = frontend::client(root, session) {
+                    return client.check(target, explicit).await;
+                }
+                check_origin(root, session, target, explicit).await
+            });
         check
     }
 }
@@ -1444,13 +1466,13 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_binding_survives_restart_but_not_a_state_change() {
+    fn status_distinguishes_saved_binding_foreign_owner_and_local_activity() {
         let dir = tempfile::tempdir().unwrap();
         let session = "restart";
         let original = paths(dir.path(), session);
         let controller = session::open(&original, session).unwrap();
         let hint = binding_hint(dir.path(), session);
-        let result = json!({"role":"tool", "content":hint});
+        assert!(!active(dir.path(), session));
 
         // A fresh process sees the saved task but has no in-memory controller.
         let restart = tempfile::tempdir().unwrap();
@@ -1459,18 +1481,24 @@ mod tests {
         std::fs::copy(&original.binding, saved).unwrap();
         let resumed = binding_hint(restart.path(), session);
         assert_eq!(resumed, hint);
-        assert_eq!(super::super::last_binding(&result, &resumed), Some(true));
+        let lock = std::fs::File::create(paths(restart.path(), session).lock).unwrap();
+        lock.try_lock().unwrap();
+        let foreign = binding_hint(restart.path(), session);
+        assert!(foreign.contains("another process") && foreign.contains("page: unknown"));
+        assert!(!active(restart.path(), session));
+        drop(lock);
+        assert_eq!(binding_hint(restart.path(), session), hint);
 
         let _guard = controller.slot.try_lock().unwrap();
         let busy = binding_hint(dir.path(), session);
         assert!(busy.contains("Browser: busy"));
-        assert_eq!(super::super::last_binding(&result, &busy), Some(false));
+        assert!(active(dir.path(), session));
     }
 
     #[tokio::test]
     async fn help_and_close_run_without_a_page_and_bind_only_natively() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(binding_hint(dir.path(), "s2"), super::super::UNBOUND);
+        assert!(!binding_hint(dir.path(), "s2").contains("task_id="));
         let text = execute(
             dir.path(),
             "s2",
@@ -1482,11 +1510,12 @@ mod tests {
         .unwrap();
         let text = text.as_str().unwrap();
         assert!(
-            text.contains("Task binding: bound") && text.contains("\"backend\":\"native\""),
+            !text.contains("Task binding:") && text.contains("\"backend\":\"native\""),
             "{text}"
         );
         let id = session::task_id("s2");
-        assert!(text.contains(&format!("task_id={id}")));
+        assert!(!text.contains(&format!("task_id={id}")));
+        assert!(binding_hint(dir.path(), "s2").contains(&format!("task_id={id}")));
         assert!(binding_hint(dir.path(), "s2").contains("Browser: not connected; page: none"));
         // The dsb binding store is untouched.
         assert!(!crate::data_layout::DataLayout::from_root(dir.path())

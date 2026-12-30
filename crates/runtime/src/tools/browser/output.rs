@@ -25,15 +25,11 @@ fn fields(text: &mut String, data: &Value) {
     }
 }
 
-pub(super) fn render(root: &Path, id: i64, v: &Value) -> Result<String> {
+pub(super) fn render(root: &Path, v: &Value) -> Result<String> {
     let ok = v["ok"]
         .as_bool()
         .context("Invalid Browser reply: missing ok; do not replay")?;
-    let mut text = format!(
-        "run_script {}\n{}\n",
-        if ok { "OK" } else { "FAILED" },
-        super::bound(id)
-    );
+    let mut text = format!("run_script {}\n", if ok { "OK" } else { "FAILED" });
     if let Some(msg) = v["msg"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(text, "{msg}");
     }
@@ -85,7 +81,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let url = "https://example.test/magic-link#fixture-only";
         let reply = json!({"ok":true,"data":{"result":"a".repeat(5000),"state":{"url":url}}});
-        let text = render(dir.path(), 1, &reply)?;
+        let text = render(dir.path(), &reply)?;
         assert!(!text.contains("fixture-only"));
         let path = text
             .split_once("full output: ")

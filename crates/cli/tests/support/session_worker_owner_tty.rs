@@ -1392,6 +1392,7 @@ async fn resume_after_ungranted_submit(fault: CancelFault) {
     let id = uuid::Uuid::new_v4().to_string();
     let prompt = "abandon this prompt before its start grant";
     let request = worker::Request::ForegroundSubmit {
+        browser_frontend: true,
         id: id.clone(),
         prompt: prompt.into(),
         arguments: vec![

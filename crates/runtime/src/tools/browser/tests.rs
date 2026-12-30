@@ -19,25 +19,17 @@ pub(crate) async fn mock() -> (Fake, Calls) {
 const FAKE_BASE: &str = "fake";
 
 impl Fake {
-    /// The binding line: the task of the last call, as the real Browser binds it.
-    pub(crate) fn hint(&self) -> String {
-        let calls = self.calls.lock().unwrap();
-        match calls.iter().rev().find(|call| call["code"] != ORIGIN_CHECK) {
-            Some(call) => bound(call["id"].as_i64().unwrap_or(72)),
-            None => UNBOUND.into(),
-        }
-    }
-
     pub(crate) async fn execute(&self, root: &Path, session: &str, input: &Value) -> Result<Value> {
         let code = input["code"].as_str().context("Expected JavaScript in code")?.to_owned();
         let id = input.get("task_id").map(task_number).transpose()?.unwrap_or(72);
         self.calls.lock().unwrap().push(json!({"id":id,"code":code,"args":input["args"]}));
         let reply = match code.as_str() {
-            "busy" => return Err(failure(Some(BrowserFailure::Busy), format!("{}\nAnother Browser call of this session is running; no script sent", bound(id)))),
+            "busy" => return Err(native::busy()),
+            "foreign" => return Err(failure(Some(BrowserFailure::OwnedElsewhere), "Another process owns the Browser; no script sent")),
             "throw Error('oops')" | "null response" => {
                 return Err(BrowserError {
                     kind: Some(BrowserFailure::OutcomeUnknown),
-                    message: format!("{}\nA page action was sent and its result is unknown: oops. failedStep: script", bound(id)),
+                    message: "A page action was sent and its result is unknown: oops. failedStep: script".into(),
                     target: Some(BrowserTarget { base: FAKE_BASE.into(), session: session.into(), id }),
                 }
                 .into())
@@ -45,7 +37,7 @@ impl Fake {
             "return await page.url()" => json!({"ok":true,"data":{"result":"about:blank"}}),
             _ => json!({"ok":true,"data":{"result":"Fixture"}}),
         };
-        output::render(root, id, &reply).map(Value::String)
+        output::render(root, &reply).map(Value::String)
     }
 }
 
@@ -390,7 +382,7 @@ async fn live_native_owned_page() -> Result<()> {
         "args":{"url":format!("{base}/form"),"v":"中文 \"q\"\nline"},"state":true})).await?;
     println!("{first}");
     let first = first.as_str().unwrap();
-    ensure!(first.contains("Task binding: bound") && first.contains("已收到：中文"), "first call");
+    ensure!(!first.contains("Task binding:") && first.contains("已收到：中文"), "first call");
     ensure!(first.contains("Page: \"native\"") && first.contains("/form"), "state:true shows URL and title");
     ensure!(submissions.load(Ordering::SeqCst) == 1, "one submission");
     // Reuse: the same page, read-only, no reload and no second submission.
@@ -437,7 +429,7 @@ async fn live_native_owned_page() -> Result<()> {
     ensure!(native::check_origin(tmp.path(), "live-native", &target, false).await == OriginCheck::Closed, "closed after crash");
     let none = run(json!({"code":"return await page.url()","ensure_page":false})).await.unwrap_err();
     ensure!(format!("{none:#}").contains("no_page"), "{none:#}");
-    ensure!(native::binding_hint(tmp.path(), "live-native").contains("bound (task_id="), "binding kept");
+    ensure!(native::binding_hint(tmp.path(), "live-native").contains("task_id="), "binding kept");
     // ensure_page opens a fresh page and says so; nothing is replayed.
     let reopened = run(json!({"code":"return await page.url()"})).await?;
     println!("{reopened}");
@@ -755,9 +747,9 @@ async fn live_v2_compact_output_and_stats() -> Result<()> {
         Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
         Err(e) => format!("{e:#}"),
     };
-    // The first call names the new binding once; later calls only answer.
+    // Even the first call returns only its answer.
     let first = text(&run(json!({"code":"await page.goto(browserUse.args.url)","args":{"url":site.url("/form")}})).await);
-    ensure!(first.starts_with("Task binding: bound") && first.ends_with("\nOK"), "{first}");
+    ensure!(first == "OK", "{first}");
     let plain = text(&run(json!({"code":"await page.fill('#name', 'x')","ensure_page":false})).await);
     ensure!(plain == "OK", "{plain}");
     let title = text(&run(json!({"code":"return await page.title()","ensure_page":false})).await);
@@ -767,7 +759,7 @@ async fn live_v2_compact_output_and_stats() -> Result<()> {
     let missing = text(&run(json!({"code":"await page.click('#missing', {timeout: 300})","ensure_page":false})).await);
     ensure!(missing.starts_with("NOT_DISPATCHED (not_found): click: ") && !missing.contains("run_script") && !missing.contains("Task binding"), "{missing}");
     let normal = text(&run(json!({"code":"return 1","ensure_page":false,"output":"normal"})).await);
-    ensure!(normal.contains("run_script OK") && normal.contains("Task binding: bound") && !normal.contains("steps"), "{normal}");
+    ensure!(normal.contains("run_script OK") && !normal.contains("Task binding:") && !normal.contains("steps"), "{normal}");
     let debug = text(&run(json!({"code":"return 1","ensure_page":false,"output":"debug"})).await);
     ensure!(debug.contains("run_script OK") && debug.contains("stats:") && debug.contains("browser_steps"), "{debug}");
     let help = text(&run(json!({"code":"return browserUse.help('frames')","ensure_page":false})).await);

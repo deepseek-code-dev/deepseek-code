@@ -474,6 +474,35 @@ mod tests {
     }
 
     #[test]
+    fn browser_and_vault_keep_safety_inline_and_serve_details_on_demand() {
+        let (_temp, bundled) = installed();
+        let resources = Resources::default();
+        for (name, safety, references) in [
+            ("dc-vault", "exact trusted HTTPS origin", &[
+                ("native", "## Fill a native password on Linux X11"),
+                ("shell", "$(dc-vault get github token)"),
+                ("sign-in", "page.waitForAny"),
+                ("create-and-save", "dc-vault set NAME FIELD --stdin"),
+            ][..]),
+            ("dc-browser-use-docs", "OUTCOME_UNKNOWN", &[
+                ("profiles", "ZeroOmega 安装"),
+                ("interactions", "page.waitForResponse"),
+                ("cli", "browser-use start"),
+            ][..]),
+        ] {
+            let directory = bundled.join(name).canonicalize().unwrap();
+            let prompt = resources.prepare(name, "", &bundled, &directory).unwrap();
+            assert!(prompt.contains(safety) && prompt.len() < 8000, "{name}");
+            for (topic, detail) in references {
+                let path = format!("references/{topic}.md");
+                assert!(prompt.contains(&path) && !prompt.contains(detail), "{path}");
+                let bytes = read(&directory.join(&path)).unwrap();
+                assert!(String::from_utf8(bytes).unwrap().contains(detail), "{path}");
+            }
+        }
+    }
+
+    #[test]
     fn resource_handling_covers_every_skill_with_extra_installed_files() {
         use std::collections::BTreeSet;
         let names_with_extras: BTreeSet<&str> = FILES

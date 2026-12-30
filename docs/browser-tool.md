@@ -55,7 +55,13 @@ label, code or input.
 
 ## CLI session handoff
 
-In the interactive `dcl` session, `/browser status` checks the current worker.
+In interactive `dcl`, the terminal owns the page. A foreground worker sends
+approved Browser calls back to that terminal, without inheriting Vault access.
+Worker expiry and switching to a direct turn after `/vault` leave the page open.
+`/browser status` checks the local controller and shows the saved task ID, if any.
+`BROWSER_BUSY` means a call is running. `BROWSER_OWNED_ELSEWHERE` means another
+process holds the lock: page state is unknown here. Use the owning terminal.
+
 `/browser connect work` takes control of the running CLI session named `work`;
 `/browser disconnect` returns it to the CLI. To launch a new Chrome on a
 confirmed Linux desktop instead, use `/browser display :N`. `/browser close`

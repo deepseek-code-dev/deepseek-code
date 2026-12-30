@@ -267,11 +267,6 @@ impl ToolLoopExecutor {
                 system_prompt,
                 ..
             } = self.prepare_request()?;
-            self.recall_browser_binding(&request_messages);
-            if let Some(reminder) = self.browser_binding_reminder(&tools) {
-                self.push_anthropic_reminder(&mut conversation_messages, reminder.clone());
-                append_anthropic_user_reminder(&mut request_messages, reminder);
-            }
             let root = self.tool_root().to_owned();
             let writes = self
                 .turn_writes

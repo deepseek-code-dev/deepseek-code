@@ -262,9 +262,9 @@ async fn live_native_browser_without_dsb() {
         );
         assert!(requests.iter().all(|r| r["tools"] == requests[0]["tools"]));
         assert!(
-            out[0].contains("Task binding: bound")
-                && out[0].contains(&format!("已收到：{}", value.replace('\n', "\\n")))
-                || out[0].contains("已收到：中文"),
+            !out[0].contains("Task binding:")
+                && (out[0].contains(&format!("已收到：{}", value.replace('\n', "\\n")))
+                    || out[0].contains("已收到：中文")),
             "{}",
             out[0]
         );

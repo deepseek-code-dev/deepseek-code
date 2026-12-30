@@ -102,7 +102,6 @@ impl ToolLoopExecutor {
             browser_fake: None,
             browser_in_job: false,
             native_browser: false,
-            browser_binding: None,
             edit_tool_profile: crate::services::customization::EditToolProfile::Legacy,
             prompt_profile: PromptProfile::Desktop,
             session_prefix: Vec::new(),
@@ -462,15 +461,6 @@ impl ToolLoopExecutor {
         return self.browser_fake.is_some();
         #[cfg(not(test))]
         false
-    }
-
-    /// The Browser's binding line for this session.
-    pub(super) fn browser_hint(&self, root: &std::path::Path, session: &str) -> String {
-        #[cfg(test)]
-        if let Some(fake) = &self.browser_fake {
-            return fake.hint();
-        }
-        crate::tools::browser::binding_hint(root, session)
     }
 
     /// Tests only: answer Browser calls with a fake that needs no Chrome.

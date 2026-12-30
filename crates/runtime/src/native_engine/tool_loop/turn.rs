@@ -823,7 +823,6 @@ impl ToolLoopExecutor {
         self.restore_loaded_tools();
         self.load_tools_for_state(true);
         self.exposed_tools = None;
-        self.browser_binding = None;
         self.prepare_model_input()
     }
 

@@ -504,6 +504,7 @@ async fn prepare_turn(
             let state = session.binding.read().context("Missing session binding")?;
             environment.push((crate::worker_binding::SNAPSHOT_ENV.into(), serde_json::to_string(state.as_ref())?));
             let request = Request::ForegroundSubmit {
+                browser_frontend: true,
                 id: id.clone(),
                 prompt: prompt.into(),
                 arguments,

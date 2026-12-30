@@ -295,11 +295,12 @@ pub async fn run_from_env() -> Result<bool> {
                     let (owned_agents, last_agent_exit) = jobs::owned_background_activity();
                     let elapsed = last_agent_exit.map_or(idle.elapsed(), |at| idle.elapsed().min(at.elapsed()));
                     let is_fatal = fatal.load(Ordering::Acquire);
-                    if should_expire(turn_active, shell_active, owned_agents, is_fatal, elapsed) {
+                    let browser_active = !turn_active && deepseek_code_core::tools::browser_frontend::active(&worker.root, &worker.session_id);
+                    if should_expire(turn_active, shell_active, browser_active, owned_agents, is_fatal, elapsed) {
                         eprintln!("Worker exit: {}", if is_fatal { "fatal worker state" } else { "idle timeout (600s)" });
                         break;
                     }
-                    if (turn_active && !idle_child_active.load(Ordering::Acquire)) || shell_active {idle=Instant::now();}
+                    if (turn_active && !idle_child_active.load(Ordering::Acquire)) || shell_active || browser_active {idle=Instant::now();}
                     if !turn_active && !fatal.load(Ordering::Acquire) {
                         if let Err(error) = child::start_pending(&worker, selected.as_ref(), expected_binding.as_deref(), &session, &active, &admission_released, &current_turn, &idle_child_active, &fatal, &mode_target).await {
                             eprintln!("Owned child wake unavailable: {error:#}");
@@ -319,6 +320,7 @@ pub async fn run_from_env() -> Result<bool> {
                         _ => None,
                     });
                     let foreground = matches!(&request, Request::ForegroundSubmit { .. });
+                    let browser_frontend = matches!(&request, Request::ForegroundSubmit { browser_frontend: true, .. });
                     let submitting = foreground || matches!(&request, Request::Submit { .. });
                     if submitting || matches!(&request, Request::Shutdown) {
                             // The supervisor publishes a turn's completion before this
@@ -456,7 +458,7 @@ pub async fn run_from_env() -> Result<bool> {
                             else if deepseek_code_core::tools::background_shell::has_active() {let _=service::reply(stream,&Reply::error("Session worker owns running background shell tasks; stop them explicitly before shutdown")).await;}
                             else {let _=service::reply(stream,&Reply::ok(None)).await;eprintln!("Worker exit: explicit shutdown");break;}
                         },
-                        Request::ForegroundSubmit{id,prompt,arguments,environment} | Request::Submit{id,prompt,arguments,environment}=>{
+                        Request::ForegroundSubmit{id,prompt,arguments,environment,..} | Request::Submit{id,prompt,arguments,environment}=>{
                             if fatal.load(Ordering::Acquire) {timing.reply(stream,&Reply::error("Session worker is shutting down; prompt was not submitted")).await;continue;}
                             if active.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
                                 timing.reply(stream,&Reply::error("Session worker is busy; prompt was not submitted")).await;continue;
@@ -503,11 +505,17 @@ pub async fn run_from_env() -> Result<bool> {
                                 guard.set_activity(deepseek_code_core::services::local_coordination::Activity::Active);
                             }
                             coordination_active = true;
+                            // Only the admitted foreground turn can use its original grant stream.
+                            let mut reply_stream = Some(stream);
+                            let browser_stream = if browser_frontend { reply_stream.take() } else { None };
                             let mcp_target = mcp_target.clone();
                             let binding=binding.clone();let worker=worker.clone();let sessions=session.clone();let active=active.clone();let fatal=fatal.clone();let turn_id=id.clone();let mode_target=mode_target.clone();let bash_target=bash_target.clone();let current_turn=current_turn.clone();let admission_released=admission_released.clone();
                             tokio::spawn(async move {
                                 let task_worker=worker.clone();let task_id=turn_id.clone();let task_mode_target=mode_target.clone();
-                                let result=tokio::spawn(async move {execute(&task_worker,&task_id,arguments,environment,binding,sessions,task_mode_target,bash_target,mcp_target).await}).await;
+                                let result=tokio::spawn(async move {
+                                    let _frontend = browser_stream.map(|stream| deepseek_code_core::tools::browser_frontend::route(stream, &task_worker.root, &task_worker.session_id));
+                                    execute(&task_worker,&task_id,arguments,environment,binding,sessions,task_mode_target,bash_target,mcp_target).await
+                                }).await;
                                 let error=match result {Ok(result)=>result.err().map(|error|format!("{error:#}")),Err(error)=>{fatal.store(true,Ordering::Release);Some(format!("Session turn panicked: {error}"))}};
                                 if let Some(error)=&error {let _=service::emit_event(&serde_json::json!({"type":"error","error":error}));}
                                 if service::finish_job(&worker,&turn_id,error).await.is_err() {fatal.store(true,Ordering::Release);}
@@ -527,7 +535,7 @@ pub async fn run_from_env() -> Result<bool> {
                                 }
                             });
                             // A lost acknowledgement never causes replay: the job ID is durable.
-                            if !foreground {
+                            if let Some(stream) = reply_stream.filter(|_| !foreground) {
                                 timing.reply(stream, &Reply::ok(Some(id))).await;
                             }
                             idle=Instant::now();
@@ -837,20 +845,22 @@ fn current_live_mode(worker: &Worker, target: &ModeTarget, job_id: &str) -> Resu
 
 const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 
-fn should_expire(turn: bool, shell: bool, owned_agents: usize, fatal: bool, idle: Duration) -> bool {
-    !turn && (fatal || (!shell && owned_agents == 0 && idle >= Duration::from_secs(600)))
+fn should_expire(turn: bool, shell: bool, browser: bool, owned_agents: usize, fatal: bool, idle: Duration) -> bool {
+    !turn && (fatal || (!shell && !browser && owned_agents == 0 && idle >= Duration::from_secs(600)))
 }
 #[cfg(test)]
 #[test]
 fn idle_expiry_keeps_managed_servers_alive_but_not_fatal_workers() {
     let limit = Duration::from_secs(600);
-    assert!(!should_expire(false, true, 0, false, limit));
+    assert!(!should_expire(false, true, false, 0, false, limit));
+    assert!(!should_expire(false, false, true, 0, false, limit * 2));
+    assert!(should_expire(false, false, true, 0, true, limit));
     for count in [1, 2] {
-        assert!(!should_expire(false, false, count, false, limit * 2));
+        assert!(!should_expire(false, false, false, count, false, limit * 2));
     }
-    assert!(should_expire(false, false, 0, false, limit));
-    assert!(!should_expire(false, false, 0, false, limit - Duration::from_secs(1)));
-    assert!(should_expire(false, true, 2, true, Duration::ZERO));
+    assert!(should_expire(false, false, false, 0, false, limit));
+    assert!(!should_expire(false, false, false, 0, false, limit - Duration::from_secs(1)));
+    assert!(should_expire(false, true, true, 2, true, Duration::ZERO));
 }
 #[cfg(test)]
 mod admission_tests {

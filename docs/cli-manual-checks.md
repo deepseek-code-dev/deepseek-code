@@ -1436,9 +1436,9 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 
 1. 让模型建立三项待办并只完成一项，再连发两条短消息。请求中不得出现 `Active session todo list`。
 2. 每连续 12 次带工具调用的请求（可跨多条消息）没有更新待办，出现一次 `has not been updated for`。一次请求并行调用多个工具只算一次。
-3. 用 `Browser` 打开页面后连发两条消息，请求中不得重复 `Browser: Task binding`；编号变化后应出现一次。
+3. 在隔离的交互终端里用 `Browser` 打开本地测试页，记下 `/browser status` 和页面上的随机标记。让 `Read` 读入含 `Task binding:` 的文本，连发两条消息。请求中除读到的原文外不应有绑定提示。空闲超过 600 秒，再用 `ensure_page:false` 核对标记。通过 `/vault` 解锁空的测试库，下一条直接输入仍应读到原标记，不应抢锁、重开页面或把权限交给 Worker。
 4. 已有 Vault 的 Worker 会话中，普通消息不带密码库提醒；模型调用 `dc-vault` 时才得到 `VAULT_WORKER_ROUTE`。
-5. 执行 `/compact` 后再发一条消息，未完成的待办和浏览器绑定各出现一次。
+5. 执行 `/compact` 后再发一条消息，未完成的待办出现一次，不补发常规浏览器状态。另一进程确实持锁时，`/browser status` 应报告页面状态未知；调用报 `BROWSER_OWNED_ELSEWHERE`，不另发等待提醒，也不重放。
 
 ### I65e. Worker 中的密码库说明、同名 profile 与脚本记录
 

@@ -338,8 +338,6 @@ pub struct ToolLoopExecutor {
     browser_in_job: bool,
     /// A Browser page can be opened here (a Chrome or a configured endpoint).
     native_browser: bool,
-    /// Last Browser hint seen in this turn and the boundary it belongs to.
-    browser_binding: Option<(Option<String>, String)>,
     edit_tool_profile: crate::services::customization::EditToolProfile,
     prompt_profile: PromptProfile,
     /// Model-only example, never part of a transcript, cursor or compaction cut.

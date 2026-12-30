@@ -1488,7 +1488,7 @@ pub(crate) fn context_text(session: &Session) -> Result<String> {
 }
 
 async fn browser_command(session: &Session, argument: &str) -> Result<String> {
-    use deepseek_code_core::{services::session_worker as worker, tools::BrowserCommand};
+    use deepseek_code_core::tools::BrowserCommand;
     let command = match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
         [] | ["status"] => BrowserCommand::Status,
         ["connect", name] => BrowserCommand::Connect((*name).into()),
@@ -1497,23 +1497,7 @@ async fn browser_command(session: &Session, argument: &str) -> Result<String> {
         ["close"] => BrowserCommand::Close,
         _ => anyhow::bail!("Usage: /browser [status | connect NAME | disconnect | display :N | close]"),
     };
-    let root = &session.paths.data_dir;
-    if !session.uses_worker() {
-        return command.run(root, &session.id).await;
-    }
-    let owner = if matches!(command, BrowserCommand::Status) {
-        let Some(owner) = worker::current(root, &session.id)?.filter(|w| w.status != "stopped") else {
-            return Ok("Browser: no active session worker; page: none.".into());
-        };
-        owner
-    } else {
-        worker::ensure_worker(root, &crate::worker_executable()?, &session.id, &session.workspace).await?
-    };
-    ensure!(owner.root == *root && owner.session_id == session.id, "Browser worker identity mismatch");
-    worker::call(&owner, &worker::Request::Browser { command })
-        .await?
-        .browser_status
-        .ok_or_else(|| anyhow::anyhow!("Missing Browser reply; check /browser status before retrying"))
+    command.run(&session.paths.data_dir, &session.id).await
 }
 
 pub async fn handle(
