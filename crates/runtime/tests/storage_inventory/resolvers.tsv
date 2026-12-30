@@ -297,6 +297,7 @@
 2	crates/runtime/src/services/goal_proposals.rs	poll	select_session(&self.session)
 1	crates/runtime/src/services/goal_proposals.rs	propose	select_session(session)
 1	crates/runtime/src/services/goal_proposals.rs	update	select_session(session)
+1	crates/runtime/src/services/handoff.rs	staging_is_scoped_and_resume_never_replaces_a_snapshot	open_session(&id)
 1	crates/runtime/src/services/input_queue.rs	cancel_undelivered	select_session(session)
 1	crates/runtime/src/services/input_queue.rs	edit	select_session(session)
 1	crates/runtime/src/services/input_queue.rs	enqueue	select_session(session)
