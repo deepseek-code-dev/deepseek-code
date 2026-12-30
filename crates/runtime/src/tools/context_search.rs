@@ -121,18 +121,43 @@ struct Output {
     next_cursor: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Cursor {
+// cs2/cs3 stored the digest as a JSON array of decimal numbers. Keep accepting
+// saved cursors, but write the 32 bytes directly followed by just the page state.
+#[derive(Deserialize)]
+struct LegacyCursor<Id, Pos> {
     scope: [u8; 32],
-    boundary_id: Option<String>,
-    position: Position,
+    #[serde(alias = "boundary_id", alias = "session_id")]
+    id: Id,
+    position: Pos,
 }
 
-#[derive(Serialize, Deserialize)]
-struct MultiCursor {
-    scope: [u8; 32],
-    session_id: String,
-    position: Option<Position>,
+fn encode_cursor(scope: &[u8; 32], id: impl Serialize, position: impl Serialize) -> Result<String> {
+    let mut payload = scope.to_vec();
+    serde_json::to_writer(&mut payload, &(id, position))?;
+    Ok(format!("cs4.{}", URL_SAFE_NO_PAD.encode(payload)))
+}
+
+fn decode_cursor<Id: serde::de::DeserializeOwned, Pos: serde::de::DeserializeOwned>(
+    token: &str,
+    scope: &[u8; 32],
+    legacy_prefix: &str,
+) -> Result<(Id, Pos)> {
+    const INVALID: &str = "Invalid ContextSearch cursor";
+    const WRONG_SCOPE: &str = "ContextSearch cursor belongs to a different session or search";
+    ensure!(token.len() <= CURSOR_BYTES, INVALID);
+    if let Some(encoded) = token.strip_prefix("cs4.") {
+        let payload = URL_SAFE_NO_PAD.decode(encoded).context(INVALID)?;
+        let (saved, state) = payload.split_at_checked(scope.len()).context(INVALID)?;
+        ensure!(saved == scope, WRONG_SCOPE);
+        return serde_json::from_slice(state).context(INVALID);
+    }
+    let encoded = token
+        .strip_prefix(legacy_prefix)
+        .context("Invalid or outdated ContextSearch cursor. Repeat the query without a cursor.")?;
+    let payload = URL_SAFE_NO_PAD.decode(encoded).context(INVALID)?;
+    let old: LegacyCursor<Id, Pos> = serde_json::from_slice(&payload).context(INVALID)?;
+    ensure!(&old.scope == scope, WRONG_SCOPE);
+    Ok((old.id, old.position))
 }
 
 enum Matcher<'a> {
@@ -339,25 +364,10 @@ pub(crate) fn search_multi(
     let previous = input
         .cursor
         .as_deref()
-        .map(|token| -> Result<Cursor> {
-            ensure!(token.len() <= CURSOR_BYTES, "Invalid ContextSearch cursor");
-            let encoded = token.strip_prefix("cs2.").context(
-                "Invalid or outdated ContextSearch cursor. Repeat the query without a cursor.",
-            )?;
-            let payload = URL_SAFE_NO_PAD
-                .decode(encoded)
-                .context("Invalid ContextSearch cursor")?;
-            let cursor: Cursor =
-                serde_json::from_slice(&payload).context("Invalid ContextSearch cursor")?;
-            ensure!(
-                cursor.scope == scope,
-                "ContextSearch cursor belongs to a different session or search"
-            );
-            Ok(cursor)
-        })
+        .map(|token| decode_cursor::<Option<String>, Position>(token, &scope, "cs2."))
         .transpose()?;
     let boundary = match (&previous, input.boundary_id.as_deref()) {
-        (Some(cursor), _) => Boundary::Pinned(cursor.boundary_id.as_deref()),
+        (Some((id, _)), _) => Boundary::Pinned(id.as_deref()),
         (None, Some(id)) => Boundary::Pinned(Some(id)),
         (None, None) => Boundary::Latest,
     };
@@ -368,7 +378,7 @@ pub(crate) fn search_multi(
             boundary,
             role,
             tool_name: input.tool_name.as_deref(),
-            position: previous.as_ref().map(|cursor| &cursor.position),
+            position: previous.as_ref().map(|(_, position)| position),
         },
     )?;
 
@@ -379,17 +389,7 @@ pub(crate) fn search_multi(
         _ => None,
     };
     let boundary_id = transcript.boundary_id;
-    let cursor_for = |position| -> Result<String> {
-        let cursor = Cursor {
-            scope,
-            boundary_id: boundary_id.clone(),
-            position,
-        };
-        Ok(format!(
-            "cs2.{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor)?)
-        ))
-    };
+    let cursor_for = |position: Position| encode_cursor(&scope, &boundary_id, position);
     let mut output = Output {
         boundary_id: boundary_id.clone(),
         sessions_searched: None,
@@ -470,41 +470,17 @@ fn search_multi_sessions(
     let previous = input
         .cursor
         .as_deref()
-        .map(|token| -> Result<MultiCursor> {
-            ensure!(token.len() <= CURSOR_BYTES, "Invalid ContextSearch cursor");
-            let encoded = token.strip_prefix("cs3.").context(
-                "Invalid or outdated ContextSearch cursor. Repeat the query without a cursor.",
-            )?;
-            let payload = URL_SAFE_NO_PAD
-                .decode(encoded)
-                .context("Invalid ContextSearch cursor")?;
-            let cursor: MultiCursor =
-                serde_json::from_slice(&payload).context("Invalid ContextSearch cursor")?;
-            ensure!(
-                cursor.scope == scope_hash,
-                "ContextSearch cursor belongs to a different session or search"
-            );
-            Ok(cursor)
-        })
+        .map(|token| decode_cursor::<String, Option<Position>>(token, &scope_hash, "cs3."))
         .transpose()?;
 
-    let cursor_for = |session_id: String, position: Option<Position>| -> Result<String> {
-        let cursor = MultiCursor {
-            scope: scope_hash,
-            session_id,
-            position,
-        };
-        Ok(format!(
-            "cs3.{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor)?)
-        ))
-    };
+    let cursor_for =
+        |id: String, position: Option<Position>| encode_cursor(&scope_hash, id, position);
 
     let sessions = list_sessions(input.scope)?;
     let start_idx = match &previous {
-        Some(cursor) => sessions
+        Some((id, _)) => sessions
             .iter()
-            .position(|s| s.id == cursor.session_id)
+            .position(|s| &s.id == id)
             .unwrap_or(sessions.len()),
         None => 0,
     };
@@ -528,7 +504,9 @@ fn search_multi_sessions(
             break;
         }
         let initial_pos = if offset == 0 {
-            previous.as_ref().and_then(|c| c.position.as_ref())
+            previous
+                .as_ref()
+                .and_then(|(_, position)| position.as_ref())
         } else {
             None
         };
@@ -781,6 +759,30 @@ mod tests {
                 }))?;
                 message_repo::set_tool_call_request_link(c, id, Some(&request), Some("wire"))
             }).unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn context_search_short_cursor_accepts_both_saved_formats() {
+        let scope = [123; 32];
+        let pos = json!({"message":{"order":10,"sequence":7},"part":{"Text":{"offset":0}}});
+        let old = |page: Value| URL_SAFE_NO_PAD.encode(page.to_string());
+        let session = old(json!({"scope":scope,"boundary_id":null,"position":pos}));
+        let multi = old(json!({"scope":scope,"session_id":"s","position":null}));
+        let (id, position) =
+            decode_cursor::<Option<String>, Position>(&format!("cs2.{session}"), &scope, "cs2.")
+                .unwrap();
+        assert!(id.is_none());
+        assert_eq!(serde_json::to_value(&position).unwrap(), pos);
+        let short = encode_cursor(&scope, id, position).unwrap();
+        assert!(short.len() < session.len() * 2 / 3);
+        let (id, position) =
+            decode_cursor::<String, Option<Position>>(&format!("cs3.{multi}"), &scope, "cs3.")
+                .unwrap();
+        assert_eq!(id, "s");
+        assert!(position.is_none());
+        for invalid in ["cs4.", "cs4.eA", "cs4.!", &format!("cs3.{multi}")] {
+            assert!(decode_cursor::<Option<String>, Position>(invalid, &scope, "cs2.").is_err());
         }
     }
 

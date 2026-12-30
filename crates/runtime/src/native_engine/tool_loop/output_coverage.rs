@@ -98,6 +98,36 @@ fn git_version(cwd: &Path) -> Option<Vec<u8>> {
     )
 }
 
+// Keep the full result for ToolScript and the transcript. Only the model sees
+// this view, pinned like compact Reads so replay uses the same filters.
+fn compact_context_search(input: &Value, output: &str) -> Option<String> {
+    let mut stream = serde_json::Deserializer::from_str(output).into_iter::<Value>();
+    let mut result = stream.next()?.ok()?;
+    let page = result.as_object_mut()?;
+    if !input["boundary_id"].is_string() {
+        page.remove("boundary_id");
+    }
+    if page.get("has_more") == Some(&Value::Bool(false)) || page.contains_key("next_cursor") {
+        page.remove("has_more");
+    }
+    if page.get("scan_truncated") == Some(&Value::Bool(false)) {
+        page.remove("scan_truncated");
+    }
+    if page.get("skipped_structured_sources")?.as_u64()? == 0 {
+        page.remove("skipped_structured_sources");
+    }
+    for hit in page.get_mut("matches")?.as_array_mut()? {
+        let hit = hit.as_object_mut()?;
+        hit.remove("turn_id");
+        hit.remove("timestamp");
+        hit.remove("excerpt_truncated"); // The excerpt already marks clipped edges with …
+        if hit.get("role") == input.get("role") {
+            hit.remove("role");
+        }
+    }
+    Some(format!("{result}{}", &output[stream.byte_offset()..]))
+}
+
 impl ToolLoopExecutor {
     fn read_version(&self, input: &Value) -> Option<Vec<u8>> {
         let files = input["files"]
@@ -133,6 +163,9 @@ impl ToolLoopExecutor {
         output: &str,
         failed: bool,
     ) -> Option<String> {
+        if call.name == crate::tools::context_search::NAME && !failed {
+            return compact_context_search(input, output);
+        }
         if !matches!(call.name.as_str(), "Read" | "Bash") {
             return None;
         }
@@ -264,6 +297,31 @@ impl ToolLoopExecutor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_search_model_view_preserves_pagination_warnings_and_hooks() {
+        let mut page = json!({"boundary_id":"b","matches":[],"has_more":false,
+            "scan_truncated":false,"skipped_structured_sources":0});
+        assert_eq!(
+            compact_context_search(&json!({}), &page.to_string()).unwrap(),
+            r#"{"matches":[]}"#
+        );
+        page["scan_truncated"] = json!(true);
+        page["skipped_structured_sources"] = json!(2);
+        page["next_cursor"] = json!("next");
+        page["matches"] = json!([{"session_id":"s","message_id":"m","role":"user",
+            "excerpt":"…needle","excerpt_truncated":true,"match_truncated":true,
+            "recovery_path":"saved","invalid_utf8":true}]);
+        let text = compact_context_search(&json!({}), &format!("{page}\nhook")).unwrap();
+        let shown: Value = serde_json::from_str(text.strip_suffix("\nhook").unwrap()).unwrap();
+        assert_eq!(
+            shown,
+            json!({"matches":[{"session_id":"s","message_id":"m","role":"user",
+            "excerpt":"…needle","match_truncated":true,"recovery_path":"saved","invalid_utf8":true}],
+            "scan_truncated":true,"skipped_structured_sources":2,"next_cursor":"next"})
+        );
+        assert!(compact_context_search(&json!({}), "not a page").is_none());
+    }
 
     #[test]
     fn only_exact_visible_occurrences_cover_lines() {

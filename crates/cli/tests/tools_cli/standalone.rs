@@ -1347,7 +1347,7 @@ async fn assert_cli_context_search(sdk: bool) {
     let messages = requests[5]["messages"].as_array().unwrap();
     let final_tool = messages.iter().rev().find(|m| m["role"] == "tool").unwrap();
     let value: Value = serde_json::from_str(final_tool["content"].as_str().unwrap()).unwrap();
-    assert_eq!(value["boundary_id"], boundary);
+    assert_eq!(value.as_object().unwrap().len(), 1, "{value}");
     let hit = &value["matches"][0];
     assert_eq!(value["matches"].as_array().unwrap().len(), 2, "{value}");
     assert_eq!(hit["part"], "output");
@@ -1356,7 +1356,9 @@ async fn assert_cli_context_search(sdk: bool) {
     assert_eq!(input["tool_call_id"], hit["tool_call_id"]);
     assert_eq!(input["excerpt"], "model-only.txt");
     assert!(!value.to_string().contains("proof.txt"));
-    assert_eq!(hit["role"], "tool");
+    for key in ["role", "turn_id", "timestamp", "excerpt_truncated"] {
+        assert!(hit.get(key).is_none(), "{value}");
+    }
     assert_eq!(hit["tool_name"], "Read");
     assert!(hit["excerpt"]
         .as_str()
@@ -1369,6 +1371,18 @@ async fn assert_cli_context_search(sdk: bool) {
         .unwrap();
     db.shard_sql(id, |conn| {
         use deepseek_code_core::db::{message_repo, turn_repo};
+        // The provider gets the compact page, not a replacement for the saved result.
+        let saved = message_repo::get_messages_by_conversation(conn, id)
+            .unwrap()
+            .into_iter()
+            .flat_map(|m| message_repo::get_tool_calls_for_message(conn, &m.id).unwrap())
+            .find(|t| t.name == "ContextSearch")
+            .unwrap();
+        let raw: Value = serde_json::from_str(saved.output.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["boundary_id"], boundary);
+        assert_eq!(raw["matches"][0]["message_id"], hit["message_id"]);
+        let hit = &raw["matches"][0];
+        assert_eq!(hit["role"], "tool");
         let message_id = hit["message_id"].as_str().unwrap();
         let original = message_repo::get_message(conn, message_id)
             .unwrap()
@@ -1532,10 +1546,15 @@ async fn context_search_resume_preserves_legacy_ties_across_a_compaction_boundar
         let tool = body["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(tool["role"], "tool");
         let result: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
-        assert_eq!(result["boundary_id"], "m-boundary");
+        assert!(result.get("boundary_id").is_none());
         let hits = result["matches"].as_array().unwrap();
         assert_eq!(hits.len(), 1, "{result}");
         assert_eq!(hits[0]["message_id"], expected);
+        if expected == "z-old" {
+            assert_eq!(hits[0]["role"], "user");
+        } else {
+            assert!(hits[0].get("role").is_none());
+        }
     }
 }
 

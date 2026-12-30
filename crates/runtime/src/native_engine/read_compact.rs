@@ -43,7 +43,10 @@ fn remember<'a>(visible: &mut Visible<'a>, input: &'a Value, shown: &'a str) -> 
         let path = path(entry)?;
         let mut lines = section.split('\n');
         let header = lines.next()?.strip_prefix(path)?.strip_prefix(' ')?;
-        if header == "error" || header.starts_with("warning") {
+        if matches!(header, "error" | "empty")
+            || header.starts_with("warning")
+            || header.ends_with(" out of range")
+        {
             continue;
         }
         let (range, total) = header.strip_prefix("lines ")?.split_once('/')?;
@@ -202,7 +205,14 @@ pub(super) fn compact(
             section.note = if error {
                 format!("error\n{body}")
             } else {
-                format!("warning ({} lines)\n{body}", info["lines"].as_u64()?)
+                let total = info["lines"].as_u64()? as usize;
+                if format && total == 0 {
+                    "empty".into()
+                } else if format && section.start > total {
+                    format!("{total} lines, offset {} out of range", section.start)
+                } else {
+                    format!("warning ({total} lines)\n{body}")
+                }
             };
             section.preview = false;
             sections.push(section);
@@ -275,6 +285,29 @@ pub(super) fn compact(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compact_read_empty_and_out_of_range_are_single_line_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.log"), "").unwrap();
+        std::fs::write(dir.path().join("test.txt"), "one\ntwo").unwrap();
+        let render = |args: &Value| {
+            let raw = crate::tools::read::execute(args.clone(), dir.path().to_str().unwrap())
+                .unwrap()
+                .to_string();
+            compact(args, &raw, &[], true, true).unwrap()
+        };
+        let empty = json!({"file_path":"empty.log"});
+        let past = json!({"file_path":"test.txt","offset":3});
+        assert_eq!(render(&empty), "empty.log empty");
+        assert_eq!(render(&past), "test.txt 2 lines, offset 3 out of range");
+        let batch = json!({"files":[empty,past,{"file_path":"test.txt"}]});
+        let shown = render(&batch);
+        assert_eq!(shown, "empty.log empty\n\ntest.txt 2 lines, offset 3 out of range\n\ntest.txt lines 1-2/2\n1\tone\n2\ttwo");
+        let mut visible = Visible::new();
+        remember(&mut visible, &batch, &shown).unwrap();
+        assert_eq!(visible.len(), 2);
+    }
 
     #[test]
     fn compact_ranges_keep_indentation_and_dedup_only_visible_rows() {

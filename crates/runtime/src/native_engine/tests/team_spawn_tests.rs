@@ -490,7 +490,16 @@ async fn context_search_scopes_parent_agent_teammate_and_owned_resume() {
             "{outputs:?}"
         );
         if *label == "Resume team" {
-            assert_eq!(own["boundary_id"], boundaries[1]);
+            assert!(own.get("boundary_id").is_none());
+            let raw = store
+                .db
+                .open_session(team_id)
+                .unwrap()
+                .context_search(json!({"query":"scope-secret-","role":"user"}))
+                .unwrap();
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(page["boundary_id"], boundaries[1]);
+            assert_eq!(page["matches"][0]["message_id"], hits[0]["message_id"]);
         }
     }
     drop(seen);
