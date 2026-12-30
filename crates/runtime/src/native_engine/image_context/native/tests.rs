@@ -86,7 +86,7 @@ fn mixed_budget_survives_two_cuts_and_restart_without_touching_gateway_items() {
 }
 
 #[test]
-fn byte_budget_and_age_apply_below_the_count_limit() {
+fn only_byte_budget_applies_below_the_count_limit() {
     let mut large = window(2);
     for n in 1..=2 {
         large["items"][0]["content"][n]["image_url"] = json!("x".repeat(1_500_000));
@@ -99,7 +99,7 @@ fn byte_budget_and_age_apply_below_the_count_limit() {
     let fresh = history.pop().unwrap();
     history.extend((0..IMAGE_BATCH_STEPS).map(|_| json!({"role":"assistant","content":"step"})));
     history.push(fresh);
-    let request = input(history, 1);
-    assert_eq!(request[0]["content"][1]["text"], OMITTED_TOOL_IMAGE);
+    let request = input(history, 0);
+    assert_eq!(request[0]["content"][1]["image_url"], "old-0");
     assert_eq!(request.last().unwrap()["content"][1]["image_url"], "fresh");
 }

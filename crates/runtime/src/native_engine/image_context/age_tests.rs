@@ -28,9 +28,8 @@ fn request(api: &str, rows: &[Value], expected: usize) -> Vec<Value> {
 }
 
 #[test]
-fn sparse_screenshots_change_the_request_prefix_only_at_batch_boundaries() {
-    // A sliding 16-step cutoff would rewrite six different prefixes by step 31.
-    let shots = [1, 3, 6, 8, 11, 14, 18, 23];
+fn sparse_screenshots_expire_only_during_compaction() {
+    let shots = [1];
     for api in ["openai-responses", "openai-completions", "anthropic"] {
         let mut history = Vec::new();
         let mut previous = Vec::new();
@@ -40,13 +39,12 @@ fn sparse_screenshots_change_the_request_prefix_only_at_batch_boundaries() {
             if shots.contains(&step) {
                 history.push(screenshot(step, api == "anthropic"));
             }
-            let expired = match step {
-                1..=31 => 0,
-                32..=47 => 6,
-                _ => 8,
-            };
+            let expired = 0;
             let input = request(api, &history, expired);
-            if !input.starts_with(&previous) {
+            if !serde_json::to_vec(&input[..previous.len()])
+                .unwrap()
+                .eq(&serde_json::to_vec(&previous).unwrap())
+            {
                 changes.push(step);
             }
             let payload = serde_json::to_string(&input).unwrap();
@@ -59,7 +57,32 @@ fn sparse_screenshots_change_the_request_prefix_only_at_batch_boundaries() {
             }
             previous = input;
         }
-        assert_eq!(changes, [32, 48], "{api}");
+        assert!(changes.is_empty(), "{api}");
+        let model = serde_json::from_value(
+            json!({"id":"fixture","name":"fixture","enabled":true,"supports_web_search":false}),
+        )
+        .unwrap();
+        prepare_compaction(&mut history, &model);
+        assert!(!json!(history).to_string().contains("shot-1"));
+    }
+}
+
+#[test]
+fn crossing_the_count_limit_rewrites_each_protocol_prefix_once() {
+    for api in ["openai-responses", "openai-completions", "anthropic"] {
+        let mut rows = Vec::new();
+        let mut previous = Vec::new();
+        let mut changes = Vec::new();
+        for step in 1..=20 {
+            rows.push(json!({"role":"assistant","content":"step"}));
+            rows.push(screenshot(step, api == "anthropic"));
+            let input = request(api, &rows, if step > MAX_TOOL_IMAGES { 9 } else { 0 });
+            if !input.starts_with(&previous) {
+                changes.push(step);
+            }
+            previous = input;
+        }
+        assert_eq!(changes, [13], "{api}");
     }
 }
 

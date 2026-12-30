@@ -419,8 +419,7 @@ pub(crate) fn trim_anthropic_tool_images(messages: &mut [AnthropicMessage]) -> u
             }
         }
     }
-    let cutoff = stale_prefix(messages, |m| m.role == "assistant");
-    let excess = omitted_count(sizes).max(positions.partition_point(|p| p.0 < cutoff));
+    let excess = omitted_count(sizes);
     for (msg_idx, block_idx, part_idx, label) in positions.into_iter().take(excess) {
         if let AnthropicContent::Blocks(blocks) = &mut messages[msg_idx].content {
             if let ContentBlock::ToolResult {
@@ -446,7 +445,6 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
     for window in messages.iter_mut().filter_map(|m| m.provider_content.as_mut()) {
         native::collect(window, &mut sizes);
     }
-    let prefix = sizes.len();
     for (msg_idx, message) in messages.iter().enumerate() {
         let OpenAIContent::Multi(parts) = &message.content else {
             continue;
@@ -476,13 +474,7 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
             }
         }
     }
-    let cutoff = stale_prefix(messages, |m| m.role == "assistant");
-    let expired = if cutoff > 0 {
-        prefix + positions.partition_point(|p| p.0 < cutoff)
-    } else {
-        0
-    };
-    let excess = omitted_count(sizes).max(expired);
+    let excess = omitted_count(sizes);
     if excess == 0 {
         return 0;
     }
