@@ -166,7 +166,7 @@ pub struct CardActionEvent {
 }
 
 /// Channel authentication / lifecycle state update.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AuthState {
     Disconnected { reason: Option<String> },

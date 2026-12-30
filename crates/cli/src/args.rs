@@ -753,9 +753,9 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum ImCommands {
-    /// Login / configure a built-in IM channel (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `qq`) and show updated status.
+    /// Login / configure a built-in IM channel (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `qq`, `hula`) and show updated status.
     Login {
-        /// Channel identifier: `wechat` (QR), `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, or `qq` (QR, or --app-id/--app-secret).
+        /// Channel identifier: `wechat` (QR), `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `hula`, or `qq` (QR, or --app-id/--app-secret).
         #[arg(default_value = "wechat")]
         channel: String,
         /// App ID (`feishu` / `lark` / `qq`) or App Key (`dingtalk`).
@@ -764,7 +764,10 @@ pub enum ImCommands {
         /// App Secret (`feishu` / `lark` / `dingtalk` / `qq`). Better set DCL_IM_<CHANNEL>_APP_SECRET, e.g. DCL_IM_LARK_APP_SECRET: arguments are visible to other local processes.
         #[arg(long)]
         app_secret: Option<String>,
-        /// Bot token (`telegram`; `slack`: the xoxb- Bot User OAuth Token). Or set DCL_IM_TELEGRAM_TOKEN / DCL_IM_SLACK_TOKEN.
+        /// HuLa server origin, e.g. https://chat.example.org (HTTP only for loopback).
+        #[arg(long)]
+        server: Option<String>,
+        /// Bot token (`telegram`, `hula`; `slack`: xoxb-). Prefer DCL_IM_TELEGRAM_TOKEN / DCL_IM_HULA_TOKEN / DCL_IM_SLACK_TOKEN.
         #[arg(long)]
         token: Option<String>,
         /// App-Level Token with connections:write (`slack`, xapp-). Or set DCL_IM_SLACK_APP_TOKEN.
@@ -782,7 +785,7 @@ pub enum ImCommands {
     },
     /// Set a friendly display name / alias for an existing IM account.
     Rename {
-        /// Channel identifier (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `qq`).
+        /// Channel identifier (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `qq`, `hula`).
         channel: String,
         /// Account ID to rename (see `dcl im`).
         account_id: String,

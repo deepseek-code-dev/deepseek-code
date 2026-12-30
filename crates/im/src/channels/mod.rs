@@ -8,9 +8,11 @@
 //! - `telegram` — Telegram Bot API (long-poll + inline keyboard buttons + live edit)
 //! - `slack`    — Slack Socket Mode (Block Kit buttons + live edit)
 //! - `qq`       — QQ Open Platform bot gateway (QR bind with mobile QQ)
+//! - `hula`     — HuLa / tio-chat-server bot (owner-controlled text conversations)
 
 pub mod dingtalk;
 pub mod feishu;
+pub mod hula;
 mod media;
 pub mod qq;
 pub mod slack;
@@ -19,7 +21,7 @@ pub mod wechat;
 
 /// Every built-in channel id, in display order.
 pub const BUILTIN_CHANNELS: &[&str] = &[
-    "wechat", "feishu", "lark", "dingtalk", "telegram", "slack", "qq",
+    "wechat", "feishu", "lark", "dingtalk", "telegram", "slack", "qq", "hula",
 ];
 
 /// The channel id an alias names (`weixin` → `wechat`, `tg` → `telegram`),

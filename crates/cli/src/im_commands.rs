@@ -26,6 +26,7 @@ use deepseek_code_im::agent_port::{
 };
 use deepseek_code_im::channel::{AuthState, ImChannel};
 use deepseek_code_im::channels::dingtalk::{DingTalkAccount, DingTalkChannel};
+use deepseek_code_im::channels::hula::HulaChannel;
 use deepseek_code_im::channels::feishu::{FeishuAccount, FeishuChannel};
 use deepseek_code_im::channels::qq::QqChannel;
 use deepseek_code_im::channels::slack::SlackChannel;
@@ -88,6 +89,7 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
     match action {
         ImCommands::Login {
             channel,
+            server,
             app_id,
             app_secret,
             token,
@@ -111,6 +113,11 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("{ch}: {} {flag}", t("missing", "缺少参数")))
             };
             match ch.as_str() {
+                "hula" => {
+                    HulaChannel::new(state.clone())?
+                        .login(&required(server, "--server")?, &required(token, "DCL_IM_HULA_TOKEN")?, name.as_deref())
+                        .await?;
+                }
                 "wechat" => {
                     login_wechat(state.clone(), media_dir.clone(), name.clone()).await?;
                 }
@@ -382,6 +389,7 @@ fn builtin_channels(state: &Arc<ImStateStore>, media_dir: &Path) -> Result<Vec<(
         ("telegram", Box::new(TelegramChannel::new(state.clone())?)),
         ("slack", Box::new(SlackChannel::new(state.clone())?)),
         ("qq", Box::new(QqChannel::new(state.clone())?)),
+        ("hula", Box::new(HulaChannel::new(state.clone())?)),
     ])
 }
 
@@ -915,8 +923,8 @@ async fn run_daemon(
         println!(
             "{}",
             t(
-                "No IM accounts configured yet — daemon will stay running and hot-load newly logged-in WeChat/Telegram/Slack/QQ accounts.",
-                "尚未配置任何 IM 账号，服务仍将启动并自动热加载后续登录的微信 / Telegram / Slack / QQ 账号。"
+                "No IM accounts configured yet — daemon will stay running and hot-load newly logged-in WeChat/Telegram/Slack/QQ/HuLa accounts.",
+                "尚未配置任何 IM 账号，服务仍将启动并自动热加载后续登录的微信 / Telegram / Slack / QQ / HuLa 账号。"
             )
         );
     }
@@ -972,6 +980,7 @@ async fn run_daemon(
     hub.register_channel(Arc::new(TelegramChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(SlackChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(QqChannel::new(state.clone())?)).await;
+    hub.register_channel(Arc::new(HulaChannel::new(state.clone())?)).await;
 
     // Desktop or dc-server hands the accounts over once it sees this service.
     let mut told = false;
@@ -1010,7 +1019,7 @@ async fn run_daemon(
         }
     }
     // Keep the token and QR channels hot-reloading accounts logged in after startup.
-    for ch_id in ["wechat", "telegram", "slack", "qq"] {
+    for ch_id in ["wechat", "telegram", "slack", "qq", "hula"] {
         if !started.contains(&ch_id) {
             let _ = hub.start_channel(ch_id).await;
         }
@@ -1026,7 +1035,7 @@ async fn run_daemon(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(默认)".into())
         );
-        println!("支持热加载新增的 WeChat / Telegram / Slack / QQ 账号…（按 Ctrl+C 退出）");
+        println!("支持热加载新增的 WeChat / Telegram / Slack / QQ / HuLa 账号…（按 Ctrl+C 退出）");
     } else {
         println!(
             "🚀 IM daemon started: configured={:?} (model: {}, workspace: {})",
@@ -1037,7 +1046,7 @@ async fn run_daemon(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(default)".into())
         );
-        println!("Hot-reloading WeChat, Telegram, Slack & QQ accounts... (press Ctrl+C to stop)");
+        println!("Hot-reloading WeChat, Telegram, Slack, QQ & HuLa accounts... (press Ctrl+C to stop)");
     }
 
     if let Some(pending_restart) = take_restart_continue(im_dir) {

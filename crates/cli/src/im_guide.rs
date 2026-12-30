@@ -7,6 +7,7 @@ use deepseek_code_im::channels::slack::SLACK_APP_MANIFEST;
 pub fn overview() -> String {
     let rows = [
         ("wechat", t("WeChat, scan a QR code", "微信，扫码登录")),
+        ("hula", t("HuLa bot on tio-chat-server", "HuLa 自建机器人（tio-chat-server）")),
         (
             "feishu",
             t(
@@ -58,6 +59,10 @@ pub fn overview() -> String {
 /// The setup steps for one channel, or `None` for an unknown name.
 pub fn guide(channel: &str, extra: &str) -> Option<String> {
     let steps: &str = match channel {
+        "hula" => t(
+            "HuLa\n  1. Create a bot in HuLa Settings. Set DCL_IM_HULA_TOKEN securely to its one-time token.\n  2. dcl im login hula --server https://chat.example.org\n  3. dcl im run. Only the owner can DM the bot or mention/reply to it in an authorized group. Text only. Group replies are public to the group.",
+            "HuLa\n  1. 在 HuLa 设置中创建机器人，将仅显示一次的令牌安全地设为 DCL_IM_HULA_TOKEN。\n  2. dcl im login hula --server https://chat.example.org\n  3. dcl im run。仅创建者可以私聊或在授权群中 @、回复机器人。仅支持文本，群内回复对全群可见。",
+        ),
         "wechat" => t(
             "WeChat (iLink)
   1. dcl im login wechat [--name ALIAS]

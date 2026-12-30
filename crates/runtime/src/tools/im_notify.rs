@@ -7,6 +7,7 @@ use deepseek_code_im::channel::{
     Attachment, AttachmentKind, ChatTarget, ImChannel, OutboundMessage,
 };
 use deepseek_code_im::channels::dingtalk::DingTalkChannel;
+use deepseek_code_im::channels::hula::HulaChannel;
 use deepseek_code_im::channels::feishu::FeishuChannel;
 use deepseek_code_im::channels::qq::{QqAccount, QqChannel};
 use deepseek_code_im::channels::slack::SlackChannel;
@@ -37,7 +38,7 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "channel": {
                     "type": "string",
-                    "description": "Filter or select the IM channel (e.g. 'lark', 'feishu', 'wechat'). For send, omit only if one channel is configured."
+                    "description": "Filter or select the IM channel (e.g. 'lark', 'feishu', 'wechat', 'hula'). HuLa: text only, use the room ID as chat_id. For send, omit only if one channel is configured."
                 },
                 "account_id": {
                     "type": "string",
@@ -150,6 +151,20 @@ fn list_targets(snapshot: &ImStateSnapshot, input: &Value) -> Result<Value> {
             info["fixed_group_webhook"] = json!(fixed_group_webhook(&acc.data));
         }
         accounts.push(info);
+
+        if acc.channel_id == "hula" {
+            if let Some(room) = acc.data["room"].as_str() {
+                if seen_targets.insert(format!("hula:{}:{room}", acc.account_id)) {
+                    recipients.push(json!({
+                        "channel": "hula",
+                        "account_id": acc.account_id,
+                        "chat_id": room,
+                        "display_name": "Owner DM",
+                        "reply_only": false,
+                    }));
+                }
+            }
+        }
 
         // Default user target from WeChatAccount.ilink_user_id if present.
         if acc.channel_id == "wechat" {
@@ -412,6 +427,7 @@ async fn send_message(
         "feishu" => Box::new(FeishuChannel::feishu(state.clone())?),
         "lark" => Box::new(FeishuChannel::lark(state.clone())?),
         "dingtalk" => Box::new(DingTalkChannel::new(state.clone())?),
+        "hula" => Box::new(HulaChannel::new(state.clone())?),
         "telegram" => Box::new(TelegramChannel::new(state.clone())?),
         "slack" => Box::new(SlackChannel::new(state.clone())?),
         "qq" => Box::new(QqChannel::new(state.clone())?),
@@ -466,6 +482,39 @@ mod tests {
             data: Value::Null,
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn hula_lists_owner_once_and_sends_only_to_an_explicit_room() {
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/api/im/anyUser/bot/sendMessage",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["roomId"], "8");
+                assert_eq!(body["text"], "done");
+                Json(json!({"code": 200, "success": true, "data": {"messageId": "99"}}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let mut bot = account("hula", "42");
+        bot.data = json!({"room":"8", "owner":"7", "origin":origin, "token":"test-only"});
+        state.save_account(bot).await.unwrap();
+        state.record_sent("hula:42:8", "1".into(), "earlier reply".into()).await.unwrap();
+        let mut input = json!({"channel":"hula", "account_id":"42", "text":"done"});
+        let listed = state.read(|s| list_targets(s, &input)).await.unwrap();
+        assert_eq!(listed["recipients"].as_array().unwrap().len(), 1);
+        assert!(!listed.to_string().contains("test-only"));
+        assert!(!listed.to_string().contains("earlier reply"));
+        assert!(send_message(&state, dir.path(), &input, "").await.is_err());
+        input["chat_id"] = listed["recipients"][0]["chat_id"].clone();
+        let result = send_message(&state, dir.path(), &input, "").await.unwrap();
+        assert_eq!(result["message_id"], "99");
+        input["text"] = json!("x".repeat(1025));
+        assert!(send_message(&state, dir.path(), &input, "").await.is_err());
     }
 
     #[test]
