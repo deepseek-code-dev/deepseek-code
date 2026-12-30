@@ -198,7 +198,11 @@
   };
   const codeWords = /\b(code|otp|one[- ]?time|verif\w*|passcode|pin|2fa|mfa|digit)\b|验证码|校验码|动态码/i;
   const words = (el) => [el.name, el.id, el.getAttribute('autocomplete'), labelText(el), el.getAttribute('placeholder')].filter(Boolean).join(' ').replace(/_/g, ' ').toLowerCase();
-  const isCode = (el) => el.type !== 'password' && codeWords.test(words(el));
+  // "Code" also names addresses and offers; those are no sign-in step.
+  const plainCode = /\b(zip|postal|post|country|area|region|dial(l?ing)?|currency|language|product|coupon|promo\w*|discount|voucher|referral)[- ]?code\b/i;
+  const signInCode = /\b(otp|one[- ]?time|verif\w*|passcode|pin|2fa|mfa|digit)\b|验证码|校验码|动态码/i;
+  const isCodeText = (text) => codeWords.test(text) && (signInCode.test(text) || !plainCode.test(text));
+  const isCode = (el) => el.type !== 'password' && isCodeText(words(el));
   const valueOf = (el) => (el.isContentEditable ? el.innerText : el.value);
   const checkedOf = (el) => {
     if (el.type === 'checkbox' || el.type === 'radio') return el.checked;
@@ -552,7 +556,7 @@
     const code = !!fields.code;
     const accountWords = /\b(user(name)?|e-?mail|login|account|phone|mobile|apple ?id|id)\b|账号|用户名|邮箱|手机/;
     fields.account = inputs.find((el) => !['password', 'search', 'hidden', 'checkbox', 'radio', 'submit', 'button'].includes(type(el))
-      && el.getAttribute('role') !== 'searchbox' && !codeWords.test(words(el))
+      && el.getAttribute('role') !== 'searchbox' && !isCodeText(words(el))
       && (['email', 'tel'].includes(type(el)) || /username|email/.test(el.getAttribute('autocomplete') || '') || accountWords.test(words(el))));
     const texts = (selector) => roots.flatMap((r) => [...r.querySelectorAll(selector)]).filter(shown).map((el) => (el.innerText || '').toLowerCase()).join(' \n ');
     const alerts = texts('[role=alert],[aria-live=assertive],.error,.errors,.alert,[class*="error" i],[id*="error" i]')

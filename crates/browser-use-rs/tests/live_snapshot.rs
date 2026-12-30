@@ -79,8 +79,8 @@ async fn live_snapshot_refs_dialogs_frames_and_ambiguity() {
     .unwrap();
     let first = first.as_str().unwrap();
     assert!(first.contains("A dialog \"Confirm purchase\" is open"), "{first}");
-    assert!(first.contains("textbox \"Price\" = \"$99.00\" [readonly]"), "{first}");
-    assert!(first.contains("textbox \"Coupon\" = \"WINTER\" [disabled]"), "{first}");
+    assert!(first.contains("textbox \"Price\" = \"$99.00\" [readonly, not-actionable]"), "{first}");
+    assert!(first.contains("textbox \"Coupon\" = \"WINTER\" [disabled, not-actionable]"), "{first}");
     assert!(first.contains("combobox \"Seats\" = \"2\""), "{first}");
     assert!(first.contains("checkbox \"Auto-renew\" [unchecked]"), "{first}");
     assert!(first.contains("text \"Total: $198.00\""), "{first}");
@@ -108,7 +108,7 @@ return { snap, agree, billing, terms, note, ambiguous, frames, again: await brow
     .await
     .unwrap();
     let snap = second["snap"].as_str().unwrap();
-    assert!(snap.contains("textbox \"Your API key\" = [hidden] [readonly]"), "{snap}");
+    assert!(snap.contains("textbox \"Your API key\" = [hidden] [readonly, not-actionable]"), "{snap}");
     assert!(!snap.contains("FIXTURESECRET"), "{snap}");
     assert!(snap.contains("button \"Continue\" (in Billing)"), "{snap}");
     assert!(snap.contains("button \"Continue\" (in Shipping)"), "{snap}");

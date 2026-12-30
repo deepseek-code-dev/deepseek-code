@@ -419,3 +419,27 @@ async fn live_driver_returns_to_a_tab_in_front() {
     assert_eq!(state, json!("visible"));
     assert!(took < Duration::from_secs(2), "{took:?}");
 }
+
+/// Postal, country and coupon codes are ordinary fields, not a sign-in step.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_driver_tells_ordinary_codes_from_sign_in_codes() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = page(dir.path()).await;
+    page.run("goto", &json!({"url": site.url("/form")}), BUDGET).await.unwrap();
+    for (label, sign_in) in [
+        ("ZIP code", false),
+        ("Country code", false),
+        ("Coupon code", false),
+        ("Code", true),
+        ("Verification code", true),
+        ("Verification code sent to your area code", true),
+    ] {
+        page.run("evaluate", &json!({"source": "l => { document.body.innerHTML = '<label for=x></label><input id=x value=12345>'; document.querySelector('label').textContent = l }", "arg": label, "hasArg": true}), BUDGET).await.unwrap();
+        let shown = page.run("snapshot", &json!({}), BUDGET).await.unwrap().to_string();
+        assert_eq!(shown.contains("verification_required"), sign_in, "{label}: {shown}");
+        assert_eq!(shown.contains("12345"), !sign_in, "{label}: {shown}");
+    }
+    page.close().await;
+}
