@@ -332,10 +332,7 @@ impl Driver {
             } else {
                 "page_error"
             };
-            return Err(OpError::failed(
-                reason,
-                bounded(text.lines().next().unwrap_or(text), 300),
-            ));
+            return Err(OpError::failed(reason, helper_error(text)));
         }
         Ok(reply["result"].clone())
     }
@@ -2162,6 +2159,14 @@ impl Driver {
     }
 }
 
+fn helper_error(text: &str) -> String {
+    let mut message = bounded(text.lines().next().unwrap_or(text), 300);
+    if text.contains("is not a valid selector") && text.contains(":has-text(") {
+        message.push_str(" :has-text() is not CSS. Use page.getByText('text') or page.getByRole('button', {name: 'text'}).");
+    }
+    message
+}
+
 fn unknown_after(what: &str, selector: &Spec, error: OpError) -> OpError {
     OpError::OutcomeUnknown(format!(
         "{what} {selector:?} was sent but not confirmed: {error}"
@@ -2198,6 +2203,13 @@ fn pattern_label(pattern: &Value) -> OpResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_has_text_suggests_supported_locators() {
+        let message = helper_error("label:has-text('x') is not a valid selector");
+        assert!(message.contains("getByText") && message.contains("getByRole"));
+        assert_eq!(helper_error("other error"), "other error");
+    }
 
     #[test]
     fn keys_are_named_or_single_characters() {

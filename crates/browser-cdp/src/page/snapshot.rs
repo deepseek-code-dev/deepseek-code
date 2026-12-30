@@ -202,25 +202,24 @@ impl Baseline {
     }
 }
 
+fn snapshot_limit(value: &Value) -> OpResult<(usize, &'static str)> {
+    if value.is_null() {
+        return Ok((80, ""));
+    }
+    match value.as_u64() {
+        Some(n @ 1..=400) => Ok((n as usize, "")),
+        Some(401..) => Ok((400, "Snapshot limit capped at 400.\n")),
+        _ => Err(OpError::NotSent {
+            reason: "invalid_argument",
+            message: "limit must be a positive integer".into(),
+        }),
+    }
+}
+
 impl Driver {
     pub(crate) async fn snapshot(&self, options: &Value, timeout: Duration) -> OpResult<Value> {
         let deadline = Instant::now() + timeout;
-        let limit = match &options["limit"] {
-            Value::Null => 80,
-            Value::Number(n) => n
-                .as_u64()
-                .filter(|n| (1..=400).contains(n))
-                .ok_or_else(|| OpError::NotSent {
-                    reason: "invalid_argument",
-                    message: "limit must be 1..400".into(),
-                })? as usize,
-            _ => {
-                return Err(OpError::NotSent {
-                    reason: "invalid_argument",
-                    message: "limit must be a number".into(),
-                })
-            }
-        };
+        let (limit, note) = snapshot_limit(&options["limit"])?;
         let root = if options["scope"].is_null() {
             Value::Null
         } else {
@@ -291,7 +290,7 @@ impl Driver {
         if root.is_null() {
             *self.extras.baseline.lock().unwrap() = Some(now);
         }
-        Ok(Value::String(text))
+        Ok(Value::String(format!("{note}{text}")))
     }
 
     /// The main frame's current document (loader) id.
@@ -557,6 +556,18 @@ mod tests {
             frame_id: frame.into(),
             backend,
             target: "T".into(),
+        }
+    }
+
+    #[test]
+    fn snapshot_limit_caps_large_requests_and_marks_only_clamped_results() {
+        assert_eq!(snapshot_limit(&Value::Null).unwrap(), (80, ""));
+        assert_eq!(snapshot_limit(&json!(400)).unwrap(), (400, ""));
+        let (limit, note) = snapshot_limit(&json!(999)).unwrap();
+        assert_eq!(limit, 400);
+        assert!(note.contains("400"));
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("10")] {
+            assert!(snapshot_limit(&invalid).is_err());
         }
     }
 

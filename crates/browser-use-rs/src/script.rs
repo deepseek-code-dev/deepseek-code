@@ -369,6 +369,9 @@ fn describe(error: &ToolScriptError) -> String {
             code,
             ..
         } => match code {
+            Some(code) if code == "non_json_value" => format!(
+                "{name} [{code}]: {message}. Return JSON data (strings, numbers, booleans, null, arrays or plain objects), not a page, locator or function. Example: return await page.title();"
+            ),
             Some(code) => format!("{name} [{code}]: {message}"),
             None => format!("{name}: {message}"),
         },
@@ -394,6 +397,12 @@ mod tests {
             Cancellation::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn returning_page_explains_json_results() {
+        let error = go("return page").await.unwrap_err().to_string();
+        assert!(error.contains("Return JSON data") && error.contains("page.title()"), "{error}");
     }
 
     #[tokio::test]
