@@ -73,15 +73,14 @@ In the Bash tool's default Brush shell, use the `dc-vault` builtin. These querie
 ## Fill a native password on Linux X11
 
 1. Only for a user-authorized native sign-in, look up the entry in foreground Brush as above. Load `computer-use`. Use Browser for web forms it can open. Do not pass the reference to `xdotool`.
-2. Find the window with `cua.listWindows(app)` and check its title and PID. Check with `readlink /proc/PID/exe` that the program is the trusted installation. Stop on any ambiguity.
-3. Click the password field with `cua_js` and confirm on a screenshot that this field has the cursor, is empty and is a password field, not a visible text field.
-4. Call `cua_js` directly in a foreground turn with **only** these three keys (replace example data):
+2. Check with `readlink /proc/PID/exe` that the program is the trusted installation. In one `cua_js` call use `cua.listWindows(app)` to verify title and PID, bind the window, focus the password field if needed and confirm it is empty, masked and focused using AX or a pre-fill screenshot. Stop on ambiguity.
+3. When the user requested sign-in and the password field is focused, prefer `submit:true`. Call `cua_js` directly in a foreground turn with only these keys (replace example data):
 
    ```json
-   {"code":"cua.fillFromVault()","vault":"vault://demo/password","target":{"app":"Fixture","pid":123,"window_id":":1/123/0x1e0000d","exe":"/opt/fixture/app"}}
+   {"code":"cua.fillFromVault()","vault":"vault://demo/password","submit":true,"target":{"app":"Fixture","pid":123,"window_id":":77/123/0x1e0000d","exe":"/opt/fixture/app"}}
    ```
 
-   It brings the window to the front and types once into the focused field, without submitting. It refuses another program, a visible text field it can recognize, Caps Lock and characters the keyboard layout lacks. Do not retry uncertain delivery. If the result says the field could not be confirmed, submit before taking a screenshot. Verify success separately, and continue with `cua_js`.
+   Omit `submit` for fill only (default). The host types once and, if requested, presses Enter once only after rechecking the same program, window and focused password field. An unconfirmed field may be filled but not submitted. It refuses another program, a recognized visible text field, Caps Lock and unsupported characters. Check both outcomes. Never replay uncertain input or capture a screenshot while a password may be visible. Verify sign-in separately. Submission is unsupported on macOS.
 
 ## Pass a reference
 

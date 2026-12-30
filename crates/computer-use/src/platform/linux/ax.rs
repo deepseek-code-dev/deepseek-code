@@ -710,6 +710,17 @@ fn paste_state(state: &[u32]) -> bool {
 }
 
 impl Target {
+    pub(super) async fn focused_password(&self) -> CuaResult<bool> {
+        let frame = proxy(&self.conn, &self.root, ACCESSIBLE).await?;
+        let root: Vec<u32> = frame.call("GetState", &()).await.map_err(axerr)?;
+        let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
+        let role: u32 = acc.call("GetRole", &()).await.map_err(axerr)?;
+        let state: Vec<u32> = acc.call("GetState", &()).await.map_err(axerr)?;
+        Ok(root.first().is_some_and(|flags| flags & (1 << 1) != 0)
+            && role_name(role) == "password text"
+            && paste_state(&state))
+    }
+
     /// Recheck the same live objects before each conversion. A popup can own
     /// AT-SPI focus even while X11 still reports the main window as active.
     async fn focused_entry(&self) -> CuaResult<bool> {

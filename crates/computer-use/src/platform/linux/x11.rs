@@ -846,6 +846,14 @@ impl X11 {
         })
     }
 
+    /// Never activate or retarget a window after typing a secret.
+    pub fn submit_secret(&self, win: &X11WindowInfo) -> CuaResult<()> {
+        let Some((code, false)) = self.keymap()?.stroke(0xff0d) else {
+            return Err(CuaError::Unsupported("no unmodified Return key".into()));
+        };
+        self.guarded_keys(win, false, || self.tap(code, &[]))
+    }
+
     fn keymap(&self) -> CuaResult<Keymap> {
         let setup = self.conn.setup();
         let min = setup.min_keycode;

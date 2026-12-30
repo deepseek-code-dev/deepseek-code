@@ -67,6 +67,24 @@ pub async fn fill_secure_field(
     target: SecureTarget,
     resolve: impl FnOnce() -> Option<Zeroizing<String>>,
 ) -> CuaResult<bool> {
+    Ok(fill_secure_field_with_submit(target, false, resolve).await? == SecureFill::Filled)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SecureFill {
+    Filled,
+    UnconfirmedField,
+    TargetChanged,
+    EnterSent,
+    EnterUncertain,
+}
+
+/// One host action. Once typing succeeds, never return a retryable fill failure.
+pub async fn fill_secure_field_with_submit(
+    target: SecureTarget,
+    submit: bool,
+    resolve: impl FnOnce() -> Option<Zeroizing<String>>,
+) -> CuaResult<SecureFill> {
     let display = target
         .valid()
         .then(|| target.display())
@@ -94,27 +112,71 @@ pub async fn fill_secure_field(
         ),
     )
     .await;
-    let verified = match tree {
-        Ok(Ok((nodes, _))) => focused_password(&nodes),
-        _ => None,
-    };
+    let (nodes, partial) = tree.ok().and_then(Result::ok).unwrap_or_default();
+    let verified = focused_password(&nodes);
     if verified == Some(false) {
         return Err(CuaError::SafetyDenied(
-            "the focused text field is not a password field; click the password field first".into(),
+            "the focused text field is not a password field; nothing filled, Enter not pressed; click the password field first".into(),
         ));
     }
+    let mut fields = nodes
+        .iter()
+        .filter(|n| n.focused && (n.editable || n.is_password));
+    let field = fields
+        .next()
+        .filter(|n| {
+            !partial
+                && n.role.eq_ignore_ascii_case("password text")
+                && n.enabled
+                && n.editable
+                && fields.next().is_none()
+        })
+        .map(ElementNode::identity);
     let secret = resolve()
         .filter(|v| (1..=MAX_BYTES).contains(&v.len()))
         .ok_or_else(|| {
             CuaError::SafetyDenied("Vault field unavailable or invalid; check /vault".into())
         })?;
-    backend
+    let (win, target) = backend
         .x11(move |x: &X11| {
             target.check_program(x.client_pid(&win)?)?;
-            x.type_secret(&win, &secret)
+            x.type_secret(&win, &secret)?;
+            Ok((win, target))
         })
         .await?;
-    Ok(verified == Some(true))
+    if !submit && verified == Some(true) {
+        return Ok(SecureFill::Filled);
+    }
+    let Some(field) = field.filter(|_| submit) else {
+        return Ok(SecureFill::UnconfirmedField);
+    };
+    // Rebind by bus, object path, identity and window, without reading text.
+    let check = async {
+        ax::verify(&win, addr.as_deref(), &field)
+            .await?
+            .focused_password()
+            .await
+    };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(5), check).await,
+        Ok(Ok(true))
+    ) {
+        return Ok(SecureFill::TargetChanged);
+    }
+    Ok(backend
+        .x11(move |x| {
+            let sent = x
+                .client_pid(&win)
+                .and_then(|pid| target.check_program(pid))
+                .and_then(|_| x.submit_secret(&win));
+            Ok(match sent {
+                Ok(()) => SecureFill::EnterSent,
+                Err(CuaError::UncertainDelivery(_)) => SecureFill::EnterUncertain,
+                Err(_) => SecureFill::TargetChanged,
+            })
+        })
+        .await
+        .unwrap_or(SecureFill::EnterUncertain))
 }
 
 #[cfg(test)]

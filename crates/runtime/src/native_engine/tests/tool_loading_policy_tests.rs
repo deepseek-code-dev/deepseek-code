@@ -584,6 +584,101 @@ fn native_fill() -> Value {
     json!({"code":"cua.fillFromVault()", "vault":"vault://demo/password", "target":target})
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run via tests/fixtures/cua_submit.py in private Xvfb only"]
+async fn native_submit_provider_loop() {
+    use axum::{http::header, routing::post, Json, Router};
+    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+    let display = std::env::var("CUA_PRIVATE_XVFB").unwrap();
+    assert_eq!(display, std::env::var("DISPLAY").unwrap());
+    assert!(display.strip_prefix(':').unwrap().parse::<u32>().unwrap() >= 99);
+    let pid = std::env::var("CUA_FIXTURE_PID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let xid = std::env::var("CUA_FIXTURE_XID").unwrap();
+    let case = std::env::var("CUA_FIXTURE_CASE").unwrap();
+    let mut input = native_fill();
+    input["target"] = json!({"pid":pid,"app":pid.to_string(),"window_id":format!("{display}/{pid}/{xid}"),"exe":std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()});
+    if case != "default" {
+        input["submit"] = json!(true);
+    }
+    let (root, mut engine) = setup();
+    write_switches(root.path(), &[("cua_js", true, false)]);
+    let vault = Vault::open(root.path()).unwrap();
+    vault.initialize(Some("fixture only")).unwrap();
+    let fake = "Fixture42";
+    vault
+        .save(
+            &Entry {
+                name: "demo".into(),
+                enabled: true,
+                fields: vec!["password".into()],
+                ..Default::default()
+            },
+            &Fields::from([("password".into(), Zeroizing::new(fake.to_owned()))]),
+        )
+        .unwrap();
+    let db = Arc::new(crate::db::session_store::Stores::open(root.path()).unwrap());
+    engine = engine.with_goal_state(db).with_vault_frontend(true);
+    let (tx, _rx) = mpsc::channel(128);
+    engine.event_tx = tx;
+    engine.messages = vec![json!({"role":"user","content":"Sign in to the local fixture"})];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    engine.provider.provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let captured = captured.clone();
+            let input = input.clone();
+            async move {
+                let marker =
+                    std::fs::read_to_string(std::env::var("CUA_FIXTURE_MARKER").unwrap()).unwrap();
+                let mut requests = captured.lock().await;
+                let step = requests.len();
+                requests.push((body, marker));
+                let call = (step == 0).then_some(("cua_js", input));
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    provider_reply("openai", step, call),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = tokio::time::timeout(Duration::from_secs(25), engine.execute()).await;
+    server.abort();
+    assert_eq!(result.unwrap().unwrap().0, "verified");
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1, "empty:0");
+    assert!(!requests
+        .iter()
+        .any(|(body, _)| body.to_string().contains(fake)));
+    let messages = requests[1].0["messages"].as_array().unwrap();
+    let output = messages.iter().find(|m| m["role"] == "tool").unwrap()["content"].to_string();
+    let expected = match case.as_str() {
+        "submit" => "Enter pressed once",
+        "changed" => "Target or focus changed",
+        "visible" => "not a password field",
+        "unknown" => "Password field not confirmed",
+        "default" => "Enter not pressed",
+        _ => unreachable!(),
+    };
+    assert!(output.contains(expected), "{output}");
+    assert!(!output.contains("screenshot_path"));
+    if case == "submit" {
+        assert_eq!(requests[1].1, "filled:1");
+    }
+    eprintln!(
+        "{case}: 2 requests; at follow-up: {}; {expected}",
+        requests[1].1
+    );
+}
+
 #[test]
 fn vault_requires_a_direct_foreground_shell_browser_or_native_fill_call() {
     use crate::permissions::PermissionMode;
@@ -602,7 +697,14 @@ fn vault_requires_a_direct_foreground_shell_browser_or_native_fill_call() {
     executor.vault_frontend = true;
     assert!(browser(&executor));
     let fill = native_fill();
-    let native = |e: &ToolLoopExecutor| e.vault_for_call("cua_js", &fill, id).is_some();
+    let native = |e: &ToolLoopExecutor| {
+        let mut submit = fill.clone();
+        submit["submit"] = json!(true);
+        let allowed = e.vault_for_call("cua_js", &fill, id).is_some();
+        assert_eq!(e.vault_for_call("cua_js", &submit, id).is_some(), allowed);
+        assert!(e.vault_for_call("cua_js", &submit, None).is_none());
+        allowed
+    };
     assert_eq!(
         native(&executor),
         cfg!(any(target_os = "macos", target_os = "linux"))

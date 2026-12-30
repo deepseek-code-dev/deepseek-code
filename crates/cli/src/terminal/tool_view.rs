@@ -2018,7 +2018,10 @@ pub fn approval(
                     }
                 }
             }
-            if name == "WebFetch" && fetch_host(input).is_some() {
+            if name == "cua_js" && input["code"] == "cua.fillFromVault()" && input["submit"] == true
+            {
+                "Fill the password and submit with Enter once if the same password field stays focused?".to_owned()
+            } else if name == "WebFetch" && fetch_host(input).is_some() {
                 "Do you want to allow DeepSeek Code to fetch this content?".to_owned()
             } else if name == "SandboxNetwork" {
                 "Do you want to allow this connection?".to_owned()
@@ -2727,6 +2730,15 @@ mod tests {
         assert_eq!(lines[0], "\u{25cf} Bash(cat missing) \u{b7} error");
         assert_eq!(lines[1], OUTPUT_DIVIDER);
         assert_eq!(lines[3], "     Exit code 2");
+    }
+
+    #[test]
+    fn vault_submit_approval_names_enter() {
+        for submit in [true, false] {
+            let input = serde_json::json!({"code":"cua.fillFromVault()", "submit":submit});
+            let menu = approval("cua_js", &input, None, false);
+            assert_eq!(menu.question.contains("submit with Enter once"), submit);
+        }
     }
 
     #[test]

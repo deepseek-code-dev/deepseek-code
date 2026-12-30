@@ -1107,7 +1107,7 @@ If the script ends with input and does not look itself, the result reports the w
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (returns `rendered_tree`; `fallbackScreenshot:false` disables the automatic image for an empty tree; `disableDiffing:true` for the full tree, `textLimit:<chars>|'max'`, `maxTreeNodes`, `maxTreeDepth`), `await app.getScreenshot()` (preserves same-window indexes; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
 Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels. On Linux X11, for an off-screen point call `await app.fitWindow()` on a bound non-menu window, then take a fresh screenshot.\n\
-For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Never type or paste a secret.\n\
+For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Batch pre-fill checks in one cua_js call. On Linux X11 prefer submit:true for a requested sign-in with the password field focused. Never type or paste a secret.\n\
 On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
 On Linux X11 only, `await app.insertText(elementIndex, text)` inserts non-secret UTF-8 once into a focused empty editable non-password entry via AT-SPI EditableText or a directed plain-text drop on supported Chromium. Only for trusted editors where a drop is authorized; the page may act on it. No clipboard or Enter. Verifies exact readback. Observe on failure, never replay.\n\
 On Linux X11 only, `await app.activateWindow()` requests focus for an explicitly bound windowId without clicking; verify the same target again before input. `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay. `await app.getAXTree({textLimit:'max'})` returns structured nodes with stable id, parent index, states and safe web routes. `await app.waitForAX(tree => condition, {timeoutMs,intervalMs})` observes until true (timeout 1..120000 ms, interval 50..5000 ms). For a trusted installed user skill specifying its own digest, use exactly `cua.runSkill()` with top-level skill, sha256 and JSON args; no secrets.\n\
@@ -1125,6 +1125,7 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
                         "description": "One vault://name/field reference for cua.fillFromVault() only."
                     },
                     "target": vault_target_schema(),
+                    "submit": {"type":"boolean", "default":false, "description":"Only for cua.fillFromVault() on Linux X11: press Enter once after filling if the same password field still has focus. Does not verify sign-in."},
                     "skill": {"type":"string", "description":"Linux cua.runSkill() only: installed personal skill name, not a path."},
                     "sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Expected digest of the reviewed scripts/cua.js."},
                     "args": {"type":"object", "description":"Non-secret JSON data for cua.runSkill() only."},
@@ -1159,7 +1160,9 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
 #[cfg(target_os = "macos")]
 use deepseek_code_computer_use::ipc::{fill_secure_field, SecureTarget};
 #[cfg(target_os = "linux")]
-use deepseek_code_computer_use::platform::linux::{fill_secure_field, SecureTarget};
+use deepseek_code_computer_use::platform::linux::{
+    fill_secure_field_with_submit, SecureFill, SecureTarget,
+};
 
 const FILL_FROM_VAULT: &str = "cua.fillFromVault()";
 
@@ -1172,7 +1175,12 @@ pub(crate) fn is_vault_fill(input: &Value) -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let valid_target = || input["target"].is_object();
     input["code"] == FILL_FROM_VAULT
-        && input.as_object().is_some_and(|obj| obj.len() == 3)
+        && input
+            .as_object()
+            .is_some_and(|obj| match obj.get("submit") {
+                None => obj.len() == 3,
+                Some(v) => obj.len() == 4 && v.is_boolean(),
+            })
         && valid_target()
         && input["vault"]
             .as_str()
@@ -1186,6 +1194,12 @@ pub(crate) fn is_vault_fill(input: &Value) -> bool {
 // Do not pass credentials or a resolver to the persistent VM, even temporarily.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn fill_from_vault(input: &Value) -> Result<Value> {
+    let submit = input["submit"] == true;
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(
+        !submit,
+        "Vault submit is unsupported on macOS; not filled, Enter not pressed"
+    );
     let target = serde_json::from_value(input["target"].clone())
         .map_err(|_| anyhow!("Invalid native password target"))?;
     let reference = input["vault"]
@@ -1193,29 +1207,37 @@ async fn fill_from_vault(input: &Value) -> Result<Value> {
         .ok_or_else(|| anyhow!("Missing Vault reference"))?;
     let refs = super::vault::current().ok_or_else(|| anyhow!("No foreground Vault access"))?;
     VAULT_FILLED.store(true, Ordering::Relaxed);
-    let filled = fill_secure_field(target, || refs.resolve_exact(reference).ok()).await?;
     #[cfg(target_os = "macos")]
-    let message = {
-        let () = filled;
-        "Password field write accepted. Verify sign-in separately."
+    let (message, enter) = {
+        fill_secure_field(target, || refs.resolve_exact(reference).ok()).await?;
+        (
+            "Password field write accepted. Enter not pressed. Verify sign-in separately.",
+            Some(false),
+        )
     };
     #[cfg(target_os = "linux")]
-    let message = if filled {
-        "Typed into the focused password field. Verify sign-in separately."
-    } else {
-        "Typed into the focused field, which could not be confirmed as a password field. Submit before taking any screenshot, then verify sign-in separately."
+    let (message, enter) = match fill_secure_field_with_submit(target, submit, || refs.resolve_exact(reference).ok()).await? {
+        SecureFill::Filled => ("Filled the password field. Enter not pressed. Verify sign-in separately.", Some(false)),
+        SecureFill::UnconfirmedField => ("Filled the focused field. Password field not confirmed; Enter not pressed. Do not take a screenshot before submission.", Some(false)),
+        SecureFill::TargetChanged => ("Filled the password field. Target or focus changed or could not be reverified; Enter not pressed. Do not refill or take a screenshot.", Some(false)),
+        SecureFill::EnterSent => ("Filled the password field. Enter pressed once. Verify sign-in separately.", Some(true)),
+        SecureFill::EnterUncertain => ("Filled the password field. Enter delivery uncertain; do not replay or take a screenshot. Verify sign-in separately.", None),
     };
-    Ok(json!({"success":true, "message":message}))
+    Ok(json!({"success":true, "filled":true, "enter_pressed":enter, "message":message}))
 }
 
 pub async fn execute_cua_js(input: Value) -> Result<Value> {
     let code = input["code"]
         .as_str()
         .ok_or_else(|| anyhow!("code is required"))?;
-    if input.get("vault").is_some() || input.get("target").is_some() || code == FILL_FROM_VAULT {
+    if input.get("vault").is_some()
+        || input.get("target").is_some()
+        || input.get("submit").is_some()
+        || code == FILL_FROM_VAULT
+    {
         anyhow::ensure!(
             is_vault_fill(&input),
-            "Expected only cua.fillFromVault(), vault and target"
+            "Expected only cua.fillFromVault(), vault, target and optional boolean submit"
         );
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -1287,7 +1309,22 @@ async fn cua_vault_rejects_script_mixing_and_missing_foreground_access() {
     let input = json!({"code":FILL_FROM_VAULT, "vault":"vault://demo/password", "target":target});
     assert!(is_vault_fill(&input));
     assert!(execute_cua_js(input.clone()).await.is_err());
+    for submit in [false, true] {
+        let mut valid = input.clone();
+        valid["submit"] = json!(submit);
+        assert!(is_vault_fill(&valid));
+        assert!(execute_cua_js(valid.clone()).await.is_err());
+        valid["key"] = json!("Tab");
+        assert!(!is_vault_fill(&valid));
+    }
+    assert!(execute_cua_js(json!({"code":"return 1", "submit":true}))
+        .await
+        .is_err());
     for (key, value) in [
+        ("submit", json!("true")),
+        ("submit", json!(1)),
+        ("submit", json!(null)),
+        ("submit", json!({"key":"Enter"})),
         ("code", json!("nodeRepl.write('should not run')")),
         ("vault", json!("vault://demo/password vault://demo/other")),
         ("vault", json!("vault://demo/password/extra")),
