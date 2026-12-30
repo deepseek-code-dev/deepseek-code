@@ -8,6 +8,7 @@
 use super::ToolDefinition;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
+use deepseek_code_computer_use::contract::CHROMIUM_AX_HINT;
 use deepseek_code_computer_use::{CuaSession, ScreenshotPayload, ToolDispatchResult};
 use deepseek_code_toolscript::{
     Cancellation, ReplSession, ToolCallError, ToolCallHandler, ToolCallRequest, ToolScriptLimits,
@@ -62,7 +63,7 @@ const CUA_PRELUDE_JS: &str = r#"
   function searchInfo(snap) {
     const status = snap.ax_status || (snap.tree_truncated ? 'truncated' : snap.element_count ? 'ok' : 'unavailable');
     return compact({ status, complete: status === 'ok', scanned: snap.element_count,
-      tree_truncated: !!snap.tree_truncated, notes: snap.notes || [],
+      tree_truncated: !!snap.tree_truncated, notes: snap.notes || [], hint: snap.ax_hint,
       pid: snap.pid, window_id: snap.window_id, profile: snap.profile });
   }
 
@@ -128,6 +129,7 @@ const CUA_PRELUDE_JS: &str = r#"
           timeout_ms: opts.timeoutMs,
           keep: opts.keep === true ? true : undefined,
         }));
+        if (state.ax_hint) baseWrite(state.ax_hint);
         if (state.has_screenshot && state.screenshot_size) {
           screenshot = { pid: state.pid, id: state.window_id,
             bounds: { ...state.window_bounds }, size: { ...state.screenshot_size } };
@@ -189,12 +191,13 @@ const CUA_PRELUDE_JS: &str = r#"
         const snap = await this.getAXState({ ...opts, disableDiffing: true, elementQuery: q,
           fallbackScreenshot: opts.fallbackScreenshot === true });
         const result = searchResult(snap, q);
-        if (opts.strict && !result.complete) throw Error(`Incomplete AX search: ${result.status} (${result.scanned} controls)`);
+        if (opts.strict && !result.complete) throw Error(result.hint || `Incomplete AX search: ${result.status} (${result.scanned} controls)`);
         return result;
       },
       async findElements(query, opts = {}) {
         const result = await this.findElementsDetailed(query, opts);
-        if (!result.complete) baseWrite(`Incomplete AX search: ${result.status} (${result.scanned} controls); check app.diagnostics()`);
+        if (!result.complete && !result.hint) baseWrite(
+          `Incomplete AX search: ${result.status} (${result.scanned} controls); check app.diagnostics()`);
         return result.matches;
       },
       async snapshot(opts = {}) {
@@ -433,6 +436,13 @@ const CUA_PRELUDE_JS: &str = r#"
 const SETTLE_CHANGE_MS: u64 = 300;
 const SETTLE_TIMEOUT_MS: u64 = 2_000;
 const NO_CONTROLS_NOTE: &str = "This window exposes no controls, so a screenshot is attached. Continue here with app.clickScreenshot([x,y]).";
+
+fn chromium_needs_ax(state: &Value) -> bool {
+    state["ax_status"] == "no_controls"
+        && state["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|n| n == CHROMIUM_AX_HINT))
+}
 /// Extra screenshots (`keep: true`) attached besides the latest one.
 const MAX_KEPT_SCREENSHOTS: usize = 5;
 
@@ -560,6 +570,10 @@ impl CuaToolHandler {
         };
         let mut value = res.value;
         let mut screenshot = res.screenshot;
+        let chromium = chromium_needs_ax(&value);
+        if chromium {
+            value["ax_hint"] = json!(CHROMIUM_AX_HINT);
+        }
         if fallback
             && args["include_ax"] == true
             && args["include_screenshot"] != true
@@ -580,7 +594,9 @@ impl CuaToolHandler {
             {
                 value["has_screenshot"] = json!(true);
                 if let Some(notes) = value["notes"].as_array_mut() {
-                    notes.push(json!(NO_CONTROLS_NOTE));
+                    if !chromium {
+                        notes.push(json!(NO_CONTROLS_NOTE));
+                    }
                 }
                 screenshot = Some(shot);
             }
@@ -654,7 +670,7 @@ impl CuaToolHandler {
         args["include_ax"] = json!(true);
         args["include_screenshot"] = json!(false);
         let start = tokio::time::Instant::now();
-        loop {
+        let chromium = loop {
             let tree = self.session.dispatch_tool("get_app_state", &args);
             let res = match tokio::time::timeout_at(start + Duration::from_secs(4), tree).await {
                 Ok(Ok(res)) => res,
@@ -663,7 +679,7 @@ impl CuaToolHandler {
             };
             args["window_id"] = res.value["window_id"].clone();
             if res.value["element_count"].as_u64().unwrap_or(0) == 0 {
-                break;
+                break chromium_needs_ax(&res.value);
             }
             let tree = res.value["rendered_tree"].as_str()?;
             if tree == "(no accessibility tree changes)"
@@ -681,7 +697,7 @@ impl CuaToolHandler {
                 "[Window after the last input: Many controls changed; use findMany or getAXState.]"
                     .into()
             });
-        }
+        };
         let before = self.screenshots.lock().unwrap().last_frame.clone();
         args["include_ax"] = json!(false);
         args["include_screenshot"] = json!(true);
@@ -712,8 +728,15 @@ impl CuaToolHandler {
             (Some(false), _) => "no visible change",
             (None, _) => "settled",
         };
-        let path = save_screenshot(shot.as_ref()?).ok()?.0;
-        let report = format!("[Window after the last input: {state}. Screenshot saved, not attached: {path}. Read it only if you need to see it.]");
+        let Some((path, _)) = shot.as_ref().and_then(|s| save_screenshot(s).ok()) else {
+            return chromium.then(|| format!("[Window after the last input: {CHROMIUM_AX_HINT}]"));
+        };
+        let hint = if chromium {
+            CHROMIUM_AX_HINT
+        } else {
+            "Read it only if you need to see it."
+        };
+        let report = format!("[Window after the last input: {state}. Screenshot saved, not attached: {path}. {hint}]");
         if let Some(shot) = shot {
             self.screenshots.lock().unwrap().last_frame =
                 Some((args["window_id"].clone(), shot.png_bytes));
@@ -1677,7 +1700,7 @@ mod tests {
             // Unchanged for two more captures, one transition, then still.
             "Frames" => *[1, 1, 1, 2, 3].get(FRAMES.fetch_add(1, Ordering::SeqCst)).unwrap_or(&3),
             "Busy" => BUSY.fetch_add(1, Ordering::SeqCst) as u8,
-            "Combined" | "Resized" | "Recovering" => 8,
+            "Combined" | "Resized" | "Recovering" | "ChromeEmpty" | "OtherEmpty" => 8,
             _ => return None,
         };
         Some(ScreenshotPayload {
@@ -1745,6 +1768,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chromium_hint_replaces_generic_fallback_only_for_no_controls() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        for app in ["ChromeEmpty", "OtherEmpty"] {
+            let result = rt
+                .handler
+                .observe(json!({"app":app,"include_ax":true,"include_screenshot":false}))
+                .await
+                .unwrap();
+            assert_eq!(result["has_screenshot"], true);
+            let notes = result["notes"].as_array().unwrap();
+            assert_eq!(
+                notes.iter().any(|n| n == NO_CONTROLS_NOTE),
+                app == "OtherEmpty"
+            );
+            assert_eq!(
+                notes.iter().any(|n| n == CHROMIUM_AX_HINT),
+                app == "ChromeEmpty"
+            );
+        }
+        let search = rt.eval("var chrome = await cua.getApp('ChromeEmpty'); await chrome.findElements('button');", None).await.unwrap();
+        assert_eq!(search["output"], json!([CHROMIUM_AX_HINT]));
+        let typed = rt
+            .eval("await chrome.pressKey('Enter');", None)
+            .await
+            .unwrap();
+        let text = format_cua_result_text(&typed, false).unwrap();
+        assert!(text.contains(CHROMIUM_AX_HINT), "{text}");
+        assert!(typed.get("screenshot_path").is_none());
+    }
+
+    #[tokio::test]
     async fn input_without_a_look_reports_the_controls_and_attaches_no_image() {
         let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
         let run = |code: &'static str| rt.eval(code, None);
@@ -1754,6 +1808,7 @@ mod tests {
         let text = format_cua_result_text(&typed, true).unwrap();
         assert!(text.contains("[Window after the last input:"), "{text}");
         assert!(text.contains("button"), "{text}");
+        assert!(!text.contains("sensitive fixture"));
         assert!(typed.get("screenshot_path").is_none(), "{typed}");
         // The second report only says what changed since the first.
         let again = run("await app.pressKey('Enter');").await.unwrap();
@@ -1857,7 +1912,8 @@ mod tests {
             if matches!(req.app.as_str(), "NoAX" | "AxOnly") {
                 assert!(!req.include_screenshot, "unexpected implicit screenshot");
             }
-            let no_ax = req.app == "NoAX";
+            let empty = matches!(req.app.as_str(), "ChromeEmpty" | "OtherEmpty");
+            let no_ax = req.app == "NoAX" || empty;
             Ok(AppSnapshot {
                 app: req.app.clone(),
                 pid: 42,
@@ -1905,7 +1961,13 @@ mod tests {
                     && !(req.app == "Recovering" && req.window_id.is_none()))
                 .then(|| stub_frame(&req.app))
                 .flatten(),
-                notes: if req.app == "Minimized" {
+                notes: if empty {
+                    let mut notes = vec!["ax_status:no_controls".into()];
+                    if req.app == "ChromeEmpty" {
+                        notes.push(CHROMIUM_AX_HINT.into());
+                    }
+                    notes
+                } else if req.app == "Minimized" {
                     vec!["screenshot unavailable: window is unmapped or too small".into()]
                 } else if req.app == "Changing"
                     || (req.app == "Recovering" && req.window_id.is_none())

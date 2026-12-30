@@ -33,6 +33,12 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
    - Use `await app.getScreenshot()` or `await app.getAXStateAndScreenshot()` for visual confirmation. Reuse the attached screenshot's saved path instead of recapturing or changing settings just to obtain an image.
 4. **Verify end-to-end**: never treat sending a click or keystroke as completion. Confirm the requested outcome is visibly present in the latest AX state or screenshot.
 
+## Chrome and Chromium on Linux
+
+Prefer the built-in Browser tool for web pages. If the task needs an ordinary Chrome window, bind its PID and window ID. Start with `await app.findMany(queries)` or `await app.diagnostics()` without screenshots. For `no_controls`, renderer accessibility may be disabled. Get the user's confirmation before closing the browser. Only then fully quit it and start it with `--force-renderer-accessibility` (no CDP or debugging port needed). Rebind the new window.
+
+Batch known steps in one `cua_js` call. Find controls by AX, including off-screen controls. Use `clickAndWait({target, expect})` with exact names and roles or `waitForAX` with a read-only predicate. Check the result before continuing; never repeat uncertain input. A script ending in input already reports control changes as text. Take a screenshot only if the needed controls are missing. Never read back passwords.
+
 ## Native password fields (macOS and Linux X11)
 
 For an authorized sign-in, load `dc-vault` and follow its native password instructions for this platform. Only a standalone `cua.fillFromVault()` host action can consume the reference, not a JS expression. Do not reveal, capture or read back passwords.

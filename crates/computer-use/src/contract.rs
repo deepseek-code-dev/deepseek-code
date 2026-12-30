@@ -13,6 +13,7 @@ pub const MIN_SCREENSHOT_DIMENSION: u32 = 24;
 pub const MIN_SCREENSHOT_AREA: u64 = 20_000;
 /// Machine-readable snapshot note, separate from the user-facing explanation.
 pub const STALE_SCREENSHOT: &str = "screenshot_status:stale";
+pub const CHROMIUM_AX_HINT: &str = "Chrome/Chromium exposes no controls. Renderer accessibility may be disabled. Ask the user before closing the browser, then restart it with --force-renderer-accessibility. No CDP is needed.";
 
 /// Built-in safety denylist for password managers (case-insensitive substring/id match).
 const PASSWORD_MANAGER_DENYLIST: &[&str] = &[

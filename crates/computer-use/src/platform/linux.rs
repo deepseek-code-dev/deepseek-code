@@ -118,6 +118,22 @@ fn validate_display(value: &str) -> CuaResult<()> {
     }
 }
 
+fn chromium_window(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().replace(' ', "-").as_str(),
+        "chrome"
+            | "google-chrome"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "vivaldi-stable"
+            | "opera"
+    )
+}
+
 // One observation each. A window often changes its title or size right after an
 // action; reading has no effect, so the callers read once more.
 impl LinuxBackend {
@@ -146,7 +162,11 @@ impl LinuxBackend {
                         _ => ("ax_timeout", "timed out".into()),
                     };
                     notes.push(format!("ax_status:{code}"));
-                    notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check AT_SPI_BUS_ADDRESS, the session bus and application accessibility bridge."));
+                    if code == "no_controls" && chromium_window(&win.summary.app_name) {
+                        notes.push(crate::contract::CHROMIUM_AX_HINT.into());
+                    } else {
+                        notes.push(format!("AT-SPI2 tree unavailable: {reason}. Check AT_SPI_BUS_ADDRESS, the session bus and application accessibility bridge."));
+                    }
                     (Vec::new(), false)
                 }
             }
@@ -214,7 +234,12 @@ impl LinuxBackend {
                 x.foreground(&expected)
             })
             .await?;
-        let (elements, tree_truncated) = tree?;
+        let (elements, tree_truncated) = tree.map_err(|err| match err {
+            CuaError::Unsupported(_) if chromium_window(&win.summary.app_name) => {
+                CuaError::Unsupported(crate::contract::CHROMIUM_AX_HINT.into())
+            }
+            other => other,
+        })?;
         let s = win.summary;
         Ok(StructuredSnapshot {
             window_focused: before && after,
@@ -604,6 +629,65 @@ impl PlatformBackend for LinuxBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_classes_are_exact() {
+        for name in [
+            "Google-chrome",
+            "Google Chrome",
+            "Chromium",
+            "Brave-browser",
+            "Microsoft-edge",
+        ] {
+            assert!(chromium_window(name));
+        }
+        for name in ["Firefox", "Chrome Notes", "Chromium editor", "Electron"] {
+            assert!(!chromium_window(name));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated Xvfb and AT-SPI with two Chrome fixtures (plain and forced AX)"]
+    async fn chrome_renderer_accessibility() {
+        let display = std::env::var("CUA_PRIVATE_XVFB").unwrap();
+        assert_eq!(display, std::env::var("DISPLAY").unwrap());
+        assert!(display.strip_prefix(':').unwrap().parse::<u32>().unwrap() >= 99);
+        let backend = LinuxBackend::for_display(&display).unwrap();
+        let session = crate::CuaSession::new(std::sync::Arc::new(backend));
+        for key in ["CUA_CHROME_PLAIN", "CUA_CHROME_AX"] {
+            let app = std::env::var(key).unwrap();
+            let windows = session.list_windows(&app).await.unwrap();
+            let win = windows
+                .iter()
+                .find(|w| w.title.contains("AXFixture12"))
+                .unwrap();
+            let args = json!({"app":app,"window_id":win.window_id,"include_screenshot":false});
+            let state = session
+                .dispatch_tool_local("get_app_state", &args)
+                .await
+                .unwrap();
+            assert!(state.screenshot.is_none());
+            let value = state.value;
+            eprintln!(
+                "{key} {}: {} ({})",
+                value["app"], value["ax_status"], value["element_count"]
+            );
+            if key == "CUA_CHROME_PLAIN" {
+                assert_eq!(value["ax_status"], "no_controls", "{}", value["notes"]);
+                assert!(value["notes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n == crate::contract::CHROMIUM_AX_HINT));
+            } else {
+                let tree = value["rendered_tree"].as_str().unwrap();
+                assert!(tree.contains("DistantFixtureButton"));
+                assert!(tree.contains("password text"));
+                assert!(!value.to_string().contains("HiddenFixtureValue"));
+                assert!(!value.to_string().contains("--force-renderer-accessibility"));
+            }
+        }
+    }
 
     #[test]
     fn local_displays_only() {

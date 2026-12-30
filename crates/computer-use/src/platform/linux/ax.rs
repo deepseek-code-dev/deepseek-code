@@ -479,8 +479,9 @@ async fn walk_from(
                 ..r
             })
             .unwrap_or_default();
-        let is_password = role.eq_ignore_ascii_case("password text")
-            || (details.is_some() && parent.is_some_and(|i: usize| nodes[i].is_password));
+        // Plain input feedback must protect descendants just like structured AX.
+        let protected_parent = parent.is_some_and(|i: usize| nodes[i].is_password);
+        let is_password = role.eq_ignore_ascii_case("password text") || protected_parent;
         let editable = flags & (1 << 7) != 0;
         let mut names = Vec::new();
         let value = if let Some(extra) = details.as_deref_mut() {
@@ -512,7 +513,11 @@ async fn walk_from(
             depth,
             is_password,
             role,
-            name,
+            name: if protected_parent {
+                String::new()
+            } else {
+                name
+            },
             value,
             automation_id: String::new(),
             runtime_id: format!("{}|{}:{}", conn.server_guid().as_str(), obj.0, obj.1),
