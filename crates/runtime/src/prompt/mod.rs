@@ -1678,6 +1678,10 @@ mod tests {
         let prompt = super::compose_system_prompt(None, super::PromptProfile::Code);
         assert_eq!(prompt.matches("# Execution and verification").count(), 1);
         assert!(prompt.contains("In a non-interactive run (no user to reply)"));
+        assert!(prompt.contains("only if the user explicitly requests or approves delegation"));
+        assert!(prompt.contains("user-invoked skill that requires it"));
+        assert!(prompt.contains("For long docs, use `WebFetch` directly"));
+        assert!(!prompt.contains("For broad exploration, delegate"));
         assert!(prompt.contains("Do not duplicate work already assigned to a subagent."));
         assert!(prompt.contains("isn't in the project or its dependency cache"));
         assert!(prompt.contains("`~/code/<owner>/<repo>` (fetch if already cloned) and read it there."));
