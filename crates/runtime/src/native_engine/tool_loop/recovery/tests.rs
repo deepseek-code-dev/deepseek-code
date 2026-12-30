@@ -293,6 +293,39 @@ async fn unknown_outcome_requires_a_real_read_before_any_more_actions() -> Resul
 }
 
 #[tokio::test]
+async fn unknown_outcome_origin_can_wait_more_than_three_batches_without_replaying() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");
+    manager.set_mode(PermissionMode::BypassPermissions);
+    let (backend, calls) = crate::tools::browser::tests::mock().await;
+    ex = ex.with_browser(Some(backend));
+    let script = json!({"code":"null response", "task_id":74});
+    let inspect = json!({"code":ORIGIN_CHECK, "ensure_page":false});
+    for i in 0..5 {
+        let input = if i == 0 { &script } else { &inspect };
+        let (_, text, failed) = ex.execute_tool_call("Browser", input, "wait").await;
+        let timeout = if i == 0 { "7 seconds" } else { "25 seconds" };
+        assert!(
+            failed && text.contains(timeout) && text.contains("later"),
+            "{text}"
+        );
+        ex.recovery_reminder(i + 1, &[], &[])?;
+    }
+    let (_, text, failed) = ex.execute_tool_call("Browser", &inspect, "inspect").await;
+    assert!(!failed && text.contains("still unknown"), "{text}");
+    ex.recovery_reminder(6, &[], &[])?;
+    assert!(ex.execute_tool_call("Browser", &script, "replay").await.2);
+    let title = json!({"code":"return await page.title()", "ensure_page":false});
+    assert!(!ex.execute_tool_call("Browser", &title, "title").await.2);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 8);
+    assert!(calls[1..7]
+        .iter()
+        .all(|call| call["code"] == ORIGIN_CHECK && call["id"] == 74));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_outcome_failed_probe_keeps_lock_until_empty_args_check() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut ex, _rx, manager) = auto_permission_tests::executor(dir.path(), "http://127.0.0.1:1");

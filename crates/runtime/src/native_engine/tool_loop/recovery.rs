@@ -68,7 +68,7 @@ impl Fault {
             Self::VaultContext => "Stop Vault-dependent operations. Ask the user to type a new message directly in the idle local terminal. Do not request a /vault unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultTurn => "Stop Vault-dependent work. Once the local terminal is idle, ask the user to submit the request directly as a new foreground turn, not while work is running. Do not request an unlock, bypass permissions or ask for secrets. Continue independent work.",
             Self::VaultSteer => "Skip dc-vault and vault:// references. Only if the Vault is needed, ask for a new direct request when the local terminal is idle. Do not request an unlock or ask for secrets. Continue independent work.",
-            Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). If unavailable, stop and report the unknown outcome.",
+            Self::OutcomeUnknown => "Bound-page origin check failed. Do not resubmit. Only Browser({\"code\":\"return await page.evaluate(() => location.origin)\",\"ensure_page\":false}) is allowed; omit task_id, state and args (args:{} is also safe). You may repeat this read-only check later on the same task. If still unavailable, report the unknown outcome.",
             Self::OriginChecked => "Bound-page origin checked. The business result is still unknown. Do not resubmit. In the next response verify the result read-only on the same task, without credentials, full URLs or page state.",
             Self::PageClosed => "The page or its browser has closed, so it cannot be checked, and what the last action did is still unknown. Do not resubmit it. In the next response call Browser again (it opens a new page) and verify the result read-only first.",
             Self::BrowserBusy => "The Browser controller is busy. Check the existing task and wait for its owner; do not force a restart or replay a submission.",
@@ -147,14 +147,16 @@ impl Recovery {
         if let BrowserGuard::Locked(target) = &self.browser {
             if browser_inspection(input) {
                 if let Some(target) = target {
-                    match backend.check_origin(root, session, target).await {
+                    match backend.check_origin(root, session, target, true).await {
                         OriginCheck::Checked => {
                             return Ok(Value::String(Fault::OriginChecked.guidance().into()))
                         }
                         OriginCheck::Closed => {
                             return Err(anyhow::anyhow!("[OUTCOME_UNKNOWN]").context(Fault::PageClosed))
                         }
-                        OriginCheck::Failed => {}
+                        OriginCheck::Failed(reason) => {
+                            anyhow::bail!("[OUTCOME_UNKNOWN] {reason}. {}", Fault::OutcomeUnknown)
+                        }
                     }
                 }
             }
@@ -164,10 +166,12 @@ impl Recovery {
             Err(error) if classify_failure(&error) == Some(BrowserFailure::OutcomeUnknown) => {
                 if let Some(target) = unknown_target(&error) {
                     if !browser_inspection(input) {
-                        match backend.check_origin(root, session, target).await {
+                        match backend.check_origin(root, session, target, false).await {
                             OriginCheck::Checked => return Err(error.context(Fault::OriginChecked)),
                             OriginCheck::Closed => return Err(error.context(Fault::PageClosed)),
-                            OriginCheck::Failed => {}
+                            OriginCheck::Failed(reason) => {
+                                return Err(error.context(reason).context(Fault::OutcomeUnknown))
+                            }
                         }
                     }
                 }

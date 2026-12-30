@@ -68,6 +68,7 @@ pub(crate) trait CheckOrigin {
         root: &'a Path,
         session: &'a str,
         target: &'a BrowserTarget,
+        explicit: bool,
     ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a;
 }
 
@@ -77,7 +78,23 @@ pub(crate) enum OriginCheck {
     Checked,
     /// The page is gone, so no later check of it can succeed either.
     Closed,
-    Failed,
+    Failed(OriginFailure),
+}
+
+/// Fixed messages only: neither the origin nor a CDP error may be returned
+/// after a script that could have handled credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum OriginFailure {
+    #[error("The saved Browser binding does not match the original task")]
+    Binding,
+    #[error("The original Browser session is busy")]
+    Busy,
+    #[error("The page did not answer the origin read within {0} seconds; its renderer may still be busy")]
+    Timeout(u64),
+    #[error("The page returned no readable origin; its document may be changing")]
+    Unavailable,
+    #[error("The page returned an unsupported origin format")]
+    Invalid,
 }
 
 pub(crate) fn unknown_target(error: &anyhow::Error) -> Option<&BrowserTarget> {

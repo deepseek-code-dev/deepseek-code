@@ -7,7 +7,7 @@
 //! falls back to them. Vault references are expanded only inside a Vault
 //! scope and their results withheld. Named CLI sessions stay locked while attached.
 
-use super::{bound, failure, BrowserError, BrowserFailure, BrowserTarget, OriginCheck};
+use super::{bound, failure, BrowserError, BrowserFailure, BrowserTarget, OriginCheck, OriginFailure};
 use anyhow::{ensure, Context, Result};
 use browser_use_rs::script::{self, ScriptFailure};
 use browser_use_rs::session::{self, OpenError, Paths};
@@ -1220,24 +1220,41 @@ pub(crate) async fn check_origin(
     root: &Path,
     session: &str,
     target: &BrowserTarget,
+    explicit: bool,
 ) -> OriginCheck {
     let paths = paths(root, session);
     if target.base != NATIVE_BASE
         || target.session != session
         || session::saved_binding(&paths).ok().flatten() != Some(target.id)
     {
-        return OriginCheck::Failed;
+        return OriginCheck::Failed(OriginFailure::Binding);
     }
     let Some(controller) = session::current(&paths) else {
         return OriginCheck::Closed;
     };
+    if controller.id != target.id {
+        return OriginCheck::Failed(OriginFailure::Binding);
+    }
     let Some(_running) = controller.begin() else {
-        return OriginCheck::Failed;
+        return OriginCheck::Failed(OriginFailure::Busy);
     };
     if !controller.has_live_page().await {
         return OriginCheck::Closed;
     }
-    match tokio::time::timeout(Duration::from_secs(7), controller.origin()).await {
+    // The document can be replaced between navigation and this fixed read.
+    // Only retry a missing execution context, never the script or navigation.
+    let read = async {
+        let mut value = controller.origin().await;
+        if value == Some(None) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            value = controller.origin().await;
+        }
+        value
+    };
+    // Keep the automatic look short. An explicit follow-up can wait for a
+    // busy renderer, but must finish before the 30s CDP command deadline.
+    let seconds = if explicit { 25 } else { 7 };
+    match tokio::time::timeout(Duration::from_secs(seconds), read).await {
         Ok(Some(Some(origin))) => {
             let valid = origin == "null"
                 || reqwest::Url::parse(&origin).is_ok_and(|url| {
@@ -1247,11 +1264,12 @@ pub(crate) async fn check_origin(
             if valid {
                 OriginCheck::Checked
             } else {
-                OriginCheck::Failed
+                OriginCheck::Failed(OriginFailure::Invalid)
             }
         }
         Ok(None) => OriginCheck::Closed,
-        _ => OriginCheck::Failed,
+        Ok(Some(None)) => OriginCheck::Failed(OriginFailure::Unavailable),
+        Err(_) => OriginCheck::Failed(OriginFailure::Timeout(seconds)),
     }
 }
 
@@ -1265,10 +1283,11 @@ impl super::CheckOrigin for Native {
         root: &'a Path,
         session: &'a str,
         target: &'a BrowserTarget,
+        explicit: bool,
     ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a {
         // Type-erased, like the native execute future (see builtins.rs).
         let check: std::pin::Pin<Box<dyn std::future::Future<Output = OriginCheck> + Send + 'a>> =
-            Box::pin(check_origin(root, session, target));
+            Box::pin(check_origin(root, session, target, explicit));
         check
     }
 }
@@ -1502,8 +1521,8 @@ mod tests {
         };
         // Nothing was ever bound.
         assert_eq!(
-            check_origin(dir.path(), "s3", &target("s3", 1)).await,
-            OriginCheck::Failed
+            check_origin(dir.path(), "s3", &target("s3", 1), false).await,
+            OriginCheck::Failed(OriginFailure::Binding)
         );
         execute(
             dir.path(),
@@ -1517,12 +1536,12 @@ mod tests {
         let id = session::task_id("s3");
         // Wrong session, wrong ID, dsb target: no look at all.
         assert_eq!(
-            check_origin(dir.path(), "s3", &target("other", id)).await,
-            OriginCheck::Failed
+            check_origin(dir.path(), "s3", &target("other", id), false).await,
+            OriginCheck::Failed(OriginFailure::Binding)
         );
         assert_eq!(
-            check_origin(dir.path(), "s3", &target("s3", id + 1)).await,
-            OriginCheck::Failed
+            check_origin(dir.path(), "s3", &target("s3", id + 1), false).await,
+            OriginCheck::Failed(OriginFailure::Binding)
         );
         let dsb = BrowserTarget {
             base: "http://127.0.0.1:10049".into(),
@@ -1530,15 +1549,20 @@ mod tests {
             id,
         };
         assert_eq!(
-            check_origin(dir.path(), "s3", &dsb).await,
-            OriginCheck::Failed
+            check_origin(dir.path(), "s3", &dsb, false).await,
+            OriginCheck::Failed(OriginFailure::Binding)
         );
         // Bound but no live page: closed, and still no page afterwards.
         assert_eq!(
-            check_origin(dir.path(), "s3", &target("s3", id)).await,
+            check_origin(dir.path(), "s3", &target("s3", id), false).await,
             OriginCheck::Closed
         );
         let controller = session::current(&paths(dir.path(), "s3")).unwrap();
+        let _running = controller.begin().unwrap();
+        assert_eq!(
+            check_origin(dir.path(), "s3", &target("s3", id), false).await,
+            OriginCheck::Failed(OriginFailure::Busy)
+        );
         assert!(controller.slot.lock().await.is_none());
     }
 

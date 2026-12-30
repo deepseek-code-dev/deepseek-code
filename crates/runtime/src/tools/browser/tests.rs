@@ -55,17 +55,19 @@ impl CheckOrigin for Fake {
         _root: &'a Path,
         session: &'a str,
         target: &'a BrowserTarget,
+        explicit: bool,
     ) -> impl std::future::Future<Output = OriginCheck> + Send + 'a {
         async move {
             if target.base != FAKE_BASE || target.session != session {
-                return OriginCheck::Failed;
+                return OriginCheck::Failed(OriginFailure::Binding);
             }
             let mut calls = self.calls.lock().unwrap();
             let first = !calls.iter().any(|call| call["code"] == ORIGIN_CHECK);
             calls.push(json!({"id":target.id,"code":ORIGIN_CHECK,"args":{}}));
             match target.id {
                 76 => OriginCheck::Closed,
-                73 if first => OriginCheck::Failed,
+                73 if first => OriginCheck::Failed(OriginFailure::Unavailable),
+                74 if calls.len() <= 6 => OriginCheck::Failed(OriginFailure::Timeout(if explicit { 25 } else { 7 })),
                 _ => OriginCheck::Checked,
             }
         }
@@ -320,6 +322,55 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires sandboxed Chrome and DEEPSEEK_CODE_BROWSER_NATIVE_HEADLESS=1"]
+async fn live_navigation_timeout_origin() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/blocked", listener.local_addr()?);
+    let tmp = tempfile::tempdir()?;
+    // A visible title doesn't imply that the renderer can answer evaluate.
+    // Hold a synchronous resource beyond the navigation and two old 7s looks.
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut first = String::new();
+                let _ = BufReader::new(&mut stream).read_line(&mut first).await;
+                if first.contains("/slow") {
+                    tokio::time::sleep(Duration::from_secs(50)).await;
+                }
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Access blocked</title><script>const xhr=new XMLHttpRequest(); xhr.open('GET','/slow',false); xhr.send()</script>").await;
+            });
+        }
+    });
+    let root = tmp.path();
+    let run = |input: Value| async move {
+        native::execute(root, "navigation", &input, false, None).await
+    };
+    let start = Instant::now();
+    let error = run(json!({"code":"await page.goto(browserUse.args.url,{timeout:45000})", "args":{"url":url}, "timeout_ms":60000})).await.unwrap_err();
+    eprintln!("navigation {:?}: {error:#}", start.elapsed());
+    assert!(error
+        .to_string()
+        .contains("navigation was sent but not confirmed"));
+    let target = unknown_target(&error).context("missing native target")?;
+    let check = native::check_origin(tmp.path(), "navigation", target, false).await;
+    eprintln!("automatic {:?}: {check:?}", start.elapsed());
+    assert_eq!(check, OriginCheck::Failed(OriginFailure::Timeout(7)));
+    let again = native::check_origin(tmp.path(), "navigation", target, true).await;
+    eprintln!("explicit {:?}: {again:?}", start.elapsed());
+    let title = run(json!({"code":"return await page.title()", "ensure_page":false})).await?;
+    run(json!({"code":"await browserUse.close({})", "ensure_page":false})).await?;
+    server.abort();
+    assert!(title.as_str().unwrap().contains("Access blocked"));
+    assert_eq!(again, OriginCheck::Checked);
+    Ok(())
+}
+
 /// The native backend against a real Chrome: start, reuse across calls,
 /// Busy, recovery check, crash, reopen and close. Needs a non-root user, a
 /// display (Xvfb counts) and Chrome (DEEPSEEK_CODE_BROWSER_CHROME or PATH).
@@ -368,7 +419,7 @@ async fn live_native_owned_page() -> Result<()> {
     let unknown = run(json!({"code":"await page.evaluate(() => new Promise(() => {}))","ensure_page":false,"timeout_ms":1500})).await.unwrap_err();
     ensure!(classify_failure(&unknown) == Some(BrowserFailure::OutcomeUnknown), "{unknown:#}");
     let target = unknown_target(&unknown).cloned().context("native target")?;
-    ensure!(native::check_origin(tmp.path(), "live-native", &target).await == OriginCheck::Checked, "origin check");
+    ensure!(native::check_origin(tmp.path(), "live-native", &target, false).await == OriginCheck::Checked, "origin check");
     // A crashed Chrome: the binding stays, the page is gone, ensure_page:false opens nothing.
     let pid = {
         let paths = browser_use_rs::session::Paths::new(
@@ -383,7 +434,7 @@ async fn live_native_owned_page() -> Result<()> {
     // SAFETY: the test's own Chrome.
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    ensure!(native::check_origin(tmp.path(), "live-native", &target).await == OriginCheck::Closed, "closed after crash");
+    ensure!(native::check_origin(tmp.path(), "live-native", &target, false).await == OriginCheck::Closed, "closed after crash");
     let none = run(json!({"code":"return await page.url()","ensure_page":false})).await.unwrap_err();
     ensure!(format!("{none:#}").contains("no_page"), "{none:#}");
     ensure!(native::binding_hint(tmp.path(), "live-native").contains("bound (task_id="), "binding kept");
