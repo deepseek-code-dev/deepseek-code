@@ -305,8 +305,10 @@ pub(crate) fn registered_workspace(conn: &Connection, path: &Path) -> Result<Opt
     let path = dunce::simplified(&path);
     let mut query = conn.prepare_cached("SELECT id FROM deepseek_code_projects WHERE workspace_path=?1 AND is_archived=0 ORDER BY root_identity IS NOT NULL DESC,updated_at DESC,id LIMIT 1")?;
     let mut secondary = conn.prepare_cached(
-        "SELECT p.id FROM deepseek_code_project_folders f JOIN deepseek_code_projects p ON f.project_id=p.id
-         WHERE f.path=?1 AND f.sort_order>0 AND f.trusted=1 AND p.is_archived=0 LIMIT 2",
+        "SELECT p.id, p.name, p.workspace_path FROM deepseek_code_project_folders f
+         JOIN deepseek_code_projects p ON f.project_id=p.id
+         WHERE f.path=?1 AND f.sort_order>0 AND f.trusted=1 AND p.is_archived=0
+         ORDER BY p.name, p.id LIMIT 6",
     )?;
     for candidate in path.ancestors() {
         if candidate != path && private(candidate) {
@@ -325,15 +327,37 @@ pub(crate) fn registered_workspace(conn: &Connection, path: &Path) -> Result<Opt
             break;
         }
         // A shared secondary root must not silently select one project's notes.
-        let mut matches =
-            secondary.query([candidate.to_str().context("Invalid workspace path")?])?;
-        if let Some(row) = matches.next()? {
-            let id = row.get::<_, String>(0)?;
-            ensure!(
-                matches.next()?.is_none(),
-                "Folder belongs to several projects; select a primary folder"
+        let folder = candidate.to_str().context("Invalid workspace path")?;
+        let matches = secondary
+            .query_map([folder], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if matches.len() > 1 {
+            let label = |s: &str| s.replace(char::is_control, "?");
+            let mut message = format!("Folder belongs to several projects: {}", label(folder));
+            for (_, name, primary) in matches.iter().take(5) {
+                message.push_str(&format!(
+                    "\n  - {}: {}",
+                    label(name),
+                    label(primary.as_deref().unwrap_or("(no primary folder)"))
+                ));
+            }
+            if matches.len() > 5 {
+                message.push_str("\n  ... more projects omitted");
+            }
+            anyhow::bail!(
+                "{message}\nStart with dcl -C <primary folder> using a folder listed above, \
+                 or choose a folder that isn't shared. To edit project folders after startup, \
+                 run /project and open Directories."
             );
-            let project = get_project(conn, &id)?.context("Project not found")?;
+        }
+        if let Some((id, _, _)) = matches.first() {
+            let project = get_project(conn, id)?.context("Project not found")?;
             let primary = project.folders.first().context("Missing project root")?;
             if !private(Path::new(&primary.path)) {
                 return Ok(Some(project));
