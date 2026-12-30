@@ -510,7 +510,11 @@ pub(crate) fn plan_patch(
 ) -> Result<PatchPlan, PatchError> {
     let mut changes = Vec::with_capacity(patch.operations.len());
     let mut warnings = Vec::new();
+    let mut failures = Vec::new();
     for operation in &patch.operations {
+        if failures.len() > MAX_HUNK_ERRORS {
+            break;
+        }
         match operation {
             PatchOperation::Add { path, contents } if !inputs.contains(path) => {
                 changes.push(PlannedChange::Add {
@@ -527,7 +531,8 @@ pub(crate) fn plan_patch(
             }
             PatchOperation::Update { path, hunks } => {
                 let old_contents = existing(inputs, path, "Update File")?;
-                let new_contents = apply_update(path, old_contents, hunks, &mut warnings)?;
+                let new_contents =
+                    apply_update(path, old_contents, hunks, &mut warnings, &mut failures)?;
                 changes.push(PlannedChange::Update {
                     path: path.clone(),
                     old_contents: old_contents.to_vec(),
@@ -549,7 +554,8 @@ pub(crate) fn plan_patch(
                         message: "Move destination already exists in the supplied state".into(),
                     });
                 }
-                let new_contents = apply_update(from, old_contents, hunks, &mut warnings)?;
+                let new_contents =
+                    apply_update(from, old_contents, hunks, &mut warnings, &mut failures)?;
                 changes.push(PlannedChange::Move {
                     from: from.clone(),
                     to: to.clone(),
@@ -559,7 +565,11 @@ pub(crate) fn plan_patch(
             }
         }
     }
-    Ok(PatchPlan { changes, warnings })
+    match failures.len() {
+        0 => Ok(PatchPlan { changes, warnings }),
+        1 => Err(failures.pop().unwrap()),
+        _ => Err(PatchError::Multiple(failures)),
+    }
 }
 
 fn existing<'a>(inputs: &'a PatchInputs, path: &str, role: &str) -> Result<&'a [u8], PatchError> {
@@ -624,11 +634,14 @@ fn locate_hunk(
     Ok(at..at + pattern.len())
 }
 
+pub(crate) const MAX_HUNK_ERRORS: usize = 8;
+
 fn apply_update(
     path: &str,
     contents: &[u8],
     hunks: &[UpdateHunk],
     warnings: &mut Vec<String>,
+    failures: &mut Vec<PatchError>,
 ) -> Result<Vec<u8>, PatchError> {
     // A move/update without hunks is a pure rename: arbitrary bytes are valid.
     if hunks.is_empty() {
@@ -659,6 +672,9 @@ fn apply_update(
     let mut cursor = 0;
     let mut unordered = false;
     for (index, hunk) in hunks.iter().enumerate() {
+        if failures.len() > MAX_HUNK_ERRORS {
+            break;
+        }
         let number = index + 1;
         if hunk
             .lines
@@ -674,7 +690,8 @@ fn apply_update(
             Ok(range) => range,
             Err(error) if cursor > 0 => {
                 let Ok(range) = locate_hunk(path, &lines, 0, number, hunk) else {
-                    return Err(error);
+                    failures.push(error);
+                    continue;
                 };
                 for (previous, _, prior) in &edits {
                     locate_hunk(path, &lines, 0, *previous, prior)?;
@@ -683,10 +700,17 @@ fn apply_update(
                 warnings.push(format!("{path} (hunk {number}): out of order at original line {}; preceding hunk ends at line {cursor}. Sorted by original position.", range.start + 1));
                 range
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
         };
         cursor = if unordered { 0 } else { range.end };
         edits.push((number, range, hunk));
+    }
+    // Locations refer to the original file. Do not render any partial edit.
+    if !failures.is_empty() {
+        return Ok(Vec::new());
     }
     if unordered {
         edits.sort_by_key(|(_, range, _)| (range.start, range.end));
@@ -1054,6 +1078,8 @@ fn line_list(matches: &[usize], original_start: usize) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PatchError {
+    #[error("multiple patch hunks did not match")]
+    Multiple(Vec<PatchError>),
     #[error("invalid patch at line {line}: {message}")]
     Syntax { line: usize, message: String },
     #[error("cannot apply update to '{path}' at hunk {hunk}: {message}")]

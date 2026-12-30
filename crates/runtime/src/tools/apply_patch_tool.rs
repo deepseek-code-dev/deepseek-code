@@ -128,6 +128,42 @@ pub(crate) fn execute_bound(
 
     let plan = match apply_patch_fs::preflight_patch(&roots, &parsed) {
         Ok(plan) => plan,
+        Err(apply_patch_fs::FsPatchError::Plan(apply_patch::PatchError::Multiple(errors))) => {
+            let mut message = String::new();
+            for error in errors.iter().take(apply_patch::MAX_HUNK_ERRORS) {
+                let apply_patch::PatchError::Update {
+                    path,
+                    hunk,
+                    mismatch,
+                    message: reason,
+                } = error
+                else {
+                    continue;
+                };
+                let detail = mismatch.as_ref().and_then(|(line, expected)| {
+                    let actual = checked_line(&roots, cwd, session?, path, *line)?;
+                    let (expected, actual, _) = apply_patch::diagnostic_pair(expected, &actual);
+                    Some(format!("line {line}: expected {expected}, actual {actual}"))
+                });
+                let row = format!(
+                    "hunk {hunk} in {path}: {}",
+                    detail.as_deref().unwrap_or(reason)
+                );
+                message.extend(row.chars().take(400));
+                message.push('\n');
+            }
+            if errors.len() > apply_patch::MAX_HUNK_ERRORS {
+                message.push_str("Additional mismatches omitted.\n");
+            }
+            message.push_str("No files changed. Read the affected files and resend the entire patch, not a single hunk.");
+            return Ok(failure(
+                "multiple_context_mismatches",
+                message,
+                None,
+                vec![],
+                vec![],
+            ));
+        }
         Err(apply_patch_fs::FsPatchError::Plan(apply_patch::PatchError::Update {
             path,
             hunk,
@@ -772,6 +808,29 @@ mod tests {
         // Multi-file results have no single top-level diff.
         assert!(result["file_change"].is_null());
         assert_eq!(result["changes_truncated"], false);
+    }
+
+    #[test]
+    fn reports_bounded_mismatches_across_files_without_offering_single_retry() {
+        let root = tempfile::tempdir().unwrap();
+        for file in ["a", "b"] {
+            std::fs::write(root.path().join(file), "old\n").unwrap();
+        }
+        let bad = "@@\n- old\n+new\n";
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: a\n{bad}{bad}*** Update File: b\n{}*** End Patch",
+            bad.repeat(10)
+        );
+        let result = tool(&patch, root.path().to_str().unwrap());
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.contains("hunk 2 in a") && message.contains("hunk 1 in b"));
+        assert!(message.contains("omitted") && message.contains("entire patch"));
+        assert!(!message.contains("Retry Hunk") && !message.contains("hunk 7 in b"));
+        assert!(message.chars().count() < 3400);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a")).unwrap(),
+            "old\n"
+        );
     }
 
     #[test]
