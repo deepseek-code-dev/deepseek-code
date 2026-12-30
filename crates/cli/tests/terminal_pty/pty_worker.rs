@@ -418,7 +418,9 @@ async fn model_pty_worker_resize_resume_timeout_paging_stop_and_records() {
             "PostToolUse":[{"matcher":"TaskInput","hooks":[{"type":"command","shell":"sh","command":"cat >> hook-events.jsonl"}]}]
         }}),
     );
-    h.turn("bypass",vec![load(),bash("start","test -t 0 && test -t 1 && test -t 2 && test -r /dev/tty || exit 9; printf 'TTY_READY:%s:%s:%s\\n' \"$PTY_CONFIGURED\" \"$PWD\" \"${DEEPSEEK_CODE_BACKGROUND_CONTROL-unset}\"; stty size; while IFS= read -r line; do printf '%s\\n' \"$line\" >> received-lines; printf 'echo:%s\\n' \"$line\"; stty size; done"),get("initial")]).await;
+    h.turn("bypass",vec![load(),bash("start","test -t 0 && test -t 1 && test -t 2 && test -r /dev/tty || exit 9; printf 'TTY_READY:%s:%s:%s\\n' \"$PTY_CONFIGURED\" \"$PWD\" \"${DEEPSEEK_CODE_BACKGROUND_CONTROL-unset}\"; stty size; while IFS= read -r line; do printf '%s\\n' \"$line\" >> received-lines; printf 'echo:%s\\n' \"$line\"; stty size; done"),
+        // A login shell on a busy machine needs longer than `get` waits.
+        ("initial","TaskGet",json!({"task_id":"$start","block":true,"timeout":3000}))]).await;
     {
         let model = h.model.lock().unwrap();
         let find = |name: &str| {

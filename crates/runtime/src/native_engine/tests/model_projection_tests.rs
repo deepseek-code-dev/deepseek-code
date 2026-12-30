@@ -493,6 +493,12 @@ fn base64_model_boundary_consumers_use_model_rows() {
                 production.replace(r#"response["output"]"#, "gateway_items")
             } else if file.ends_with("provider_runtime/loaded_tools.rs") {
                 production.replace(r#"item["output"]"#, "gateway_items")
+            } else if file.ends_with("tool_loop/saved_output.rs") {
+                // Only hashes the original result to verify which call saved a
+                // file; the other column is what the model was already sent.
+                production
+                    .replace("t.output", "digest_source")
+                    .replace("s.output", "sent_to_model")
             } else {
                 production.into_owned()
             };
