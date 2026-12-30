@@ -828,9 +828,10 @@ impl Client {
         command.args(extra);
         command
             .env("CLAUDE_SDK_FIXTURE_KEY", "fixture-only")
-            // Default catalog tests must not reach a developer's browser.
+            // Keep the default catalog offline even when Chrome is installed locally.
             .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
             .env_remove("DEEPSEEK_CODE_BROWSER_BACKEND")
+            .env("DEEPSEEK_CODE_BROWSER_CHROME", root.join("missing-chrome"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if capture_stderr {
