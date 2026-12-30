@@ -1,4 +1,4 @@
-Use one snapshot to identify the form. Prefer one protected script for the steps available now. Check both the application and the identity provider's exact HTTPS origins, including after each transition. For an embedded form, use the same verified frame for the wait and the action; never send a credential to whichever frame matches first. For a top-level form use `page` instead of `form` and check just its origin. Adapt these example selectors to the actual form.
+Use one snapshot to identify the form. Prefer one protected script for the steps available now. Check both the application and the identity provider's exact HTTPS origins, including after each transition. For an embedded form, use the same verified frame for the wait and the action; never send a credential to whichever frame matches first. For a top-level form use `page` instead of `form` (e.g. `await page.waitForAny([{type:'password'}, {type:'verification-code'}, {type:'error'}])`) and check just its origin. Adapt these example selectors to the actual form.
 
 ```js
 const form = page.frame({name: 'login'});
