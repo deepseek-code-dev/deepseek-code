@@ -525,6 +525,22 @@ impl ToolLoopExecutor {
         }
     }
 
+    /// Session incarnation, not the process or workspace, owns the retry.
+    fn rejected_store(&self) -> Option<std::path::PathBuf> {
+        let root = crate::data_layout::data_root_of(self.search_config_path.as_deref()?)?;
+        let address = self.executor_history.as_ref().and_then(|h| h.address());
+        let key = serde_json::to_vec(&(self.conv_id.as_deref()?, address)).ok()?;
+        Some(
+            root.join("cache/rejected-patches")
+                .join(crate::ocr::sha256_hex(&key)),
+        )
+    }
+
+    pub(in crate::native_engine) fn expand_patch(&self, input: &Value) -> Option<Value> {
+        self.file_state
+            .whole_patch(input, self.rejected_store().as_deref())
+    }
+
     /// PreToolUse hooks and every permission check, in call order. A call that
     /// is not a plain builtin finishes here.
     pub(super) async fn prepare_tool_call(&mut self, name: &str, input: &Value, id: &str) -> PreparedCall {
@@ -551,7 +567,7 @@ impl ToolLoopExecutor {
         if !input.is_object() {
             return finished(input.clone(), format!("Invalid {name} arguments: expected a complete JSON object; resend the call with all required fields. Tool was not executed."));
         }
-        let whole = (name == "ApplyPatch").then(|| self.file_state.whole_patch(input)).flatten();
+        let whole = (name == "ApplyPatch").then(|| self.expand_patch(input)).flatten();
         let input = whole.as_ref().unwrap_or(input);
         if let Some(violation) = self.loading_violation(name) {
             // Hidden Super schemas must still report the common hard gate.
@@ -976,7 +992,8 @@ impl ToolLoopExecutor {
             // A patch that failed arrives as an error with the result as text.
             let failure = result.as_ref().err().map(ToString::to_string);
             let failure = failure.and_then(|text| serde_json::from_str(&text).ok());
-            self.file_state.record_patch(tool_input, &failure.unwrap_or(Value::Null));
+            let store = self.rejected_store();
+            self.file_state.record_patch(tool_input, &failure.unwrap_or(Value::Null), store.as_deref());
         }
         let mut value = match result {
             Ok(value) => value,

@@ -12,6 +12,7 @@ pub(super) use codegraph::CodegraphViews;
 /// Include content even in the sessionless fallback: coarse timestamps and
 /// equal-length saves must not silently authorize a different version.
 type Stamp = (u128, u64, String);
+type Rejected = (String, String, usize);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     use sha2::{Digest, Sha256};
@@ -35,7 +36,7 @@ pub(super) struct FileState {
     loaded: bool,
     pub(super) session: Option<crate::db::session_store::SessionDb>,
     /// The last patch whose hunk did not match: its text, file and hunk number.
-    rejected: Option<(String, String, usize)>,
+    rejected: Option<Rejected>,
 }
 
 pub(super) fn store(root: &Path, session: &str) -> PathBuf {
@@ -45,22 +46,43 @@ pub(super) fn store(root: &Path, session: &str) -> PathBuf {
 
 impl FileState {
     /// Keep a patch that failed on one hunk, so that only the hunk is resent.
-    pub fn record_patch(&mut self, input: &Value, result: &Value) {
+    pub fn record_patch(&mut self, input: &Value, result: &Value, store: Option<&Path>) {
         let error = &result["error"];
-        self.rejected = (error["kind"] == "context_mismatch")
+        // A malformed replacement (including an expanded one) is not a new patch.
+        if error["kind"] == "parse" {
+            return;
+        }
+        let rejected = (error["kind"] == "context_mismatch")
             .then(|| {
                 let patch = input["patch"].as_str()?.to_owned();
                 let path = error["path"].as_str()?.to_owned();
                 Some((patch, path, error["hunk"].as_u64()? as usize))
             })
             .flatten();
+        let Some(path) = store else {
+            self.rejected = rejected;
+            return;
+        };
+        if let Some(value) = rejected {
+            if save_rejected(path, &value).is_ok() {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// The whole patch for a call that resends one hunk. Everything after this
     /// (hooks, permissions, history) sees only the whole patch.
-    pub fn whole_patch(&self, input: &Value) -> Option<Value> {
+    pub fn whole_patch(&self, input: &Value, store: Option<&Path>) -> Option<Value> {
         let (path, hunk) = crate::tools::apply_patch::retried_hunk(input["patch"].as_str()?)?;
-        let (patch, rejected, number) = self.rejected.as_ref()?;
+        // Never fall back to stale local state after another executor consumed it.
+        let saved: Rejected;
+        let (patch, rejected, number) = if let Some(store) = store {
+            saved = serde_json::from_slice(&std::fs::read(store).ok()?).ok()?;
+            &saved
+        } else {
+            self.rejected.as_ref()?
+        };
         if path != rejected {
             return None;
         }
@@ -254,6 +276,16 @@ impl FileState {
             }),
         }
     }
+}
+
+// ToolScript runs in a separate process. Publish a complete, private file.
+fn save_rejected(path: &Path, value: &Rejected) -> anyhow::Result<()> {
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]

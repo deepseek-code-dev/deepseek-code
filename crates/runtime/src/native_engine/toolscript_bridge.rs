@@ -537,7 +537,7 @@ impl ToolLoopExecutor {
         cancellation: &Cancellation,
     ) -> Result<bool> {
         let mut slots: Vec<Slot> = Vec::new();
-        for request in requests {
+        for mut request in requests {
             // The JS promise was already abandoned, so this call must never
             // reach prepare or a tool body.
             if request.reply.is_closed() {
@@ -550,6 +550,11 @@ impl ToolLoopExecutor {
             // a crash can never leave a row that reopen would treat as a
             // provider-issued tool call.
             self.emit_origin(&occurrence, parent, seq).await;
+            if request.name == "ApplyPatch" {
+                if let Some(whole) = self.expand_patch(&request.args) {
+                    request.args = whole;
+                }
+            }
             self.emit_start(&occurrence, &request.name, &request.args)
                 .await;
 

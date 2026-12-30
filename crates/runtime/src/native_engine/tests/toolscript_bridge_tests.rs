@@ -182,6 +182,80 @@ async fn run(
 }
 
 #[tokio::test]
+async fn patch_retry_crosses_executors_but_not_sessions() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    for script_first in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("f"), "old\n").unwrap();
+        let mut main = harness(root, PermissionMode::BypassPermissions);
+        let mut worker = harness(root, PermissionMode::BypassPermissions);
+        for h in [&mut main, &mut worker] {
+            h.executor.loaded_tools.insert("ApplyPatch".into());
+            let (_, output, failed) = h.executor
+                .execute_tool_call("Read", &json!({"file_path":"f"}), "read")
+                .await;
+            assert!(!failed, "{output}");
+        }
+        let bad = json!({"patch":"*** Begin Patch\n*** Add File: marker\n+ok\n*** Update File: f\n-wrong\n+new\n*** End Patch"});
+        let retry =
+            json!({"patch":"*** Begin Patch\n*** Retry Hunk: f\n-old\n+new\n*** End Patch"});
+        let script =
+            "try { await tools.apply_patch(args.patch); return true } catch { return false }";
+        if script_first {
+            assert_eq!(
+                run(&mut worker, script, bad, "bad").await.unwrap().value,
+                false
+            );
+        } else {
+            assert!(
+                main.executor
+                    .execute_tool_call("ApplyPatch", &bad, "bad")
+                    .await
+                    .2
+            );
+        }
+        let other = harness(root, PermissionMode::BypassPermissions)
+            .executor
+            .with_conv_id("child".into());
+        assert!(other.expand_patch(&retry).is_none());
+        let malformed =
+            json!({"patch":"*** Begin Patch\n*** Retry Hunk: f\ninvalid\n*** End Patch"});
+        assert!(
+            main.executor
+                .execute_tool_call("ApplyPatch", &malformed, "invalid")
+                .await
+                .2
+        );
+        assert!(worker.executor.expand_patch(&retry).is_some());
+        if script_first {
+            let (input, output, failed) = main
+                .executor
+                .execute_tool_call("ApplyPatch", &retry, "retry")
+                .await;
+            assert!(!failed, "{output}");
+            assert!(input["patch"]
+                .as_str()
+                .unwrap()
+                .contains("Add File: marker"));
+        } else {
+            let result = run(&mut worker, script, retry.clone(), "retry")
+                .await
+                .unwrap();
+            let calls = observed(&take_events(&worker).await);
+            assert_eq!(result.value, true, "{calls:?}");
+            assert!(calls.dones[0].input["patch"]
+                .as_str()
+                .unwrap()
+                .contains("Add File: marker"));
+        }
+        assert!(main.executor.expand_patch(&retry).is_none());
+        assert_eq!(std::fs::read_to_string(root.join("f")).unwrap(), "new\n");
+        assert!(root.join("marker").exists());
+    }
+}
+
+#[tokio::test]
 async fn a_script_gets_the_secret_that_its_records_do_not_keep() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();
