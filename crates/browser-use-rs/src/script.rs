@@ -420,6 +420,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn url_says_where_to_parse_addresses() {
+        let error = go("return new URL('https://a.test/b').pathname").await.unwrap_err().to_string();
+        assert!(error.contains("page.evaluate"), "{error}");
+    }
+
+    #[tokio::test]
     async fn help_topics_match_overview_without_page() {
         let done = go("return [browserUse.help().topics, browserUse.help('topics')]")
             .await

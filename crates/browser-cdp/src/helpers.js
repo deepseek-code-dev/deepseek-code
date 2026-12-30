@@ -245,7 +245,7 @@
       aria_hidden, inert, covered, offscreen, tab_index: el.tabIndex,
       actionable: shown && !aria_hidden && enabled && !covered && !offscreen && (!text || editable) };
   };
-  let matchedElement;
+  let matchedElement, mouseSeen = false;
   const frameShown = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 20 || r.height <= 20) return false;
@@ -485,7 +485,7 @@
     for (let node = hit; node; node = node.parentNode || node.host) {
       if (node === this) return { ok: true };
     }
-    const describe = (n) => n ? n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') : 'nothing';
+    const describe = (n) => n ? n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') : 'nothing: the point is outside the view';
     return { ok: false, covering: describe(hit) };
   },
   // A page that asks a person to prove they are human. Only strong signals:
@@ -518,6 +518,13 @@
     return { flags, matched, hops: frames.slice(0, 30).map(hopFor) };
   },
   matchedElement() { return matchedElement; },
+  // Notes the next mouse movement that reaches this document.
+  watchMouse() {
+    mouseSeen = false;
+    const seen = () => { mouseSeen = true; };
+    for (const type of ['pointermove', 'mousemove']) addEventListener(type, seen, { capture: true, once: true, passive: true });
+  },
+  mouseSeen() { return mouseSeen; },
   // Flags only. The matched controls stay in the isolated world.
   signIn(fields = {}) {
     const roots = [];
@@ -764,6 +771,7 @@
         + ` at x=${Math.round(box.x)} y=${Math.round(box.y)}, ${Math.round(box.width)}x${Math.round(box.height)}`;
     });
   },
+  center() { this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); },
   focus() {
     this.focus();
     return activeDeep() === this || this.contains(activeDeep());

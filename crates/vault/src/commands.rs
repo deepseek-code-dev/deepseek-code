@@ -18,7 +18,7 @@ pub fn command(vault: &Vault, args: &[String]) -> Result<(String, i32)> {
             .iter()
             .skip(1)
             .all(|s| valid_name(s) && !s.starts_with("--")),
-        "Expected public Vault names only"
+        "Expected public Vault names only: letters, digits, `.`, `-` and `_`, no spaces. `dc-vault list --json` shows every entry and its fields"
     );
     let mut code = 0;
     let output = match words.as_slice() {

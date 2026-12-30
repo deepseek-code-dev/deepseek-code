@@ -743,6 +743,11 @@ impl ControlledPage {
                 reason: "invalid_target",
                 message: format!("{e:#}"),
             })?;
+            // A tab behind another one answers clicks seconds late and slows
+            // its timers. In someone else's browser, leave their tab in front.
+            if driver.ownership == cdp::Ownership::Browser {
+                let _ = driver.call("Page.bringToFront", json!({})).await;
+            }
             return Ok(json!({"attached": id}));
         }
         if op == "waitForPopup" {

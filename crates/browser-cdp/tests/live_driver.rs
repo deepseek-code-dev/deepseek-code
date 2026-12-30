@@ -338,3 +338,84 @@ async fn live_driver_confirms_a_late_navigation() {
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     page.close().await;
 }
+
+/// Reaching a control low in a tall frame scrolls the page around the frame:
+/// the click must still land on that control, at once.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_driver_acts_low_in_a_tall_frame() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = page(dir.path()).await;
+    let mut wrong = Vec::new();
+    for path in ["/tall-same", "/tall-cross"] {
+        page.run("goto", &json!({"url": site.url(path)}), BUDGET).await.unwrap();
+        let frames = json!([{"selector": "#f"}]);
+        page.run("waitFor", &json!({"selector": "#save", "frames": frames}), BUDGET).await.unwrap();
+        for (op, args) in [
+            ("click", json!({"selector": "#save", "frames": frames})),
+            ("fill", json!({"selector": "#first", "value": "above the view"})),
+            ("fill", json!({"selector": "#apt", "value": "12", "frames": frames})),
+            ("click", json!({"selector": "#save", "frames": frames})),
+            ("elementEvaluate", json!({"selector": "#t", "source": "e => e.textContent", "frames": [{"selector": "#f"}, {"selector": "#hidden"}]})),
+            ("click", json!({"selector": "#gone", "frames": frames})),
+        ] {
+            let started = std::time::Instant::now();
+            let result = page.run(op, &args, BUDGET).await;
+            let took = started.elapsed();
+            eprintln!("{path} {op} {} {took:?} {result:?}", args["selector"]);
+            if result.is_err() || took > Duration::from_secs(2) {
+                wrong.push(format!("{path} {op} {}: {result:?} in {took:?}", args["selector"]));
+            }
+            if args["selector"] == "#save" {
+                let out = page.run("textContent", &json!({"selector": "#out", "frames": frames}), BUDGET).await.unwrap();
+                eprintln!("   clicked: {out}");
+                if out.as_str().unwrap().contains("wrong") || !out.as_str().unwrap().contains("save") {
+                    wrong.push(format!("{path}: clicked {out}"));
+                }
+            }
+        }
+        // A loading layer over the frame takes the click: say so, send nothing.
+        page.run("goto", &json!({"url": site.url(path)}), BUDGET).await.unwrap();
+        page.run("waitFor", &json!({"selector": "#save", "frames": frames}), BUDGET).await.unwrap();
+        page.run("evaluate", &json!({"source": "() => { const d = document.createElement('div'); d.id = 'layer'; d.style = 'position:fixed;inset:0;z-index:99'; document.body.append(d) }"}), BUDGET).await.unwrap();
+        let covered = page.run("click", &json!({"selector": "#save", "frames": frames, "timeout": 600}), BUDGET).await;
+        if !matches!(&covered, Err(e) if e.reason() == "covered" && e.to_string().contains("div#layer")) {
+            wrong.push(format!("{path}: under a layer: {covered:?}"));
+        }
+        page.run("evaluate", &json!({"source": "() => document.getElementById('layer').remove()"}), BUDGET).await.unwrap();
+        // A frame that is replaced while a script still waits in it.
+        page.run("evaluate", &json!({"source": "() => { setTimeout(() => document.getElementById('f').remove(), 800) }"}), BUDGET).await.unwrap();
+        let started = std::time::Instant::now();
+        let result = page.run("elementEvaluate", &json!({"selector": "#save", "frames": frames, "source": "async () => { await new Promise(r => setTimeout(r, 3000)); return 1 }"}), BUDGET).await;
+        eprintln!("{path} replaced {:?} {result:?}", started.elapsed());
+        if started.elapsed() > Duration::from_secs(5) {
+            wrong.push(format!("{path}: a read in a removed frame took {:?}", started.elapsed()));
+        }
+    }
+    page.close().await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Going back to an earlier tab puts it in front: a hidden tab answers
+/// clicks seconds late and slows its timers.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_driver_returns_to_a_tab_in_front() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut page = page(dir.path()).await;
+    page.run("goto", &json!({"url": site.url("/tall-same")}), BUDGET).await.unwrap();
+    let first = page.target_id().unwrap();
+    page.run("newTab", &json!({}), BUDGET).await.unwrap();
+    page.run("goto", &json!({"url": site.url("/form")}), BUDGET).await.unwrap();
+    page.run("attach", &json!({"targetId": first}), BUDGET).await.unwrap();
+    let state = page.run("evaluate", &json!({"source": "() => document.visibilityState"}), BUDGET).await.unwrap();
+    let started = std::time::Instant::now();
+    page.run("click", &json!({"selector": "#wrong", "frames": [{"selector": "#f"}]}), BUDGET).await.unwrap();
+    let took = started.elapsed();
+    eprintln!("{state} click {took:?}");
+    page.close().await;
+    assert_eq!(state, json!("visible"));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}

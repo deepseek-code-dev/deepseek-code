@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+/// Command id → the session it was sent to and who waits for the reply.
+type Waiters = Arc<Mutex<HashMap<u64, (Option<String>, oneshot::Sender<Result<Value, String>>)>>>;
 
 pub(crate) struct Flat {
     out: mpsc::UnboundedSender<String>,
@@ -63,7 +64,7 @@ impl Flat {
                             };
                             if let Some(id) = message["id"].as_u64() {
                                 let waiter = read_waiters.lock().unwrap().remove(&id);
-                                if let Some(waiter) = waiter {
+                                if let Some((_, waiter)) = waiter {
                                     let reply = match message.get("error") {
                                         Some(error) => Err(error["message"]
                                             .as_str()
@@ -76,6 +77,8 @@ impl Flat {
                             } else if message["method"] == "Target.detachedFromTarget" {
                                 let gone = message["params"]["sessionId"].as_str().unwrap_or_default();
                                 read_sessions.lock().unwrap().retain(|_, s| s != gone);
+                                // No reply comes any more: end those waits now.
+                                read_waiters.lock().unwrap().retain(|_, (session, _)| session.as_deref() != Some(gone));
                             }
                         }
                         Some(Ok(_)) => {}
@@ -112,7 +115,7 @@ impl Flat {
             message["sessionId"] = json!(session);
         }
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().unwrap().insert(id, tx);
+        self.waiters.lock().unwrap().insert(id, (session.map(str::to_owned), tx));
         self.out
             .send(message.to_string())
             .map_err(|_| anyhow!("the frame connection is closed"))?;
@@ -127,6 +130,7 @@ impl Flat {
                 }
                 Err(anyhow!(error))
             }
+            Ok(Err(_)) if session.is_some() && self.alive() => Err(anyhow!("Frame was detached")),
             Ok(Err(_)) => Err(anyhow!("the frame connection is closed")),
             Err(_) => {
                 self.waiters.lock().unwrap().remove(&id);

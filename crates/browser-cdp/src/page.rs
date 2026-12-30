@@ -228,7 +228,7 @@ struct World {
 }
 
 // Restore the caller's scope even if a read is cancelled mid-frame.
-struct RestoreScope<'a>(&'a Driver, Option<extras::Scope>);
+pub(super) struct RestoreScope<'a>(&'a Driver, Option<extras::Scope>);
 
 impl Drop for RestoreScope<'_> {
     fn drop(&mut self) {
@@ -520,8 +520,9 @@ impl Driver {
         editable: bool,
     ) -> OpResult<(World, String, f64, f64)> {
         let deadline = Instant::now() + timeout;
-        let mut last;
+        let mut last = "";
         let mut detail = String::new();
+        let mut centered = false;
         loop {
             let attempt = async {
                 let world = self.world().await?;
@@ -546,10 +547,17 @@ impl Driver {
                     }
                     return Ok(Err(("not_editable", String::new())));
                 }
-                if !editable {
+                // In view but covered, as under a fixed header: try the middle once.
+                if last == "covered" && !centered {
+                    centered = true;
+                    let _ = self.helper(&world, Some(&element), "center", &[], true).await;
+                } else {
                     let _ = self
                         .call("DOM.scrollIntoViewIfNeeded", json!({"objectId": element}))
                         .await;
+                }
+                if !self.relocate_scope().await {
+                    return Ok(Err(("not_visible", String::new())));
                 }
                 let quads = self
                     .call("DOM.getContentQuads", json!({"objectId": element}))
@@ -596,6 +604,9 @@ impl Driver {
                 if let Some(blocked) = self.scoped_frame().and_then(|s| s.blocked) {
                     return Ok(Err(("covered", format!("the frame is behind {blocked}"))));
                 }
+                if let Some(over) = self.over_frames(x, y).await? {
+                    return Ok(Err(("covered", format!("{over} over its frame"))));
+                }
                 Ok(Ok(Ok((world, element, x, y))))
             };
             match attempt.await {
@@ -634,13 +645,49 @@ impl Driver {
         }
     }
 
+    /// The browser hands the mouse to a frame of another process only once it
+    /// has drawn the frame where it now is; until then a click is lost
+    /// without an error. A movement changes nothing: send it until it arrives.
+    async fn mouse_reaches_frame(
+        &self,
+        world: &World,
+        selector: &Spec,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    ) -> OpResult<()> {
+        if self.scoped_frame().is_none_or(|scope| scope.session.is_none()) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        self.helper(world, None, "watchMouse", &[], true).await?;
+        let mut aside = 1.0;
+        loop {
+            self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x + aside, "y": y}))
+                .await
+                .map_err(cdp_failed)?;
+            aside = 1.0 - aside;
+            if self.helper(world, None, "mouseSeen", &[], true).await?["value"] == true {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(OpError::failed(
+                    "covered",
+                    format!("the frame around {selector:?} does not get the mouse (waited {} ms; nothing was clicked)", timeout.as_millis()),
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     pub(crate) async fn click(
         &self,
         selector: &Spec,
         nth: Option<i64>,
         timeout: Duration,
     ) -> OpResult<Value> {
-        let (_world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        let (world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        self.mouse_reaches_frame(&world, selector, x, y, timeout).await?;
         // From here on the page may react, so any failure is an unknown outcome.
         let mouse = |kind: &'static str| json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": if kind == "mousePressed" { 1 } else { 0 }, "clickCount": 1});
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
@@ -1684,7 +1731,8 @@ impl Driver {
         nth: Option<i64>,
         timeout: Duration,
     ) -> OpResult<Value> {
-        let (_world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        let (world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        self.mouse_reaches_frame(&world, selector, x, y, timeout).await?;
         self.call(
             "Input.dispatchMouseEvent",
             json!({"type": "mouseMoved", "x": x, "y": y}),
@@ -1707,7 +1755,8 @@ impl Driver {
         timeout: Duration,
         count: u32,
     ) -> OpResult<Value> {
-        let (_world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        let (world, _element, x, y) = self.ready_point(selector, nth, timeout, false).await?;
+        self.mouse_reaches_frame(&world, selector, x, y, timeout).await?;
         let mut events = vec![json!({"type": "mouseMoved", "x": x, "y": y})];
         for n in 1..=count {
             for kind in ["mousePressed", "mouseReleased"] {
@@ -2315,6 +2364,7 @@ impl Driver {
                 ));
             }
             // Inside a frame the box is relative to the frame's own viewport.
+            self.relocate_scope().await;
             let (ox, oy) = self.scoped_frame().map(|s| s.offset).unwrap_or((0.0, 0.0));
             params["clip"] = json!({"x": r["x"].as_f64().unwrap_or(0.0) + ox + sx, "y": r["y"].as_f64().unwrap_or(0.0) + oy + sy, "width": w, "height": h, "scale": 1});
             // Capturing beyond the viewport resizes it, which blanks frames

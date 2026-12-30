@@ -54,9 +54,24 @@ const DIALOGS: &str = r#"<!doctype html><title>dialogs</title>
 <button id=popup onclick="window.open('/form')">popup</button>
 <a id=download href="/file.bin" download>download</a>"#;
 
+/// A frame taller than the window under a fixed header, as payment forms are:
+/// reaching its last button scrolls the page around it.
+const TALL_SAME: &str = r#"<!doctype html><meta charset=utf-8><title>tall</title>
+<style>body{margin:0}header{position:fixed;top:0;left:0;right:0;height:60px;background:#ccc;z-index:9}iframe{border:0;width:500px;height:1800px;display:block}</style>
+<header>header</header><div id=bg style="padding:80px 40px"><input id=first aria-label="Contact name" style="display:block;margin-bottom:900px">
+<iframe id=f src="/tall-inner"></iframe></div>"#;
+
+const TALL_INNER: &str = r#"<!doctype html><meta charset=utf-8><style>body{margin:0;height:1780px;position:relative}button{position:absolute;left:20px;width:90px;height:30px}</style>
+<button id=wrong style="top:20px" onclick="out.textContent+='wrong '">Wrong</button>
+<button id=save style="top:1700px" onclick="out.textContent+='save '">Save</button>
+<button id=gone style="top:1650px" onclick="parent.postMessage('x','*');location.href='about:blank'">Leave</button>
+<input id=apt style="position:absolute;top:1600px;left:20px"><p id=out></p>
+<iframe id=hidden style="display:none" srcdoc="<p id=t>inner text</p>"></iframe>"#;
+
 pub fn start() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let port = listener.local_addr().unwrap().port();
     let submissions = Arc::new(AtomicUsize::new(0));
     let last_body = Arc::new(Mutex::new(String::new()));
     let (count, last) = (submissions.clone(), last_body.clone());
@@ -95,8 +110,13 @@ pub fn start() -> Site {
                     std::thread::sleep(std::time::Duration::from_secs(60));
                     ("text/html", b"<title>slow</title>".to_vec())
                 } else {
+                    // `localhost` is another site than 127.0.0.1.
+                    let tall_cross = TALL_SAME.replace("/tall-inner", &format!("http://localhost:{port}/tall-inner"));
                     let page = match path.as_str() {
                         "/covered" => COVERED,
+                        "/tall-same" => TALL_SAME,
+                        "/tall-cross" => &tall_cross,
+                        "/tall-inner" => TALL_INNER,
                         "/swap" => SWAP,
                         "/dialogs" => DIALOGS,
                         "/file.bin" => "binary",

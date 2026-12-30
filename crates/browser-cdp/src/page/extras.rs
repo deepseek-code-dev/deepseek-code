@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const NET_LOG: usize = 1000;
@@ -47,6 +47,9 @@ pub(crate) struct Scope {
     /// What keeps a person from using the frame (an open modal dialog of
     /// the page around it), if anything.
     pub(crate) blocked: Option<String>,
+    /// The `<iframe>` element, as an object of `parent` (or of the page).
+    pub(crate) owner: String,
+    pub(crate) parent: Option<Arc<Scope>>,
 }
 
 /// Shared state that the page's event watchers fill.
@@ -895,10 +898,11 @@ impl Driver {
             .ok()
             .and_then(|v| v["value"].as_str().map(str::to_owned))
             .or_else(|| self.scoped_frame().and_then(|s| s.blocked));
-        let quads = self
-            .call("DOM.getBoxModel", json!({"objectId": element}))
-            .await
-            .map_err(cdp_failed)?;
+        // A frame that is not shown has no box; its document can still be read.
+        let quads = match self.call("DOM.getBoxModel", json!({"objectId": element})).await {
+            Err(_) if scroll => Value::Null,
+            quads => quads.map_err(cdp_failed)?,
+        };
         let content = &quads["model"]["content"];
         let current = self.scoped_frame();
         let (session, base) = current
@@ -922,6 +926,8 @@ impl Driver {
                 session,
                 base,
                 blocked,
+                owner: element.to_owned(),
+                parent: current.map(Arc::new),
             });
             return Ok(());
         }
@@ -950,8 +956,72 @@ impl Driver {
             session: Some(own),
             base: offset,
             blocked,
+            owner: element.to_owned(),
+            parent: current.map(Arc::new),
         });
         Ok(())
+    }
+
+    /// Measures again where the scope's frames are. Scrolling to something in
+    /// a frame also scrolls the pages around it. False when a frame has no
+    /// box or went away.
+    pub(super) async fn relocate_scope(&self) -> bool {
+        let Some(innermost) = self.scoped_frame() else {
+            return true;
+        };
+        let restore = crate::page::RestoreScope(self, Some(innermost.clone()));
+        let mut path = vec![innermost.clone()];
+        while let Some(parent) = path[path.len() - 1].parent.clone() {
+            path.push((*parent).clone());
+        }
+        let mut outer: Option<Scope> = None;
+        for mut scope in path.into_iter().rev() {
+            *self.extras.scope.lock().unwrap() = outer.clone();
+            let Ok(quads) = self
+                .call("DOM.getBoxModel", json!({"objectId": scope.owner}))
+                .await
+            else {
+                return false;
+            };
+            let content = &quads["model"]["content"];
+            let (Some(x), Some(y)) = (content[0].as_f64(), content[1].as_f64()) else {
+                return false;
+            };
+            let (session, base) = outer
+                .as_ref()
+                .map(|s| (s.session.clone(), s.base))
+                .unwrap_or((None, (0.0, 0.0)));
+            scope.offset = (base.0 + x, base.1 + y);
+            scope.base = if scope.session == session { base } else { scope.offset };
+            scope.parent = outer.map(Arc::new);
+            outer = Some(scope);
+        }
+        drop(restore);
+        *self.extras.scope.lock().unwrap() = outer;
+        true
+    }
+
+    /// What lies over the scope's frames at a point of the top page, if
+    /// anything: a header, a loading layer, or the page's edge while it is
+    /// still scrolling.
+    pub(super) async fn over_frames(&self, x: f64, y: f64) -> OpResult<Option<String>> {
+        let mut scope = self.scoped_frame();
+        let _restore = crate::page::RestoreScope(self, scope.clone());
+        while let Some(inner) = scope {
+            let outer = inner.parent.as_deref().cloned();
+            let (ox, oy) = outer.as_ref().map(|s| s.offset).unwrap_or((0.0, 0.0));
+            *self.extras.scope.lock().unwrap() = outer.clone();
+            let world = self.world().await?;
+            let hit = self
+                .helper(&world, Some(&inner.owner), "hits", &[json!(x - ox), json!(y - oy)], true)
+                .await?["value"]
+                .clone();
+            if hit["ok"] != true {
+                return Ok(Some(hit["covering"].as_str().unwrap_or("").to_owned()));
+            }
+            scope = outer;
+        }
+        Ok(None)
     }
 
     /// Every frame of the page, nested ones and frames of other sites

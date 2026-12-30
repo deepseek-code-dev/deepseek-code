@@ -611,5 +611,8 @@
       clearCookies: (filter) => op('clearCookies', { filter: optionsOf(filter) }).then(() => undefined),
     }), enumerable: true },
     expect: { value: (subject) => expectOf(subject), enumerable: true },
+    URL: { value: function URL() {
+      throw new BrowserError('unsupported', 'URL is not available in Browser scripts; read the parts in the page, such as page.evaluate(() => location.pathname) or page.evaluate(u => new URL(u, location.href).pathname, address)');
+    } },
   });
 })();
