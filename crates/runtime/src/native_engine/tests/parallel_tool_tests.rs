@@ -563,6 +563,116 @@ async fn image_reads_preserve_content_with_legacy_text_only_metadata() {
     assert!(content.has_images());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn browser_startup_causes_reach_model_before_binding() {
+    // Isolate DISPLAY and endpoint settings from other tests. No Chrome starts.
+    const CHILD: &str = "DC_BROWSER_STARTUP_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DEEPSEEK_CODE_BROWSER_CDP_ENDPOINT")
+            .env_remove("DEEPSEEK_CODE_BROWSER_NATIVE_HEADLESS")
+            .env_remove("DEEPSEEK_CODE_BROWSER_BACKEND")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let layout = crate::data_layout::DataLayout::from_root(root);
+    let state = layout.state_dir("browser-native");
+    let mut engine = executor(root)
+        .with_search_config_path(layout.config_file("settings.json"))
+        .with_goal_state(Arc::new(
+            crate::db::session_store::Stores::open(root).unwrap(),
+        ))
+        .with_vault_frontend(true);
+    let (tx, _rx) = mpsc::channel(64);
+    engine.event_tx = tx;
+    let profile = state.join("profiles/test");
+    std::fs::create_dir_all(&profile).unwrap();
+    let pid = std::process::id();
+    let lock = profile.join("SingletonLock");
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    std::os::unix::fs::symlink(format!("{}-{pid}", host.trim()), &lock).unwrap();
+    for (mut input, display, busy, cli) in [
+        (json!({}), true, false, false),
+        (json!({"profile":"test","display":":1"}), false, true, false),
+        (json!({"profile":"test"}), true, true, false),
+        (json!({"session":"missing"}), false, false, true),
+    ] {
+        input["code"] = json!("return await page.title()");
+        input["output"] = json!("compact");
+        let result = engine
+            .run_builtin("Browser", &input, "open", root.to_str().unwrap(), true)
+            .await;
+        let (text, failed) = engine.finish_builtin("Browser", &input, "open", result);
+        assert!(failed, "{text}");
+        let (cause, _) = text
+            .split_once("Task binding:")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(cause.contains("No display is available"), display, "{text}");
+        assert_eq!(cause.contains("PROFILE_BUSY"), busy, "{text}");
+        assert_eq!(cause.contains("SESSION_NOT_RUNNING"), cli, "{text}");
+        if busy {
+            assert!(
+                cause.contains(&format!("process {pid}")) && cause.contains("Ask the user"),
+                "{text}"
+            );
+        }
+    }
+    assert!(lock.is_symlink());
+    use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
+    let vault = Vault::open(root).unwrap();
+    vault.initialize(Some("fixture passphrase")).unwrap();
+    let secret = "fixture-native-secret";
+    vault
+        .save(
+            &Entry {
+                name: "login".into(),
+                fields: vec!["token".into()],
+                enabled: true,
+                ..Entry::default()
+            },
+            &Fields::from([("token".into(), Zeroizing::new(secret.to_owned()))]),
+        )
+        .unwrap();
+    let input = json!({"profile":"test", "code":"return browserUse.args.t", "args":{"t":"vault://login/token", "value":"private-fixture"}});
+    let result = engine
+        .run_builtin("Browser", &input, "vault", root.to_str().unwrap(), true)
+        .await;
+    let (text, failed) = engine.finish_builtin("Browser", &input, "vault", result);
+    assert!(failed && text.contains("withheld"), "{text}");
+    assert!(
+        !text.contains("private-fixture")
+            && !text.contains("login/token")
+            && !text.contains("PROFILE_BUSY")
+    );
+    let input = json!({"ensure_page":false, "code":"throw new Error(browserUse.args.t)", "args":input["args"]});
+    let result = engine
+        .run_builtin("Browser", &input, "throw", root.to_str().unwrap(), true)
+        .await;
+    let (text, failed) = engine.finish_builtin("Browser", &input, "throw", result);
+    assert!(
+        failed
+            && text.contains("message is withheld")
+            && !text.contains(secret)
+            && !text.contains("private-fixture")
+    );
+}
+
 #[tokio::test]
 async fn browser_screenshot_attaches_image_without_requiring_read() {
     // What the Browser tool returns with attach_images: its text and the

@@ -315,7 +315,11 @@ impl Output {
 
 /// How this host opens a page: a configured CDP endpoint (local or remote)
 /// gets a new tab; otherwise a Chrome this host launches.
-fn opener(display: Option<&str>) -> Result<session::Opener> {
+fn opener(
+    display: Option<&str>,
+    paths: &Paths,
+    profile: Option<&session::ProfileChoice>,
+) -> Result<session::Opener> {
     if let Some(endpoint) = browser_use_rs::Endpoint::from_env()? {
         ensure!(display.is_none(), "display cannot change a configured CDP browser; no script sent");
         return Ok(session::Opener::Attach {
@@ -323,15 +327,103 @@ fn opener(display: Option<&str>) -> Result<session::Opener> {
             timeout: Duration::from_secs(30),
         });
     }
+    let headless = display.is_none() && std::env::var(HEADLESS_ENV).is_ok_and(|v| v == "1");
+    let mut blockers = Vec::new();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if !headless
+        && display.is_none()
+        && !["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    {
+        blockers.push("No display is available (DISPLAY or WAYLAND_DISPLAY). Use display only for a verified local X11 desktop or session to attach to a running browser-use session.".to_owned());
+        #[cfg(target_os = "linux")]
+        if let Some(candidate) = desktop_display(Path::new("/proc")) {
+            blockers.push(format!(
+                "Desktop candidate: display:\"{candidate}\". Verify with the user before use."
+            ));
+        }
+    }
+    if let Some(session::ProfileChoice::Named(name)) = profile {
+        if session::profile_in_use(paths, name) {
+            blockers.push(session::profile_busy_message(&paths.profiles, name));
+        }
+    }
+    ensure!(blockers.is_empty(), "{}", blockers.join("\n"));
     let mut options = browser_use_rs::LaunchOptions::discover()?;
     options.display = display.map(str::to_owned);
-    options.headless = display.is_none() && std::env::var(HEADLESS_ENV).is_ok_and(|v| v == "1");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    ensure!(
-        options.headless || display.is_some() || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())),
-        "No display is available (DISPLAY or WAYLAND_DISPLAY). Use display for a verified local X11 desktop or session to attach to a running browser-use session. No page was opened and no script sent"
-    );
+    options.headless = headless;
     Ok(session::Opener::Launch(options))
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_display(proc: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = rustix::process::geteuid().as_raw();
+    let mut candidate = None;
+    for entry in std::fs::read_dir(proc).ok()?.flatten() {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_err()
+            || !entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == uid)
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(exe) = std::fs::read_link(dir.join("exe")) else {
+            continue;
+        };
+        if !matches!(
+            exe.file_name().and_then(|n| n.to_str()),
+            Some(
+                "xfce4-session"
+                    | "gnome-session"
+                    | "gnome-session-binary"
+                    | "ksmserver"
+                    | "mate-session"
+            )
+        ) {
+            continue;
+        }
+        let Ok(env) = std::fs::read(dir.join("environ")) else {
+            continue;
+        };
+        for field in env.split(|b| *b == 0) {
+            let Some(n) = field.strip_prefix(b"DISPLAY=:") else {
+                continue;
+            };
+            if (1..=5).contains(&n.len()) && n.iter().all(u8::is_ascii_digit) {
+                let value = format!(":{}", std::str::from_utf8(n).ok()?);
+                if candidate.as_ref().is_some_and(|prev| prev != &value) {
+                    return None;
+                }
+                candidate = Some(value);
+            }
+        }
+    }
+    candidate
+}
+
+// The tool loop displays only the outer message. Flatten startup failures here,
+// before any script runs, never including dynamic details for protected calls.
+fn startup_error(
+    mode: Mode,
+    stage: &str,
+    cause: anyhow::Error,
+    root: &Path,
+    session: &str,
+) -> anyhow::Error {
+    if mode != Mode::Plain {
+        return failure(
+            None,
+            format!("{stage}; no script sent. Details withheld for this protected call."),
+        );
+    }
+    failure(
+        None,
+        format!(
+            "{stage}: {cause:#}\nNo script sent.\n{}",
+            binding_hint(root, session)
+        ),
+    )
 }
 
 #[cfg(unix)]
@@ -639,7 +731,13 @@ async fn call(
             ))
         }
         Err(OpenError::Failed(e)) => {
-            return Err(e.context("Cannot open the native Browser session; no script sent"))
+            return Err(startup_error(
+                mode,
+                "Cannot open the native Browser session",
+                e,
+                root,
+                session,
+            ))
         }
     };
     let id = controller.id;
@@ -672,22 +770,28 @@ async fn call(
             "No attached page. Connect first with session and a plain status call; no script sent");
         #[cfg(unix)]
         {
-            let page = connect_cli(&paths, name).await.context("Cannot attach CLI session; no script sent")?;
+            let page = connect_cli(&paths, name)
+                .await
+                .map_err(|e| startup_error(mode, "Cannot attach CLI session", e, root, session))?;
             *controller.slot.lock().await = Some(page);
             notes.extend(controller.take_lost());
         }
         #[cfg(not(unix))]
         anyhow::bail!("Local CLI session {name} needs Unix; no script sent");
     } else if ensure_page {
-        let options = opener(display).with_context(|| binding_hint(root, session))?;
+        let options = opener(display, &paths, profile.as_ref())
+            .map_err(|e| startup_error(mode, "Could not open a native page", e, root, session))?;
         match controller.ensure_page_with(&options, profile).await {
             Ok(Some(note)) => notes.push(note),
             Ok(None) => {}
             Err(e) => {
-                return Err(e.context(format!(
-                    "{}\nCould not open a native page; no script sent",
-                    bound(id)
-                )))
+                return Err(startup_error(
+                    mode,
+                    "Could not open a native page",
+                    e,
+                    root,
+                    session,
+                ))
             }
         }
     } else {
@@ -765,7 +869,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
                     "Sign-in outcome unknown. Do not resubmit the link.".into(),
                 ));
             }
-            let check = sign_in_note(&controller).await;
+            let check = sign_in_note(&controller, None).await;
             return Ok(Value::String(format!(
                 "{}\nLogin link opened once. {check}",
                 bound(id)
@@ -778,9 +882,14 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
         }
         Mode::Plain => {}
     }
-    if let Some(page) = controller.slot.lock().await.as_mut() {
+    let login_mark = controller.slot.lock().await.as_mut().and_then(|page| {
         page.take_captures();
-    }
+        if mode == Mode::Vault {
+            page.login_mark()
+        } else {
+            None
+        }
+    });
     let outcome = script::run(
         controller.slot.clone(),
         &code,
@@ -827,7 +936,7 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
                         )
                     })
                     .unwrap_or_default();
-                format!("{step}The message is withheld because args used the Vault. Check the page before any retry.")
+                format!("{step}The message is withheld because args used the Vault.")
             }
             Err(ScriptFailure::NotRun(_)) => {
                 "The script was not run. The message is withheld because args used the Vault.".to_owned()
@@ -841,7 +950,10 @@ VAULT_EXTENSIONS: this browser runs extensions that could read what is typed on 
             }
         };
         let ok = outcome.is_ok();
-        let look = sign_in_note(&controller).await;
+        let mark = login_mark
+            .as_ref()
+            .filter(|_| matches!(&outcome, Err(ScriptFailure::Failed { .. })));
+        let look = sign_in_note(&controller, mark).await;
         let mut lines = notes;
         lines.push(format!("{note} {look}"));
         if output == Output::Compact {
@@ -1074,7 +1186,7 @@ fn mask_value(value: &mut Value) {
 
 /// What the page shows after a sign-in step, in fixed words: whether a
 /// person must complete a check, never the URL or page text.
-async fn sign_in_note(controller: &session::NativeSession) -> String {
+async fn sign_in_note(controller: &session::NativeSession, mark: Option<&(String, u64)>) -> String {
     let mut slot = controller.slot.lock().await;
     let Some(page) = slot.as_mut() else {
         return "The page is gone.".into();
@@ -1085,6 +1197,15 @@ async fn sign_in_note(controller: &session::NativeSession) -> String {
         .await
         .ok()
         .and_then(|v| v["state"].as_str().map(str::to_owned));
+    if let Some(mark) = mark {
+        if matches!(
+            state.as_deref(),
+            Some("account_required" | "credentials_required" | "password_required")
+        ) && page.login_rejected_since(mark).await
+        {
+            return "The site rejected this sign-in (HTTP 403 or 429). Do not retry. Ask the user to handle sign-in in the browser window.".into();
+        }
+    }
     match state.as_deref() {
         Some("human_verification_required") => "Sign-in state: human_verification_required. Tell the user to complete it in the browser window, then call browserUse.resumeAfterVerification() in a new call.".into(),
         Some("browser_rejected") => "Sign-in state: browser_rejected. Do not retry credentials. Ask the user to sign in manually in a supported regular browser without remote debugging.".into(),
@@ -1278,6 +1399,29 @@ mod tests {
             "no lock, binding or profile: {:?}",
             files(dir.path())
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn desktop_candidate_requires_one_local_desktop_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc = tmp.path();
+        for (id, exe, display) in [
+            (1, "shell", ":7"),
+            (2, "xfce4-session", "host:8"),
+            (3, "gnome-session-binary", ":2"),
+            (4, "xfce4-session", ":3"),
+        ] {
+            let dir = proc.join(id.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+            std::fs::write(
+                dir.join("environ"),
+                format!("OTHER=value\0DISPLAY={display}\0"),
+            )
+            .unwrap();
+            assert_eq!(desktop_display(proc).as_deref(), (id == 3).then_some(":2"));
+        }
     }
 
     #[test]

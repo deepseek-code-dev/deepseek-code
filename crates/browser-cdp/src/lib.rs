@@ -519,6 +519,25 @@ impl ControlledPage {
         self.driver.as_ref()?.origin().await
     }
 
+    pub fn login_mark(&self) -> Option<(String, u64)> {
+        Some((
+            self.target_id()?,
+            self.driver.as_ref()?.network_mark().as_u64()?,
+        ))
+    }
+
+    /// Never expose network data to a protected script's caller.
+    pub async fn login_rejected_since(&self, mark: &(String, u64)) -> bool {
+        let Some(driver) = self.driver.as_ref() else {
+            return false;
+        };
+        driver.target_id() == mark.0
+            && self
+                .origin()
+                .await
+                .is_some_and(|origin| driver.login_rejected_since(mark.1, &origin))
+    }
+
     /// Runs one operation. `budget` is what is left of the script's time.
     /// With `frames`, the operation acts inside that chain of iframes.
     pub async fn run(

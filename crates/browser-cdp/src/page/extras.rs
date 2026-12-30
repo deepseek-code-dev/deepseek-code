@@ -72,6 +72,65 @@ pub(crate) struct Extras {
     pub(crate) locator_wait_ms: AtomicU64,
 }
 
+// Inspect only the last same-origin login POST in this script. A response
+// alone (including one for a request from an earlier turn) is not evidence.
+fn login_rejected(net: &VecDeque<Value>, since: u64, origin: &str) -> bool {
+    let recent = || net.iter().rev().filter(|e| e["seq"].as_u64() > Some(since));
+    let Some(req) = recent().find(|e| {
+        e["kind"] == "request"
+            && e["method"] == "POST"
+            && e["id"].is_string()
+            && matches!(e["resourceType"].as_str(), Some("XHR" | "Fetch"))
+            && e["url"]
+                .as_str()
+                .and_then(|s| url::Url::parse(s).ok())
+                .is_some_and(|url| {
+                    matches!(url.scheme(), "http" | "https")
+                        && url.origin().ascii_serialization() == origin
+                        && matches!(
+                            url.path().trim_end_matches('/').rsplit('/').next(),
+                            Some("login" | "signin" | "sign-in")
+                        )
+                })
+    }) else {
+        return false;
+    };
+    recent()
+        .find(|e| e["kind"] == "response" && e["id"] == req["id"])
+        .is_some_and(|res| {
+            res["url"] == req["url"] && matches!(res["status"].as_f64(), Some(403.0 | 429.0))
+        })
+}
+
+#[test]
+fn login_rejection_requires_recent_matching_same_origin_post() {
+    let origin = "https://example.test";
+    let url = "https://example.test/api/login?ignored=private";
+    let mut net = VecDeque::from([
+        json!({"seq":1,"id":"a","kind":"request","method":"POST","resourceType":"Fetch","url":url}),
+        json!({"seq":2,"id":"a","kind":"response","status":403,"url":url}),
+    ]);
+    assert!(login_rejected(&net, 0, origin));
+    net[1]["status"] = json!(429.0);
+    assert!(login_rejected(&net, 0, origin));
+    assert!(!login_rejected(&net, 1, origin));
+    assert!(!login_rejected(&net, 0, "https://other.test"));
+    for (i, key, value) in [
+        (0, "method", json!("GET")),
+        (1, "id", json!("b")),
+        (1, "status", json!(200)),
+        (1, "url", json!(origin)),
+    ] {
+        let mut other = net.clone();
+        other[i][key] = value;
+        assert!(!login_rejected(&other, 0, origin));
+    }
+    for e in &mut net {
+        e["url"] = json!("https://example.test/analytics?name=login");
+    }
+    assert!(!login_rejected(&net, 0, origin));
+}
+
 impl Extras {
     fn next(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::SeqCst) + 1
@@ -384,6 +443,10 @@ impl Driver {
 
     pub(crate) fn network_mark(&self) -> Value {
         json!(self.extras.seq.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn login_rejected_since(&self, since: u64, origin: &str) -> bool {
+        login_rejected(&self.extras.net.lock().unwrap(), since, origin)
     }
 
     /// The first request or response after `since` whose URL matches.

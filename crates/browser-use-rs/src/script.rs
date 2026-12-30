@@ -406,6 +406,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn help_topics_match_overview_without_page() {
+        let done = go("return [browserUse.help().topics, browserUse.help('topics')]")
+            .await
+            .unwrap();
+        let topics = done.result[1].as_array().unwrap();
+        assert!(topics.contains(&json!("signin")));
+        for topic in topics {
+            assert!(done.result[0]
+                .as_str()
+                .unwrap()
+                .contains(topic.as_str().unwrap()));
+        }
+        for key in ["unknown", "constructor"] {
+            assert!(go(&format!("return browserUse.help('{key}')"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("help topics:"));
+        }
+    }
+
+    #[tokio::test]
     async fn help_args_and_logs_need_no_page() {
         let done = go(
             "console.log('hi', {a: 1}); return {help: browserUse.help(), q: browserUse.args.q};",

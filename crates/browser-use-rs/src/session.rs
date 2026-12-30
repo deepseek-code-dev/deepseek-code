@@ -338,6 +338,42 @@ pub fn profile_in_use(paths: &Paths, name: &str) -> bool {
     in_use(&paths.profiles, name)
 }
 
+/// Report the Chrome owner when available. During startup only the
+/// launcher's advisory lock may exist; never infer a PID from a stale file.
+pub fn profile_busy_message(root: &Path, name: &str) -> String {
+    let owner = crate::chrome::profile_owner(&root.join(name))
+        .map(|pid| format!("Chrome (process {pid})"))
+        .or_else(|| launcher_owner(&root.join(format!("{name}.lock"))))
+        .unwrap_or_else(|| "another browser session (owner PID unavailable)".into());
+    format!("PROFILE_BUSY: the profile {name} is in use by {owner}. Ask the user to close that browser window; do not close it yourself or remove locks.")
+}
+
+#[cfg(target_os = "linux")]
+fn launcher_owner(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::symlink_metadata(path).ok()?;
+    let key = format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(file.dev()),
+        libc::minor(file.dev()),
+        file.ino()
+    );
+    std::fs::read_to_string("/proc/locks")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.nth(4)?.parse::<u32>().ok()?;
+            (fields.next()? == key && pid > 0)
+                .then(|| format!("the profile launcher (process {pid})"))
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn launcher_owner(_: &Path) -> Option<String> {
+    None
+}
+
 fn in_use(root: &Path, name: &str) -> bool {
     if crate::chrome::profile_owner(&root.join(name)).is_some() {
         return true;
@@ -377,9 +413,7 @@ pub fn lock_profile(root: &Path, name: &str) -> Result<File> {
     match lock.try_lock() {
         Ok(()) if crate::chrome::profile_owner(&dir).is_none() => Ok(lock),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-        _ => anyhow::bail!(
-            "PROFILE_BUSY: the profile {name} is in use; close its browser or use another profile (no script sent)"
-        ),
+        _ => anyhow::bail!("{} (no script sent)", profile_busy_message(root, name)),
     }
 }
 

@@ -472,7 +472,7 @@
 
   const HELP = freeze({
     backend: 'native',
-    topics: 'call browserUse.help(topic) with one of: snapshot, locators, actions, waiting, frames, network, events, extensions, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses',
+    topics: 'call browserUse.help(topic) with one of: ' + Object.keys(TOPICS).join(', '),
     page: SUPPORTED.page.split(', '),
     locator: SUPPORTED.locator.split(', '),
     browserUse: SUPPORTED.browserUse.split(', '),
@@ -493,9 +493,10 @@
     // help() is the overview; help('frames') and the other TOPICS explain one area.
     help: (topic) => {
       if (topic === undefined) return HELP;
-      const text = TOPICS[StringCtor(topic)];
-      if (text === undefined) throw new BrowserError('invalid_argument', 'help topics: ' + Object.keys(TOPICS).join(', '));
-      return text;
+      if (topic === 'topics') return Object.keys(TOPICS);
+      const key = StringCtor(topic);
+      if (!Object.keys(TOPICS).includes(key)) throw new BrowserError('invalid_argument', 'help topics: ' + Object.keys(TOPICS).join(', '));
+      return TOPICS[key];
     },
     close: (options) => {
       const { closeBrowser } = optionsOf(options);
