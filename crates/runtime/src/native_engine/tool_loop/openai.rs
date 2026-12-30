@@ -605,7 +605,7 @@ impl ToolLoopExecutor {
                                 "Stream chunk error: {}",
                                 diagnostic
                             );
-                            if replay && !state.recovery_used {
+                            if replay && replacement.is_none() {
                                 let request_id = request_trace.started()["id"]
                                     .as_str()
                                     .unwrap_or_default()
@@ -650,7 +650,6 @@ impl ToolLoopExecutor {
                                     openai_tool_args.clear();
                                     return Ok(Break((full_text, Some("interrupted".to_string()))));
                                 }
-                                state.recovery_used = true;
                                 replacement = Some((request_id, remaining));
                                 continue 'attempt;
                             }
@@ -779,7 +778,7 @@ impl ToolLoopExecutor {
                                         reasoning,
                                         post_content_recovery
                                             || (codex
-                                                && !state.recovery_used
+                                                && replacement.is_none()
                                                 && assistant_content.is_none()),
                                     )
                                     .await;

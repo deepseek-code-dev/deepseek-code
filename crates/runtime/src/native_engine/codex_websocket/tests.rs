@@ -1177,6 +1177,19 @@ async fn cancellation_drop_and_parked_socket_lifetime() {
 }
 
 #[tokio::test]
+async fn buffered_tool_after_reasoning_outlives_short_websocket_idle() {
+    let mut events = tool(0);
+    events.insert(1, json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}));
+    events.insert(3, json!("buffer_next_item"));
+    let server = Server::start(None, vec![events]).await;
+    let output = super::super::stream_retry::TEST_STREAM_IDLE
+        .scope(Duration::from_secs(1), run(&provider(&server), &opts(), body()))
+        .await;
+    assert!(output.contains("Read"));
+    assert!(server.log.lock().unwrap().sends[0].socket.is_some());
+}
+
+#[tokio::test]
 async fn silent_body_hits_existing_ninety_second_idle_deadline() {
     let server = Server::start(
         None,

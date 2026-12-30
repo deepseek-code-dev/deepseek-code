@@ -971,6 +971,14 @@ fn into_response(
         }
         let mut next = first;
         while let Some(mut event) = next.take() {
+            // BodyIdle owns the 90s content deadline on both transports. A
+            // competing socket timer would mask its typed stall diagnostic.
+            // Also bound private reasoning that hasn't armed BodyIdle yet.
+            let read_idle = if super::stream_retry::after_reasoning(&event) {
+                idle.min(super::stream_retry::REASONING_GAP_TIMEOUT)
+            } else {
+                idle
+            };
             let frame = framed(&event);
             match event["type"].as_str() {
                 Some("response.completed") => {
@@ -1002,7 +1010,7 @@ fn into_response(
             }
             yield frame;
             loop {
-                let frame = timeout(idle, read(&mut connection.socket)).await
+                let frame = timeout(read_idle, read(&mut connection.socket)).await
                     .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
                 match &frame {
                     Ok(Frame::Closed) => pool.lost(&id, &key, "stream_closed"),

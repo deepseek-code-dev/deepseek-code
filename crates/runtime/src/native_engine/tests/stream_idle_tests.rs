@@ -39,6 +39,11 @@ async fn run_turn(responses: bool, stall: bool) {
         let args = args.clone();
         async move {
             let body = async_stream::stream! {
+                if responses {
+                    yield Ok::<_, std::io::Error>(data(json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"})));
+                    yield Ok(data(json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"rs"}})));
+                    tokio::time::sleep(IDLE + IDLE / 3).await;
+                }
                 let text = if first { "starting" } else { "finished" };
                 yield Ok::<_, std::io::Error>(if responses {
                     data(json!({"type":"response.output_text.delta","delta":text}))

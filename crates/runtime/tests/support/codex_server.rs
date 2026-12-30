@@ -143,6 +143,9 @@ impl Server {
                             .expect("unexpected WS request");
                         for event in step {
                             match event.as_str() {
+                                Some("buffer_next_item") => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
+                                }
                                 Some("barrier") => {
                                     barrier.wait().await;
                                 }

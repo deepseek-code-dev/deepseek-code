@@ -801,7 +801,7 @@ fn provider_decoder(
 ) -> super::stream_retry::DecodedStream {
     Box::pin(async_stream::try_stream! {
         let websocket = response.extensions().get::<super::codex_websocket::Framed>().is_some();
-        let bytes = idle.bytes(response);
+        let bytes = idle.clone().bytes(response);
         futures::pin_mut!(bytes);
         let mut pending = Vec::new();
         let mut state = events::State::default();
@@ -853,6 +853,9 @@ fn provider_decoder(
                     terminal = true;
                     continue;
                 };
+                if api == "openai-responses" {
+                    idle.observe(&value);
+                }
                 if chat_error(&value).is_some() || (api == "openai-responses"
                     && (value["type"] == "response.failed" || value["response"]["status"] == "failed")) {
                     // The error itself isn't content. Only the decoder knows

@@ -2500,8 +2500,7 @@ async fn post_content_timeout_recovery_is_bounded_and_cancellable() {
         );
     }
 
-    // 3. A later step stalls after a successful recovery: recovery is spent for
-    //    the turn, so that later step fails without another POST.
+    // 3. A tool boundary opens a fresh request with its own replacement.
     {
         let project = Project::new();
         project.enable_post_content_recovery();
@@ -2520,17 +2519,18 @@ async fn post_content_timeout_recovery_is_bounded_and_cancellable() {
             Reply::Script {
                 steps: vec![Step::Write("data: {\"choices\":[{\"delta\":{\"content\":\"THIRD_STALL\"},\"finish_reason\":null}]}\n\n"), Step::Hold],
             },
+            Reply::BuiltinComplete,
         ])
         .await;
         Transport::BuiltinChat.configure(&project, &fixture.base);
         let output = execute(Transport::BuiltinChat.command(&project, SESSION_MARKER)).await;
         let text = combined_output(&output);
-        assert_eq!(output.status.code(), Some(1), "{text}");
-        assert_eq!(fixture.count(), 3, "the turn recovered twice: {text}");
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert_eq!(fixture.count(), 4, "expected two recoveries: {text}");
         assert_eq!(
             post_content_notices(&project.data(), SESSION_MARKER).len(),
-            1,
-            "more than one recovery notice"
+            2,
+            "one notice per step"
         );
         // The committed tool still ran, once.
         assert_eq!(

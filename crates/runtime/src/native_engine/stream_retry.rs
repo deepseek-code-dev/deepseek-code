@@ -18,9 +18,24 @@ use std::{
 /// has started emitting content. Prevents hanging for 5+ minutes when an
 /// upstream proxy stalls before sending the terminal completion event.
 const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(super) const REASONING_GAP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Some Responses servers buffer the entire next function call. Only the
+/// gap after reasoning gets extra time, never a started item or text delta.
+pub(super) fn after_reasoning(event: &Value) -> bool {
+    event["type"] == "response.output_item.done" && event["item"]["type"] == "reasoning"
+}
+
+fn content_idle(gap: bool) -> Duration {
+    if gap {
+        REASONING_GAP_TIMEOUT
+    } else {
+        stream_idle()
+    }
+}
 
 #[cfg(test)]
-tokio::task_local! { static TEST_STREAM_IDLE: Duration; }
+tokio::task_local! { pub(super) static TEST_STREAM_IDLE: Duration; }
 
 fn stream_idle() -> Duration {
     #[cfg(test)]
@@ -36,19 +51,26 @@ pub(super) type DecodedStream = Pin<Box<dyn Stream<Item = Result<String>> + Send
 /// Per-attempt read guard. The retry layer arms it when content is exposed;
 /// the decoder can then consume any number of body chunks without yielding SSE.
 #[derive(Clone, Default)]
-pub(super) struct BodyIdle(Arc<AtomicBool>);
+pub(super) struct BodyIdle {
+    armed: Arc<AtomicBool>,
+    gap: Arc<AtomicBool>,
+}
 
 impl BodyIdle {
+    pub(super) fn observe(&self, event: &Value) {
+        self.gap.store(after_reasoning(event), Ordering::Relaxed);
+    }
+
     pub(super) fn bytes(
         self,
         response: reqwest::Response,
     ) -> impl Stream<Item = Result<bytes::Bytes>> {
         async_stream::try_stream! {
             let mut bytes = response.bytes_stream().try_filter(|b| futures::future::ready(!b.is_empty()));
-            let idle = stream_idle();
             loop {
                 let read = bytes.try_next();
-                let next = if self.0.load(Ordering::Relaxed) {
+                let next = if self.armed.load(Ordering::Relaxed) {
+                    let idle = content_idle(self.gap.load(Ordering::Relaxed));
                     tokio::time::timeout(idle, read).await
                         .map_err(|_| RequestFailure::stream_idle_timeout(idle, None, None, true))??
                 } else {
@@ -271,7 +293,7 @@ where
                 // Unknown events, completion, errors and any content commit the stream.
                 if unparsed.len() > 65_536 || parsed.payloads.iter().any(|event| !empty_prelude(event)) {
                     exposed = true;
-                    idle.0.store(true, Ordering::Relaxed);
+                    idle.armed.store(true, Ordering::Relaxed);
                     unparsed.clear();
                     yield std::mem::take(&mut pending);
                 } else if pending.len() > 65_536 {
