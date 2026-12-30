@@ -4,6 +4,10 @@
 //! headless Linux servers and Docker containers while also being embedded by
 //! `deepseek-code-desktop` (`dcd`).
 
+// The Bridge routes nest the tool futures deeply enough to pass the default 128
+// while the compiler checks that they are `Send`.
+#![recursion_limit = "256"]
+
 pub use deepseek_code_core::*;
 
 pub mod api;
