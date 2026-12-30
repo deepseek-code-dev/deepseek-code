@@ -67,7 +67,7 @@ impl CaptureCache {
             .filter(|old| old.expires > Instant::now())
             .map(|old| old.value);
         let (shot, next) = tokio::task::spawn_blocking(move || {
-            if win.summary.minimized || !win.summary.bounds.meets_screenshot_threshold() {
+            if win.summary.minimized || (!win.menu && !win.summary.bounds.meets_screenshot_threshold()) {
                 return Err(xerr("window is unmapped or too small"));
             }
             let x = match cached.filter(|(x, old)| {

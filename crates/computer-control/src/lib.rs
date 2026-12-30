@@ -990,7 +990,7 @@ pub fn take_screenshot_powershell() -> Result<String> {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn take_screenshot_powershell() -> Result<String> {
     Err(anyhow!(
-        "Local screenshots are not supported on {}; select a screenshot-capable backend",
+        "Local screenshots are not supported on {}; use cua_js with getScreenshot() on Linux",
         std::env::consts::OS
     ))
 }

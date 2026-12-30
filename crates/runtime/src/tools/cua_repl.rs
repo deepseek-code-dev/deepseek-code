@@ -637,6 +637,9 @@ impl CuaToolHandler {
             return None;
         }
         let mut args = target;
+        if let Some(note) = args["menu_note"].as_str() {
+            return Some(note.to_owned());
+        }
         args["include_ax"] = json!(true);
         args["include_screenshot"] = json!(false);
         let start = tokio::time::Instant::now();
@@ -815,6 +818,9 @@ impl ToolCallHandler for CuaToolHandler {
             res.map(|res| {
                 if INPUT_TOOLS.contains(&request.name.as_str()) && res.value["delivered"] == true {
                     let mut target = json!({ "app": request.args["app"] });
+                    if res.value["note"].as_str().is_some_and(|s| s.starts_with("X11 menu open:")) {
+                        target["menu_note"] = res.value["note"].clone();
+                    }
                     if let Some(id) = request.args.get("window_id") {
                         target["window_id"] = id.clone();
                     }

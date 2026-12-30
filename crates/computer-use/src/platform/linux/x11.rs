@@ -1,4 +1,6 @@
 mod capture;
+#[cfg(test)]
+mod menus;
 mod paste;
 mod xdnd;
 
@@ -29,6 +31,7 @@ pub(super) struct X11 {
 #[derive(Debug, Clone)]
 pub(super) struct X11WindowInfo {
     window: Window,
+    pub menu: bool,
     instance: String,
     pub summary: WindowSummary,
     pub frame: Rect,
@@ -57,7 +60,7 @@ impl X11WindowInfo {
         let normalize = |s: &str| s.to_ascii_lowercase().replace(['-', '_'], " ");
         normalize(&self.summary.app_name) == normalize(q)
             || self.instance.eq_ignore_ascii_case(q)
-            || self.summary.title.eq_ignore_ascii_case(q)
+            || (!self.menu && self.summary.title.eq_ignore_ascii_case(q))
     }
 }
 
@@ -81,7 +84,11 @@ fn select(windows: Vec<X11WindowInfo>, app: &str, id: Option<&str>) -> CuaResult
 fn grab_message(what: &str, menu: Option<String>) -> String {
     let Some(menu) = menu else { return what.into() };
     let menu: String = menu.chars().filter(|c| !c.is_control()).take(64).collect();
-    format!("{what}. A menu of \"{menu}\" is open and holds the pointer and keyboard. If it is not yours to close, ask the user to close it, then retry")
+    format!("{what}. A menu of \"{menu}\" is open and may hold the pointer and keyboard. If it is not yours to close, ask the user to close it, then retry")
+}
+
+fn uncertain(e: impl std::fmt::Display) -> CuaError {
+    CuaError::UncertainDelivery(format!("X11 input not confirmed; do not replay: {e}"))
 }
 
 fn xerr(e: impl std::fmt::Display) -> CuaError {
@@ -214,11 +221,21 @@ impl X11 {
     }
 
     fn info(&self, win: Window, focused: bool) -> CuaResult<Option<X11WindowInfo>> {
+        self.window_info(win, focused, None)
+    }
+
+    fn window_info(
+        &self,
+        win: Window,
+        focused: bool,
+        menu_pid: Option<u32>,
+    ) -> CuaResult<Option<X11WindowInfo>> {
         let pid = self
             .property(win, self.atom(b"_NET_WM_PID")?, AtomEnum::CARDINAL)?
             .value32()
             .and_then(|mut v| v.next())
             .unwrap_or_default();
+        let pid = menu_pid.unwrap_or(pid);
         if pid == 0 {
             return Ok(None);
         }
@@ -279,6 +296,7 @@ impl X11 {
             .map_err(xerr)?;
         Ok(Some(X11WindowInfo {
             window: win,
+            menu: menu_pid.is_some(),
             instance: instance.into(),
             frame,
             ambiguous_geometry: false,
@@ -308,9 +326,19 @@ impl X11 {
         })?;
         let active = self.active()?;
         let mut windows = Vec::new();
+        let menus = self.menu_windows()?;
         for win in ids {
+            if menus.contains(&win) {
+                continue;
+            }
             if let Some(info) = self.info(win, Some(win) == active)? {
                 windows.push(info);
+            }
+        }
+        for win in menus {
+            // Popups often disappear while the list is being assembled.
+            if let Ok(Some(menu)) = self.menu_info(win) {
+                windows.push(menu);
             }
         }
         for i in 0..windows.len() {
@@ -344,6 +372,8 @@ impl X11 {
             Some(&expected.summary.window_id),
         )?;
         if live.summary.bounds != expected.summary.bounds
+            || live.menu != expected.menu
+            || live.summary.app_name != expected.summary.app_name
             || live.summary.title != expected.summary.title
             || live.frame != expected.frame
             || live.ambiguous_geometry != expected.ambiguous_geometry
@@ -439,6 +469,11 @@ impl X11 {
     /// Ask the window manager to show, raise and focus the window, as a taskbar
     /// click does. Nothing is sent to the application itself.
     pub fn activate(&self, win: &X11WindowInfo) -> CuaResult<()> {
+        if win.menu {
+            return Err(CuaError::SafetyDenied(
+                "Cannot activate an X11 menu as a normal window".into(),
+            ));
+        }
         let ready = || -> CuaResult<bool> {
             Ok(self.active()? == Some(win.window) && self.owns_focus(win.window)?)
         };
@@ -495,6 +530,12 @@ impl X11 {
             .map_err(xerr)?
             .check()
             .map_err(xerr)?;
+        if win.menu || !self.menu_windows()?.is_empty() {
+            return Err(CuaError::SafetyDenied(grab_message(
+                "X11 menu open; ordinary input refused",
+                self.open_menu(),
+            )));
+        }
         let live = self
             .info(win.window, self.active()? == Some(win.window))?
             .ok_or_else(|| xerr("window vanished"))?;
@@ -527,12 +568,26 @@ impl X11 {
         action: PointerAction,
     ) -> CuaResult<()> {
         let found = self.resolve_x11_window(app, id)?;
-        self.activate(&found)?;
-        let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
+        let win = if found.menu {
+            if !matches!(
+                action,
+                PointerAction::Buttons(_, 1..=3, 1) | PointerAction::Buttons(_, 4..=7, _)
+            ) {
+                return Err(CuaError::SafetyDenied(
+                    "Use a single click or scroll on a menu".into(),
+                ));
+            }
+            self.grab_menu(&found)?;
+            found
+        } else {
+            self.activate(&found)?;
+            let live = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
+            self.grab_focused(&live)?;
+            live
+        };
         let conn = &self.conn;
         // Keep the final checks and input together. No async work under this short server grab;
         // dropping this dedicated connection releases the grab on every error path.
-        self.grab_focused(&win)?;
         let s = &win.summary;
         if bounds.is_some_and(|r| r != s.bounds) {
             return Err(CuaError::StaleElement(
@@ -554,7 +609,7 @@ impl X11 {
             }
         };
         let (x, y) = self.visible_point(&win, start)?;
-        if conn
+        let status = conn
             .grab_pointer(
                 false,
                 win.window,
@@ -568,18 +623,18 @@ impl X11 {
             .map_err(xerr)?
             .reply()
             .map_err(xerr)?
-            .status
-            != GrabStatus::SUCCESS
-        {
+            .status;
+        if status == GrabStatus::SUCCESS {
+            conn.ungrab_pointer(0u32)
+                .map_err(xerr)?
+                .check()
+                .map_err(xerr)?;
+        } else if !win.menu || status != GrabStatus::ALREADY_GRABBED {
             return Err(CuaError::SafetyDenied(grab_message(
                 "X11 pointer is grabbed; nothing was clicked",
                 self.open_menu(),
             )));
         }
-        conn.ungrab_pointer(0u32)
-            .map_err(xerr)?
-            .check()
-            .map_err(xerr)?;
         let send = |kind, detail, x, y| self.fake_input(kind, detail, x, y);
         send(6, 0, x, y)?;
         let pointer = conn
@@ -596,39 +651,132 @@ impl X11 {
             ));
         }
         for _ in 0..count {
-            send(4, button, x, y)?;
+            send(4, button, x, y).map_err(uncertain)?;
             let motion = end.map(|(ex, ey)| send(6, 0, ex, ey)).transpose();
             let release = send(5, button, x, y);
-            motion
-                .and(release)
-                .map_err(|e| CuaError::UncertainDelivery(e.to_string()))?;
+            motion.and(release).map_err(uncertain)?;
         }
-        conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
+        self.release_after_input()
     }
 
-    /// The program whose menu is on top of the screen. X does not say who holds
-    /// a grab, but an open menu holds both the pointer and the keyboard.
     fn open_menu(&self) -> Option<String> {
-        let kind = self.atom(b"_NET_WM_WINDOW_TYPE").ok()?;
+        let window = *self.menu_windows().ok()?.first()?;
+        let raw = self.string(window, AtomEnum::WM_CLASS.into()).ok()?;
+        Some(wm_class(&raw).1.to_owned())
+    }
+
+    // Delivery already happened. A disappearing menu is normal, never a
+    // reason to retry the action or report a stale input target.
+    pub(super) fn input_feedback(
+        &self,
+        summary: &str,
+        app: &str,
+    ) -> crate::contract::ActionOutcome {
+        let mut outcome = super::delivered(summary);
+        std::thread::sleep(Duration::from_millis(80));
+        if let Some(menu) = self
+            .menu_windows()
+            .ok()
+            .and_then(|wins| wins.first().copied())
+            .and_then(|win| self.menu_info(win).ok().flatten())
+            .filter(|m| m.matches(app))
+        {
+            outcome.note = Some(format!(
+                "X11 menu open: window_id {}. Use getScreenshot on this menu.",
+                menu.summary.window_id
+            ));
+        }
+        outcome
+    }
+
+    /// Root children, top first. Override-redirect menus bypass the WM.
+    fn menu_windows(&self) -> CuaResult<Vec<Window>> {
+        let kind = self.atom(b"_NET_WM_WINDOW_TYPE")?;
         let menus = [
-            self.atom(b"_NET_WM_WINDOW_TYPE_POPUP_MENU").ok()?,
-            self.atom(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU").ok()?,
-            self.atom(b"_NET_WM_WINDOW_TYPE_COMBO").ok()?,
+            self.atom(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
+            self.atom(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
+            self.atom(b"_NET_WM_WINDOW_TYPE_COMBO")?,
         ];
-        let children = self.conn.query_tree(self.root).ok()?.reply().ok()?.children;
-        children.into_iter().rev().find_map(|window| {
-            let types = self.property(window, kind, AtomEnum::ATOM).ok()?;
-            if !types.value32()?.any(|kind| menus.contains(&kind)) {
-                return None;
+        let children = self
+            .conn
+            .query_tree(self.root)
+            .map_err(xerr)?
+            .reply()
+            .map_err(xerr)?
+            .children;
+        let mut result = Vec::new();
+        for window in children.into_iter().rev() {
+            let Ok(attrs) = self
+                .conn
+                .get_window_attributes(window)
+                .map_err(xerr)?
+                .reply()
+            else {
+                continue;
+            };
+            if !attrs.override_redirect || attrs.map_state != MapState::VIEWABLE {
+                continue;
             }
-            let shown = self.conn.get_window_attributes(window).ok()?.reply().ok()?;
-            if shown.map_state != MapState::VIEWABLE {
-                return None;
+            let types = self.property(window, kind, AtomEnum::ATOM)?;
+            if types
+                .value32()
+                .is_some_and(|mut values| values.any(|t| menus.contains(&t)))
+            {
+                result.push(window);
             }
-            let raw = self.string(window, AtomEnum::WM_CLASS.into()).ok()?;
-            let (instance, class) = wm_class(&raw);
-            Some(if class.is_empty() { instance } else { class }.to_owned())
-        })
+        }
+        Ok(result)
+    }
+
+    fn menu_info(&self, window: Window) -> CuaResult<Option<X11WindowInfo>> {
+        let pid = self.resource_pid(window)?;
+        let Some(mut info) = self.window_info(window, false, Some(pid))? else {
+            return Ok(None);
+        };
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(xerr)?;
+        if info.summary.minimized || is_denied_password_manager(&exe.to_string_lossy()) {
+            return Ok(None);
+        }
+        if info.instance.is_empty() {
+            info.summary.app_name = exe
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+        info.summary.title = format!("[Menu] {}", info.summary.app_name);
+        Ok(Some(info))
+    }
+
+    /// X does not identify the grab owner. This narrow exception for the
+    /// topmost menu is not proof its client holds the grab. Keep the server
+    /// locked through hit testing and delivery; errors drop the connection.
+    fn grab_menu(&self, win: &X11WindowInfo) -> CuaResult<()> {
+        self.conn
+            .grab_server()
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)?;
+        if !win.menu
+            || self.menu_windows()?.first() != Some(&win.window)
+            || !self
+                .menu_info(win.window)?
+                .is_some_and(|live| live.summary == win.summary && live.instance == win.instance)
+        {
+            return Err(CuaError::SafetyDenied(grab_message(
+                "Not the topmost visible X11 menu",
+                self.open_menu(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn release_after_input(&self) -> CuaResult<()> {
+        self.conn
+            .ungrab_server()
+            .map_err(uncertain)?
+            .check()
+            .map_err(uncertain)
     }
 
     /// The process that owns the window's connection, as the X server sees it.
@@ -671,7 +819,7 @@ impl X11 {
                         .into(),
                 )
             })?;
-        self.guarded_keys(win, || {
+        self.guarded_keys(win, false, || {
             for &(code, shifted) in keys.iter() {
                 let modifiers: &[u8] = if shifted { &[shift] } else { &[] };
                 self.tap(code, modifiers)?;
@@ -719,10 +867,19 @@ impl X11 {
     fn guarded_keys(
         &self,
         win: &X11WindowInfo,
+        menu_navigation: bool,
         send: impl FnOnce() -> CuaResult<()>,
     ) -> CuaResult<()> {
         let conn = &self.conn;
-        self.grab_focused(win)?;
+        if menu_navigation {
+            self.grab_menu(win)?;
+            self.visible_point(
+                win,
+                (win.summary.bounds.width / 2, win.summary.bounds.height / 2),
+            )?;
+        } else {
+            self.grab_focused(win)?;
+        }
         let held = u16::from(
             conn.query_pointer(win.window)
                 .map_err(xerr)?
@@ -737,25 +894,30 @@ impl X11 {
                     .into(),
             ));
         }
-        let grabbed = conn
+        let status = conn
             .grab_keyboard(false, win.window, 0u32, GrabMode::ASYNC, GrabMode::ASYNC)
             .map_err(xerr)?
             .reply()
             .map_err(xerr)?
-            .status
-            != GrabStatus::SUCCESS;
-        if grabbed {
+            .status;
+        if status == GrabStatus::SUCCESS {
+            conn.ungrab_keyboard(0u32)
+                .map_err(xerr)?
+                .check()
+                .map_err(xerr)?;
+            if menu_navigation && !self.owns_focus(win.window)? {
+                return Err(CuaError::SafetyDenied(
+                    "Menu has neither keyboard grab nor focus".into(),
+                ));
+            }
+        } else if !menu_navigation || status != GrabStatus::ALREADY_GRABBED {
             return Err(CuaError::SafetyDenied(grab_message(
                 "another program holds the keyboard; nothing was typed",
                 self.open_menu(),
             )));
         }
-        conn.ungrab_keyboard(0u32)
-            .map_err(xerr)?
-            .check()
-            .map_err(xerr)?;
         send()?;
-        conn.ungrab_server().map_err(xerr)?.check().map_err(xerr)
+        self.release_after_input()
     }
 
     /// Press and release one key. Every modifier that went down comes up again.
@@ -828,7 +990,7 @@ impl X11 {
                 // A title may change while typing, for example in a terminal.
                 let sent = self
                     .refreshed(&win)
-                    .and_then(|live| self.guarded_keys(&live, || self.tap(code, modifiers)));
+                    .and_then(|live| self.guarded_keys(&live, false, || self.tap(code, modifiers)));
                 if let Err(err) = sent {
                     let _ = self.conn.ungrab_server().map(|cookie| cookie.check());
                     return Err(if typed == 0 {
@@ -874,9 +1036,19 @@ impl X11 {
             }
         }
         let found = self.resolve_x11_window(app, id)?;
+        if found.menu {
+            if !modifiers.is_empty()
+                || !matches!(keysym, 0xff0d | 0xff1b | 0xff50..=0xff54 | 0xff57 | 0x61..=0x7a)
+            {
+                return Err(CuaError::SafetyDenied(
+                    "Use only menu navigation keys or a mnemonic letter".into(),
+                ));
+            }
+            return self.guarded_keys(&found, true, || self.tap(code, &[]));
+        }
         self.activate(&found)?;
         let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
-        self.guarded_keys(&win, || self.tap(code, &modifiers))
+        self.guarded_keys(&win, false, || self.tap(code, &modifiers))
     }
 }
 
@@ -1177,6 +1349,7 @@ mod tests {
     pub(super) fn window(pid: u32, id: &str) -> X11WindowInfo {
         X11WindowInfo {
             window: 5,
+            menu: false,
             instance: "browser".into(),
             frame: Rect::default(),
             ambiguous_geometry: false,

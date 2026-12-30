@@ -93,9 +93,11 @@ impl LinuxBackend {
     ) -> CuaResult<ActionOutcome> {
         let app = app.to_owned();
         let id = id.map(str::to_owned);
-        self.x11(move |x| x.pointer(&app, id.as_deref(), bounds, action))
-            .await?;
-        Ok(delivered("sent guarded X11 XTEST pointer input"))
+        self.x11(move |x| {
+            x.pointer(&app, id.as_deref(), bounds, action)?;
+            Ok(x.input_feedback("sent guarded X11 XTEST pointer input", &app))
+        })
+        .await
     }
 }
 
@@ -122,7 +124,10 @@ impl LinuxBackend {
     async fn read_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
         let (win, addr) = self.resolve(&req.app, req.window_id.as_deref()).await?;
         let mut notes = Vec::new();
-        let (elements, tree_truncated) = if req.include_ax {
+        let (elements, tree_truncated) = if win.menu {
+            notes.push("X11 menu: use screenshot coordinates or navigation keys".into());
+            (Vec::new(), false)
+        } else if req.include_ax {
             match tokio::time::timeout(
                 Duration::from_secs(10),
                 ax::read_target(
@@ -377,11 +382,18 @@ impl PlatformBackend for LinuxBackend {
                     "AT-SPI2 supports single primary clicks only".into(),
                 ));
             }
-            return self
+            let mut outcome = self
                 .element(&req.app, req.window_id.as_deref(), target)
                 .await?
                 .invoke(None)
-                .await;
+                .await?;
+            if outcome.delivered {
+                let app = req.app.clone();
+                if let Ok(Some(note)) = self.x11(move |x| Ok(x.input_feedback("", &app).note)).await {
+                    outcome.note = Some(note);
+                }
+            }
+            return Ok(outcome);
         }
         let button = match req.button {
             MouseButton::Left => 1,
@@ -470,9 +482,11 @@ impl PlatformBackend for LinuxBackend {
     async fn press_key(&self, req: &PressKeyRequest) -> CuaResult<ActionOutcome> {
         let req = req.clone();
         let summary = format!("pressed {}", req.key);
-        self.x11(move |x| x.press_key(&req.app, req.window_id.as_deref(), &req.key))
-            .await?;
-        Ok(delivered(&summary))
+        self.x11(move |x| {
+            x.press_key(&req.app, req.window_id.as_deref(), &req.key)?;
+            Ok(x.input_feedback(&summary, &req.app))
+        })
+        .await
     }
 
     async fn set_value(

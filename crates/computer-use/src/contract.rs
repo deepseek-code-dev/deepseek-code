@@ -548,6 +548,10 @@ pub fn diff_ax_tree(prev: &str, curr: &str) -> String {
 
 /// Validates PNG header dimensions and enforces minimum capture thresholds.
 pub fn validate_png_dimensions(png_bytes: &[u8]) -> CuaResult<(u32, u32)> {
+    validate_capture(png_bytes, false)
+}
+
+pub(crate) fn validate_capture(png_bytes: &[u8], menu: bool) -> CuaResult<(u32, u32)> {
     let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let reader = decoder
         .read_info()
@@ -559,7 +563,7 @@ pub fn validate_png_dimensions(png_bytes: &[u8]) -> CuaResult<(u32, u32)> {
         width: info.width as i32,
         height: info.height as i32,
     };
-    if !rect.meets_screenshot_threshold() {
+    if !menu && !rect.meets_screenshot_threshold() {
         return Err(CuaError::Platform(format!(
             "screenshot {}x{} below minimum {}px / {}px^2 threshold",
             info.width, info.height, MIN_SCREENSHOT_DIMENSION, MIN_SCREENSHOT_AREA

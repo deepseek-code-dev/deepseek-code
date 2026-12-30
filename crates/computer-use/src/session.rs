@@ -149,7 +149,12 @@ impl CuaSession {
         }
 
         if let Some(shot) = &snapshot.screenshot {
-            if let Err(err) = validate_png_dimensions(&shot.png_bytes) {
+            let result = if snapshot.notes.iter().any(|n| n.starts_with("X11 menu:")) {
+                crate::contract::validate_capture(&shot.png_bytes, true)
+            } else {
+                validate_png_dimensions(&shot.png_bytes)
+            };
+            if let Err(err) = result {
                 snapshot.notes.push(format!("screenshot omitted: {err}"));
                 snapshot.screenshot = None;
             }
