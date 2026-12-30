@@ -25,6 +25,20 @@ class Screen(unittest.TestCase):
         self.assertNotIn("private message", str(caught.exception))
         self.assertIn("exit 2", str(caught.exception))
 
+    def test_suggestion_is_not_typed_text(self):
+        grey = "\x1b[38;2;153;153;153m"
+        for styled, expected in [
+            (grey + "❯ go on", True),
+            ("\x1b[2m❯ go on\x1b[0m", True),
+            (grey + "❯\x1b[39m typed", False),
+            (grey + "❯ \x1b[39mtyped", False),
+            (grey + "❯ a\x1b[39mbc", False),
+            ("❯ typed", False),
+            (grey + "❯ ", False),
+            ("no box", False),
+        ]:
+            self.assertEqual(tool.is_suggestion(styled), expected, styled)
+
     def test_input_box(self):
         self.assertEqual(tool.input_box(view()), "")
         self.assertEqual(tool.input_box(view("half a word\n  next line")), "half a word\nnext line")

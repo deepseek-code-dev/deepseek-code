@@ -185,6 +185,28 @@ def input_box(text):
     return "\n".join([box[0].lstrip()[1:].strip(), *(line.strip() for line in box[1:])]).strip()
 
 
+def is_suggestion(styled):
+    """Whether the input box shows only dcl's own suggestion, which typing replaces.
+
+    `styled` is the screen with its colours. A suggestion is dim or grey from its first
+    character on; typed text is not. Anything unclear counts as typed text."""
+    lines = [line for line in styled.splitlines() if "❯" in line]
+    if not lines:
+        return False
+    before, after = lines[-1].rsplit("❯", 1)
+    lead = re.match(r"(?:\s|\x1b\[[0-9;]*m)*", after).group()
+    dim = False
+    for code in re.findall(r"\x1b\[([0-9;]*)m", before + lead):
+        if code in ("", "0", "22", "39"):
+            dim = False
+        elif code == "2":
+            dim = True
+        elif colour := re.fullmatch(r"38;2;(\d+);(\d+);(\d+)", code):
+            dim = len(set(colour.groups())) == 1 and 100 <= int(colour[1]) <= 175
+    rest = after[len(lead):]
+    return dim and bool(rest) and not re.search(r"\x1b\[[0-9;]*m\s*[^\s\x1b]", rest)
+
+
 def look(data, item):
     turn = last_turn(data, item["id"])
     state, background = "running" if turn["status"] == "running" else "idle", False
@@ -242,7 +264,7 @@ def type_in(data, item, text):
     turn, state, _ = look(data, item)
     if state != "idle":
         raise Refused(f"the session is not idle ({state}); nothing was typed")
-    if input_box(screen(pane)):
+    if input_box(screen(pane)) and not is_suggestion(run("tmux", "capture-pane", "-p", "-e", "-t", pane)):
         raise Refused("the input box already holds text; nothing was typed")
     run("tmux", "send-keys", "-t", pane, "-l", "--", text)
     time.sleep(1)
