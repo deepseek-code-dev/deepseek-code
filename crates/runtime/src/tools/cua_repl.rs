@@ -168,10 +168,16 @@ const CUA_PRELUDE_JS: &str = r#"
         throw Error('AX wait timed out');
       },
       async getScreenshot(opts = {}) {
-        return await this.getState({ ...opts, includeAX: opts.includeAX === true, includeScreenshot: true });
+        const state = await this.getState({ ...opts, includeAX: opts.includeAX === true, includeScreenshot: true });
+        if (!state.has_screenshot) {
+          screenshot = undefined;
+          const reason = state.notes?.find(n => /^screenshot (unavailable|omitted):/.test(n));
+          baseWrite((reason || 'screenshot unavailable: desktop helper returned no image').replace(/[\r\n]+/g, ' '));
+        }
+        return state;
       },
       async getAXStateAndScreenshot(opts = {}) {
-        return await this.getState({ ...opts, includeAX: true, includeScreenshot: true });
+        return await this.getScreenshot({ ...opts, includeAX: true });
       },
       async findElementsDetailed(query, opts = {}) {
         const q = String(query || '').trim().toLowerCase();
@@ -724,9 +730,26 @@ impl CuaToolHandler {
         let mut count = 0;
         let mut args = args.clone();
         loop {
-            let mut res = self.session.dispatch_tool("get_app_state", &args).await?;
+            let result = self.session.dispatch_tool("get_app_state", &args).await;
             count += 1;
-            args["window_id"] = res.value["window_id"].clone();
+            let stale = match &result {
+                Ok(res) => {
+                    args["window_id"] = res.value["window_id"].clone();
+                    res.screenshot.is_none()
+                        && res.value["notes"].as_array().is_some_and(|notes| {
+                            notes.iter().any(|n| {
+                                n == deepseek_code_computer_use::contract::STALE_SCREENSHOT
+                            })
+                        })
+                }
+                Err(err) => matches!(err, deepseek_code_computer_use::CuaError::StaleElement(_)),
+            };
+            if stale && start.elapsed() + Duration::from_millis(50) < timeout {
+                previous = None;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let mut res = result?;
             let Some(shot) = &res.screenshot else {
                 return Ok((res, false, count));
             };
@@ -809,7 +832,13 @@ impl ToolCallHandler for CuaToolHandler {
         let result = if request.name == "get_app_state" {
             self.screenshots.lock().unwrap().unseen_input = None;
             VAULT_FILLED.store(false, Ordering::Relaxed);
-            self.observe(request.args).await
+            let capture = request.args["include_screenshot"] == true;
+            match self.observe(request.args).await {
+                Err(err @ deepseek_code_computer_use::CuaError::StaleElement(_)) if capture => Ok(
+                    json!({"has_screenshot":false, "notes":[format!("screenshot unavailable: {err}")]}),
+                ),
+                result => result,
+            }
         } else {
             let res = self
                 .session
@@ -1592,6 +1621,48 @@ mod tests {
         assert!(handler.observe(args("Resized")).await.is_err());
     }
 
+    #[tokio::test]
+    async fn missing_screenshot_retries_only_changing_frames_and_explains_failures() {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        let result = rt
+            .eval(
+                r#"
+            var small = await cua.getApp('Minimized');
+            const first = await small.getScreenshot({settle:true, profile:true});
+            await small.getAXStateAndScreenshot();
+            var changing = await cua.getApp('Changing');
+            await changing.getScreenshot({settle:true, timeoutMs:0});
+            return first.profile.screenshots;
+        "#,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["value"], 1);
+        assert_eq!(
+            result["output"],
+            json!([
+                "screenshot unavailable: window is unmapped or too small",
+                "screenshot unavailable: window is unmapped or too small",
+                "screenshot unavailable: title changed"
+            ])
+        );
+
+        let handler = CuaToolHandler {
+            session: Arc::new(CuaSession::new(Arc::new(StubBackend))),
+            screenshots: Default::default(),
+        };
+        let shot = handler
+            .observe(json!({"app":"Recovering", "include_ax":false,
+            "include_screenshot":true, "settle":true, "profile":true}))
+            .await
+            .unwrap();
+        assert_eq!(shot["profile"]["screenshots"], 3, "{shot}");
+        assert_eq!(shot["settled"], true);
+        assert_eq!(shot["has_screenshot"], true);
+    }
+
     /// "Frames" shows a scripted reaction, "Busy" never stops changing.
     fn stub_frame(app: &str) -> Option<ScreenshotPayload> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1601,7 +1672,7 @@ mod tests {
             // Unchanged for two more captures, one transition, then still.
             "Frames" => *[1, 1, 1, 2, 3].get(FRAMES.fetch_add(1, Ordering::SeqCst)).unwrap_or(&3),
             "Busy" => BUSY.fetch_add(1, Ordering::SeqCst) as u8,
-            "Combined" | "Resized" => 8,
+            "Combined" | "Resized" | "Recovering" => 8,
             _ => return None,
         };
         Some(ScreenshotPayload {
@@ -1825,11 +1896,20 @@ mod tests {
                     }]
                 },
                 rendered_tree: String::new(),
-                screenshot: req
-                    .include_screenshot
-                    .then(|| stub_frame(&req.app))
-                    .flatten(),
-                notes: if no_ax {
+                screenshot: (req.include_screenshot
+                    && !(req.app == "Recovering" && req.window_id.is_none()))
+                .then(|| stub_frame(&req.app))
+                .flatten(),
+                notes: if req.app == "Minimized" {
+                    vec!["screenshot unavailable: window is unmapped or too small".into()]
+                } else if req.app == "Changing"
+                    || (req.app == "Recovering" && req.window_id.is_none())
+                {
+                    vec![
+                        deepseek_code_computer_use::contract::STALE_SCREENSHOT.into(),
+                        "screenshot unavailable: title changed".into(),
+                    ]
+                } else if no_ax {
                     vec!["ax_status:target_not_registered".into()]
                 } else {
                     Vec::new()

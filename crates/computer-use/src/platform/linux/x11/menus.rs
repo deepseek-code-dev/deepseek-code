@@ -32,14 +32,11 @@ GLib.timeout_add_seconds(10,Gtk.main_quit)
 Gtk.main()
 "#;
 
-#[tokio::test]
-#[ignore = "requires a private blank Xvfb and Python GTK3"]
-async fn gtk_menu_input() {
+fn private_display() -> X11 {
     let display = std::env::var("CUA_PRIVATE_XVFB").unwrap();
     assert_eq!(display, std::env::var("DISPLAY").unwrap());
     assert!(display.strip_prefix(':').unwrap().parse::<u32>().unwrap() >= 99);
-    let connect = || X11::connect(display.clone()).unwrap();
-    let host = connect();
+    let host = X11::connect(display).unwrap();
     let conn = &host.conn;
     assert!(conn
         .query_tree(host.root)
@@ -58,6 +55,90 @@ async fn gtk_menu_input() {
     .unwrap()
     .check()
     .unwrap();
+    host
+}
+
+#[tokio::test]
+#[ignore = "requires a private blank Xvfb"]
+async fn changing_title_screenshot() {
+    use super::super::{LinuxBackend, ObserveRequest, PlatformBackend};
+    let host = private_display();
+    let conn = &host.conn;
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        win,
+        host.root,
+        0,
+        0,
+        800,
+        600,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .unwrap();
+    conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        host.atom(b"_NET_WM_PID").unwrap(),
+        AtomEnum::CARDINAL,
+        &[std::process::id()],
+    )
+    .unwrap();
+    conn.change_property32(
+        PropMode::REPLACE,
+        host.root,
+        host.atom(b"_NET_CLIENT_LIST").unwrap(),
+        AtomEnum::WINDOW,
+        &[win],
+    )
+    .unwrap();
+    conn.map_window(win).unwrap().check().unwrap();
+    let backend = LinuxBackend::for_display(&host.display).unwrap();
+    let req = ObserveRequest {
+        app: std::process::id().to_string(),
+        window_id: None,
+        include_ax: false,
+        include_screenshot: true,
+        max_tree_nodes: 10,
+        max_tree_depth: 2,
+        text_limit: Default::default(),
+    };
+    // Change the title during the initial Composite redirect (120 ms).
+    let change = async {
+        for title in ["loading", "redirecting", "ready"] {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            conn.change_property8(
+                PropMode::REPLACE,
+                win,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                title.as_bytes(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(backend.get_app_state(&req), change);
+    let state = result.unwrap();
+    assert!(state.screenshot.is_some(), "{:?}", state.notes);
+    assert_eq!(state.window_title, "ready");
+    conn.unmap_window(win).unwrap().check().unwrap();
+    let state = backend.get_app_state(&req).await.unwrap();
+    assert!(state.screenshot.is_none());
+    assert!(state.notes.iter().any(|s| s.contains("unmapped")));
+}
+
+#[tokio::test]
+#[ignore = "requires a private blank Xvfb and Python GTK3"]
+async fn gtk_menu_input() {
+    let host = private_display();
+    let display = host.display.clone();
+    let connect = || X11::connect(display.clone()).unwrap();
+    let conn = &host.conn;
     for nested in [false, true] {
         let mut child = Command::new("python3")
             .args(["-I", "-c", GTK])

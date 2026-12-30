@@ -168,6 +168,9 @@ impl LinuxBackend {
         };
         let screenshot = match shot {
             Some(Err(err)) => {
+                if matches!(err, CuaError::StaleElement(_)) {
+                    notes.push(crate::contract::STALE_SCREENSHOT.into());
+                }
                 notes.push(format!("screenshot unavailable: {err}"));
                 None
             }
@@ -358,6 +361,11 @@ impl PlatformBackend for LinuxBackend {
 
     async fn get_app_state(&self, req: &ObserveRequest) -> CuaResult<AppSnapshot> {
         match self.read_app_state(req).await {
+            Ok(state) if state.notes.iter().any(|n| n == crate::contract::STALE_SCREENSHOT) => {
+                let mut retry = req.clone();
+                retry.window_id = Some(state.window_id);
+                self.read_app_state(&retry).await
+            }
             Err(CuaError::StaleElement(_)) => self.read_app_state(req).await,
             state => state,
         }

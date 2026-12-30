@@ -11,6 +11,8 @@ pub const DEFAULT_MAX_TREE_DEPTH: usize = 64;
 pub const DEFAULT_TEXT_LIMIT: usize = 500;
 pub const MIN_SCREENSHOT_DIMENSION: u32 = 24;
 pub const MIN_SCREENSHOT_AREA: u64 = 20_000;
+/// Machine-readable snapshot note, separate from the user-facing explanation.
+pub const STALE_SCREENSHOT: &str = "screenshot_status:stale";
 
 /// Built-in safety denylist for password managers (case-insensitive substring/id match).
 const PASSWORD_MANAGER_DENYLIST: &[&str] = &[
