@@ -105,15 +105,34 @@ fn file(root: &Path, session: &str) -> PathBuf {
 
 pub fn load(root: &Path, session: &str) -> Result<Vec<Entry>> {
     let path = file(root, session);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).with_context(|| format!("Parsing {}", path.display())))
-        .collect()
+    // A power cut can leave the last line half written or as NUL bytes. Losing
+    // that line costs one reminder; an error here would stop every later turn.
+    Ok(text
+        .lines()
+        .map(|line| line.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| match serde_json::from_str(line) {
+            Ok(entry) => Some(entry),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "Skipping a damaged turn context line");
+                None
+            }
+        })
+        .collect())
+}
+
+/// Whether the file ends inside a line, as after a power cut.
+fn torn(file: &mut std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1)).is_ok()
+        && file.read_exact(&mut last).is_ok()
+        && last != *b"\n"
 }
 
 /// Reconstruct the context attached to the selected durable window.
@@ -198,8 +217,9 @@ pub fn save(root: &Path, session: &str, entry: &Entry) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.display()))?;
     }
-    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&path).with_context(|| format!("Opening {}", path.display()))?;
-    writeln!(out, "{}", serde_json::to_string(entry)?).with_context(|| format!("Writing {}", path.display()))
+    let mut out = std::fs::OpenOptions::new().create(true).read(true).append(true).open(&path).with_context(|| format!("Opening {}", path.display()))?;
+    let start = if torn(&mut out) { "\n" } else { "" };
+    writeln!(out, "{start}{}", serde_json::to_string(entry)?).with_context(|| format!("Writing {}", path.display()))
 }
 
 /// Record blocks for the last user message of `messages`.
@@ -363,6 +383,22 @@ mod tests {
         assert_eq!(resolve(&entries, &later), vec![vec!["hook one".to_string()], vec![], vec!["skill two".to_string()]]);
         assert!(load(root.path(), "other").unwrap().is_empty());
         assert!(attach_to_last(root.path(), "s", &[json!({"role":"assistant","content":"x"})], vec!["x".into()]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_line_damaged_by_a_power_cut_does_not_stop_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = |n: &str| anchored(n.into(), vec![n.into()]);
+        for damage in [&b"\0\0\0\0"[..], b"{\"key\":\"half", b"\xe4\xbd"] {
+            let _ = std::fs::remove_file(file(root.path(), "s"));
+            save(root.path(), "s", &entry("one")).unwrap();
+            let mut out = std::fs::OpenOptions::new().append(true).open(file(root.path(), "s")).unwrap();
+            out.write_all(damage).unwrap();
+            assert_eq!(load(root.path(), "s").unwrap(), [entry("one")]);
+            save(root.path(), "s", &entry("two")).unwrap();
+            save(root.path(), "s", &entry("three")).unwrap();
+            assert_eq!(load(root.path(), "s").unwrap(), [entry("one"), entry("two"), entry("three")]);
+        }
     }
 
     #[test]
