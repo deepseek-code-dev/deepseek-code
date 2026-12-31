@@ -125,6 +125,12 @@ const CHILD: &str = r#"<!doctype html><title>child</title><label>Inner <input id
 
 const POPUP: &str = r#"<!doctype html><title>popup page</title><h1>popup</h1>"#;
 
+/// Moves on while it still loads, as a page does after an automatic sign-in.
+const HOP: &str = "<!doctype html><title>hop</title><img src=/slow><script>setTimeout(() => location.replace('/form'), 60)</script>";
+
+/// Never finishes loading.
+const STUCK: &str = "<!doctype html><title>stuck</title><img src=/slow>";
+
 pub fn start() -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -169,6 +175,8 @@ pub fn start() -> Site {
                     let page = match path.as_str() {
                         "/covered" => COVERED,
                         "/swap" => SWAP,
+                        "/hop" => HOP,
+                        "/stuck" => STUCK,
                         "/dialogs" => DIALOGS,
                         "/controls" => CONTROLS,
                         "/challenge" => CHALLENGE,

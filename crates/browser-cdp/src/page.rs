@@ -1044,7 +1044,9 @@ impl Driver {
         }
         let deadline = Instant::now() + timeout;
         let loader = reply["loaderId"].as_str().map(str::to_owned);
-        // Wait for the new document (not the old one) to finish loading.
+        // Wait for the new document (not the old one) to finish loading. The
+        // page may send the browser on while it still loads, for example after
+        // a sign-in; then the document it chose counts.
         loop {
             let current = match &loader {
                 Some(loader) => self
@@ -1052,7 +1054,9 @@ impl Driver {
                     .await
                     .ok()
                     .is_some_and(|tree| {
-                        tree["frameTree"]["frame"]["loaderId"].as_str() == Some(loader)
+                        let now = tree["frameTree"]["frame"]["loaderId"].as_str();
+                        now == Some(loader)
+                            || before.is_some() && now.is_some() && now != before.as_deref()
                     }),
                 None => true,
             };
@@ -1072,9 +1076,9 @@ impl Driver {
             }
             if Instant::now() >= deadline {
                 return Err(OpError::failed(
-                    "timeout",
+                    "load_timeout",
                     format!(
-                        "the page did not finish loading within {} ms",
+                        "the page was opened but did not finish loading within {} ms; look at it before opening it again",
                         timeout.as_millis()
                     ),
                 ));
@@ -1919,9 +1923,9 @@ impl Driver {
             }
             if Instant::now() >= deadline {
                 return Err(OpError::failed(
-                    "timeout",
+                    "load_timeout",
                     format!(
-                        "{which}: the page did not finish loading within {} ms",
+                        "{which} was sent but the page did not finish loading within {} ms; look at it before going on",
                         timeout.as_millis()
                     ),
                 ));

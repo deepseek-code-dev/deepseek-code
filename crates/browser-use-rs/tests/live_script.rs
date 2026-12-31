@@ -261,3 +261,37 @@ async fn live_script_close_releases_only_this_page() {
         .unwrap_err();
     assert!(after.to_string().contains("no_page"));
 }
+
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_goto_follows_a_page_that_moves_on_while_loading() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot(dir.path()).await;
+    let args = json!({"hop": site.url("/hop"), "stuck": site.url("/stuck")});
+    let moved = script(
+        &slot,
+        "await page.goto(browserUse.args.hop, {timeout: 8000}); return await page.url();",
+        args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(moved.result, site.url("/form"));
+    // Sent, so it must not read as "nothing was dispatched".
+    let stuck = script(
+        &slot,
+        "await page.goto(browserUse.args.stuck, {timeout: 1500});",
+        args,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        ["FAILED", "OUTCOME_UNKNOWN"].contains(&stuck.outcome()),
+        "{stuck}"
+    );
+    let title = script(&slot, "return await page.title()", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(title.result, "stuck");
+    close(slot).await;
+}
