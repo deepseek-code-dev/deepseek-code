@@ -21,9 +21,15 @@ const MAX_PIXELS: u64 = 1_150_000;
 /// `KEPT_TOOL_IMAGES` go at once, instead of one with every new screenshot.
 const MAX_TOOL_IMAGES: usize = 12;
 const KEPT_TOOL_IMAGES: usize = 4;
-/// Charge encoded input bytes. Always allow the newest single result, even
-/// if oversized, so a fresh Read can still show the model its image.
-const MAX_TOOL_IMAGE_BYTES: usize = 3_000_000;
+/// Charge the encoded bytes as sent. Always allow the newest single result,
+/// even if oversized, so a fresh Read can still show the model its image.
+const MAX_TOOL_IMAGE_BYTES: usize = 4_000_000;
+/// A cleanup goes down to this. Stopping just below the limit would make every
+/// later screenshot leave out one more image.
+const KEPT_TOOL_IMAGE_BYTES: usize = MAX_TOOL_IMAGE_BYTES / 2;
+/// A PNG with photographs or gradients can take ten times the bytes of a JPEG
+/// of the same picture and the same number of tokens.
+const LARGE_IMAGE: usize = 300_000;
 const IMAGE_BATCH_STEPS: usize = 16;
 pub(crate) const OMITTED_TOOL_IMAGE: &str = "[An earlier tool image was left out of this request to save context. Read the file or run the tool again to see it.]";
 /// The text that opens the user message carrying a tool's images on the
@@ -48,7 +54,8 @@ fn omitted_count(sizes: impl IntoIterator<Item = usize>) -> usize {
         live.push_back(size);
         bytes += size;
         if live.len() > MAX_TOOL_IMAGES || bytes > MAX_TOOL_IMAGE_BYTES {
-            while live.len() > KEPT_TOOL_IMAGES || (bytes > MAX_TOOL_IMAGE_BYTES && live.len() > 1) {
+            while live.len() > KEPT_TOOL_IMAGES || (bytes > KEPT_TOOL_IMAGE_BYTES && live.len() > 1)
+            {
                 bytes -= live.pop_front().unwrap_or(0);
                 omitted += 1;
             }
@@ -107,6 +114,59 @@ pub(crate) fn downscale(bytes: &[u8], media_type: &str) -> Option<Scaled> {
     })
 }
 
+/// A JPEG of a large opaque PNG when it takes at most half the bytes.
+fn photo_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    if decoded.color().has_alpha() && decoded.to_rgba8().pixels().any(|pixel| pixel[3] != 255) {
+        return None;
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    decoded.to_rgb8().write_with_encoder(encoder).ok()?;
+    let out = out.into_inner();
+    (out.len() <= bytes.len() / 2).then_some(out)
+}
+
+/// The encoded length an image is sent with. Every request counts all images
+/// in the history, so the lengths are remembered without keeping or hashing
+/// the images: the end of a compressed file differs with its content.
+fn sent_length(media_type: &str, data: &str) -> usize {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static LENGTHS: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
+    if data.len() < LARGE_IMAGE {
+        return data.len();
+    }
+    let bytes = data.as_bytes();
+    let mut hasher = DefaultHasher::new();
+    let edges = (&bytes[..256], &bytes[bytes.len() - 256..]);
+    (media_type, bytes.len(), edges).hash(&mut hasher);
+    let key = hasher.finish();
+    let lock = || LENGTHS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(length) = lock().get_or_insert_with(HashMap::new).get(&key) {
+        return *length;
+    }
+    let length = scaled_base64(media_type, data).map_or(data.len(), |scaled| scaled.1.len());
+    let mut lengths = lock();
+    let lengths = lengths.get_or_insert_with(HashMap::new);
+    if lengths.len() >= 16_384 {
+        lengths.clear();
+    }
+    lengths.insert(key, length);
+    length
+}
+
+/// [`sent_length`] of an image given as a data URL.
+fn sent_url_length(url: &str) -> usize {
+    match split_data_url(url) {
+        Some((media_type, data)) => sent_length(media_type, data),
+        None => url.len(),
+    }
+}
+
+fn split_data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?.split_once(";base64,")
+}
+
 /// A scaled copy as `(media type, base64)`, or `None` when the image is sent
 /// as it is. Every request in a session carries the same images, so the result
 /// is remembered by content instead of decoding them again each time.
@@ -122,11 +182,21 @@ fn scaled_base64(media_type: &str, data: &str) -> Option<Arc<(String, String)>> 
         return found.clone();
     }
     let engine = base64::engine::general_purpose::STANDARD;
-    let result = engine
-        .decode(data)
-        .ok()
-        .and_then(|bytes| downscale(&bytes, media_type))
-        .map(|scaled| Arc::new((scaled.media_type.to_owned(), engine.encode(&scaled.bytes))));
+    let result = engine.decode(data).ok().and_then(|bytes| {
+        let scaled = downscale(&bytes, media_type);
+        let (kind, sent) = scaled
+            .as_ref()
+            .map_or((media_type, &bytes), |scaled| (scaled.media_type, &scaled.bytes));
+        let jpeg = (kind == "image/png" && sent.len() / 3 * 4 >= LARGE_IMAGE)
+            .then(|| photo_jpeg(sent))
+            .flatten();
+        let (kind, sent) = match (jpeg, scaled) {
+            (Some(jpeg), _) => ("image/jpeg", jpeg),
+            (None, Some(scaled)) => (scaled.media_type, scaled.bytes),
+            (None, None) => return None,
+        };
+        Some(Arc::new((kind.to_owned(), engine.encode(&sent))))
+    });
     let mut cache = CACHE.lock().ok()?;
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() >= 256 {
@@ -156,6 +226,12 @@ fn scale_block(block: &mut Value) {
         source["media_type"] = json!(scaled.0);
         source["data"] = json!(scaled.1);
     }
+}
+
+fn block_length(block: &Value) -> usize {
+    let source = &block["source"];
+    let media_type = source["media_type"].as_str().unwrap_or_default();
+    source["data"].as_str().map_or(0, |data| sent_length(media_type, data))
 }
 
 /// Trims older tool images and, for a model that receives images, scales
@@ -212,10 +288,7 @@ pub(crate) fn prepare_openai(
 }
 
 fn scale_url(url: &mut String) {
-    if let Some((media_type, data)) = url
-        .strip_prefix("data:")
-        .and_then(|s| s.split_once(";base64,"))
-    {
+    if let Some((media_type, data)) = split_data_url(url) {
         if let Some(scaled) = scaled_base64(media_type, data) {
             *url = format!("data:{};base64,{}", scaled.0, scaled.1);
         }
@@ -264,12 +337,11 @@ pub(super) fn prepare_compaction(
     for (index, row) in rows.iter_mut().enumerate() {
         for_each_image(std::slice::from_mut(row), |image, from_tool| {
             if from_tool {
-                let data = if image["type"] == "image" {
-                    &image["source"]["data"]
+                sizes.push(if image["type"] == "image" {
+                    block_length(image)
                 } else {
-                    &image["image_url"]["url"]
-                };
-                sizes.push(data.as_str().map_or(0, str::len));
+                    image["image_url"]["url"].as_str().map_or(0, sent_url_length)
+                });
             }
         });
         if index < cutoff {
@@ -413,7 +485,7 @@ pub(crate) fn trim_anthropic_tool_images(messages: &mut [AnthropicMessage]) -> u
                 for (part_idx, part) in parts.iter().enumerate() {
                     if part["type"] == "image" {
                         positions.push((msg_idx, block_idx, part_idx, label.clone()));
-                        sizes.push(part["source"]["data"].as_str().map_or(0, str::len));
+                        sizes.push(block_length(part));
                     }
                 }
             }
@@ -469,7 +541,7 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
                         continue;
                     }
                     positions.push((msg_idx, part_idx, current_id.clone(), current_label.clone()));
-                    sizes.push(image_url.url.len());
+                    sizes.push(sent_url_length(&image_url.url));
                 }
             }
         }
@@ -670,9 +742,48 @@ mod tests {
         assert_eq!(counts[21..30], [18; 9]);
         // Four cleanups in forty screenshots, not thirty-four.
         assert_eq!(counts.windows(2).filter(|w| w[0] != w[1]).count(), 4);
+        // Large images leave room too, instead of one going with every new one.
+        let medium = |count: usize| omitted_count(std::iter::repeat_n(700_000, count));
+        let counts: Vec<_> = (1..=12).map(medium).collect();
+        assert_eq!(counts, [0, 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8]);
         // Large images go earlier; keep an oversized fresh Read usable.
         let large = |count: usize| omitted_count(std::iter::repeat_n(9_000_000, count));
         assert_eq!((large(1), large(2), large(9)), (0, 1, 8));
+    }
+
+    #[test]
+    fn a_large_opaque_png_is_sent_and_counted_as_a_jpeg() {
+        let engine = base64::engine::general_purpose::STANDARD;
+        // Noise on a gradient: poor for PNG, ordinary for a photograph.
+        let picture = |alpha: u8| {
+            let mut seed = 7u32;
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_fn(900, 600, |x, y| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let noise = (seed >> 16) as u8 % 12;
+                image::Rgba([(x / 4) as u8 + noise, (y / 3) as u8 + noise, 90 + noise, alpha])
+            })
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+            engine.encode(out.into_inner())
+        };
+        let opaque = picture(255);
+        assert!(opaque.len() > LARGE_IMAGE, "{}", opaque.len());
+        let sent = scaled_base64("image/png", &opaque).unwrap();
+        assert_eq!(sent.0, "image/jpeg");
+        assert!(sent.1.len() <= opaque.len() / 2);
+        let decoded = image::load_from_memory(&engine.decode(&sent.1).unwrap()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (900, 600));
+        for _ in 0..2 {
+            assert_eq!(sent_length("image/png", &opaque), sent.1.len());
+            let url = format!("data:image/png;base64,{opaque}");
+            assert_eq!(sent_url_length(&url), sent.1.len());
+        }
+        // Transparency would be lost, and a small image gains nothing.
+        let clear = picture(120);
+        assert!(scaled_base64("image/png", &clear).is_none());
+        assert_eq!(sent_length("image/png", &clear), clear.len());
+        assert!(scaled_base64("image/png", &engine.encode(png(40, 30))).is_none());
     }
 
     #[test]

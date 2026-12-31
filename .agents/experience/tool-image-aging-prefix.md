@@ -12,5 +12,7 @@ The normal request builders applied a step cutoff in addition to the image budge
 ## Fix
 Apply age only during compaction. Replay count and byte evictions in order on ordinary requests so an omitted image never comes back when another is appended.
 
+A byte cleanup must go well below its limit (`KEPT_TOOL_IMAGE_BYTES`). It once stopped just below, so with large screenshots every new one left out one more: five lost prefixes in a session with twelve images. Bytes are counted as sent, after large opaque PNGs become JPEGs.
+
 ## Verification
 Runtime `image_context::age_tests::sparse_screenshots_expire_only_during_compaction` checks serialized prefixes through 49 steps and compaction for Responses, Chat and Anthropic. Native window tests cover mixed budgets and restart.
