@@ -403,9 +403,21 @@ impl PlatformBackend for LinuxBackend {
     }
 
     async fn get_ax_tree(&self, req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
-        match self.read_ax_tree(req).await {
-            Err(CuaError::StaleElement(_)) => self.read_ax_tree(req).await,
-            tree => tree,
+        // While a page loads, X11 and AT-SPI show the new window title at
+        // different moments. The window is still there, so look again.
+        let start = std::time::Instant::now();
+        let mut stale = false;
+        loop {
+            match self.read_ax_tree(req).await {
+                Err(CuaError::NotFound(reason))
+                    if reason.starts_with(ax::TITLE_MISMATCH)
+                        && start.elapsed() < Duration::from_secs(2) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Err(CuaError::StaleElement(_)) if !stale => stale = true,
+                tree => return tree,
+            }
         }
     }
 

@@ -232,6 +232,8 @@ async fn extents(conn: &Connection, obj: &Object) -> CuaResult<Rect> {
     })
 }
 
+pub(super) const TITLE_MISMATCH: &str = "no unique title and geometry match";
+
 async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
     let conn = &bus.conn;
     let s = &win.summary;
@@ -289,7 +291,7 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
     matched.ok_or_else(|| {
         if registered {
             CuaError::NotFound(format!(
-                "no unique title and geometry match for PID {} window {}",
+                "{TITLE_MISMATCH} for PID {} window {}",
                 s.pid, s.window_id
             ))
         } else {

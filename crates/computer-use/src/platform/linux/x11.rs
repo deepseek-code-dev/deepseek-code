@@ -914,11 +914,8 @@ impl X11 {
                 .mask,
         );
         // Caps Lock, a held modifier or a second layout would change the characters.
-        if held & !u16::from(KeyButMask::MOD2) != 0 {
-            return Err(CuaError::SafetyDenied(
-                "Caps Lock, a modifier, a button or another keyboard layout is active; nothing was typed"
-                    .into(),
-            ));
+        if let Some(reason) = held_reason(held) {
+            return Err(CuaError::SafetyDenied(format!("{reason}; nothing was typed")));
         }
         let status = conn
             .grab_keyboard(false, win.window, 0u32, GrabMode::ASYNC, GrabMode::ASYNC)
@@ -944,6 +941,20 @@ impl X11 {
         }
         send()?;
         self.release_after_input()
+    }
+
+    /// Someone at the same desktop may hold a key or a button for a moment. Wait
+    /// for its release; `guarded_keys` still refuses when it stays down.
+    fn wait_for_release(&self) -> CuaResult<()> {
+        let start = std::time::Instant::now();
+        loop {
+            let pointer = self.conn.query_pointer(self.root).map_err(xerr)?;
+            let held = u16::from(pointer.reply().map_err(xerr)?.mask);
+            if held & HELD == 0 || start.elapsed() > RELEASE_WAIT {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Press and release one key. Every modifier that went down comes up again.
@@ -1015,7 +1026,8 @@ impl X11 {
                 let modifiers: &[u8] = if shifted { &[shift] } else { &[] };
                 // A title may change while typing, for example in a terminal.
                 let sent = self
-                    .refreshed(&win)
+                    .wait_for_release()
+                    .and_then(|()| self.refreshed(&win))
                     .and_then(|live| self.guarded_keys(&live, false, || self.tap(code, modifiers)));
                 if let Err(err) = sent {
                     let _ = self.conn.ungrab_server().map(|cookie| cookie.check());
@@ -1073,8 +1085,28 @@ impl X11 {
             return self.guarded_keys(&found, true, || self.tap(code, &[]));
         }
         self.activate(&found)?;
+        self.wait_for_release()?;
         let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
         self.guarded_keys(&win, false, || self.tap(code, &modifiers))
+    }
+}
+
+/// Shift, Control, Mod1 and Mod3 to Mod5, and the mouse buttons: down only while held.
+const HELD: u16 = 0x1fed;
+const RELEASE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Why the keyboard would not type the plain characters now. Num Lock is fine.
+fn held_reason(mask: u16) -> Option<&'static str> {
+    if mask & u16::from(KeyButMask::LOCK) != 0 {
+        Some("Caps Lock is on")
+    } else if mask & 0x1f00 != 0 {
+        Some("a mouse button is held down")
+    } else if mask & HELD != 0 {
+        Some("a modifier key such as Shift or Ctrl is held down")
+    } else if mask & 0x6000 != 0 {
+        Some("another keyboard layout is active")
+    } else {
+        None
     }
 }
 
