@@ -297,6 +297,57 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             println!("✅ Renamed {ch}/{account_id} -> {name}");
             print_status(&state, &media_dir, false).await
         }
+        ImCommands::Allow {
+            channel,
+            sender_ids,
+            remove,
+        } => {
+            let ch = normalize_channel_id(channel);
+            if !is_builtin(&ch) {
+                bail!("Unsupported IM channel '{ch}'.");
+            }
+            for id in sender_ids {
+                let valid = !id.is_empty()
+                    && !id.contains(char::is_whitespace)
+                    && (ch != "discord" || id.parse::<u64>().is_ok_and(|n| n > 0));
+                if !valid {
+                    bail!("Invalid {ch} sender ID '{id}'.");
+                }
+            }
+            let list = if sender_ids.is_empty() {
+                state
+                    .read(|s| s.settings.allowed_senders.get(&ch).cloned())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                state
+                    .update(|s| {
+                        let list = s.settings.allowed_senders.entry(ch.clone()).or_default();
+                        list.retain(|id| !sender_ids.contains(id));
+                        if !remove {
+                            for id in sender_ids {
+                                if !list.contains(id) {
+                                    list.push(id.clone());
+                                }
+                            }
+                        }
+                        list.clone()
+                    })
+                    .await?
+            };
+            if list.is_empty() {
+                println!(
+                    "{ch}: {}",
+                    t(
+                        "no list, so everyone who can reach the bot may use it",
+                        "未设名单，能联系到机器人的人都可以使用"
+                    )
+                );
+            } else {
+                println!("{ch}: {}", list.join(", "));
+            }
+            Ok(())
+        }
         ImCommands::Run { workspace, model } => {
             run_daemon(paths, &im_dir, state, media_dir, workspace.clone(), model.clone()).await
         }
@@ -997,6 +1048,10 @@ async fn run_daemon(
     let engine = im_engine(paths, db.clone(), providers, mcp.clone());
 
     let default_model = resolve_cli_default_model(paths, &app_config, model_override.clone());
+    // A call in progress still has to transcribe its last words.
+    crate::worker_frontend::Shutdown::allow_extra(
+        deepseek_code_im::calls::CHANNEL_STOP_WAIT + MCP_STOP_WAIT,
+    );
     let daemon_record = DaemonRecord {
         pid: std::process::id(),
         started_at: Utc::now(),
@@ -1164,10 +1219,14 @@ async fn run_daemon(
     Ok(())
 }
 
+const MCP_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// On Unix a restart replaces this process, which would leave them running.
 async fn stop_mcp(mcp: &McpServerManager) {
-    if let Err(error) = mcp.shutdown_all().await {
-        eprintln!("[IM] Failed to stop the MCP servers: {error:#}");
+    match tokio::time::timeout(MCP_STOP_WAIT, mcp.shutdown_all()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("[IM] Failed to stop the MCP servers: {error:#}"),
+        Err(_) => eprintln!("[IM] The MCP servers did not stop in time"),
     }
 }
 

@@ -93,6 +93,8 @@ struct Request {
     may_run: bool,
     in_entry: bool,
     resolving: bool,
+    /// Time beyond `GRACE` for a daemon that must finish its own work.
+    extra: Duration,
 }
 
 impl Request {
@@ -275,6 +277,13 @@ impl Shutdown {
         }
     }
 
+    /// Lets this process take longer to stop. Call it before a stop can arrive.
+    pub(crate) fn allow_extra(time: Duration) {
+        if let Some(owner) = PROCESS.get() {
+            owner.request.send_modify(|state| state.extra = time);
+        }
+    }
+
     fn signal(&self, at: Instant, terminate: bool) {
         self.request(at, |state| {
             if terminate {
@@ -378,9 +387,10 @@ impl Shutdown {
 
     fn request(&self, at: Instant, update: impl FnOnce(&mut Request)) {
         self.update(|state| {
+            let extra = state.extra;
             state
                 .deadline
-                .get_or_insert_with(|| Deadline::from_request(at));
+                .get_or_insert_with(|| Deadline::from_request(at + extra));
             update(state);
             state.epoch = state.epoch.wrapping_add(1);
             state.revision = state.revision.wrapping_add(1);
@@ -1098,6 +1108,19 @@ pub(crate) fn cancel_panel_job(
 #[cfg(test)]
 mod owner_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_daemon_gets_its_extra_time_to_stop() {
+        let at = Instant::now();
+        for extra in [Duration::ZERO, Duration::from_secs(50)] {
+            let owner = Shutdown::new().unwrap();
+            owner.request.send_modify(|state| state.extra = extra);
+            owner.signal(at, true);
+            // A second signal does not move the deadline.
+            owner.signal(at + Duration::from_secs(1), true);
+            assert_eq!(owner.request.borrow().deadline.unwrap().0, at + GRACE + extra);
+        }
+    }
 
     #[test]
     fn explicit_prompt_acknowledges_only_the_interrupt_seen_by_the_editor() {

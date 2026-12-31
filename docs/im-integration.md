@@ -88,7 +88,7 @@ dcl im disconnect wechat --account <account_id>
 1. 在 [Developer Portal](https://discord.com/developers/applications) 点 **New Application**。进入 **Bot**，开启并保存 **Message Content Intent**。使用出站 [Gateway](https://docs.discord.com/developers/events/gateway)，Interactions Endpoint URL 留空，按钮也从 Gateway 接收。
 2. OAuth2 → URL Generator 选 `bot`。仅勾选 View Channels、Send Messages、Send Messages in Threads、Attach Files、Read Message History。用生成的邀请链接添加到受控服务器，或替换下方的应用 ID（不是令牌）：
    `https://discord.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=274878008320`。按[权限位](https://docs.discord.com/developers/topics/permissions)计算，语音另加 Connect 是 `274879056896`，不需要 Administrator 或 Speak。默认仅文字；[可选语音转写](im-calls.md)只用已有线程，不要求创建线程权限，必须明确列入白名单才能入会。
-3. 先限制可见频道，在 `<数据目录>/state/im/state.json` 的 `settings.allowed_senders.discord` 配置可信用户 ID 字符串数组（开发者模式 → 复制用户 ID）。**空名单或未配置等于不限制**，请在允许访问前完成。沿用严格账号隔离与工作区策略；同一频道或线程共享会话，不是每人私有。审批也要通过白名单和对应会话的待处理请求校验。
+3. 先限制可见频道，用 `dcl im allow discord <用户 ID>` 只放行可信用户 ID（开发者模式 → 复制用户 ID）。**空名单或未配置等于不限制**，请在允许访问前完成。沿用严格账号隔离与工作区策略；同一频道或线程共享会话，不是每人私有。审批也要通过白名单和对应会话的待处理请求校验。
 4. 运行 `dcl im login discord`，在隐藏提示符输入 Bot 页的 Bot Token（需要时 Reset Token）。也支持由安全管道向标准输入传一行。不要使用 `--token`、命令历史、对话或日志传递凭据。`GET /users/@me` 核对机器人 ID、名称及 bot 身份后才保存，可用 `--name` 设置别名。`dcl im status --json` 及 Desktop 的 IM 渠道列表不展示凭据。`dcl im disconnect discord --account ID` 可移除本地账号；泄露时还需在 Discord 重置令牌。
 5. `dcl im run`；同一数据目录中的 Desktop、Server、CLI 只由一个宿主监听。私聊直接发，频道和线程里每次明确 @机器人，例如 `@机器人 /help`。普通消息不会触发群回复。输入中提示由平台自动过期；进度就地编辑，超过 2000 个 UTF-16 单元分条，长代码块逐条闭合并重开。出站禁止自动提及。断线优先用最近序号恢复，失效后重新 Identify；4004 检查令牌，4014 检查 Intent，403 检查频道权限。[429](https://docs.discord.com/developers/topics/rate-limits) 按秒等待、最多重试三次，网络结果不明不自动重发新消息。
 

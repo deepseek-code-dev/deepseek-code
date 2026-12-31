@@ -120,7 +120,7 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   2. OAuth2 URL Generator: scope bot, View Channels, Send Messages, Send Messages in Threads,
      Attach Files, Read Message History (274878008320). Open the link to invite the bot.
      Voice adds only Connect (274879056896); no Administrator, Speak or Create Threads.
-  3. Restrict settings.allowed_senders.discord to trusted user IDs (empty allows everyone).
+  3. Run dcl im allow discord <your user ID> first (without a list everyone may use the bot).
      Run dcl im login discord and paste the Bot Token at the hidden prompt, never in arguments.
   4. dcl im run. DM the bot or @mention it in a channel or thread. Uploads: one file ≤10 MiB.
   5. Optional discord-voice build (off by default): dcl voice-config local --model tinyasr.
@@ -132,7 +132,7 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   2. OAuth2 URL Generator 选 bot，勾选查看频道、发消息、线程中发消息、附件、读历史
      （274878008320）。打开生成的链接邀请机器人。语音只额外需要连接（Connect），
      合计 274879056896，不需要管理员、Speak 或创建线程权限。
-  3. 将 settings.allowed_senders.discord 限制为可信用户 ID（空名单不限制）。
+  3. 先运行 dcl im allow discord <你的用户 ID>（未设名单时任何人都能使用机器人）。
      运行 dcl im login discord，在不回显的提示符粘贴 Bot Token，不要放入命令参数。
   4. dcl im run。私聊机器人，或在频道、线程中 @ 它。每次可发一个不超过 10 MiB 的文件。
   5. 可选 discord-voice 构建（默认关闭）：运行 dcl voice-config local --model tinyasr。

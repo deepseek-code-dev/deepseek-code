@@ -793,6 +793,16 @@ pub enum ImCommands {
         /// Friendly nickname / alias.
         name: String,
     },
+    /// Show or change who may use a channel. Without a list, everyone who can reach the bot may.
+    Allow {
+        /// Channel identifier (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `discord`, `qq`, `hula`).
+        channel: String,
+        /// Sender IDs to add (Discord: the numeric user ID). Omit to show the list.
+        sender_ids: Vec<String>,
+        /// Remove these sender IDs instead.
+        #[arg(long, requires = "sender_ids")]
+        remove: bool,
+    },
     /// Run built-in IM channels in the foreground and bridge messages to DeepSeek Code.
     Run {
         /// Save the default workspace for new IM sessions (otherwise use the saved default or current directory).

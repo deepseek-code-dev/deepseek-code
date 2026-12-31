@@ -175,3 +175,24 @@ fn discord_login_rejects_credential_flags_and_empty_input_offline() {
     im(dir.path(), &["login", "discord"], Some("Invalid Discord Bot Token"));
     assert!(!dir.path().join("state/im/state.json").exists());
 }
+
+#[test]
+fn allow_shows_adds_and_removes_senders() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(im(dir.path(), &["allow", "discord"], None).contains("everyone"));
+    assert!(!dir.path().join("state/im/state.json").exists());
+    im(dir.path(), &["allow", "discord", "11", "22", "11"], None);
+    assert_eq!(im(dir.path(), &["allow", "discord"], None).trim(), "discord: 11, 22");
+    im(dir.path(), &["allow", "discord", "--remove", "11"], None);
+    let state = std::fs::read_to_string(dir.path().join("state/im/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["settings"]["allowed_senders"]["discord"], serde_json::json!(["22"]));
+    let refused = Command::new(env!("CARGO_BIN_EXE_dcl"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .args(["im", "allow", "discord", "my-name"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("Invalid discord sender ID"));
+}
