@@ -626,3 +626,42 @@ async fn isolated_linux_x11() {
     assert_eq!(run("return (await cua.diagnostics()).ready").await, false);
     assert!(env::var_os("DISPLAY").is_none());
 }
+
+/// Run through tests/fixtures/cua_browser.py, which starts everything privately.
+#[tokio::test]
+#[ignore = "requires a disposable X11 session, a window manager and Chrome"]
+async fn chrome_locators() {
+    assert_eq!(env::var("CUA_ISOLATED").as_deref(), Ok("1"));
+    let base = env::var("CUA_TEST_URL").unwrap();
+    let start = std::time::Instant::now();
+    let steps = run(&format!(
+        r#"
+        var app = await cua.openBrowser({{profile:'fixture', url:'{base}/login'}});
+        await app.getByLabel('Email').fill('a@b.example');
+        await app.getByRole('button', {{name:'next'}}).click();
+        await app.waitForURL('/done');
+        await app.getByText('All finished').waitFor();
+        return [await app.getByRole('link').textContent(), await app.getByRole('button').count()];
+        "#
+    ))
+    .await;
+    println!("one call: {steps} in {:?}", start.elapsed());
+    assert_eq!(steps, json!(["Back", 0]));
+    let again = run(&format!(
+        "const pid = app.name; app = await cua.openBrowser({{profile:'fixture'}}); await app.goto('{base}/login');
+         return [pid === app.name, await app.getByLabel('Email').inputValue()]"
+    ))
+    .await;
+    assert_eq!(again, json!([true, "old text"]));
+    rejected("await app.getByRole('button',{name:'Help'}).click({timeoutMs:400})", "2 matches").await;
+    rejected("await app.getByRole('button',{name:'Next step'}).click({timeoutMs:400})", "disabled").await;
+    rejected("await app.getByRole('button',{name:'Nope'}).click({timeoutMs:400})", "Next step").await;
+    rejected("await app.getByLabel('Password').fill('x',{timeoutMs:400})", "field Password").await;
+    rejected("await app.getByRole('password').fill('x')", "never types passwords").await;
+    let tree = run("return JSON.stringify(await app.getAXTree())").await;
+    assert!(!tree.as_str().unwrap().contains("HiddenFixture"));
+    // Another holder of the profile, such as the Browser tool, is told who has it.
+    let profiles = browser_use_rs::session::shared_profiles_dir().unwrap();
+    let err = browser_use_rs::session::lock_profile(&profiles, "fixture").unwrap_err();
+    assert!(err.to_string().contains("PROFILE_BUSY"), "{err}");
+}

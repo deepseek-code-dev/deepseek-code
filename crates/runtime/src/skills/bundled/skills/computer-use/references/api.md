@@ -109,7 +109,32 @@ type ObserveOptions = {
   keep?: boolean;
 };
 
-interface AppHandle {
+// Linux X11. Waits (default 10 s) for one visible, enabled match, then sends input once.
+type LocatorOptions = { timeoutMs?: number; intervalMs?: number };
+interface Finders {
+  // ARIA role names (button, link, textbox, checkbox, ...), 'password', or an AT-SPI role.
+  // Strings match part of the name, ignoring case; exact:true or a RegExp for more.
+  // scope: 'page' (default in a browser) or 'window' with toolbar and prompts.
+  getByRole(role: string, opts?: { name?: string | RegExp; exact?: boolean; scope?: 'page' | 'window' }): Locator;
+  getByLabel(text: string | RegExp, opts?: { exact?: boolean; scope?: 'page' | 'window' }): Locator;
+  getByText(text: string | RegExp, opts?: { exact?: boolean; scope?: 'page' | 'window' }): Locator;
+}
+interface Locator extends Finders {
+  first(): Locator; last(): Locator; nth(index: number): Locator;
+  click(opts?: LocatorOptions): Promise<ActionOutcome>;
+  fill(value: string, opts?: LocatorOptions): Promise<void>; // one line; checks the result; never passwords
+  press(key: string, opts?: LocatorOptions): Promise<ActionOutcome>; // the control must have the focus
+  waitFor(opts?: LocatorOptions & { state?: 'visible' | 'hidden' }): Promise<void>;
+  textContent(opts?: LocatorOptions): Promise<string>; inputValue(opts?: LocatorOptions): Promise<string>;
+  isEnabled(opts?: LocatorOptions): Promise<boolean>;
+  // These look once and do not wait for a match.
+  isVisible(): Promise<boolean>; count(): Promise<number>; allTextContents(): Promise<string[]>;
+}
+
+interface AppHandle extends Finders {
+  // Linux X11 browsers: types the address, waits until the page has loaded (default 30 s).
+  goto(url: string, opts?: LocatorOptions): Promise<{ url: string; title: string }>;
+  waitForURL(url: string | RegExp, opts?: LocatorOptions): Promise<string>; // part of the URL, without query
   readonly app: string;
   readonly windowId: string | null;
   listWindows(): Promise<{ app: string; windows: WindowSummary[] }>;
@@ -172,6 +197,9 @@ declare const cua: {
   requestPermission(kind?: "accessibility" | "screen_recording"): Promise<{ opened: boolean; diagnostics: DiagnosticsReport }>;
   listApps(): Promise<{ apps: AppSummary[]; platform: string }>;
   listWindows(app: string): Promise<{ app: string; windows: WindowSummary[] }>;
+  // Linux X11. An ordinary Chrome (no debugging port, controls exposed) on a persistent
+  // profile shared with the Browser tool. Reuses the profile's open window.
+  openBrowser(opts?: { profile?: string; url?: string; timeoutMs?: number }): Promise<AppHandle>;
   getApp(
     app: string | { name?: string; app?: string; windowId?: string },
     opts?: { windowId?: string; initialState?: boolean },

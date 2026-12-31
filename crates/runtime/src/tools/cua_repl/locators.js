@@ -1,0 +1,241 @@
+// Playwright-style locators over the structured accessibility tree. A locator
+// holds a query, never an element: every use reads a fresh tree and waits for a
+// unique match, so no index can go stale between steps. Input is sent once.
+const LOCATOR_TIMEOUT = 10000;
+// ARIA role names, as in Playwright, and what AT-SPI calls the same controls.
+const ARIA_ROLES = {
+  button: ['push button', 'button', 'toggle button', 'push button menu'],
+  textbox: ['entry', 'text'], searchbox: ['entry', 'text'], checkbox: ['check box'],
+  radio: ['radio button'], combobox: ['combo box', 'entry'], tab: ['page tab'],
+  listitem: ['list item'], option: ['list item', 'menu item', 'option'],
+  menuitem: ['menu item', 'check menu item', 'radio menu item'], img: ['image', 'icon'],
+  dialog: ['dialog', 'alert'], switch: ['toggle button', 'switch', 'check box'],
+  row: ['table row'], cell: ['table cell'], document: ['document web'], password: ['password text'],
+};
+const LABELLED = new Set([...ARIA_ROLES.textbox, ...ARIA_ROLES.combobox, ...ARIA_ROLES.checkbox,
+  ...ARIA_ROLES.radio, 'spin button', 'slider', 'switch', 'toggle button', 'list box']);
+const plain = value => String(value ?? '').replace(/\s+/g, ' ').trim();
+
+function textMatcher(want, exact, label) {
+  if (want instanceof RegExp) return value => plain(value).search(want) >= 0;
+  if (typeof want !== 'string' || !plain(want)) throw TypeError(`${label} must be a nonempty string or RegExp`);
+  const wanted = plain(want);
+  return exact === true ? value => plain(value) === wanted
+    : value => plain(value).toLowerCase().includes(wanted.toLowerCase());
+}
+
+const usable = node => !node.is_password || node.role === 'password text';
+const shown = node => !node.states || (node.states.includes('visible') &&
+  !node.states.includes('defunct') && !node.states.includes('stale'));
+const content = node => plain(node.text) || plain(node.name);
+const describe = node => `${node.role} ${JSON.stringify(plain(node.name).slice(0, 60))}`;
+
+function inside(nodes, node, wanted) {
+  for (let at = node.parent; at !== undefined && at !== null; at = nodes[at]?.parent)
+    if (wanted.has(at)) return true;
+  return false;
+}
+
+// Reads that fail while a page loads or a window changes title say nothing about
+// the target. Anything else, such as missing accessibility, cannot get better.
+const passing = error => /no unique title and geometry|stale element|could not be described|listed twice|AX wait timed out|structured AX timed out/.test(String(error));
+
+async function poll(app, opts, what, check) {
+  const { timeoutMs, intervalMs } = waitOptions({ timeoutMs: LOCATOR_TIMEOUT, ...opts });
+  const deadline = Date.now() + timeoutMs;
+  let last = '';
+  while (true) {
+    const left = deadline - Date.now();
+    if (left <= 0) throw Error(`Timed out after ${timeoutMs} ms waiting for ${what}${last && ': ' + last}`);
+    try {
+      const tree = await app.getAXTree({ textLimit: 'max', maxTreeNodes: 2500, ...opts, timeoutMs: left }, true);
+      const { value, reason } = await check(tree);
+      if (value !== undefined) return value;
+      last = reason || last;
+    } catch (error) {
+      if (!passing(error)) throw error;
+      last ||= String(error);
+    }
+    await call('__sleep', { ms: Math.max(1, Math.min(intervalMs, deadline - Date.now())) });
+  }
+}
+
+// Playwright sees only the page. In a browser window look there too, unless the
+// caller asks for the whole window with its toolbar, tabs and prompts.
+function searched(nodes, query) {
+  const page = query.scope === 'window' ? undefined : shownPage({ nodes });
+  if (!page) return nodes;
+  const root = new Set([page.index]);
+  return nodes.filter(node => inside(nodes, node, root));
+}
+
+function locator(app, query) {
+  const find = nodes => {
+    let hits = searched(nodes, query).filter(node => usable(node) && shown(node) && query.test(node));
+    if (query.parent) {
+      const within = new Set(query.parent.find(nodes).map(node => node.index));
+      hits = hits.filter(node => inside(nodes, node, within));
+    }
+    if (query.smallest) {
+      // As in Playwright, text means the innermost element that shows it.
+      const outer = new Set();
+      for (const hit of hits)
+        for (let at = hit.parent; at !== undefined && at !== null; at = nodes[at]?.parent) outer.add(at);
+      hits = hits.filter(node => !outer.has(node.index));
+    }
+    if (query.pick !== undefined) hits = hits.slice(query.pick, query.pick === -1 ? undefined : query.pick + 1);
+    return hits;
+  };
+  const missing = nodes => {
+    const outside = nodes.filter(n => usable(n) && shown(n) && query.test(n));
+    if (outside.length && query.scope !== 'window' && !query.parent)
+      return `no match in the page; outside it, for scope:'window': ${outside.slice(0, 3).map(describe).join(', ')}`;
+    const alike = query.alike ? searched(nodes, query).filter(n => usable(n) && shown(n) && query.alike(n) && plain(n.name)) : [];
+    return alike.length ? `no match; present: ${alike.slice(0, 8).map(describe).join(', ')}` : 'no match';
+  };
+  const unique = (nodes, ready) => {
+    const hits = find(nodes);
+    if (!hits.length) return { reason: missing(nodes) };
+    if (hits.length > 1) return { reason: `${hits.length} matches: ${hits.slice(0, 5).map(describe).join(', ')}; narrow it with exact:true, a parent locator or nth()` };
+    return ready && !hits[0].enabled ? { reason: 'the control is disabled' } : { value: hits[0] };
+  };
+  const one = (opts, ready) => poll(app, opts, query.label, tree => unique(tree.nodes, ready));
+  const derived = extra => locator(app, { ...query, ...extra });
+  const press = async (node, opts) => {
+    const at = { windowId: opts?.windowId };
+    if (node.primary_action) return await app.click(node.index, at);
+    const { x, y, width, height } = node.frame || {};
+    if (!(width > 0 && height > 0)) throw Error(`${query.label} has no action and no position to click`);
+    return await app.click([Math.floor(x + width / 2), Math.floor(y + height / 2)], at);
+  };
+  const self = {
+    find,
+    scope: query.scope,
+    nth: index => derived({ pick: index, label: `${query.label}.nth(${index})` }),
+    first: () => self.nth(0),
+    last: () => self.nth(-1),
+    async click(opts) { return await press(await one(opts, true), opts); },
+    async fill(value, opts) {
+      if (typeof value !== 'string') throw TypeError('fill requires a string');
+      if (/[\r\n]/.test(value)) throw TypeError('fill types one line, because a typed line break presses Enter; use insertText or pasteText');
+      const at = { windowId: opts?.windowId };
+      let node = await one(opts, true);
+      if (node.is_password) throw Error('fill never types passwords; click the field, then use cua.fillFromVault()');
+      if (!node.editable) throw Error(`${query.label} is not editable`);
+      const id = node.id;
+      if (node.interfaces?.includes('EditableText')) await app.setValue(node.index, value, at);
+      else {
+        if (!node.focused) {
+          await press(node, opts);
+          node = await poll(app, opts, `focus in ${query.label}`, tree => {
+            const live = tree.nodes.find(n => n.id === id);
+            return live?.focused ? { value: live } : { reason: live ? 'not focused' : 'the field was replaced' };
+          });
+        }
+        if (plain(node.text)) {
+          await app.pressKey('Ctrl+A', at);
+          if (!value) await app.pressKey('Delete', at);
+        }
+        if (value) await app.typeText(value, at);
+      }
+      await poll(app, { ...opts, timeoutMs: Math.min(opts?.timeoutMs ?? 3000, 3000) }, `${query.label} to show the value; it was typed once, check it before typing again`,
+        tree => plain(tree.nodes.find(n => n.id === id)?.text) === plain(value) ? { value: true } : { reason: 'the field shows something else' });
+    },
+    async press(key, opts) {
+      const node = await one(opts, true);
+      if (!node.focused) throw Error(`${query.label} does not have the focus; click() or fill() it first`);
+      return await app.pressKey(key, { windowId: opts?.windowId });
+    },
+    async waitFor(opts = {}) {
+      const { state = 'visible', ...rest } = opts;
+      if (state === 'visible') return void await poll(app, rest, query.label, tree => find(tree.nodes).length ? { value: true } : { reason: missing(tree.nodes) });
+      if (state !== 'hidden') throw TypeError("waitFor state must be 'visible' or 'hidden'");
+      await poll(app, rest, `${query.label} to disappear`, tree => find(tree.nodes).length ? { reason: 'still present' } : { value: true });
+    },
+    async textContent(opts) { return content(await one(opts)); },
+    async inputValue(opts) {
+      const node = await one(opts);
+      if (node.is_password) throw Error('password fields are never read');
+      return node.text ?? '';
+    },
+    async isEnabled(opts) { return (await one(opts)).enabled === true; },
+    // These look once, after any page change has finished, and do not wait for a match.
+    async all(opts) { return await poll(app, opts, 'a complete tree', tree => ({ value: find(tree.nodes) })); },
+    async count(opts) { return (await self.all(opts)).length; },
+    async isVisible(opts) { return (await self.count(opts)) > 0; },
+    async allTextContents(opts) { return (await self.all(opts)).map(content); },
+    ...finders(app, () => self),
+  };
+  return Object.freeze(self);
+}
+
+function finders(app, parent) {
+  const scoped = (query, scope) => {
+    if (scope !== undefined && scope !== 'page' && scope !== 'window') throw TypeError("scope must be 'page' or 'window'");
+    return locator(app, { ...query, scope: scope ?? parent?.().scope, parent: parent?.() });
+  };
+  return {
+    getByRole(role, opts = {}) {
+      if (typeof role !== 'string' || !role.trim()) throw TypeError('getByRole requires a role');
+      const wanted = role.trim().toLowerCase();
+      const roles = new Set([wanted, ...(ARIA_ROLES[wanted] || [])]);
+      const named = opts.name === undefined ? () => true : textMatcher(opts.name, opts.exact, 'name');
+      const alike = node => roles.has(node.role);
+      const label = `${wanted}${opts.name === undefined ? '' : ` ${opts.name instanceof RegExp ? opts.name : JSON.stringify(opts.name)}`}`;
+      return scoped({ label, alike, test: node => alike(node) && named(node.name) }, opts.scope);
+    },
+    getByLabel(text, opts = {}) {
+      const named = textMatcher(text, opts.exact, 'label');
+      const alike = node => LABELLED.has(node.role);
+      return scoped({ label: `field ${text}`, alike, test: node => alike(node) && named(node.name) }, opts.scope);
+    },
+    getByText(text, opts = {}) {
+      const named = textMatcher(text, opts.exact, 'text');
+      return scoped({ label: `text ${text}`, smallest: true, test: node => node.role !== 'frame' && (named(node.name) || named(node.text)) }, opts.scope);
+    },
+  };
+}
+
+const shownPage = tree => {
+  const pages = tree.nodes.filter(n => n.role === 'document web' && !n.is_password && (!n.states || n.states.includes('showing')));
+  // Frames of other sites are documents inside the page's document.
+  return pages.sort((a, b) => a.depth - b.depth)[0];
+};
+const sameRoute = (a, b) => String(a || '').split(/[?#]/)[0].replace(/\/$/, '') === String(b || '').split(/[?#]/)[0].replace(/\/$/, '');
+
+function checkUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\/[^\s]+$/i.test(url)) throw TypeError('an http or https URL is required');
+}
+
+async function openPage(app, url, opts = {}) {
+  checkUrl(url);
+  const wait = { timeoutMs: 30000, ...opts };
+  const at = { windowId: opts.windowId };
+  const before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url } }));
+  await app.pressKey('Ctrl+L', at);
+  await app.typeText(url, at);
+  // The address bar may have completed the typed text to another page.
+  await app.pressKey('Delete', at);
+  await app.pressKey('Enter', at);
+  const sent = Date.now();
+  return await poll(app, wait, `${url} to load`, tree => {
+    const page = shownPage(tree);
+    if (!page) return { reason: 'no page yet' };
+    if (page.states?.includes('busy')) return { reason: 'still loading' };
+    const moved = page.id !== before.page || page.url !== before.url;
+    // Opening the same address again: give the reload time to start.
+    if (!moved && Date.now() - sent < 1000) return { reason: 'the page has not changed yet' };
+    if (!sameRoute(page.url, url) && !(moved && page.url)) return { reason: `still at ${page.url || 'the previous page'}` };
+    return { value: { url: page.url, title: tree.window_title } };
+  });
+}
+
+async function waitForUrl(app, url, opts) {
+  const matches = url instanceof RegExp ? value => value.search(url) >= 0
+    : typeof url === 'string' && url ? value => value.includes(url) : undefined;
+  if (!matches) throw TypeError('waitForURL requires part of the URL or a RegExp');
+  return await poll(app, { timeoutMs: 30000, ...opts }, `URL ${url}`, tree => {
+    const page = shownPage(tree)?.url;
+    return page && matches(page) ? { value: page } : { reason: page ? `at ${page}` : 'no page' };
+  });
+}

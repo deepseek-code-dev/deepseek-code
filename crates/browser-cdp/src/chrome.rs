@@ -103,6 +103,48 @@ fn chrome_command(
     command
 }
 
+/// An ordinary Chrome for Computer Use: no debugging port, page controls exposed
+/// to AT-SPI, and in its own process session so it outlives the host. It reads
+/// cookies like [`chrome_command`], so both can use the same profile in turn.
+#[cfg(target_os = "linux")]
+pub fn desktop_command(
+    executable: &Path,
+    profile: &Path,
+    allow_extensions: bool,
+    display: &str,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    const KEEP: &[&str] = &[
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--password-store=basic",
+        "--disable-extensions",
+        "--disable-search-engine-choice-screen",
+        "--window-size=1280,900",
+    ];
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(launch_args(profile, allow_extensions).filter(|arg| KEEP.contains(arg)))
+        .arg("--force-renderer-accessibility")
+        .arg("--ozone-platform=x11")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank")
+        .env("DISPLAY", display)
+        .env("ACCESSIBILITY_ENABLED", "1")
+        .env_remove("NO_AT_BRIDGE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    command
+}
+
 /// Executable names searched on `PATH` when the host names none.
 const NAMES: &[&str] = &[
     "google-chrome",
@@ -536,6 +578,26 @@ mod tests {
 
     /// After a restart the old Chrome is an uncollected child: its lock must
     /// not keep the profile busy, while a running owner still does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_chrome_has_no_debugging_port_and_shares_the_cookie_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = |extensions| {
+            desktop_command(Path::new("/chrome"), dir.path(), extensions, ":77")
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = args(false);
+        assert!(!plain.iter().any(|a| a.contains("debugging") || a.contains("no-sandbox")));
+        for arg in ["--force-renderer-accessibility", "--password-store=basic", "--disable-extensions"] {
+            assert!(plain.iter().any(|a| a == arg), "{arg}");
+        }
+        std::fs::write(dir.path().join(".use-system-keyring"), "").unwrap();
+        let system = args(true);
+        assert!(!system.iter().any(|a| a.contains("password-store") || a == "--disable-extensions"));
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn an_exited_uncollected_chrome_frees_its_profile() {

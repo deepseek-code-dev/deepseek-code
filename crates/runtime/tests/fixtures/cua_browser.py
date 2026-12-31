@@ -1,0 +1,67 @@
+"""Real Chrome through cua.openBrowser() and locators on a private desktop.
+
+env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR=$(mktemp -d) xvfb-run -a -n 220 -s "-screen 0 1280x960x24" \\
+  dbus-run-session -- /usr/bin/python3 -I crates/runtime/tests/fixtures/cua_browser.py TEST_BINARY
+"""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+LOGIN = b"""<!doctype html><meta charset=utf-8><title>Loading</title><h1>Sign in</h1>
+<label>Email <input id=e value="old text"></label><label>Password <input type=password value=HiddenFixture></label>
+<nav><button>Help</button><button>Help</button></nav>
+<button id=n disabled>Next step</button><p id=s></p>
+<script>
+let i=0; const t=setInterval(()=>{document.title='Loading '+i; if(++i>25){clearInterval(t);document.title='Sign in page'}},60);
+e.oninput=()=>setTimeout(()=>n.disabled=!e.value,600);
+n.onclick=()=>{fetch('/clicked');s.textContent='Working';setTimeout(()=>location='/done?who='+encodeURIComponent(e.value),700)}
+</script>"""
+
+
+class Page(BaseHTTPRequestHandler):
+    clicks = 0
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path == '/clicked':
+            Page.clicks += 1
+        if self.path.startswith('/done'):
+            time.sleep(.6)
+        body = LOGIN if self.path == '/login' else b'<title>Done</title><p>All finished</p><a href=/login>Back</a>'
+        self.send_response(200)
+        self.send_header('content-type', 'text/html')
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main(binary):
+    import dbus
+    bus = dbus.SessionBus().get_object('org.a11y.Bus', '/org/a11y/bus')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = tempfile.mkdtemp()
+    env = dict(os.environ, HOME=home, BROWSER_USE_HOME=home, DEEPSEEK_CODE_DATA_DIR=home + '/data', CUA_ISOLATED='1',
+               AT_SPI_BUS_ADDRESS=str(dbus.Interface(bus, 'org.a11y.Bus').GetAddress()),
+               CUA_TEST_URL=f'http://127.0.0.1:{server.server_port}')
+    wm = sp.Popen(['xfwm4', '--compositor=off'], env=env, stderr=sp.DEVNULL)
+    try:
+        time.sleep(.8)
+        done = sp.run([binary, 'chrome_locators', '--ignored', '--nocapture', '--exact'], env=env)
+        assert done.returncode == 0
+        assert Page.clicks == 1, Page.clicks
+    finally:
+        lock = home + '/profiles/fixture/SingletonLock'
+        if os.path.islink(lock):
+            # The profile is in this run's own temporary home.
+            os.kill(int(os.readlink(lock).rsplit('-', 1)[1]), signal.SIGTERM)
+        wm.terminate()
+
+
+main(sys.argv[1])

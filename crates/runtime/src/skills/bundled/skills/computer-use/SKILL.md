@@ -35,7 +35,22 @@ Control native desktop apps on macOS, Windows, and Linux using DeepSeek Code's n
 
 ## Chrome and Chromium on Linux
 
-Prefer the built-in Browser tool for web pages. If the task needs an ordinary Chrome window, bind its PID and window ID. Start with `await app.findMany(queries)` or `await app.diagnostics()` without screenshots. For `no_controls`, renderer accessibility may be disabled. Get the user's confirmation before closing the browser. Only then fully quit it and start it with `--force-renderer-accessibility` (no CDP or debugging port needed). Rebind the new window.
+Prefer the built-in Browser tool for web pages. If a site needs an ordinary Chrome without a debugging port, open it here and write the steps like Playwright, all in one call:
+
+```js
+var app = await cua.openBrowser({ profile: 'work', url: 'https://example.com/login' });
+await app.getByLabel('Email').fill('demo@example.com');
+await app.getByRole('button', { name: 'Next' }).click();
+await app.waitForURL('/welcome');
+return await app.getByRole('heading').first().textContent();
+```
+
+- `openBrowser` uses the persistent profiles of the Browser tool, one user at a time. It returns the already open window of the profile when there is one, and the window stays open afterwards. Without `profile` it takes `computerUse.browser.profile` from the user's `settings.json`, else `default`. On `PROFILE_BUSY` close your own Browser page with that profile first (`browserUse.close({})`), or ask the user; never kill Chrome or remove locks.
+- Locators wait for one visible, enabled match and send input once, so they need no polling, sleeps or window checks of your own. An error names the candidates: narrow it with `exact`, a parent locator or `nth()`. They search the page; `scope:'window'` adds the toolbar and browser prompts.
+- `fill` replaces the text of a one-line field and checks it. Passwords only through `cua.fillFromVault()`: `await app.getByRole('password').click()`, then the separate Vault call.
+- If typing stops because a key or button is held down, the user is at the computer: look at the field before continuing.
+
+For a Chrome that is already open, bind its PID and window ID. Start with `await app.findMany(queries)` or `await app.diagnostics()` without screenshots. For `no_controls`, renderer accessibility may be disabled. Get the user's confirmation before closing the browser. Only then fully quit it and start it with `--force-renderer-accessibility` (no CDP or debugging port needed). Rebind the new window.
 
 Batch known steps in one `cua_js` call. Find controls by AX, including off-screen controls. Use `clickAndWait({target, expect})` with exact names and roles or `waitForAX` with a read-only predicate. Check the result before continuing; never repeat uncertain input. A script ending in input already reports control changes as text. Take a screenshot only if the needed controls are missing. Never read back passwords.
 

@@ -24,10 +24,11 @@ pub const CUA_JS_NAME: &str = "cua_js";
 pub const CUA_JS_RESET_NAME: &str = "cua_js_reset";
 
 #[cfg(target_os = "linux")]
+mod browser;
+#[cfg(target_os = "linux")]
 mod skill;
 
-const CUA_PRELUDE_JS: &str = r#"
-(() => {
+const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locators.js"), r#"
   const baseWrite = globalThis.nodeRepl.write;
   const call = globalThis.tools.call;
 
@@ -98,6 +99,11 @@ const CUA_PRELUDE_JS: &str = r#"
     return Object.freeze({
       app: appName,
       windowId: defaultWindowId || null,
+      getByRole(role, opts) { return finders(this).getByRole(role, opts); },
+      getByLabel(text, opts) { return finders(this).getByLabel(text, opts); },
+      getByText(text, opts) { return finders(this).getByText(text, opts); },
+      async goto(url, opts) { return await openPage(this, url, opts); },
+      async waitForURL(url, opts) { return await waitForUrl(this, url, opts); },
       async listWindows() {
         return await call('list_windows', { app: appName });
       },
@@ -391,6 +397,16 @@ const CUA_PRELUDE_JS: &str = r#"
     async listWindows(app) {
       return await call('list_windows', { app });
     },
+    // Chrome with a persistent profile shared with the Browser tool.
+    async openBrowser(opts = {}) {
+      const { profile, url, timeoutMs } = opts;
+      if (profile !== undefined && typeof profile !== 'string') throw new TypeError('profile must be a string');
+      if (url !== undefined) checkUrl(url);
+      const found = await call('__open_browser', compact({ profile }));
+      const app = await globalThis.cua.getApp(String(found.pid), { windowId: found.window_id });
+      if (url !== undefined) await app.goto(url, compact({ timeoutMs }));
+      return app;
+    },
     async getApp(app, opts = {}) {
       let appName = app;
       let mergedOpts = opts && typeof opts === 'object' ? { ...opts } : {};
@@ -429,7 +445,7 @@ const CUA_PRELUDE_JS: &str = r#"
     },
   });
 })();
-"#;
+"#);
 
 /// How long an action may take to show its first visible effect, and how long a
 /// screen may keep moving, before a settled screenshot is returned anyway.
@@ -513,6 +529,43 @@ struct CuaToolHandler {
 }
 
 impl CuaToolHandler {
+    /// Starts or finds the Chrome of a shared profile and waits for its window.
+    #[cfg(target_os = "linux")]
+    async fn open_browser(&self, args: &Value) -> Result<Value> {
+        let root = crate::runtime::resolve_default_data_dir()?;
+        let profile = match args["profile"].as_str() {
+            Some(name) => name.to_owned(),
+            None => browser::configured_profile(&root)?.unwrap_or_else(|| "default".into()),
+        };
+        let profiles = browser_use_rs::session::shared_profiles_dir()
+            .ok_or_else(|| anyhow!("No home for browser profiles"))?;
+        let state = self.session.dispatch_tool("diagnostics", &json!({})).await?;
+        let display = state.value["display"]
+            .as_str()
+            .filter(|_| state.value["x11_ready"] == true)
+            .ok_or_else(|| anyhow!("openBrowser needs a ready X11 display; check cua.diagnostics()"))?
+            .to_owned();
+        let name = profile.clone();
+        let (pid, running) =
+            tokio::task::spawn_blocking(move || browser::open(&profiles, &name, &display)).await??;
+        let start = tokio::time::Instant::now();
+        loop {
+            let windows = self.session.list_windows(&pid.to_string()).await.unwrap_or_default();
+            if let Some(window) = windows.iter().find(|w| w.focused).or(windows.first()) {
+                return Ok(json!({"pid":pid, "window_id":window.window_id, "profile":profile, "already_running":running}));
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                return Err(anyhow!("Chrome (process {pid}) with the profile {profile} shows no window on this display"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn open_browser(&self, _: &Value) -> Result<Value> {
+        Err(anyhow!("openBrowser is available on Linux X11 only"))
+    }
+
     /// Observe once, or with `settle` until the window has reacted and stopped
     /// changing. Works with any desktop helper: only plain captures are sent.
     async fn observe(&self, mut args: Value) -> deepseek_code_computer_use::CuaResult<Value> {
@@ -815,6 +868,13 @@ impl ToolCallHandler for CuaToolHandler {
             return Ok(json!({ "slept_ms": ms }));
         }
 
+        if request.name == "__open_browser" {
+            return self
+                .open_browser(&request.args)
+                .await
+                .map_err(|e| ToolCallError::new("cua_error", format!("{e:#}")));
+        }
+
         if request.name == "__assert_app_allowed" {
             let app = request
                 .args
@@ -1105,6 +1165,7 @@ Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) al
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
 If the script ends with input and does not look itself, the result reports the window after the last input: changed controls as text, or the path of a saved screenshot (not attached; `Read` it only if you need to see it). When you already know you must see the result, end with `await app.getScreenshot({settle:true})`, which attaches the image: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (returns `rendered_tree`; `fallbackScreenshot:false` disables the automatic image for an empty tree; `disableDiffing:true` for the full tree, `textLimit:<chars>|'max'`, `maxTreeNodes`, `maxTreeDepth`), `await app.getScreenshot()` (preserves same-window indexes; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
+On Linux X11, for browser pages and other windows with controls, write steps like Playwright, all in one call: `var app = await cua.openBrowser({profile,url})` (ordinary Chrome without a debugging port, on the Browser tool's persistent profiles; reuses its open window; default profile from the user's settings; PROFILE_BUSY means another task has it), `await app.goto(url)`, `await app.getByLabel('Email').fill('a@b.c')`, `await app.getByRole('button',{name:'Next'}).click()`, `await app.getByText('Done').waitFor()`, `await app.waitForURL('/done')`. Locators wait for one enabled match, fail with the candidates they saw and send input once; also nth/first/last, count, isVisible, textContent, inputValue, allTextContents, press and nested getBy*. In a browser they search the page; `scope:'window'` adds the toolbar and browser prompts. They have no CSS, page JS or DOM. Do not write your own polling or window checks around them.\n\
 Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels. On Linux X11, for an off-screen point call `await app.fitWindow()` on a bound non-menu window, then take a fresh screenshot.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Batch pre-fill checks in one cua_js call. On Linux X11 prefer submit:true for a requested sign-in with the password field focused. Never type or paste a secret.\n\
@@ -1557,6 +1618,102 @@ mod tests {
         assert_eq!(empty["value"][0]["status"], "target_not_registered");
         assert_eq!(empty["value"][1], json!([]));
         assert!(empty.get("screenshot_path").is_none());
+    }
+
+    /// Locators against a scripted page: `tree` answers every read.
+    async fn locate(body: &str) -> Value {
+        let rt = CuaReplRuntime::new(Arc::new(CuaSession::new(Arc::new(StubBackend)))).unwrap();
+        rt.eval(
+            &format!(
+                r#"
+            const base = await cua.getApp('Active'), sent = [];
+            const node = (index, parent, role, name, extra = {{}}) => ({{index, parent, depth: parent === undefined ? 0 : parent + 1,
+                id:'n'+index, role, name, enabled:true, states:['visible','showing'], primary_action:'press', ...extra}});
+            let nodes = [node(0, undefined, 'frame', 'Shop'), node(1, 0, 'push button', 'Reload'),
+                node(2, 0, 'document web', 'Shop', {{url:'http://a.test/'}}),
+                node(3, 2, 'dialog', 'Pay'), node(4, 3, 'push button', 'Save  card'), node(5, 2, 'push button', 'Save'),
+                node(6, 2, 'entry', 'Email', {{editable:true, text:'', interfaces:['EditableText']}}),
+                node(7, 2, 'password text', undefined, {{is_password:true, editable:true}}),
+                node(8, 2, 'paragraph', 'All done'), node(9, 8, 'static', 'All done')];
+            const app = {{...base, async getAXTree() {{ return {{nodes}}; }},
+                async click(at) {{ sent.push(['click', at]); }},
+                async setValue(at, text) {{ sent.push(['set', at, text]); nodes = nodes.map(n => n.index === at ? {{...n, text}} : n); }}}};
+            const fails = async work => {{ try {{ await work; return 'ok'; }} catch (e) {{ return String(e); }} }};
+            const quick = {{timeoutMs:120, intervalMs:50}};
+            {body}"#
+            ),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn locators_find_one_control_in_the_page_and_send_input_once() {
+        let result = locate(
+            r#"
+            await app.getByRole('dialog').getByRole('button', {name:'save card'}).click();
+            await app.getByRole('button', {name:/^save$/i}).click();
+            await app.getByLabel('email').fill('a@b.c');
+            return [sent, await app.getByRole('button').count(), await app.getByRole('button', {scope:'window'}).count(),
+                await app.getByText('all done').textContent(), await app.getByRole('button').last().textContent(),
+                await app.getByRole('link').isVisible(), await app.getByLabel('Email').inputValue()];"#,
+        )
+        .await;
+        assert_eq!(
+            result["value"],
+            json!([[["click", 4], ["click", 5], ["set", 6, "a@b.c"]], 2, 3, "All done", "Save", false, "a@b.c"]),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn locators_refuse_ambiguous_disabled_missing_and_password_targets() {
+        let result = locate(
+            r#"
+            const out = [await fails(app.getByRole('button', {name:'Save'}).click(quick)),
+                await fails(app.getByRole('button', {name:'Reload'}).click(quick)),
+                await fails(app.getByRole('button', {name:'Buy'}).click(quick)),
+                await fails(app.getByRole('password').fill('x', quick)),
+                await fails(app.getByLabel('Email').fill('a\nb', quick))];
+            nodes = nodes.map(n => ({...n, enabled:false}));
+            out.push(await fails(app.getByRole('button', {name:'Save', exact:true}).click(quick)));
+            return [sent.length, ...out];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0], 0, "{result}");
+        for (index, text) in [
+            (1, "2 matches"),
+            (2, "scope:'window'"),
+            (3, "present: push button \"Save card\""),
+            (4, "never types passwords"),
+            (5, "one line"),
+            (6, "disabled"),
+        ] {
+            assert!(out[index].as_str().unwrap().contains(text), "{text}: {result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn locators_wait_for_appearing_and_disappearing_controls() {
+        let result = locate(
+            r#"
+            let reads = 0; const all = nodes;
+            app.getAXTree = async () => { if (++reads < 3) throw Error('target not found: no unique title and geometry match for PID 1'); return {nodes: reads < 5 ? all.slice(0, 3) : all}; };
+            await app.getByText('All done').waitFor({intervalMs:50});
+            const seen = reads;
+            app.getAXTree = async () => ({nodes: ++reads < seen + 3 ? all : all.slice(0, 3)});
+            await app.getByRole('dialog').waitFor({state:'hidden', intervalMs:50});
+            app.getAXTree = async () => { throw Error('permission required'); };
+            return [seen, reads - seen, await fails(app.getByRole('dialog').waitFor()), await app.waitForURL && await fails(app.waitForURL(''))];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0], 5, "{result}");
+        assert_eq!(out[1], 3, "{result}");
+        assert!(out[2].as_str().unwrap().contains("permission required"));
+        assert!(out[3].as_str().unwrap().contains("requires part of the URL"));
     }
 
     #[tokio::test]

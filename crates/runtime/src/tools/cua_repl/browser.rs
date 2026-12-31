@@ -1,0 +1,130 @@
+//! `cua.openBrowser()`: an ordinary Chrome for Computer Use, on the profiles
+//! the Browser tool and browser-use share. It has no debugging port, exposes
+//! page controls to AT-SPI, and stays open when dcl ends or restarts.
+
+use anyhow::{bail, ensure, Context, Result};
+use browser_use_rs::chrome;
+use browser_use_rs::session::{self, ProfileChoice};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Profile locks this process holds while their Chrome runs.
+static OPEN: Mutex<Option<HashMap<PathBuf, File>>> = Mutex::new(None);
+
+/// `computerUse.browser.profile` in the user's settings.json. Project settings
+/// never choose a profile, because it holds the user's sign-ins.
+pub(super) fn configured_profile(root: &Path) -> Result<Option<String>> {
+    let settings = crate::services::shell_settings::document(root)?;
+    match &settings["computerUse"]["browser"]["profile"] {
+        Value::Null => Ok(None),
+        Value::String(name) => Ok(Some(name.clone())),
+        _ => bail!("computerUse.browser.profile in settings.json must be a string"),
+    }
+}
+
+/// Starts Chrome on `profile`, or finds the one already running for Computer
+/// Use. Returns its process ID and whether it was running.
+pub(super) fn open(root: &Path, profile: &str, display: &str) -> Result<(u32, bool)> {
+    let ProfileChoice::Named(name) = ProfileChoice::parse(profile)? else {
+        bail!("openBrowser needs a named profile, not \"temporary\"");
+    };
+    let mut open = OPEN.lock().unwrap();
+    let open = open.get_or_insert_default();
+    let dir = root.join(&name);
+    let busy = || anyhow::anyhow!(session::profile_busy_message(root, &name));
+    let running = chrome::profile_owner(&dir);
+    if let (Some(pid), true) = (running, open.contains_key(&dir)) {
+        return Ok((pid, true));
+    }
+    // The entry of a Chrome that has just ended is dropped by its watcher.
+    open.remove(&dir);
+    if let Some(pid) = running {
+        // Left open by an earlier dcl process. A Browser session's Chrome has a
+        // debugging port and belongs to that session.
+        let ours = chrome::is_detached_chrome(pid, &dir)
+            && chrome::has_switch(pid, "--force-renderer-accessibility")
+            && !chrome::has_switch(pid, "--remote-debugging-port=0");
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(format!("{name}.lock")))?;
+        ensure!(ours && lock.try_lock().is_ok(), busy());
+        open.insert(dir.clone(), lock);
+        watch(dir, None);
+        return Ok((pid, true));
+    }
+    let executable = chrome::availability()?;
+    let lock = session::lock_profile(root, &name)?;
+    let extensions = root.join(format!("{name}.extensions.json")).is_file();
+    let mut child = chrome::desktop_command(&executable, &dir, extensions, display)
+        .spawn()
+        .with_context(|| format!("Cannot start {}", executable.display()))?;
+    let pid = child.id();
+    std::thread::sleep(Duration::from_millis(300));
+    if let Some(status) = child.try_wait()? {
+        bail!("Chrome exited during startup ({status}); check the display {display}");
+    }
+    open.insert(dir.clone(), lock);
+    watch(dir, Some(child));
+    Ok((pid, false))
+}
+
+/// Frees the profile for others once its Chrome has ended.
+fn watch(dir: PathBuf, child: Option<std::process::Child>) {
+    std::thread::spawn(move || {
+        if let Some(mut child) = child {
+            let _ = child.wait();
+        }
+        while chrome::profile_owner(&dir).is_some() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if let Some(open) = OPEN.lock().unwrap().as_mut() {
+            open.remove(&dir);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_setting_is_optional_and_typed() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(configured_profile(root.path()).unwrap(), None);
+        let file =
+            crate::data_layout::DataLayout::from_root(root.path()).config_file("settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"computerUse":{"browser":{"profile":"work"}}}"#).unwrap();
+        assert_eq!(
+            configured_profile(root.path()).unwrap().as_deref(),
+            Some("work")
+        );
+        std::fs::write(&file, r#"{"computerUse":{"browser":{"profile":1}}}"#).unwrap();
+        assert!(configured_profile(root.path()).is_err());
+    }
+
+    #[test]
+    fn refuses_bad_names_and_profiles_of_other_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        for bad in ["temporary", "../x", "a b", ""] {
+            assert!(open(root.path(), bad, ":999").is_err(), "{bad}");
+        }
+        // This process has the profile open, but it is not a CUA Chrome.
+        let dir = root.path().join("work");
+        std::fs::create_dir(&dir).unwrap();
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        std::os::unix::fs::symlink(
+            format!("{}-{}", host.trim(), std::process::id()),
+            dir.join("SingletonLock"),
+        )
+        .unwrap();
+        let err = open(root.path(), "work", ":999").unwrap_err().to_string();
+        assert!(err.contains("PROFILE_BUSY"), "{err}");
+    }
+}
