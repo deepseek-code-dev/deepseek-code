@@ -91,10 +91,13 @@ async fn live_driver_actionability_and_failures() {
         reason(page.run("click", &short(".dup"), BUDGET).await),
         "several_matches"
     );
-    assert_eq!(
-        reason(page.run("click", &short("#missing"), BUDGET).await),
-        "not_found"
+    let missing = page.run("click", &short("#missing"), BUDGET).await;
+    // The message names the page: an error page or a redirect explains more.
+    assert!(
+        matches!(&missing, Err(OpError::Failed { message, .. }) if message.contains("/form)")),
+        "{missing:?}"
     );
+    assert_eq!(reason(missing), "not_found");
     assert_eq!(
         reason(page.run("click", &short("#off"), BUDGET).await),
         "disabled"

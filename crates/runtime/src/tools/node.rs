@@ -29,6 +29,24 @@ const MAX_SAVE_COMPONENTS: usize = 9;
 const MAX_SAVE_PATH: usize = 200;
 const TEMP_PREFIX: &str = "dcl-node-";
 const ENTRY_FILE: &str = "snippet.cjs";
+const PRELOAD_FILE: &str = "preload.cjs";
+/// A temporary snippet lies outside the project, so its own `require('./x')`
+/// starts from the working directory, as in `node -e` and in `fs` calls. The
+/// script itself stays untouched, and child processes do not inherit this.
+const PRELOAD: &str = r"const path = require('node:path');
+const Module = require('node:module');
+const entry = path.join(__dirname, 'snippet.cjs');
+const base = process.cwd();
+const resolve = Module._resolveFilename;
+Module._resolveFilename = function (request, parent, ...rest) {
+  if (parent && parent.filename === entry && /^\.\.?([\\/]|$)/.test(request)) {
+    request = path.resolve(base, request);
+  }
+  return resolve.call(this, request, parent, ...rest);
+};
+const own = process.execArgv.indexOf(__filename);
+if (own > 0) process.execArgv.splice(own - 1, 2);
+";
 const DEFAULT_DESCRIPTION: &str = "Run Node";
 const DEFAULT_EXECUTABLE: &str = if cfg!(windows) { "node.exe" } else { "node" };
 const PUBLIC_FIELDS: [&str; 8] = [
@@ -46,7 +64,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Run JavaScript with the host Node.js runtime and workspace packages. Prefer Node for standalone inline Node.js snippets.".into()),
         name: "Node".into(),
-        description: "Run JavaScript from a real file with the host Node.js executable. Use this tool for standalone Node.js snippets, Node APIs and installed project packages. Print results with `console.log`. Temporary snippets use CommonJS: put `await` inside an async function. To keep the source, pass a relative `save_name` ending in `.cjs`, `.mjs` or `.js` under the workspace `temp/` directory. Node uses the saved file's native module format. The working directory defaults to the session workspace and stdin is at EOF. `env` is applied before Node starts. Long runs can return a task ID for `TaskGet` and `TaskStop`. Use Bash for shell commands, script arguments, package-manager commands and Node CLI flags. Use ToolScript for bounded JavaScript that calls other tools. To test a local page, write one Playwright script for the whole check, including starting the server, and call `require('playwright-core')` directly: do not look for it first, because a failed load says what to do. For a website that needs the user's sign-in, use Browser.".into(),
+        description: "Run JavaScript from a real file with the host Node.js executable. Use this tool for standalone Node.js snippets, Node APIs and installed project packages. Print results with `console.log`. Temporary snippets use CommonJS: put `await` inside an async function; a relative `require` starts from the working directory. To keep the source, pass a relative `save_name` ending in `.cjs`, `.mjs` or `.js` under the workspace `temp/` directory. Node uses the saved file's native module format. The working directory defaults to the session workspace and stdin is at EOF. `env` is applied before Node starts. Long runs can return a task ID for `TaskGet` and `TaskStop`. Use Bash for shell commands, script arguments, package-manager commands and Node CLI flags. Use ToolScript for bounded JavaScript that calls other tools. To test a local page, write one Playwright script for the whole check, including starting the server, and call `require('playwright-core')` directly: do not look for it first, because a failed load says what to do. For a website that needs the user's sign-in, use Browser.".into(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -152,6 +170,8 @@ pub(crate) async fn execute(input: Value, cwd: &str) -> Result<Value> {
                 .prefix(TEMP_PREFIX)
                 .tempdir()
                 .context("Creating a private temporary directory for the Node snippet")?;
+            std::fs::write(directory.path().join(PRELOAD_FILE), PRELOAD)
+                .context("Cannot write the Node snippet's loader")?;
             let path = directory.path().join(ENTRY_FILE);
             temporary = Some(directory);
             path
@@ -1044,6 +1064,10 @@ fn build_command(
             command
         }
     };
+    let preload = script.with_file_name(PRELOAD_FILE);
+    if script.ends_with(ENTRY_FILE) && preload.is_file() {
+        command.arg("--require").arg(preload);
+    }
     command.arg(script);
     command.current_dir(workdir).kill_on_drop(true);
     #[cfg(windows)]
@@ -1627,6 +1651,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_temporary_snippet_requires_relative_to_the_working_directory() {
+        if !node_available() {
+            eprintln!("skipping Node execution check: no node executable found");
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let sub = workspace.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("data.json"), r#"{"n":1}"#).unwrap();
+        // A module of the project still resolves from its own directory.
+        std::fs::write(
+            sub.join("lib.cjs"),
+            "module.exports = require('./data.json').n + 1;",
+        )
+        .unwrap();
+        let run = |code: &str| {
+            let input = json!({ "code": code });
+            let cwd = workspace.path().to_str().unwrap().to_owned();
+            async move { execute(input, &cwd).await.unwrap() }
+        };
+        let output = run("'use strict'; console.log(require('./sub/data.json').n, require('./sub/lib.cjs'), require.main === module, process.execArgv.length)").await;
+        let stdout = output["stdout"].as_str().unwrap();
+        assert!(stdout.starts_with("1 2 true 0"), "{output}");
+        let output = run("require('./missing.json')").await;
+        assert_eq!(output["success"], false);
+        let error = output["stderr"].as_str().unwrap();
+        assert!(error.contains("missing.json"), "{error}");
+    }
+
+    #[tokio::test]
     async fn ephemeral_snippets_are_commonjs_files_with_eof_stdin() {
         if !node_available() {
             eprintln!("skipping Node execution check: no node executable found");
@@ -1715,7 +1769,10 @@ mod tests {
 
         let missing = json!({"code": "require('@playwright/test')"});
         let output = execute(missing, cwd).await.unwrap();
-        assert!(output["hint"].as_str().unwrap().contains("playwright-core"), "{output}");
+        assert!(
+            output["hint"].as_str().unwrap().contains("playwright-core"),
+            "{output}"
+        );
 
         let output = execute(json!({"code": "const value = 1;"}), cwd)
             .await

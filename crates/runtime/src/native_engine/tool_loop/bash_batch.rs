@@ -24,9 +24,11 @@ pub(super) fn valid_entry(input: &Value) -> bool {
 }
 
 fn entries(input: &Value, cwd: &str, id: &str) -> Result<Vec<PendingToolCall>> {
-    for key in input.as_object().context("Expected Bash arguments")?.keys() {
+    for (key, value) in input.as_object().context("Expected Bash arguments")? {
+        // Saying that the batch runs in the foreground is not a conflict.
+        let foreground = key == "run_in_background" && value == false;
         anyhow::ensure!(
-            key == "commands" || OPTIONS.contains(&key.as_str()),
+            key == "commands" || foreground || OPTIONS.contains(&key.as_str()),
             "Cannot combine commands with {key}; put cwd on each entry"
         );
     }
@@ -137,5 +139,18 @@ impl ToolLoopExecutor {
         crate::tools::bash_credentials::completed(&mut actual, &mut result);
         // As with batch Read, successful entries remain available to scripts.
         Ok((actual, result, failures == calls.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_may_say_that_it_runs_in_the_foreground() {
+        let batch = |background: bool| json!({"commands": [{"command": "true"}], "run_in_background": background});
+        assert_eq!(entries(&batch(false), "/w", "id").unwrap().len(), 1);
+        let error = entries(&batch(true), "/w", "id").err().unwrap().to_string();
+        assert!(error.contains("run_in_background"), "{error}");
     }
 }

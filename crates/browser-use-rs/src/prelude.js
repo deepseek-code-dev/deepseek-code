@@ -47,7 +47,8 @@
 
   const selectorOf = (value) => {
     if (typeof value !== 'string' || value.length === 0) {
-      throw new BrowserError('invalid_argument', 'expected a CSS selector string');
+      const got = value === null ? 'null' : value === '' ? 'an empty string' : Array.isArray(value) ? 'an array' : typeof value === 'object' ? `an object with ${Object.keys(value).slice(0, 5).join(', ') || 'no fields'}` : typeof value;
+      throw new BrowserError('invalid_argument', `expected a CSS selector string or an @ref, got ${got}. page.waitForAny returns {matched, index}; pass its selector again to act on the element`);
     }
     return value;
   };

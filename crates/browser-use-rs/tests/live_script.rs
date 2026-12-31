@@ -133,6 +133,7 @@ async fn live_script_failures_are_bounded_and_not_replayed() {
           try { await page.click(sel, {timeout: 400}); out[k] = 'clicked'; } catch (e) { out[k] = e.reason; }
         }
         try { await page.evaluate(() => { throw new Error('boom'); }); } catch (e) { out.thrown = e.reason; }
+        try { await page.click({matched: 'selector:#name', index: 0}); } catch (e) { out.selector = e.message; }
         try { await page.evaluate(() => outer); } catch (e) { out.closure = e.message; }
         return out;"#, json!({}))
         .await
@@ -140,6 +141,11 @@ async fn live_script_failures_are_bounded_and_not_replayed() {
     assert_eq!(caught.result["two"], "several_matches");
     assert_eq!(caught.result["none"], "not_found");
     assert_eq!(caught.result["off"], "disabled");
+    let selector = caught.result["selector"].as_str().unwrap();
+    assert!(
+        selector.contains("got an object with matched, index"),
+        "{selector}"
+    );
     assert_eq!(caught.result["thrown"], "page_exception");
     assert!(caught.result["closure"]
         .as_str()

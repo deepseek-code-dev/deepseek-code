@@ -487,10 +487,25 @@ impl Driver {
             if Instant::now() >= deadline {
                 return Err(OpError::failed(
                     "not_found",
-                    format!("no element matches {selector:?}; the page may already have moved on"),
+                    format!("no element matches {selector:?}{}", self.where_now().await),
                 ));
             }
             tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Names the page for a "not found" message: an error page or a redirect
+    /// explains more than the missing element.
+    async fn where_now(&self) -> String {
+        let look = async {
+            let url = self.read("location.href").await.ok()?;
+            let title = self.read("document.title").await.ok()?;
+            let title: String = title.as_str()?.chars().take(120).collect();
+            Some(format!(" on {title:?} ({})", self.show_url(url.as_str()?)))
+        };
+        match tokio::time::timeout(Duration::from_secs(1), look).await {
+            Ok(Some(page)) => page,
+            _ => "; the page may already have moved on".into(),
         }
     }
 
@@ -630,7 +645,8 @@ impl Driver {
                     "not_editable" => format!("{selector:?} is not an editable field"),
                     "not_visible" => format!("{selector:?} stayed hidden"),
                     _ => format!(
-                        "no element matches {selector:?}; the page may already have moved on"
+                        "no element matches {selector:?}{}",
+                        self.where_now().await
                     ),
                 };
                 return Err(OpError::failed(
