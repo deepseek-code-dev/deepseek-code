@@ -23,7 +23,7 @@ return await page.waitForAny([
 | 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(键或组合键)`、`type`、`check`、`uncheck`、`selectOption`、`setInputFiles`、`dragTo`、`scrollIntoViewIfNeeded`、`screenshot()` |
 | 读取 | `textContent`、`innerText`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`count`、`evaluate(fn(el, arg))` |
 | 断言 | `expect(locator).toBeVisible()`、`toHaveText`、`toHaveValue`、`toHaveCount` 等，`expect(page).toHaveURL/toHaveTitle`，支持 `.not` |
-| `page` | `goto`、`goBack`、`goForward`、`reload`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`frameLocator(css)`、`frames()`、`waitForURL`、`waitForLoadState`、`keyboard.press/type`、`handleDialogs`、`dialogs()`、`waitForPopup()`、`pdf()` |
+| `page` | `goto`、`goBack`、`goForward`、`reload`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`frameLocator(css)`、`frames()`、`waitForURL`、`waitForLoadState`、`waitForFunction(fn, arg, {timeout})`、`keyboard.press/type`、`handleDialogs`、`dialogs()`、`waitForPopup()`、`pdf()` |
 | `browserUse` | `args`、`help`、`snapshot`、`observe`、`events`、`frames`、`signInState`、`getBrowserState`、`status`、`newTab`、`targets`、`attach`、`closeTab`、`detach`、`close`、`extensions`、`openExtensionPage`、`resumeAfterVerification` |
 
 - 定位必须正好匹配一个元素。匹配到多个会报 `AMBIGUOUS` 并列出候选（带引用），选其中一个再做。

@@ -25,6 +25,8 @@ description: Browser 工具和 browser-use 命令使用指南。dcl 内置原生
 - `browserUse.snapshot({mode: 'diff'})` 或 `browserUse.observe()` 只返回和上次快照相比的变化；没变化时只有 `OK · unchanged`。
 - `page.clickAndObserve(目标)` 点击一次并返回点击后的变化，表单校验拦下提交时会直接说明。
 - 能预期的步骤写在一次调用里：打开、填写、提交、等待结果、读取回执。
+- 点击或选文件后页面要加载数据时，在同一次调用里等到结果再读，例如 `await page.waitForFunction(() => !document.querySelector('#save').disabled)`。立刻读取往往只看到“加载中”，还得多调用一次。
+- 快照会列出文件选择框（`file input`），网站把它藏在按钮后面时也会列出。直接 `await page.setInputFiles('@N', 路径)`，不要点那个按钮。
 - 只返回需要的字段，不要返回整页 HTML。默认输出很短：成功又没有返回值时只有 `OK`。需要更多信息时加 `"output":"normal"` 或 `"debug"`。
 
 用 `page.waitForAny([{type:'account'},{type:'password'},{type:'verification-code'},{type:'error'}], {frames:'all',timeout:10000})` 跨框架等登录步骤，返回 `matched`、`index`、框架路径 `frame` 和可用时的 `ref`。普通等待默认只看当前文档。用 `await page.inspect('@3')` 或 `await locator.inspect()` 查可操作性、遮挡和焦点，不读值。`page.evaluate(fn, arg)` 的函数在页面内运行。

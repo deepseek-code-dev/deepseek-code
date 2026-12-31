@@ -174,3 +174,40 @@ return { refresh, stale, fresh, dyn, cross: nested.isCrossSite(), count: all.len
     assert!(large.len() < 8000, "{} bytes", large.len());
     close(slot).await;
 }
+
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_file_inputs_and_wait_for_function() {
+    let site = browser_fixtures::start();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("orders.xlsx");
+    std::fs::write(&file, "x").unwrap();
+    let slot = slot(dir.path()).await;
+    let out = script(
+        &slot,
+        r#"await page.goto(browserUse.args.url);
+await page.evaluate(() => { document.body.innerHTML = `
+  <dialog id=open><label>Choose workbook<input id=f type=file hidden></label><button id=save disabled>Import</button></dialog>
+  <dialog><input type=file aria-label="Closed dialog"></dialog><input type=file aria-label="Behind">`;
+  document.querySelector('#open').showModal();
+  document.querySelector('#f').onchange = () => setTimeout(() => { document.querySelector('#save').disabled = false; }, 400); });
+const snap = await browserUse.snapshot();
+const ref = snap.split('\n').find((l) => l.includes('file input')).trim().split(' ')[0];
+await page.setInputFiles(ref, browserUse.args.file);
+const early = await page.evaluate(() => document.querySelector('#save').disabled);
+const ready = await page.waitForFunction((id) => !document.querySelector(id).disabled && 'ready', '#save');
+let late = '';
+try { await page.waitForFunction(() => false, null, { timeout: 200 }); } catch (e) { late = e.message; }
+return { snap, early, ready, late, after: await browserUse.snapshot() };"#,
+        json!({"url": site.url("/files"), "file": file}),
+    )
+    .await
+    .unwrap();
+    let snap = out["snap"].as_str().unwrap();
+    assert!(snap.contains("file input \"Choose workbook\" = \"\" [use setInputFiles]"), "{snap}");
+    assert!(!snap.contains("Closed dialog") && !snap.contains("Behind"), "{snap}");
+    assert_eq!((&out["early"], &out["ready"]), (&json!(true), &json!("ready")), "{out}");
+    assert!(out["late"].as_str().unwrap().contains("still false after 200 ms"), "{out}");
+    assert!(out["after"].as_str().unwrap().contains("= \"orders.xlsx\""), "{out}");
+    close(slot).await;
+}

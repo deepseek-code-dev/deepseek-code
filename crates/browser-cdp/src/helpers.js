@@ -638,6 +638,10 @@
     };
     const inViewport = (el) => { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; };
     const insideControl = (el, labels) => { for (let n = el.parentElement; n; n = n.parentElement) { if (INTERACTIVE.has(roleOf(n)) || (labels && n.tagName === 'LABEL')) return true; } return false; };
+    // Sites hide the real file input and style its label or a button instead;
+    // it still takes files as long as the part of the page around it shows.
+    const fileInput = (el) => el.tagName === 'INPUT' && el.type === 'file';
+    const offered = (el) => rendered(el) || (el.parentElement && rendered(el.parentElement)) || [...(el.labels || [])].some(rendered);
     const candidates = [];
     let closedShadow = 0;
     let behind = 0;
@@ -650,6 +654,12 @@
       }
       // A custom element with no open shadow root may hide a closed one.
       if (el.tagName.includes('-') && !el.shadowRoot && el.childElementCount === 0 && !norm(el.textContent) && rendered(el)) closedShadow++;
+      if (fileInput(el)) {
+        if (!offered(el)) continue;
+        if (modal && !modal.contains(el)) { behind++; continue; }
+        candidates.push({ el, kind: 'control', role: 'file input', prio: modal ? 0 : 2 });
+        continue;
+      }
       const role = roleOf(el);
       const interactive = INTERACTIVE.has(role) || el.tagName === 'SUMMARY' || el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable);
       if (!interactive && !TEXTROLES.has(role) && !el.hasAttribute('aria-live')) {
@@ -691,7 +701,7 @@
         item.name = scrub(short(t, 120));
       } else {
         item.name = scrub(short(nameOf(el), 80));
-        const v = valueFor(el);
+        const v = fileInput(el) ? { value: short([...el.files].map((f) => f.name).join(', '), 60) } : valueFor(el);
         if (v) Object.assign(item, v);
         const states = [];
         const checked = checkedOf(el);
@@ -706,6 +716,16 @@
         // The browser's own form check (a bubble, not part of the page).
         if (userInvalid && el.validationMessage) states.push('invalid: ' + short(el.validationMessage, 80));
         else if (el.getAttribute('aria-invalid') === 'true' || userInvalid) states.push('invalid');
+        if (fileInput(el)) {
+          // Clicking opens the system's file dialog, which nothing here can use.
+          states.push((el.multiple ? 'multiple, ' : '') + 'use setInputFiles');
+          item.states = states;
+          item.el = els.length; els.push(el);
+          item.ctx = contextOf(el);
+          if (modal) item.dialog = true;
+          items.push(item);
+          continue;
+        }
         const info = inspect(el);
         if (info.aria_hidden) states.push('aria-hidden');
         if (info.inert) states.push('inert');
