@@ -281,3 +281,25 @@ async fn versions_are_recorded_for_rewind_but_not_shown_to_the_model() {
     assert!(baseline("new.rs").is_null());
     assert!(!model_text(&value).unwrap().contains(old.as_str().unwrap()));
 }
+
+#[tokio::test]
+async fn a_diff_hides_credentials_and_leaves_ordinary_code_alone() {
+    let (_dir, root) = repository();
+    let server = root.join("server.yaml");
+    fs::write(&server, "{\"auth\": {\"type\": \"x\", \"password\": \"first-secret\"}}\n").unwrap();
+    fs::write(root.join("dirty.rs"), "one\nlet token: String = a;\n").unwrap();
+    let (value, shown) = observe(&root, || {
+        fs::write(&server, "{\"auth\": {\"type\": \"y\", \"password\": \"second-secret\"}}\n").unwrap();
+        fs::write(root.join("clean.rs"), "let api_key = \"sk1234567890\";\n").unwrap();
+        fs::write(root.join("dirty.rs"), "two\nlet token: String = a;\n").unwrap();
+    })
+    .await;
+    let text = model_text(&value.unwrap()).unwrap();
+    for secret in ["first-secret", "second-secret", "sk1234567890"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+    assert!(text.contains("\"type\": \"y\", \"password\": \"[REDACTED]\""), "{text}");
+    assert!(text.contains("let token: String = a;"), "{text}");
+    // The model has not seen the masked files as they are.
+    assert_eq!(shown, [root.join("dirty.rs")]);
+}

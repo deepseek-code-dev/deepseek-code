@@ -39,6 +39,31 @@ pub(crate) fn masked(text: &str, secrets: &[String]) -> String {
     result
 }
 
+/// Masks labelled values in file text that nobody asked to see, or returns None
+/// when there are none. In source code `token: String` names a type, so only a
+/// value with both letters and digits counts there.
+pub(crate) fn mask_file_values(text: &str, source_code: bool) -> Option<String> {
+    let secret = |value: &str| {
+        !source_code
+            || (value.len() >= 8
+                && value.chars().any(|c| c.is_ascii_digit())
+                && value.chars().any(|c| c.is_ascii_alphabetic())
+                && !value.contains(['(', ':', '<', '$']))
+    };
+    let ranges: Vec<_> = credentials(text)
+        .filter(|value| secret(value.as_str()))
+        .map(|value| value.range())
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut result = text.to_owned();
+    for range in ranges.into_iter().rev() {
+        result.replace_range(range, "[REDACTED]");
+    }
+    Some(result)
+}
+
 pub(crate) fn user_credentials(text: &str) -> impl Iterator<Item = &str> {
     credentials(text)
         .map(|v| v.as_str())

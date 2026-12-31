@@ -26,7 +26,7 @@ async fn respond(
     let call = match step {
         1 => Some((
             "Bash",
-            json!({"command":"printf 'b\na\n' | sort > ran.txt; git --version","description":"fixture"}),
+            json!({"command":"printf 'b\na\n' | sort > ran.txt; sed -i s/8080/9090/ server.yaml; git --version","description":"fixture"}),
         )),
         2 => Some((
             "Write",
@@ -132,7 +132,14 @@ async fn the_saved_switch_hides_programs_and_keeps_file_tools() {
     let shown = run(dcl(data.path(), workspace.path()).args(["config", "show"])).await;
     assert!(shown.contains("\"no_subprocess\": true"), "{shown}");
 
+    let server = "{\"listen\": 8080, \"password\": \"FIXTURE_PASSWORD\"}\n";
+    fs::write(workspace.path().join("server.yaml"), server).unwrap();
+
     let requests = turn(data.path(), workspace.path()).await;
+    // The diff of a changed file reaches the model without its credentials.
+    let result = requests[1]["messages"].to_string();
+    assert!(result.contains("9090") && result.contains("[REDACTED]"), "{result}");
+    assert!(!result.contains("FIXTURE_PASSWORD"), "{result}");
     let names = tool_names(&requests[0]);
     assert!(
         names.contains(&"Read") && names.contains(&"Write") && names.contains(&"Bash"),

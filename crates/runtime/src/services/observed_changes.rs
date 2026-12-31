@@ -372,13 +372,19 @@ pub(crate) fn report(
             }
             room -= size;
             entry["rows"] = diff["rows"].take();
+            // The command may not have touched this file at all, so its secrets
+            // must not reach the model just because it changed meanwhile.
+            let masked = mask_rows(&change.path, &mut entry["rows"]);
             if diff["format_notes"]
                 .as_array()
                 .is_some_and(|notes| !notes.is_empty())
             {
                 entry["format_notes"] = diff["format_notes"].take();
             }
-            shown(change);
+            // A masked diff does not show the file as it is.
+            if !masked {
+                shown(change);
+            }
             entry
         })
         .collect();
@@ -387,6 +393,25 @@ pub(crate) fn report(
         value["omitted"] = json!(omitted);
     }
     Some(value)
+}
+
+fn mask_rows(path: &Path, rows: &mut Value) -> bool {
+    let data = path.extension().is_none_or(|extension| {
+        ["yaml", "yml", "json", "jsonc", "toml", "ini", "conf", "cfg", "env", "properties", "log", "txt"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    let mut masked = false;
+    for row in rows.as_array_mut().into_iter().flatten() {
+        let Some(text) = row["text"].as_str() else {
+            continue;
+        };
+        if let Some(text) = crate::services::compaction::credentials::mask_file_values(text, !data) {
+            row["text"] = json!(text);
+            masked = true;
+        }
+    }
+    masked
 }
 
 /// `src/a.rs (+2 -1)` for each file, then how many are missing.
