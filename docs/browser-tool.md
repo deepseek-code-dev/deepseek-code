@@ -109,8 +109,11 @@ covered.
 - The first call opens a Chrome with a temporary profile; the same session
   keeps using that page. `ensure_page:false` never opens one.
 - `profile: "NAME"` uses a persistent profile (sign-ins, cookies, storage)
-  that stays after the browser closes. One task uses a profile at a time
-  (`PROFILE_BUSY`); a page with another profile must be closed first
+  that stays after the browser closes. When another task has the profile open,
+  this one gets a window of its own in that Chrome: the tasks do not see each
+  other's tabs, and Chrome ends with the last of them. A joined window has no
+  downloads. A Chrome of a `browser-use` session, Computer Use or the user is
+  `PROFILE_BUSY`. A page with another profile must be closed first
   (`PROFILE_MISMATCH`). `dcl browser profiles` lists them,
   `dcl browser delete-profile NAME --yes` deletes one.
 - `browserUse.status()` names the profile, browser and tab.
