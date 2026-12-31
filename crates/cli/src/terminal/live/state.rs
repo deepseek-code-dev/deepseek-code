@@ -191,7 +191,7 @@ pub(super) const PAST_VERBS: &[&str] = &[
     "Sautéed", "Simmered", "Worked", "Crafted", "Whittled", "Kneaded", "Distilled",
 ];
 
-pub(super) fn spinner_glyph(frame: usize) -> &'static str {
+pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
     let cycle = SPINNER.len() * 2;
     let position = frame % cycle;
     SPINNER[if position < SPINNER.len() { position } else { cycle - 1 - position }]

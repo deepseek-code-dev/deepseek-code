@@ -13,7 +13,6 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 pub(crate) const KEY: &str = "idleCompaction";
-pub(crate) const STATUS_LABEL: &str = "Idle compacting…";
 /// Dynamic threshold bounds: `clamp(context_window * 65%, 64K, 200K)`.
 const MIN_TOKENS_FLOOR: usize = 64_000;
 const MIN_TOKENS_CEILING: usize = 200_000;
@@ -70,6 +69,22 @@ struct InFlight {
     cancel: tokio::sync::watch::Sender<bool>,
     handle: tokio::task::JoinHandle<()>,
     result: tokio::sync::oneshot::Receiver<Result<CompactionResult>>,
+    started: Instant,
+    tokens: usize,
+}
+
+/// The two rows above the composer while the background pass runs.
+fn status(tokens: usize, elapsed: Duration, width: usize) -> crate::observe::ObservationStatus {
+    use crate::terminal::{live::spinner_glyph, progress::compaction, status_bar};
+    let glyph = spinner_glyph(elapsed.as_secs() as usize);
+    let work = compaction::ContextWork::parse(compaction::IDLE).expect("a known prefix");
+    let size = status_bar::format_tokens_short((tokens as u64).div_ceil(1000) * 1000);
+    format!(
+        "{}\n  ⎿  ~{size} tokens · Keep typing; sending a message cancels it",
+        work.status(glyph, elapsed, width)
+    )
+    .as_str()
+    .into()
 }
 
 /// Remembers the last attempt, so a failed or cancelled compaction waits for
@@ -83,13 +98,16 @@ pub(crate) struct IdleCompaction {
 }
 
 impl IdleCompaction {
-    pub fn is_running(&self) -> bool {
-        self.in_flight.is_some()
+    /// The live status with its elapsed time, while a pass is running.
+    pub fn status(&self) -> Option<crate::observe::ObservationStatus> {
+        let work = self.in_flight.as_ref()?;
+        let width = usize::from(crate::terminal::size().0).saturating_sub(1);
+        Some(status(work.tokens, work.started.elapsed(), width))
     }
 
-    /// The request whose cached prefix is about to expire, if the conversation
-    /// is worth compacting now.
-    pub async fn due(&mut self, session: &Session) -> Result<Option<i64>> {
+    /// The request whose cached prefix is about to expire and the size of the
+    /// conversation, if it is worth compacting now.
+    pub async fn due(&mut self, session: &Session) -> Result<Option<(i64, usize)>> {
         if self.in_flight.is_some() {
             return Ok(None);
         }
@@ -131,13 +149,13 @@ impl IdleCompaction {
         }
         let (messages, tokens) = crate::session_commands::active_history(session)?;
         let threshold = min_tokens(session.context_window().await);
-        Ok((messages >= 2 && tokens >= threshold).then_some(request.started_at_ms))
+        Ok((messages >= 2 && tokens >= threshold).then_some((request.started_at_ms, tokens)))
     }
 
     /// Spawns compaction in the background without yielding the prompt.
     /// `commit_locked` enforces optimistic concurrency against the session
     /// fingerprint, and `head_message_id` double-checks before notifying.
-    pub fn start(&mut self, request: i64, session: &Session) -> Result<()> {
+    pub fn start(&mut self, (request, tokens): (i64, usize), session: &Session) -> Result<()> {
         self.attempted = Some((session.id.clone(), request));
         let head_message_id = latest_message_id(session);
         let paths = session.paths.clone();
@@ -187,6 +205,8 @@ impl IdleCompaction {
             cancel: cancel_tx,
             handle,
             result: res_rx,
+            started: Instant::now(),
+            tokens,
         });
         Ok(())
     }
@@ -212,7 +232,6 @@ impl IdleCompaction {
     pub fn cancel_or_drain(
         &mut self,
         session: &Session,
-        paths: &RuntimePaths,
         input: Option<&TerminalInput>,
     ) {
         let Some(mut in_flight) = self.in_flight.take() else {
@@ -222,7 +241,6 @@ impl IdleCompaction {
             self.deliver_finished(
                 (in_flight.session_id, in_flight.head_message_id, result),
                 session,
-                paths,
                 input,
             );
             return;
@@ -248,7 +266,6 @@ impl IdleCompaction {
         &mut self,
         finished: (String, Option<String>, Result<CompactionResult>),
         session: &Session,
-        paths: &RuntimePaths,
         input: Option<&TerminalInput>,
     ) {
         let (session_id, expected_head, outcome) = finished;
@@ -270,7 +287,7 @@ impl IdleCompaction {
                         crate::compaction::terminal_width(),
                         CompactionKind::Idle,
                     ),
-                    notice(paths)
+                    notice()
                 );
                 if let Some(reader) = input {
                     reader.notice(rendered);
@@ -297,11 +314,10 @@ impl IdleCompaction {
     }
 }
 
-fn notice(paths: &RuntimePaths) -> String {
+fn notice() -> String {
     format!(
-        "{}Compacted while idle, before the prompt cache expired \u{b7} turn off with \"{KEY}\": false in {}",
+        "{}Compacted while idle, before the prompt cache expired\n  ⎿  /config → Idle compaction turns this off",
         crate::terminal::change_view::FINISHED_MARKER,
-        crate::terminal::home_path(&paths.layout().config_file("settings.json"))
     )
 }
 
@@ -346,6 +362,15 @@ mod tests {
     }
 
     #[test]
+    fn the_status_shows_time_size_and_that_typing_is_safe() {
+        let rows = status(167_701, Duration::from_secs(12), 80).footer;
+        assert_eq!(
+            rows.split_once(' ').unwrap().1,
+            "Compacting idle conversation… (12s)\n  ⎿  ~168k tokens · Keep typing; sending a message cancels it"
+        );
+    }
+
+    #[test]
     fn the_setting_defaults_on_and_round_trips() {
         let data = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(data.path().to_path_buf()).unwrap();
@@ -353,10 +378,6 @@ mod tests {
         set_enabled(&paths, false).unwrap();
         assert!(!enabled(&paths));
         let file = paths.layout().config_file("settings.json");
-        assert!(notice(&paths).ends_with(&format!(
-            "turn off with \"idleCompaction\": false in {}",
-            crate::terminal::home_path(&file)
-        )));
         set_enabled(&paths, true).unwrap();
         assert!(enabled(&paths));
         std::fs::write(file, "{").unwrap();

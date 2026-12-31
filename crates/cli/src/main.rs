@@ -2327,7 +2327,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         // No hook wake, cron, loop, wakeup, agent question or
                         // desktop input may start a turn while another owner
                         // holds the session.
-                        idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                        idle_compaction.cancel_or_drain(&session, input.as_ref());
                         session.hold_automatic_wake();
                     }
                     if observing && !observe_announced {
@@ -2418,12 +2418,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                                     observing_now,
                                     result.activity.as_deref(),
                                     running_since.as_deref(),
-                                )
-                                .or_else(|| {
-                                    idle_compaction
-                                        .is_running()
-                                        .then(|| idle_compaction::STATUS_LABEL.into())
-                                });
+                                );
                                 if status != last_observation_status {
                                     if let Some(reader) = input.as_ref() {
                                         reader.set_observation_status(status.clone());
@@ -2526,13 +2521,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         match idle_compaction.due(&session).await {
                             Ok(Some(request)) => {
                                 match idle_compaction.start(request, &session) {
-                                    Ok(()) => {
-                                        if last_observation_status.is_none() {
-                                            if let Some(reader) = input.as_ref() {
-                                                reader.set_observation_status(Some(idle_compaction::STATUS_LABEL.into()));
-                                            }
-                                        }
-                                    }
+                                    Ok(()) => {}
                                     Err(error) => {
                                         input.as_ref().expect("interactive reader").notice(format!("Idle compaction: {error:#}"));
                                     }
@@ -2548,9 +2537,15 @@ async fn run(cli: &mut Cli) -> Result<()> {
                             }
                         }
                     }
+                    // Each tick repaints the elapsed time.
+                    if last_observation_status.is_none() {
+                        if let (Some(reader), Some(status)) = (input.as_ref(), idle_compaction.status()) {
+                            reader.set_observation_status(Some(status));
+                        }
+                    }
                 },
                 Some(finished) = idle_compaction.finished() => {
-                    idle_compaction.deliver_finished(finished, &session, &paths, input.as_ref());
+                    idle_compaction.deliver_finished(finished, &session, input.as_ref());
                     if let Some(reader) = input.as_ref() {
                         let bar = session_commands::status_bar(&session).await;
                         reader.set_status_bar(bar);
@@ -2631,7 +2626,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 {
                     command_eprintln!("{}", vault_panel::LOCAL_ONLY);
                 } else if worker_frontend::Shutdown::dispatch(action).is_ok() {
-                    idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                    idle_compaction.cancel_or_drain(&session, input.as_ref());
                     if line.trim() == "/otp" {
                         match vault_panel::otp(&paths, &session.id).await {
                             Ok(true) => command_eprintln!("Code filled. Finish verification in the browser, then send ‘Continue’."),
@@ -2656,7 +2651,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
             let submission = prompt_submission(scheduled, read_only_missing, &mut composer, line);
             use terminal::prompt::Input;
             if matches!(&submission, Input::Prompt(p) | Input::Command(p) if !p.trim().is_empty()) {
-                idle_compaction.cancel_or_drain(&session, &paths, input.as_ref());
+                idle_compaction.cancel_or_drain(&session, input.as_ref());
                 if local_vault_draft && !read_only_missing {
                     session.local_vault_input = true;
                     session.attach_vault_frontend();

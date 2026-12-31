@@ -5,6 +5,9 @@ use unicode_width::UnicodeWidthStr;
 
 const HANDOFF: &str = "Preparing model handoff: ";
 const COMPACT: &str = "Compacting: ";
+/// Work of one process, so [`hook_label`] never has to rank these two.
+pub(crate) const NOTES: &str = "Writing handoff.md: ";
+pub(crate) const IDLE: &str = "Compacting while idle: ";
 
 pub(crate) fn hook_label<'a>(messages: impl Iterator<Item = &'a str>) -> Option<String> {
     let messages: Vec<_> = messages.map(single_line).collect();
@@ -28,24 +31,30 @@ pub(crate) fn hook_label<'a>(messages: impl Iterator<Item = &'a str>) -> Option<
 #[derive(Clone, Copy)]
 pub(crate) struct ContextWork<'a> {
     pub handoff: bool,
+    /// The status text, and a short form for a narrow terminal.
+    labels: (&'static str, &'static str),
     details: &'a str,
 }
 
 impl<'a> ContextWork<'a> {
     pub fn parse(message: &'a str) -> Option<Self> {
-        let handoff = message.starts_with(HANDOFF);
+        let (details, labels) = [
+            (HANDOFF, ("Preparing model handoff", "Handoff")),
+            (COMPACT, ("Compacting context", "Compacting")),
+            (NOTES, ("Writing handoff.md", "Handoff")),
+            (IDLE, ("Compacting idle conversation", "Compacting")),
+        ]
+        .into_iter()
+        .find_map(|(prefix, labels)| Some((message.strip_prefix(prefix)?, labels)))?;
         Some(Self {
-            handoff,
-            details: message.strip_prefix(if handoff { HANDOFF } else { COMPACT })?,
+            handoff: message.starts_with(HANDOFF),
+            labels,
+            details,
         })
     }
 
     pub fn status(self, glyph: &str, elapsed: Duration, width: usize) -> String {
-        let (full, short) = if self.handoff {
-            ("Preparing model handoff", "Handoff")
-        } else {
-            ("Compacting context", "Compacting")
-        };
+        let (full, short) = self.labels;
         let time = human_duration(elapsed);
         let label = if full.width() + time.width() + glyph.width() + 5 <= width {
             full
@@ -113,6 +122,26 @@ mod tests {
             assert_eq!(work.hints(18, 2, "Esc"), ["fragment 1/2", "Esc to cancel"]);
             assert_eq!(work.hints(18, 1, "Esc"), ["fragment 1/2 · Esc"]);
         }
+    }
+
+    #[test]
+    fn notes_and_idle_work_name_themselves() {
+        let notes = format!("{NOTES}gpt · 48 messages");
+        let work = ContextWork::parse(&notes).unwrap();
+        // Only a model handoff changes how a cancelled turn is reported.
+        assert!(!work.handoff);
+        let time = Duration::from_secs(12);
+        assert_eq!(work.status("*", time, 60), "* Writing handoff.md… (12s)");
+        assert_eq!(work.status("*", time, 20), "* Handoff… (12s)");
+        assert_eq!(
+            work.hints(60, 3, "Esc"),
+            ["  ⎿  gpt", "     48 messages", "     Esc to cancel"]
+        );
+        let idle = ContextWork::parse(IDLE).unwrap();
+        assert_eq!(
+            idle.status("✢", time, 60),
+            "✢ Compacting idle conversation… (12s)"
+        );
     }
 
     #[test]

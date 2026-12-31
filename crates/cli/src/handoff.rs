@@ -103,18 +103,27 @@ pub(crate) async fn run(
     authorize(session, "Write", input.as_deref_mut()).await?;
     let provider = session.selected_provider().await?;
     let todos = read_session_todos(&session.paths.data_dir, &session.id);
+    let started = std::time::Instant::now();
+    let interactive = input.is_some();
     let mut cancel = match input {
-        Some(reader) => {
-            command_eprintln!("Generating {FILE} · Esc to cancel");
-            reader.watch_cancel()?
-        }
+        Some(reader) => reader.watch_cancel()?,
         None => None,
+    };
+    let activity = activity(&provider.model.id, history.len(), todos.len(), focus);
+    let generate = handoff::generate(&document, &session.id, provider, &history, &todos, focus);
+    let generate = async {
+        if interactive {
+            let plain = format!("Writing {FILE} · Esc to cancel");
+            crate::hook_progress::working(&activity, &plain, generate).await
+        } else {
+            generate.await
+        }
     };
     let text = tokio::select! {
         biased;
         _ = crate::signals::interrupted() => bail!("Handoff cancelled; file unchanged"),
         _ = crate::repl::wait_for_cancel(cancel.as_mut()) => bail!("Handoff cancelled; file unchanged"),
-        result = handoff::generate(&document, &session.id, provider, &history, &todos, focus) => result?,
+        result = generate => result?,
     };
     ensure!(
         session.permissions.mode_snapshot() == mode
@@ -122,7 +131,49 @@ pub(crate) async fn run(
         "Permissions changed; file unchanged"
     );
     document.save(&text)?;
+    if !interactive {
+        return Ok(format!(
+            "Saved {FILE} for the next session · /handoff show to review"
+        ));
+    }
     Ok(format!(
-        "Saved {FILE} for the next session · /handoff show to review"
+        "{}Saved {FILE} · {} lines · {}\n  ⎿  The next session in this folder reads it · /handoff show to review",
+        crate::terminal::change_view::FINISHED_MARKER,
+        text.lines().count(),
+        crate::terminal::progress::human_duration(started.elapsed()),
     ))
+}
+
+/// The live status while the notes are written: what goes into them.
+fn activity(model: &str, messages: usize, todos: usize, focus: &str) -> String {
+    let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    // Rows are split at " · ", so the counts share a row with a comma.
+    let mut size = count(messages, "message");
+    if todos > 0 {
+        size.push_str(&format!(", {}", count(todos, "todo")));
+    }
+    let mut text = format!(
+        "{}{model} · {size}",
+        crate::terminal::progress::compaction::NOTES
+    );
+    if !focus.is_empty() {
+        let focus = focus.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.push_str(&format!(" · Focus: {}", focus.replace(" · ", ", ")));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_live_status_names_the_model_the_size_and_the_focus() {
+        assert_eq!(
+            super::activity("gpt", 1, 0, ""),
+            "Writing handoff.md: gpt · 1 message"
+        );
+        assert_eq!(
+            super::activity("gpt", 48, 3, "the login\nbug · tests"),
+            "Writing handoff.md: gpt · 48 messages, 3 todos · Focus: the login bug, tests"
+        );
+    }
 }

@@ -7,6 +7,7 @@ mod held_updates;
 mod inspection;
 mod lines;
 mod state;
+pub(crate) use state::spinner_glyph;
 mod turn_display;
 use choice::*;
 use controls::*;

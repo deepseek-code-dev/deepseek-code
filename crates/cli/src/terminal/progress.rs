@@ -20,6 +20,7 @@ pub struct TurnProgress {
     workspace: Option<std::path::PathBuf>,
     enabled: bool,
     hook_only: bool,
+    cancel_key: &'static str,
     color: bool,
     visible: bool,
     visible_rows: usize,
@@ -60,6 +61,15 @@ impl TurnProgress {
         Self::with_activity(interactive_text, activity, true)
     }
 
+    /// Context work whose key watcher also takes Esc. `None` where nothing can
+    /// be repainted, such as a screen reader or a dumb terminal.
+    pub fn for_work(activity: &str) -> Option<Self> {
+        let mut progress = Self::with_activity(true, activity, true);
+        progress.cancel_key = "Esc";
+        progress.tick();
+        progress.enabled.then_some(progress)
+    }
+
     fn with_activity(interactive_text: bool, activity: &str, hook_only: bool) -> Self {
         let enabled = interactive_text
             && !crate::terminal::screen_reader()
@@ -71,6 +81,7 @@ impl TurnProgress {
             workspace: None,
             enabled,
             hook_only,
+            cancel_key: "Ctrl+C",
             color: colors_enabled(enabled, std::env::var_os("NO_COLOR").is_some()),
             visible: false,
             visible_rows: 0,
@@ -329,7 +340,7 @@ impl TurnProgress {
             let mut lines = vec![styled(&status, self.color, crate::terminal::style::activity())];
             let rows = height.saturating_sub(1).min(5);
             if rows > 0 {
-                lines.extend(work.hints(width, rows, "Ctrl+C").iter().map(|hint| {
+                lines.extend(work.hints(width, rows, self.cancel_key).iter().map(|hint| {
                     styled(hint, self.color, crate::terminal::style::muted_ansi())
                 }));
             }
@@ -389,6 +400,8 @@ impl TurnProgress {
             lines.resize(rows, String::new());
             refresh_frame(&self.rendered_lines, &lines, self.rendered_size != size)
         } else {
+            // The input box left by the last prompt would show through.
+            crate::terminal::release_handoff();
             format!("\x1b[?25l\r{}\x1b[?25h", lines.join("\r\n"))
         };
         write_frame(&output);
