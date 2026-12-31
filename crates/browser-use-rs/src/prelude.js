@@ -213,6 +213,12 @@
       url: async () => (await op('frameInfo', { frames })).url,
       title: async () => (await op('frameInfo', { frames })).title,
       name: async () => (await op('frameInfo', { frames })).name,
+      // Runs on the frame's root element, so it reaches frames of other sites
+      // too; what it sees is the document, not the variables of its scripts.
+      evaluate: (fn, ...rest) => {
+        const { source, ...arg } = evaluateArgs(fn, rest, 'frame.evaluate');
+        return op('elementEvaluate', { by: SPECS.locator(':root'), frames, source: `(root, arg) => (${source}\n)(arg)`, ...arg });
+      },
       frameLocator: (selector) => makeFrame([...frames, { by: SPECS.locator(selector) }]),
       waitForAny: (conditions, options) => op('waitForAny', { conditions: anyConditions(conditions), frames, ...timeoutOf(options) }),
       first: () => makeFrame([...frames.slice(0, -1), { ...frames[frames.length - 1], nth: 0 }]),
@@ -233,7 +239,7 @@
     });
   };
   const framed = (f) => {
-    const base = f.path.length === 0 ? makeLocatorRoot() : makeFrame(f.path);
+    const base = f.path.length === 0 ? mainFrame : makeFrame(f.path);
     return freeze({ ...base, name: () => f.name || '', url: () => f.url || '', title: () => f.title || '', isCrossSite: () => f.process === 'own', index: f.index, parentIndex: f.parent, ...(f.unreachable ? { unreachable: f.unreachable } : {}) });
   };
   function makeLocatorRoot() {
@@ -241,7 +247,7 @@
     for (const [name, build] of Object.entries(SPECS)) inside[name] = (...args) => makeLocator(build(...args));
     return { ...inside, frameLocator: (selector) => makeFrame([{ by: SPECS.locator(selector) }]) };
   }
-  const mainFrame = freeze({ ...makeLocatorRoot(), name: () => '', isCrossSite: () => false, url: () => op('url', {}), title: () => op('title', {}) });
+  const mainFrame = freeze({ ...makeLocatorRoot(), name: () => '', isCrossSite: () => false, url: () => op('url', {}), title: () => op('title', {}), evaluate: (fn, ...rest) => op('evaluate', evaluateArgs(fn, rest, 'frame.evaluate')) });
 
   // Waits that must start before the action that causes them: the mark is
   // taken when the wait is created, the waiting happens when it is awaited.
@@ -484,7 +490,7 @@
     locators: "await page.inspect('@1') or locator.inspect() reports actionable, visible, editable, covered, aria_hidden, inert and focused without values. page.locator(css), getByRole(role, {name, exact}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle; chain them (locator.getByRole(...)); nth(i), first(), last(). CSS and the getBy* locators reach into open shadow roots. End a CSS selector with :visible to filter before nth or strict matching, e.g. input:visible. A locator must match exactly one element: otherwise the action fails with AMBIGUOUS, lists the matches and does nothing. Texts match case-insensitively as substrings unless {exact: true}, or take a RegExp.",
     actions: "fill, clear, click, dblclick, hover, press(key), type(text), check, uncheck, selectOption('value or label' or {label}), setInputFiles(paths), dragTo(locator), scrollIntoViewIfNeeded. Actions wait up to 6.5 s ({timeout}) until the element is visible, enabled and not covered, then send real input once. page.clickAndObserve(selector) clicks once and returns what changed. A failed action says whether anything was sent (NOT_DISPATCHED: nothing was done; OUTCOME_UNKNOWN: do not retry, look first).",
     waiting: "Prefer conditions to sleeps. page.waitForAny([{type: 'account' | 'password' | 'verification-code' | 'error' | 'navigation' | 'dialog' | 'popup' | 'download' | 'js-dialog' | 'human-verification'}, {type: 'url', url}, {role, name}, {selector}, {text}, {label}, {placeholder}, {testId}], {timeout = 10000}) returns {matched, index} (add frames:'all' in options for nested frames, a frame path and ref when available) for the first that happens; add {as: 'name'} to name one. locator.waitFor({state}), page.waitForURL(url | glob | RegExp), page.waitForLoadState(state), page.waitForFunction(fn, arg, {timeout = 10000}) (runs in the page until truthy, returns that value; goes on in the next page after a navigation, so fn must only read), browserUse.observe({until: 'changed' | 'stable', timeout = 5000}). A changed page does not prove that a business step succeeded: read the result.",
-    frames: "await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one from another site that runs in its own process (input still goes to the page; nothing is loaded separately). Chain it for nested frames. page.frame({name} | {url}) finds a frame of the page by name or address; await page.frames() lists every frame (nested and other sites too), each usable like a frameLocator with name(), url(), title(), isCrossSite(). browserUse.frames() returns the same list as data. A frame behind an open modal dialog cannot be used until the dialog closes.",
+    frames: "await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one from another site that runs in its own process (input still goes to the page; nothing is loaded separately). Chain it for nested frames. page.frame({name} | {url}) finds a frame of the page by name or address; await page.frames() lists every frame (nested and other sites too), each usable like a frameLocator with name(), url(), title(), isCrossSite(). frame.evaluate(fn, arg) reads the frame's document (not its scripts' variables). browserUse.frames() returns the same list as data. A frame behind an open modal dialog cannot be used until the dialog closes.",
     network: "Start the wait, act, then await it: const r = page.waitForResponse(url | glob | RegExp); await page.click(...); const res = await r; res.status(), res.ok(), await res.json(), await res.text(). page.waitForRequest likewise. page.route and context.cookies/addCookies/clearCookies work only when the host allows them.",
     downloads: "const d = page.waitForDownload(); await page.click(...); const file = await d; returns the saved file path. Downloads are saved only in a Chrome this host started (or with a host download folder). page.pdf() and page.screenshot({fullPage}) return saved file paths.",
     uploads: "The snapshot lists each file input with an @N, also one hidden behind a styled button; never click that button. page.setInputFiles('@N', path or [paths]) or locator.setInputFiles takes any local file except keys, credentials, browser profiles and DeepSeek Code's own data.",
@@ -514,7 +520,7 @@
     gated: 'page.route and context cookies work only when the host turns them on (browser-use --allow-routes, --allow-cookies); downloads only with a download folder',
     snapshot: 'browserUse.snapshot({limit, scope}) lists what matters first (an open dialog, alerts, controls in view, headings, short texts), frames of other sites and open shadow roots included; secret-like values show as [hidden]. Each control has an @N reference: use it as a selector (page.click(\'@3\'), page.locator(\'@3\').fill(...)). A reference stays bound to that element; after the element or its document is replaced, using it fails with STALE_REF and nothing is done. A locator that matches several elements fails with AMBIGUOUS and lists them.',
     waiting: "Instead of fixed sleeps: page.waitForAny([{type: 'account'}, {type: 'password'}, {type: 'verification-code'}, {type: 'error'}, {type: 'navigation'}, {role: 'button', name: 'Continue'}], {timeout}) returns {matched, index} (add frames:'all' in options for nested frames, a frame path and ref when available) for the first that happens (also: selector, text, label, placeholder, testId, {url}, human-verification, dialog, popup, download, js-dialog; name one with as). page.clickAndObserve('@3') clicks once and returns what changed. browserUse.snapshot({mode: 'diff'}) and browserUse.observe({until: 'changed' | 'stable', timeout}) return only the changes since the last snapshot ('OK · unchanged' when nothing changed). A changed page is not proof that the business step succeeded.",
-    frames: 'await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one of another site that runs in its own process. page.frame({name} or {url}) finds a frame of the page by name or address; page.frames() lists every frame (nested ones too) and each can be used like a frameLocator.',
+    frames: 'await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one of another site that runs in its own process. page.frame({name} or {url}) finds a frame of the page by name or address; page.frames() lists every frame (nested ones too) and each can be used like a frameLocator. frame.evaluate(fn, arg) reads the frame document.',
     notes: 'page.evaluate runs in the page: it cannot see script variables, so pass values as its second argument. A locator must match exactly one element unless narrowed with nth(i), first() or last(). getByRole/getByText/getByLabel match visible elements; names and texts match case-insensitively as substrings unless {exact: true}, or take a RegExp. locator.evaluate(fn, arg) calls fn(element, arg) in an isolated world (DOM only, not the page scripts). expect(...) retries observations for up to 5 s ({timeout}) and never acts. Alerts are accepted; confirm, prompt and beforeunload are dismissed unless page.handleDialogs({confirm, prompt, promptText, beforeunload}) says accept. Start waitForResponse, waitForRequest and waitForDownload before the action that causes them, then await them.',
   });
 

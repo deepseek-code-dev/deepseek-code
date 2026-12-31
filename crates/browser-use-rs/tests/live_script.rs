@@ -359,3 +359,37 @@ async fn live_wait_for_function_goes_on_after_a_navigation() {
     assert!(done["thrown"].as_str().unwrap().contains("boom"), "{done}");
     close(slot).await;
 }
+
+/// A frame's document can be read through the frame, also from another site.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_frame_evaluate_reads_the_frame_document() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot(dir.path()).await;
+    let other = site.url("/child").replace("127.0.0.1", "localhost");
+    let done = script(
+        &slot,
+        "await page.goto(browserUse.args.url);
+         await page.evaluate(src => new Promise(done => {
+           const f = document.createElement('iframe'); f.name = 'other'; f.onload = done; f.src = src; document.body.append(f);
+         }), browserUse.args.other);
+         const read = (s) => [location.hostname, document.title, document.querySelector(s).textContent, performance.now() > 0];
+         const out = [await page.frameLocator('#child').evaluate(read, '#go'), await page.frame({name: 'other'}).evaluate(read, '#go')];
+         const all = await page.frames();
+         out.push(await all[0].evaluate(() => document.title));
+         out.push(await page.frameLocator('#child').evaluate(async () => (await Promise.resolve(7))));
+         try { await page.frameLocator('#child').evaluate(() => { throw new Error('boom'); }); } catch (e) { out.push(e.message); }
+         return out;",
+        json!({"url": site.url("/more"), "other": other}),
+    )
+    .await
+    .unwrap()
+    .result;
+    assert_eq!(done[0], json!(["127.0.0.1", "child", "go", true]), "{done}");
+    assert_eq!(done[1], json!(["localhost", "child", "go", true]), "{done}");
+    assert_eq!(done[2], "more", "{done}");
+    assert_eq!(done[3], 7, "{done}");
+    assert!(done[4].as_str().unwrap().contains("boom"), "{done}");
+    close(slot).await;
+}

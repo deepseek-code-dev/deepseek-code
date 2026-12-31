@@ -539,6 +539,7 @@ pub struct NativeSession {
     lost: Mutex<Option<String>>,
     /// The profile of the live page, and its lock while it is open.
     profile: Mutex<Option<(ProfileChoice, Option<File>)>>,
+    display: Mutex<Option<String>>,
 }
 
 type Registry = Mutex<HashMap<PathBuf, Arc<NativeSession>>>;
@@ -576,6 +577,7 @@ pub fn open(paths: &Paths, session: &str) -> Result<Arc<NativeSession>, OpenErro
         _lock: lock,
         lost: Mutex::new(None),
         profile: Mutex::new(None),
+        display: Mutex::new(None),
     });
     sessions.insert(paths.lock.clone(), opened.clone());
     Ok(opened)
@@ -622,6 +624,11 @@ impl NativeSession {
     /// The profile of the live page, if one is open.
     pub fn page_profile(&self) -> Option<ProfileChoice> {
         self.profile.lock().unwrap().as_ref().map(|(choice, _)| choice.clone())
+    }
+
+    /// The display this host started the live page's Chrome on.
+    pub fn page_display(&self) -> Option<String> {
+        self.display.lock().unwrap().clone()
     }
 
     /// Like [`Self::ensure_page`], with the profile to use: `None` keeps the
@@ -693,6 +700,10 @@ impl NativeSession {
         }
         let _ = std::fs::write(&self.paths.choice, wanted.label());
         *self.profile.lock().unwrap() = Some((wanted, hold));
+        *self.display.lock().unwrap() = match opener {
+            Opener::Launch(options) => options.display.clone().or_else(|| std::env::var("DISPLAY").ok()),
+            Opener::Attach { .. } => None,
+        };
         Ok(note)
     }
 
