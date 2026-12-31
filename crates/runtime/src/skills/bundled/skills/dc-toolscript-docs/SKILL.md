@@ -56,7 +56,7 @@ const batch = await tools.bash([{command:'git status --short'}, {command:'pwd', 
 return batch.results.map(({ok,exit_code,stdout,stderr,error}) => ({ok,exit_code,output:ok ? stdout : error || stderr}));
 ```
 
-只把独立的前台命令放入数组（1–8 个，按输入顺序返回）；部分失败要逐项检查 `ok`。串行依赖用 `tools.bash('first && second')`。不要在脚本内启动托管后台命令或交互式进程。
+只把独立的前台命令放入数组（1–8 个，按输入顺序返回）；部分失败要逐项检查 `ok`。串行依赖用 `tools.bash('first && second')`。不要在脚本内启动托管后台命令或交互式进程。`fs` 和 `tools.read` 等的相对路径从工作区根目录算起，而 `tools.bash` 从 Shell 的当前目录开始（此前的 `cd` 仍有效）；同一脚本混用两者时给 `tools.bash` 传 `cwd`。
 
 `tools.ssh(name, command, options)` 和 `tools.ssh({name, command, ...})` 都走 SSH 工具，支持 `stdin_file` 等原生参数，自动解析 JSON。先检查退出码和两个截断标记，再使用 stdout、stderr 或解码 base64。输出上限为 64 KiB；大文件用文件传输，含 `[REDACTED]` 的结果不能当原始数据用。
 

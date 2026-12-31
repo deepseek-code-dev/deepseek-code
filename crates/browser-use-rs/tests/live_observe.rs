@@ -245,6 +245,24 @@ async fn live_observe_wait_for_any_returns_the_first_outcome() {
     )
     .await
     .unwrap();
+    // Text in a frame counts when the frame takes no pointer or an overlay
+    // lies on it; a covered password field is still no sign-in step.
+    let framed = script(
+        &slot,
+        r#"await page.evaluate(() => {
+          document.body.innerHTML = '<iframe id=quiet style="pointer-events:none" srcdoc="Total 50,501"></iframe>'
+            + '<div style="position:relative;width:300px"><iframe id=under srcdoc="Stock 77<input type=password>"></iframe>'
+            + '<div style="position:absolute;inset:0"></div></div>';
+        });
+        const wait = (c, timeout = 3000) => page.waitForAny([c], {frames:'all', timeout});
+        const seen = [(await wait({text:'50,501'})).frame.length, (await wait({text:'Stock 77'})).frame.length];
+        let covered; try { covered = await wait({type:'password'}, 500); } catch (e) { covered = 'none'; }
+        return [seen, covered];"#,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(framed, json!([[1, 1], "none"]));
     let started = Instant::now();
     let failed = script(
         &slot,

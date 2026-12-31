@@ -1295,7 +1295,16 @@ impl<SE: brush_core::ShellExtensions> Builtin<SE> for RgBuiltin {
             _ => false,
         };
         let stop = || context.shell.process().is_ended();
-        let (stdout, stderr, code) = super::brush_rg::run_in(&self.args, &cwd, stdin_is_piped, context.shell.in_substitution(), &stop, || {
+        let output = match (context.try_fd(OpenFiles::STDOUT_FD), context.shell.open_files().try_fd(OpenFiles::STDOUT_FD)) {
+            _ if context.shell.in_substitution() => super::brush_rg::Output::Data,
+            (Some(OpenFile::File(f)), _) if f.metadata().is_ok_and(|m| m.is_file()) => super::brush_rg::Output::Data,
+            // A pipeline stage writes to a pipe of its own.
+            (Some(OpenFile::PipeWriter(to)), Some(OpenFile::PipeWriter(shell))) if !Arc::ptr_eq(&to, shell) => {
+                super::brush_rg::Output::Pipe
+            }
+            _ => super::brush_rg::Output::Reader,
+        };
+        let (stdout, stderr, code) = super::brush_rg::run_in(&self.args, &cwd, stdin_is_piped, output, &stop, || {
             let mut buf = Vec::new();
             context
                 .stdin()
@@ -2148,7 +2157,11 @@ echo "$(case x in x) echo $(case z in z) echo inner;; esac);; esac)""#,
              (rg version a.toml)\n\
              rg version a.toml | cat\n\
              cat a.toml | rg version\n\
-             rg version < a.toml",
+             rg version < a.toml\n\
+             rg -v name a.toml > b.toml; cat b.toml\n\
+             { rg name a.toml; } >> b.toml; cat b.toml\n\
+             rg -o version a.toml b.toml -I | sort -u\n\
+             rg -o version a.toml",
             dir.path(),
             Duration::from_secs(20),
             None,
@@ -2157,7 +2170,8 @@ echo "$(case x in x) echo $(case z in z) echo inner;; esac);; esac)""#,
         .unwrap();
         assert_eq!(
             out.stdout,
-            "v=12\nn=2:12\np=version = 12\n2:version = 12\n2:version = 12\nversion = 12\nversion = 12\n",
+            "v=12\nn=2:12\np=version = 12\n2:version = 12\n2:version = 12\nversion = 12\nversion = 12\n\
+             version = 12\nversion = 12\nname = x\nversion\n2:version\n",
             "stderr={}",
             out.stderr
         );

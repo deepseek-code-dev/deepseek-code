@@ -446,20 +446,32 @@ pub fn run(
     stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> (String, String, i32) {
-    run_in(args, cwd, stdin_is_piped, false, stop, read_stdin)
+    run_in(args, cwd, stdin_is_piped, Output::Reader, stop, read_stdin)
 }
 
-/// `run` for a command that may be inside `$(...)`. Line numbers help a model
-/// open a match, but would corrupt a value that a script goes on to use.
+/// Where the matches go. Line numbers help a model open a match, but corrupt a
+/// value or a file that a script goes on to use.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Output {
+    /// The result the model reads.
+    Reader,
+    /// The next command of a pipeline: `| head` still ends at the reader, but
+    /// `-o` extracts values, as in `rg -o ... | sort -u`.
+    Pipe,
+    /// `$(...)` or a file.
+    Data,
+}
+
+/// `run` for a command whose matches may not go straight to the reader.
 pub fn run_in(
     args: &[String],
     cwd: &str,
     stdin_is_piped: bool,
-    substitution: bool,
+    output: Output,
     stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> (String, String, i32) {
-    match run_inner(args, cwd, stdin_is_piped, substitution, stop, read_stdin) {
+    match run_inner(args, cwd, stdin_is_piped, output, stop, read_stdin) {
         Ok((stdout, stderr, code)) => (stdout, stderr, code),
         Err(err) => (String::new(), format!("rg: {err:#}\n"), 2),
     }
@@ -469,7 +481,7 @@ fn run_inner(
     args: &[String],
     cwd: &str,
     stdin_is_piped: bool,
-    substitution: bool,
+    output: Output,
     stop: &dyn Fn() -> bool,
     read_stdin: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<(String, String, i32)> {
@@ -605,7 +617,8 @@ fn run_inner(
     let show_path = opts.with_filename.unwrap_or(multiple_targets && !(targets.len() == 1 && targets[0].0.is_none()));
     // Lines from a pipe have no file to open at that number.
     let searches_files = targets.iter().any(|(path, _)| path.is_some());
-    let show_line_number = opts.line_number.unwrap_or(opts.column || (searches_files && !substitution));
+    let read = output == Output::Reader || (output == Output::Pipe && !opts.only_matching);
+    let show_line_number = opts.line_number.unwrap_or(opts.column || (searches_files && read));
 
     let mut searcher_builder = SearcherBuilder::new();
     searcher_builder

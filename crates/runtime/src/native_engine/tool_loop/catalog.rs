@@ -1222,7 +1222,7 @@ impl ToolLoopExecutor {
             let shortcuts: std::collections::BTreeSet<_> = entries.as_array().unwrap().iter()
                 .filter_map(|entry| entry["shortcut"].as_str())
                 .map(|method| match method {
-                    "bash" => "tools.bash(command or independent commands array; check each results[i].ok)".into(),
+                    "bash" => "tools.bash(command or independent commands array; pass cwd, else it starts where the last Bash cd left the shell, while fs and file tools start at the workspace; check each results[i].ok)".into(),
                     "read" => "tools.read(path, options), await tools.read_output(path) for a Saved tool result from this session (plain UTF-8 string, no line numbers, up to 1 MiB; not fs)".into(),
                     "ssh" => "tools.ssh(name, command, options) or tools.ssh({name, command, stdin_file, ...}); check exit_code, stdout_truncated and stderr_truncated before using stdout/stderr (64 KiB cap); use file transfer for large files".into(),
                     "write" => "tools.write(path, content)".into(),

@@ -250,11 +250,15 @@
       actionable: shown && !aria_hidden && enabled && !covered && !offscreen && (!text || editable) };
   };
   let matchedElement, mouseSeen = false;
-  const frameShown = (el) => {
+  // A covered frame may be the last sign-in step, still in place. Text and
+  // other named content in it counts, as it does under an overlay in the page.
+  const frameShown = (el, covered) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 20 || r.height <= 20) return false;
     const info = inspect(el);
-    return info.visible && !info.inert && !info.aria_hidden && !info.covered;
+    // elementFromPoint never finds a frame without pointer events.
+    return info.visible && !info.inert && !info.aria_hidden
+      && (covered || !info.covered || getComputedStyle(el).pointerEvents === 'none');
   };
   const helpers = ({
   // Without `nth` the spec must match exactly one element; with `nth`
@@ -517,7 +521,7 @@
   // One isolated world per document, regardless of process or site.
   probe(conditions) {
     const matched = conditions ? helpers.anyOf(conditions, null) : null;
-    const frames = matched === null ? css(document, 'iframe,frame').filter(frameShown) : [];
+    const frames = matched === null ? css(document, 'iframe,frame').filter((el) => frameShown(el, conditions && conditions.every((c) => !c.type))) : [];
     const flags = conditions ? null : { ...helpers.signIn(), unreached: frames.length, human: !!helpers.verification() };
     return { flags, matched, hops: frames.slice(0, 30).map(hopFor) };
   },
