@@ -21,6 +21,8 @@ pub struct TurnProgress {
     enabled: bool,
     hook_only: bool,
     cancel_key: &'static str,
+    /// Nothing can be typed meanwhile, so no cursor until the status is cleared.
+    hide_cursor: bool,
     color: bool,
     visible: bool,
     visible_rows: usize,
@@ -66,6 +68,7 @@ impl TurnProgress {
     pub fn for_work(activity: &str) -> Option<Self> {
         let mut progress = Self::with_activity(true, activity, true);
         progress.cancel_key = "Esc";
+        progress.hide_cursor = true;
         progress.tick();
         progress.enabled.then_some(progress)
     }
@@ -82,6 +85,7 @@ impl TurnProgress {
             enabled,
             hook_only,
             cancel_key: "Ctrl+C",
+            hide_cursor: false,
             color: colors_enabled(enabled, std::env::var_os("NO_COLOR").is_some()),
             visible: false,
             visible_rows: 0,
@@ -404,11 +408,20 @@ impl TurnProgress {
             crate::terminal::release_handoff();
             format!("\x1b[?25l\r{}\x1b[?25h", lines.join("\r\n"))
         };
-        write_frame(&output);
+        write_frame(self.with_cursor(&output));
         self.visible_rows = lines.len();
         self.rendered_lines = lines;
         self.rendered_size = size;
         self.visible = true;
+    }
+
+    /// The frame as written: it ends by showing the cursor only while typing is
+    /// possible. `clear` always brings the cursor back.
+    fn with_cursor<'a>(&self, output: &'a str) -> &'a str {
+        match output.strip_suffix("\x1b[?25h") {
+            Some(hidden) if self.hide_cursor => hidden,
+            _ => output,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -1049,6 +1062,16 @@ mod tests {
             refresh_frame(&previous, &next, false),
             "\x1b[?25l\r\x1b[1ADone\x1b[K\x1b[1B\r\x1b[?25h"
         );
+    }
+
+    #[test]
+    fn the_cursor_stays_hidden_while_nothing_can_be_typed() {
+        let frame = refresh_frame(&["a".into()], &["b".into()], false);
+        assert_eq!(TurnProgress::new(true).with_cursor(&frame), frame);
+        let work = TurnProgress::for_work();
+        let hidden = work.with_cursor(&frame);
+        assert!(hidden.starts_with("\x1b[?25l") && !hidden.contains("\x1b[?25h"));
+        assert_eq!(work.with_cursor(""), "");
     }
 
     #[test]
