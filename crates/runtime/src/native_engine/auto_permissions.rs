@@ -269,6 +269,15 @@ pub async fn authorize(
     }
     let (config, provider) = match configured(context, current) {
         Ok(config) => config,
+        Err(_) if crate::permissions::auto_config::load(context).is_ok_and(|config| !config.enabled) => {
+            return AutoAuthorization::plain(
+                fallback(&format!(
+                    "Auto mode asks a person before {} runs, because no classifier is set up",
+                    tool.tool_name
+                )),
+                None,
+            )
+        }
         Err(_) => return AutoAuthorization::plain(fallback("Auto classifier configuration or selected provider is unavailable; review /permissions auto-config"), None),
     };
     // Protocol role=user also carries peer messages, summaries and tool data.

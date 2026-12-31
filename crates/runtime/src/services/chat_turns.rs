@@ -429,6 +429,7 @@ pub fn stream(
                 }
                 EngineEvent::ToolPermission { request_id, tool_use_id, tool_name, input } => {
                     pending_tools.lock().await.insert(request_id.clone(), tool_use_id.clone());
+                    println!("[IM Approval]   session={session} tool={tool_name} waiting for an answer");
                     yield AgentTurnEvent::ApprovalRequested { request_id, tool_use_id, tool_name, input };
                 }
                 EngineEvent::AskUser { request_id, tool_use_id, question, options, tool_input } => {

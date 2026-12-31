@@ -2307,6 +2307,13 @@ impl QueryEngine {
             self.durable_approvals
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+        .with_answer_wait(
+            if request.session_origin.as_ref().is_some_and(|origin| origin.surface == "im") {
+                super::tool_loop::IM_ANSWER_WAIT
+            } else {
+                super::tool_loop::ANSWER_WAIT
+            },
+        )
         .with_local_goal_frontend(
             self.local_goal_frontend
                 .load(std::sync::atomic::Ordering::Relaxed),

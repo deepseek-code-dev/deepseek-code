@@ -487,6 +487,37 @@ async fn shell_auto_needs_no_classifier_and_dangerous_calls_require_each_approva
 }
 
 #[tokio::test]
+async fn an_unanswered_approval_is_not_reported_as_a_broken_tool() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    // The IM hub answers for a person who never did; a terminal just runs out.
+    for hub in [true, false] {
+        let (mut executor, mut events, manager) = hook_executor(root.path(), "PreToolUse", vec![]);
+        executor.permission_host_available = true;
+        executor.answer_wait = Duration::from_secs(if hub { 60 } else { 1 });
+        manager.set_mode(crate::permissions::PermissionMode::AskPermissions);
+        let waiters = executor.get_answer_waiters();
+        let task = tokio::spawn(async move {
+            let input = json!({"file_path":"never.txt","content":"x"});
+            executor.execute_ask_user_confirmation("Write", &input, "write", "reason").await
+        });
+        let request = loop {
+            if let EngineEvent::ToolPermission { request_id, .. } = events.recv().await.unwrap() {
+                break request_id;
+            }
+        };
+        if hub {
+            let waiter = waiters.lock().await.remove(&request).unwrap();
+            waiter.send(super::super::APPROVAL_EXPIRED.into()).unwrap();
+        }
+        let output = format!("{:?}", task.await.unwrap());
+        assert!(output.contains("nobody answered") && output.contains("Write did not run"), "{output}");
+        assert!(!output.contains("User denied"), "{output}");
+        assert!(!root.path().join("never.txt").exists());
+    }
+}
+
+#[tokio::test]
 async fn typed_approval_validates_before_committing_and_uses_effective_input() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     for case in [

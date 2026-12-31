@@ -953,6 +953,7 @@ impl ToolLoopExecutor {
                 let waiters = self.answer_waiters.clone();
                 let tool_use_id = _tool_use_id.to_owned();
                 let durable_user_input = self.durable_user_input;
+                let answer_wait = self.answer_wait;
                 let owner_session = self.conv_id.clone().unwrap_or_default();
                 let context = crate::mcp::elicitation::RequestContext {
                     hooks: self.hooks.clone(),
@@ -990,7 +991,7 @@ impl ToolLoopExecutor {
                             let answer = if durable_user_input {
                                 rx.await
                             } else {
-                                tokio::time::timeout(Duration::from_secs(300), rx)
+                                tokio::time::timeout(answer_wait, rx)
                                     .await
                                     .map_err(|_| anyhow!("Elicitation timed out"))?
                             }

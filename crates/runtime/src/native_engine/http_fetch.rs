@@ -157,7 +157,7 @@ impl ToolLoopExecutor {
         let answer = if self.durable_user_input || self.durable_approvals {
             wait.await?
         } else {
-            timeout(Duration::from_secs(300), wait)
+            timeout(self.answer_wait, wait)
                 .await
                 .context("Plaintext approval timed out")??
         };

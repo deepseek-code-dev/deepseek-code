@@ -1149,13 +1149,14 @@ pub fn protected_failure(policy: &Value, result: &Value) -> Option<String> {
         result["stdout"].as_str().unwrap_or_default()
     );
     if ![
-        "Read-only file system",
-        "Operation not permitted",
-        "Permission denied",
-        "Device or resource busy",
+        // Go programs write these in lower case.
+        "read-only file system",
+        "operation not permitted",
+        "permission denied",
+        "device or resource busy",
     ]
     .iter()
-    .any(|refusal| output.contains(refusal))
+    .any(|refusal| output.to_ascii_lowercase().contains(refusal))
     {
         return None;
     }
@@ -1174,7 +1175,14 @@ pub fn protected_failure(policy: &Value, result: &Value) -> Option<String> {
                 || output.contains(&format!("'{name}'"))
         })
         .collect();
-    (!hit.is_empty()).then(|| format!(
+    // Not a protected path, but outside every writable folder: a program that
+    // keeps its state in the home directory fails like this.
+    if hit.is_empty() {
+        return (output.to_ascii_lowercase().contains("read-only file system")
+            && policy["allow_unsandboxed"] != false)
+            .then(|| "The sandbox lets commands write only to the workspace, temporary folders and the folders in sandbox.filesystem.allowWrite. Retrying inside the sandbox fails the same way. If the write is intended, rerun the command with dangerouslyDisableSandbox: true (subject to the usual approval).".into());
+    }
+    Some(format!(
         "The sandbox keeps {} read-only (protected repository metadata and agent settings). Retrying inside the sandbox fails the same way. If the change is intended, rerun the command with dangerouslyDisableSandbox: true (subject to the usual approval); the user can also list the folder in sandbox.filesystem.allowWriteProtected.",
         hit.join(", ")
     ))
@@ -1725,7 +1733,14 @@ mod tests {
         );
         assert!(note.contains("dangerouslyDisableSandbox"), "{note}");
         let other = json!({"success":false,"exit_code":1,"stderr":"touch: cannot touch '/etc/x': Read-only file system"});
-        assert!(protected_failure(&policy, &other).is_none());
+        let note = protected_failure(&policy, &other).unwrap();
+        assert!(note.contains("allowWrite") && note.contains("dangerouslyDisableSandbox"), "{note}");
+        let locked = json!({"protected":[],"allow_unsandboxed":false});
+        assert!(protected_failure(&locked, &other).is_none());
+        let go = json!({"success":false,"exit_code":3,"stderr":"open /home/u/.local/share/app/key.tmp: read-only file system"});
+        assert!(protected_failure(&policy, &go).is_some());
+        let refused = json!({"success":false,"exit_code":1,"stderr":"cat: /root/x: Permission denied"});
+        assert!(protected_failure(&policy, &refused).is_none());
         let passed =
             json!({"success":true,"exit_code":0,"stderr":"/w/.git/config: Read-only file system"});
         assert!(protected_failure(&policy, &passed).is_none());

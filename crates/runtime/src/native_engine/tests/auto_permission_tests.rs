@@ -344,6 +344,21 @@ async fn auto_failure_fallback_asks_interactive_hosts_even_with_legacy_deny_poli
                     }
                     _ => panic!("Oversized classifier input must never grant permission"),
                 };
+                if failure == "configuration" && interactive {
+                    auto_config::save(&context, &Default::default()).unwrap();
+                    let unset = crate::native_engine::auto_permissions::authorize(
+                        &context,
+                        &manager,
+                        &tool,
+                        &executor.provider,
+                        &[],
+                        interactive,
+                    )
+                    .await;
+                    assert!(matches!(unset.result,
+                        crate::permissions::PermissionResult::RequiresConfirmation(text)
+                            if text.contains("before FutureTool runs") && !text.contains("configuration")));
+                }
                 assert!(message.contains(if failure == "configuration" {
                     "configuration"
                 } else {

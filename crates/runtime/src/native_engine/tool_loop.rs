@@ -90,7 +90,9 @@ pub use catalog::*;
 use coaching::*;
 use command_patterns::*;
 pub use events::*;
-pub use questions::ask_user_questions;
+pub use questions::{ask_user_questions, IM_ANSWER_WAIT};
+pub(crate) use questions::ANSWER_WAIT;
+pub use tool_approval::APPROVAL_EXPIRED;
 use questions::PermissionWaiterGuard;
 pub use shell_cwd::*;
 pub(crate) use streaming::canonical_provider_id;
@@ -394,6 +396,8 @@ pub struct ToolLoopExecutor {
     durable_user_input: bool,
     /// App-server owns tool approvals, but not question or MCP elicitation deadlines.
     durable_approvals: bool,
+    /// How long an approval or a question waits when nothing else owns its deadline.
+    answer_wait: std::time::Duration,
     turn_delivery: std::sync::Weak<std::sync::Mutex<crate::db::session_store::DeliveryOwner>>,
     require_pending_peer_message: bool,
     require_hook_wake: bool,

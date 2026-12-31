@@ -471,6 +471,7 @@ impl AgentPort for NativeAgentPort {
         let behavior = match decision {
             PermissionDecision::AllowOnce | PermissionDecision::AllowSession => "allow",
             PermissionDecision::Deny | PermissionDecision::Cancel => "deny",
+            PermissionDecision::Expired => deepseek_code_core::native_engine::tool_loop::APPROVAL_EXPIRED,
         };
         let guard = self.engine.lock().await;
         let engine = guard

@@ -146,6 +146,7 @@ impl ToolLoopExecutor {
             manual_skill_active: false,
             durable_user_input: false,
             durable_approvals: false,
+            answer_wait: super::questions::ANSWER_WAIT,
             turn_delivery: Default::default(),
             require_pending_peer_message: false,
             require_hook_wake: false,
@@ -495,6 +496,11 @@ impl ToolLoopExecutor {
 
     pub fn with_permission_host(mut self, available: bool) -> Self {
         self.permission_host_available = available;
+        self
+    }
+
+    pub(crate) fn with_answer_wait(mut self, wait: std::time::Duration) -> Self {
+        self.answer_wait = wait;
         self
     }
 

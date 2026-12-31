@@ -417,14 +417,14 @@ impl ImHub {
                 return;
             }
             let denied = agent
-                .respond_permission(&session_id, &request_id, PermissionDecision::Deny)
+                .respond_permission(&session_id, &request_id, PermissionDecision::Expired)
                 .await;
             if let Err(err) = denied {
                 tracing::warn!(module = "IM_Hub", "Failed to deny an expired approval: {err}");
             }
             let text = t(
-                "⌛ Nobody answered the approval in time, so the tool call was denied.",
-                "⌛ 审批超时未回复，已拒绝这次工具调用。",
+                "⌛ Nobody answered the approval in time, so the tool call did not run. Send a message to continue.",
+                "⌛ 审批超时未回复，这次工具调用没有执行。发消息即可继续。",
             );
             let _ = ch.send(&target, OutboundMessage::text(text)).await;
         });
@@ -1211,7 +1211,7 @@ fn approval_ack(decision: PermissionDecision) -> &'static str {
             "✅ Allowed; later tool calls in this session run without asking.",
             "✅ 已允许，本会话后续工具调用将自动放行。",
         ),
-        PermissionDecision::Deny => t("❌ Tool call denied.", "❌ 已拒绝该工具调用。"),
+        PermissionDecision::Deny | PermissionDecision::Expired => t("❌ Tool call denied.", "❌ 已拒绝该工具调用。"),
         PermissionDecision::Cancel => t("🛑 Cancelled.", "🛑 已取消。"),
     }
 }

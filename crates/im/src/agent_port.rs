@@ -104,6 +104,8 @@ pub enum PermissionDecision {
     AllowSession,
     Deny,
     Cancel,
+    /// Nobody answered before the request expired.
+    Expired,
 }
 
 /// Answer sent back for an `AskUserQuestion` request.

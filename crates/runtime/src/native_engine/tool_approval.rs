@@ -659,9 +659,9 @@ impl ToolLoopExecutor {
         let response = if self.durable_user_input || self.durable_approvals {
             response.await?
         } else {
-            timeout(Duration::from_secs(300), response)
+            timeout(self.answer_wait, response)
                 .await
-                .map_err(|_| anyhow!("Tool approval timed out"))??
+                .map_err(|_| anyhow!(unanswered(tool)))??
         };
         let response = if let PermissionResponse::Text(answer) = response {
             if matches!(
@@ -712,7 +712,11 @@ impl ToolLoopExecutor {
                 }
             } else {
                 PermissionResponse::Deny {
-                    message: "User denied the operation".into(),
+                    message: if answer == APPROVAL_EXPIRED {
+                        unanswered(tool)
+                    } else {
+                        "User denied the operation".into()
+                    },
                     interrupt: false,
                 }
             }
@@ -901,6 +905,18 @@ impl ToolLoopExecutor {
         self.approved_call = None;
         result
     }
+}
+
+/// What a host answers when it stopped waiting for the person.
+pub const APPROVAL_EXPIRED: &str = "expired";
+
+/// The model takes a bare timeout for a broken tool and stops to report it.
+fn unanswered(tool: &str) -> String {
+    format!(
+        "nobody answered the approval request in time, so {tool} did not run. \
+         The tool is not broken: tell the user which call waits for their approval, \
+         and call it again once they reply"
+    )
 }
 
 /// The Node save path for a valid `save_name`: always under `temp/` in the

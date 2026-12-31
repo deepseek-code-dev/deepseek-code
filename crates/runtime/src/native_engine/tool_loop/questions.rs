@@ -1,6 +1,12 @@
 //! AskUserQuestion.
 use super::*;
 
+/// How long an approval or a question waits for the person at a terminal.
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(300);
+/// The IM hub keeps a request open for ten minutes and then answers it itself.
+/// The turn has to wait longer, or an answer the chat still accepts is lost.
+pub const IM_ANSWER_WAIT: Duration = Duration::from_secs(11 * 60);
+
 /// A cancelled child must not leave an unreachable permission sender behind.
 pub(super) struct PermissionWaiterGuard {
     pub(super) waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
@@ -201,7 +207,7 @@ impl ToolLoopExecutor {
             Ok(answer) => Ok(answer.ok()),
             Err(_) => {
                 self.answer_waiters.lock().await.remove(&request_id);
-                Err("User response timed out (300s)".into())
+                Err(format!("User response timed out ({}s)", self.answer_wait.as_secs()))
             }
         }
     }
@@ -220,7 +226,7 @@ impl ToolLoopExecutor {
         if self.durable_user_input {
             Ok(receiver.await)
         } else {
-            timeout(Duration::from_secs(300), receiver).await
+            timeout(self.answer_wait, receiver).await
         }
     }
 }

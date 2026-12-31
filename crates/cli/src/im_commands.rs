@@ -1626,7 +1626,9 @@ impl AgentPort for CliAgentPort {
         let behavior = match decision {
             PermissionDecision::AllowOnce | PermissionDecision::AllowSession => "allow",
             PermissionDecision::Deny | PermissionDecision::Cancel => "deny",
+            PermissionDecision::Expired => deepseek_code_core::native_engine::tool_loop::APPROVAL_EXPIRED,
         };
+        println!("[IM Approval]   session={session_id} answer={behavior}");
         self.engine
             .resume_scoped_answer(session_id, request_id, &tool_use_id, behavior.to_string(), true)
             .await
@@ -1722,6 +1724,12 @@ mod tests {
         let work = root.path().join("work");
         let one = port.create_session(None, Some(&work)).await.unwrap().session_id;
         let two = port.create_session(None, Some(&work)).await.unwrap().session_id;
+
+        // The turn must still wait while the chat accepts an answer.
+        assert!(
+            deepseek_code_core::native_engine::tool_loop::IM_ANSWER_WAIT.as_secs() as i64
+                > deepseek_code_im::interactions::INTERACTION_TTL_SECS
+        );
 
         // Auto without a classifier used to refuse this call unasked.
         assert!(asks(&port, &one).await);
