@@ -338,6 +338,12 @@ pub fn profile_in_use(paths: &Paths, name: &str) -> bool {
     in_use(&paths.profiles, name)
 }
 
+/// Whether `name` is open in another task's Chrome that this one can join
+/// with a window of its own.
+pub fn profile_joinable(paths: &Paths, name: &str) -> bool {
+    crate::share::joinable(&paths.profiles.join(name)).is_some()
+}
+
 /// Report the Chrome owner when available. During startup only the
 /// launcher's advisory lock may exist; never infer a PID from a stale file.
 pub fn profile_busy_message(root: &Path, name: &str) -> String {
@@ -432,6 +438,7 @@ pub fn delete_profile_in(root: &Path, name: &str) -> Result<()> {
     anyhow::ensure!(dir.is_dir(), "No profile named {name}");
     std::fs::remove_dir_all(&dir).with_context(|| format!("Cannot delete the profile {name}"))?;
     let _ = std::fs::remove_file(root.join(format!("{name}.extensions.json")));
+    let _ = std::fs::remove_dir_all(crate::share::dir_of(&dir));
     // Keep the lock inode: another launcher may already have opened it.
     Ok(())
 }
@@ -655,21 +662,25 @@ impl NativeSession {
         }
         // The page is gone: so is its hold on a profile.
         *self.profile.lock().unwrap() = None;
+        let mut joined_display = None;
         let (source, hold) = match (opener, &wanted) {
             (Opener::Attach { .. }, ProfileChoice::Named(name)) => anyhow::bail!(
                 "The profile {name} applies to a browser this host starts; with a configured CDP endpoint the browser's own profile is used (no script sent)"
             ),
             (Opener::Launch(options), ProfileChoice::Named(name)) => {
-                let lock = lock_profile(&self.paths.profiles, name)?;
+                let profile = self.paths.profiles.join(name);
                 let mut options = options.clone();
                 options.extensions = profile_extensions(&self.paths, name)?;
-                (
-                    PageSource::LaunchPersistent {
-                        options,
-                        profile: self.paths.profiles.join(name),
-                    },
-                    Some(lock),
-                )
+                match lock_profile(&self.paths.profiles, name) {
+                    Ok(lock) => (PageSource::LaunchPersistent { options, profile }, Some(lock)),
+                    Err(busy) => {
+                        let Some(display) = crate::share::joinable(&profile) else {
+                            return Err(busy);
+                        };
+                        joined_display = Some(display);
+                        (PageSource::Join { options, profile }, None)
+                    }
+                }
             }
             (Opener::Launch(options), ProfileChoice::Temporary) => (
                 PageSource::Launch {
@@ -687,7 +698,14 @@ impl NativeSession {
                 None,
             ),
         };
-        let note = self.open_page(opener, source).await?;
+        let mut note = self.open_page(opener, source).await?;
+        if joined_display.is_some() {
+            let joined = format!(
+                "The profile {} is already open in another task's browser, so this task got its own window there with the same sign-ins. Signing out affects both tasks. Downloads are not available in this window.",
+                wanted.label()
+            );
+            note = Some(note.map_or(joined.clone(), |lost| format!("{lost} {joined}")));
+        }
         if let ProfileChoice::Named(name) = &wanted {
             // Removals are done once the profile's Chrome applied them.
             let _ = change_profile_extensions(&self.paths, name, false, |setup| {
@@ -701,6 +719,7 @@ impl NativeSession {
         let _ = std::fs::write(&self.paths.choice, wanted.label());
         *self.profile.lock().unwrap() = Some((wanted, hold));
         *self.display.lock().unwrap() = match opener {
+            _ if joined_display.is_some() => joined_display.flatten(),
             Opener::Launch(options) => options.display.clone().or_else(|| std::env::var("DISPLAY").ok()),
             Opener::Attach { .. } => None,
         };
@@ -710,19 +729,21 @@ impl NativeSession {
     async fn open_page(&self, opener: &Opener, source: PageSource) -> Result<Option<String>> {
         let mut page = ControlledPage::open(&source, self.paths.screenshots.clone()).await?;
         let launched = matches!(opener, Opener::Launch(_));
+        // The download folder is a setting of the whole browser.
+        let downloads = launched && !page.joined();
         let on = |key: &str| std::env::var(key).is_ok_and(|v| v == "1");
         page.set_grants(crate::Grants {
             protected: self.paths.protected.clone(),
             files_local: launched,
             routes: on("DEEPSEEK_CODE_BROWSER_ALLOW_ROUTES"),
             cookies: on("DEEPSEEK_CODE_BROWSER_ALLOW_COOKIES"),
-            download_dir: launched.then(|| self.paths.downloads.clone()),
+            download_dir: downloads.then(|| self.paths.downloads.clone()),
             extensions: page.granted_extensions(),
             ..crate::Grants::default()
         });
         // Downloads land in this session's folder in a Chrome this host
         // owns; another browser's settings are left alone.
-        if launched {
+        if downloads {
             if let Err(error) = page.enable_downloads(&self.paths.downloads).await {
                 page.close().await;
                 anyhow::bail!("{error}");

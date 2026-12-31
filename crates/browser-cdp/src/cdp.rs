@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use chromiumoxide::cdp::browser_protocol::page::EventJavascriptDialogOpening;
-use chromiumoxide::cdp::browser_protocol::target::{EventTargetCreated, EventTargetDestroyed};
+use chromiumoxide::cdp::browser_protocol::target::{CreateTargetParams, EventTargetCreated, EventTargetDestroyed};
 use chromiumoxide::handler::HandlerConfig;
 use chromiumoxide::{Browser, Page};
 use chromiumoxide_types::{Command, Method, MethodId};
@@ -77,6 +77,8 @@ pub(crate) struct Driver {
     flat: tokio::sync::Mutex<Option<Arc<crate::flat::Flat>>>,
     /// Set when the controlled tab is closed (by the page or the user).
     pub(crate) gone: Arc<std::sync::atomic::AtomicBool>,
+    /// Who may use which tab of a persistent profile's Chrome.
+    pub(crate) share: Option<Arc<crate::share::Share>>,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -89,7 +91,11 @@ fn bounded(text: &str, limit: usize) -> String {
 impl Driver {
     /// Connects to `ws_url` and takes the page that `target` names. The
     /// address was validated by the caller (launch or host configuration).
-    pub(crate) async fn connect(ws_url: &str, target: Target) -> Result<Self> {
+    pub(crate) async fn connect(
+        ws_url: &str,
+        target: Target,
+        share: Option<Arc<crate::share::Share>>,
+    ) -> Result<Self> {
         let config = HandlerConfig {
             // Certificate errors must stay visible to the page, as in a normal browser.
             ignore_https_errors: false,
@@ -125,6 +131,12 @@ impl Driver {
                 (page, Ownership::Browser)
             }
             Target::NewTab => (browser.new_page("about:blank").await?, Ownership::Tab),
+            Target::NewWindow => {
+                // A tab behind another task's tab would be hidden and slow.
+                let mut params = CreateTargetParams::new("about:blank");
+                params.new_window = Some(true);
+                (browser.new_page(params).await?, Ownership::Tab)
+            }
             Target::Existing(id) => (find_page(&browser, &id).await?, Ownership::Attached),
         };
         let mut driver = Self {
@@ -139,6 +151,7 @@ impl Driver {
             ws_url: ws_url.to_owned(),
             flat: tokio::sync::Mutex::default(),
             gone: Arc::default(),
+            share,
         };
         driver.watch().await?;
         Ok(driver)
@@ -146,6 +159,9 @@ impl Driver {
 
     /// Answers dialogs of the controlled page and notes the tabs it opens.
     async fn watch(&mut self) -> Result<()> {
+        if let Some(share) = &self.share {
+            share.note(&self.target_id());
+        }
         for watcher in self.watchers.drain(..) {
             watcher.abort();
         }
@@ -273,7 +289,43 @@ impl Driver {
         Ok(flat)
     }
 
+    /// Whether this task moves freely among tabs of its own: in a browser it
+    /// launched, or as a guest in another task's browser.
+    pub(crate) fn has_own_tabs(&self) -> bool {
+        self.ownership == Ownership::Browser || self.is_guest()
+    }
+
+    pub(crate) fn is_guest(&self) -> bool {
+        self.share.as_ref().is_some_and(|share| share.is_guest())
+    }
+
+    /// Opens a blank tab of this task and returns its ID.
+    pub(crate) async fn create_tab(&self) -> Result<String> {
+        let mut params = json!({"url": "about:blank"});
+        // Without this it could land in the window of another task.
+        if self.share.as_ref().is_some_and(|share| share.is_guest() || share.has_guests()) {
+            params["newWindow"] = json!(true);
+        }
+        let created = self.browser_call("Target.createTarget", params).await?;
+        Ok(created["targetId"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Closes every tab of this task and leaves the browser to the others.
+    pub(crate) async fn leave(self) {
+        let close = async {
+            if let Ok(Value::Array(tabs)) = self.targets().await {
+                for tab in tabs {
+                    let _ = self
+                        .browser_call("Target.closeTarget", json!({"targetId": tab["targetId"]}))
+                        .await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), close).await;
+    }
+
     /// The browser's page targets: ID, type, title and URL without query.
+    /// Those of other tasks on a shared profile are left out.
     pub(crate) async fn targets(&self) -> Result<Value> {
         let reply = self
             .browser
@@ -284,10 +336,11 @@ impl Driver {
             .await?
             .result;
         let own = self.page.target_id().inner().clone();
-        let list: Vec<Value> = reply["targetInfos"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let infos = reply["targetInfos"].as_array().map_or(&[][..], Vec::as_slice);
+        let mine = self.share.as_ref().map(|share| share.mine(infos));
+        let list: Vec<Value> = infos
+            .iter()
+            .filter(|t| mine.as_ref().is_none_or(|ids| t["targetId"].as_str().is_some_and(|id| ids.contains(id))))
             .filter(|t| matches!(t["type"].as_str(), Some("page" | "webview")))
             .map(|t| {
                 json!({
@@ -305,6 +358,13 @@ impl Driver {
     /// Switches to another existing page of the same browser. The previous
     /// page is left as it is, except a tab this host opened, which is closed.
     pub(crate) async fn use_target(&mut self, id: &str) -> Result<()> {
+        if self.share.is_some() {
+            let tabs = self.targets().await?;
+            anyhow::ensure!(
+                tabs.as_array().into_iter().flatten().any(|t| t["targetId"] == id),
+                "No tab of this task has that target ID; list them with browserUse.targets()"
+            );
+        }
         self.use_target_keeping(id, false).await
     }
 
@@ -313,10 +373,10 @@ impl Driver {
     pub(crate) async fn use_target_keeping(&mut self, id: &str, keep: bool) -> Result<()> {
         let page = find_page(&self.browser, id).await?;
         let previous = std::mem::replace(&mut self.page, page);
-        if self.ownership == Ownership::Tab && !keep {
+        if self.ownership == Ownership::Tab && !keep && !self.is_guest() {
             let _ = previous.close().await;
         }
-        if self.ownership != Ownership::Browser {
+        if !self.has_own_tabs() {
             self.ownership = Ownership::Attached;
         }
         self.watch().await
@@ -346,6 +406,9 @@ impl Driver {
     /// Ends what this host owns: the browser it launched, or the tab it
     /// opened. An attached page is only detached.
     pub(crate) async fn close(mut self) {
+        if self.is_guest() && self.ownership == Ownership::Tab {
+            return self.leave().await;
+        }
         match self.ownership {
             Ownership::Browser => {
                 let _ = tokio::time::timeout(Duration::from_secs(3), self.browser.close()).await;
@@ -388,6 +451,8 @@ pub(crate) async fn browser_command(
 pub(crate) enum Target {
     Launched,
     NewTab,
+    /// A window of its own in another task's browser.
+    NewWindow,
     Existing(String),
 }
 

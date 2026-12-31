@@ -136,7 +136,7 @@ pub(crate) fn definition() -> super::super::ToolDefinition {
 Typical: await page.goto(browserUse.args.url); return await browserUse.snapshot(); then act on its @refs: await page.fill('@1', browserUse.args.account); return await page.clickAndObserve('@2');
 Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, inspect(selector) (actionable, covered, focused; no values), expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'account'|'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout,frames:'all'}) for nested frames (matched, index, frame path, ref when available); page.frameLocator(css) (iframes of other sites too) and page.frames(); await page.frame({name}).url()/evaluate(fn, arg); page.waitForFunction(fn, arg) (in the page, until truthy, also across a navigation); browserUse.signInState(); browserUse.close({}).
 More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses.
-Profiles: without profile the page uses a temporary profile removed on close; profile:'name' keeps sign-ins and cookies across closes and restarts (one task at a time). browserUse.close({}) ends this task's browser, browserUse.closeTab() closes a tab this task may close, browserUse.detach() leaves another browser's tab open.
+Profiles: without profile the page uses a temporary profile removed on close; profile:'name' keeps sign-ins and cookies across closes and restarts (while another task has it open, this one gets its own window in that browser). browserUse.close({}) ends this task's browser, browserUse.closeTab() closes a tab this task may close, browserUse.detach() leaves another browser's tab open.
 SSH: for a user-authorized running local browser-use CLI session, use session:'NAME' instead of profile on the first plain call (return await browserUse.status()). CLI run reports BUSY until browserUse.detach(); reuse this page without session, including for foreground Vault with ensure_page:false after checking the HTTPS origin. No raw endpoint. A new Chrome opens on the user's own desktop by itself when the terminal has no display; pass display:':N' only when the user names another one.
 Work efficiently: one snapshot per page, then refs and diffs; fill a whole form and submit in one call; after a click or upload that loads data, wait for the outcome in that same call (waitForAny, waitForFunction), because an immediate read only shows 'Loading…' (wait for something the old page did not have, or it returns at once); return only the fields you need; no fixed sleeps; no full HTML or screenshots unless needed.
 Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (that step was not sent; check earlier steps), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
@@ -377,7 +377,10 @@ fn opener(
         }
     }
     if let Some(session::ProfileChoice::Named(name)) = profile {
-        if session::profile_in_use(paths, name) {
+        if session::profile_joinable(paths, name) {
+            // A window in that browser, on the display it already has.
+            blockers.clear();
+        } else if session::profile_in_use(paths, name) {
             blockers.push(session::profile_busy_message(&paths.profiles, name));
         }
     }
@@ -824,7 +827,8 @@ async fn call(
             Ok(note) => {
                 notes.extend(note);
                 if let (None, session::Opener::Launch(launched)) = (display, &options) {
-                    if let Some(found) = &launched.display {
+                    let joined = controller.slot.lock().await.as_ref().is_some_and(|page| page.joined());
+                    if let Some(found) = launched.display.as_ref().filter(|_| !joined) {
                         notes.push(format!("This terminal has no display, so Chrome opened on your desktop {found}."));
                     }
                 }

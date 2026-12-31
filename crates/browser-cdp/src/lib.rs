@@ -15,6 +15,7 @@ mod grants;
 pub mod privacy;
 pub use privacy::mask_text;
 mod page;
+pub mod share;
 
 pub use cdp::Notice;
 pub use connect::{Endpoint, TargetChoice};
@@ -160,6 +161,12 @@ pub enum PageSource {
         options: LaunchOptions,
         profile: PathBuf,
     },
+    /// Open a window in the Chrome that another task launched on the
+    /// persistent profile at `profile`.
+    Join {
+        options: LaunchOptions,
+        profile: PathBuf,
+    },
     /// Attach to a configured CDP endpoint, local or remote.
     Attach {
         endpoint: Endpoint,
@@ -296,6 +303,7 @@ impl ControlledPage {
             PageSource::LaunchPersistent { options, profile } => {
                 Self::launch_with(options, profile.clone(), screenshots, true).await
             }
+            PageSource::Join { options, profile } => Self::join(options, profile, screenshots).await,
             PageSource::Attach {
                 endpoint,
                 target,
@@ -319,7 +327,7 @@ impl ControlledPage {
             TargetChoice::NewTab => cdp::Target::NewTab,
             TargetChoice::Existing(id) => cdp::Target::Existing(id.clone()),
         };
-        let driver = tokio::time::timeout_at(deadline.into(), cdp::Driver::connect(&ws, target))
+        let driver = tokio::time::timeout_at(deadline.into(), cdp::Driver::connect(&ws, target, None))
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -343,6 +351,40 @@ impl ControlledPage {
             extensions_on: false,
             vault_trusted: Vec::new(),
         })
+    }
+
+    /// Opens a window of this task's own in another task's Chrome.
+    async fn join(options: &LaunchOptions, profile: &Path, screenshots: PathBuf) -> Result<Self> {
+        let started = Instant::now();
+        let (share, ws) = share::Share::join(profile)?;
+        let driver = tokio::time::timeout(
+            options.startup_timeout,
+            cdp::Driver::connect(&ws, cdp::Target::NewWindow, Some(std::sync::Arc::new(share))),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("The other task's browser did not accept the connection in time"))??;
+        let setup = options.extensions.as_ref();
+        Ok(Self {
+            chrome: None,
+            driver: Some(driver),
+            screenshots,
+            shots: 0,
+            grants: Grants::default(),
+            stats: Stats {
+                connect_ms: started.elapsed().as_millis() as u64,
+                ..Stats::default()
+            },
+            profile_name: None,
+            cli_lock: None,
+            captures: Vec::new(),
+            extensions_on: setup.is_some(),
+            vault_trusted: setup.map(|s| s.vault_trusted.clone()).unwrap_or_default(),
+        })
+    }
+
+    /// Whether this task is a guest in another task's browser.
+    pub fn joined(&self) -> bool {
+        self.driver.as_ref().is_some_and(cdp::Driver::is_guest)
     }
 
     /// Saves downloads into `dir` (browser-wide, for as long as this
@@ -408,6 +450,7 @@ impl ControlledPage {
         let started = Instant::now();
         let deadline = Instant::now() + options.startup_timeout;
         let setup = options.extensions.as_ref().filter(|_| persistent);
+        let kept = persistent.then(|| profile.clone());
         let chrome = chrome::ChromeProcess::start(
             &options.executable,
             options.headless,
@@ -419,9 +462,16 @@ impl ControlledPage {
         )
         .await?;
         let launched = Instant::now();
+        // Without it other tasks find the profile busy, as before.
+        let share = match (&kept, persistent) {
+            (Some(profile), true) => share::Share::host(profile, chrome.pid, options.display.as_deref())
+                .ok()
+                .map(std::sync::Arc::new),
+            _ => None,
+        };
         let driver = match tokio::time::timeout_at(
             deadline.into(),
-            cdp::Driver::connect(&chrome.ws_url, cdp::Target::Launched),
+            cdp::Driver::connect(&chrome.ws_url, cdp::Target::Launched, share),
         )
         .await
         {
@@ -717,6 +767,7 @@ impl ControlledPage {
         if op == "status" {
             let driver = self.driver()?;
             let (browser, tab) = match driver.ownership {
+                _ if driver.is_guest() => ("started by another task on the same profile", "this task's"),
                 cdp::Ownership::Browser => ("started by this task", "this task's"),
                 cdp::Ownership::Tab => ("configured by the host", "opened by this task"),
                 cdp::Ownership::Attached => ("configured by the host", "attached (not opened by this task)"),
@@ -746,7 +797,7 @@ impl ControlledPage {
             })?;
             // A tab behind another one answers clicks seconds late and slows
             // its timers. In someone else's browser, leave their tab in front.
-            if driver.ownership == cdp::Ownership::Browser {
+            if driver.has_own_tabs() {
                 let _ = driver.call("Page.bringToFront", json!({})).await;
             }
             return Ok(json!({"attached": id}));
@@ -1120,12 +1171,12 @@ impl ControlledPage {
             message: "the page is closed".into(),
         })?;
         match driver.ownership {
+            cdp::Ownership::Tab if !driver.is_guest() => Ok(false),
             cdp::Ownership::Attached => Err(OpError::NotSent {
                 reason: "not_allowed",
                 message: "this tab was not opened by this task; browserUse.detach() stops controlling it and leaves it open (nothing was closed)".into(),
             }),
-            cdp::Ownership::Tab => Ok(false),
-            cdp::Ownership::Browser => {
+            cdp::Ownership::Tab | cdp::Ownership::Browser => {
                 let own = driver.target_id();
                 let others: Vec<String> = driver
                     .targets()
@@ -1165,7 +1216,7 @@ impl ControlledPage {
             reason: "tab_closed",
             message: format!("the tab this task used was closed; {extra}"),
         };
-        if driver.ownership != cdp::Ownership::Browser {
+        if !driver.has_own_tabs() {
             return Err(closed("browserUse.newTab() opens a new one, or browserUse.targets() and browserUse.attach() take an open one (nothing was done)"));
         }
         let next = driver
@@ -1301,17 +1352,16 @@ impl ControlledPage {
             reason: "no_page",
             message: "the page is closed".into(),
         })?;
-        if driver.ownership != cdp::Ownership::Browser {
+        if !driver.has_own_tabs() {
             return Err(OpError::NotSent {
                 reason: "not_allowed",
                 message: "this browser is not this task's own; browserUse.targets() and browserUse.attach() take one of its open tabs (nothing was opened)".into(),
             });
         }
-        let created = driver
-            .browser_call("Target.createTarget", json!({"url": "about:blank"}))
+        let id = driver
+            .create_tab()
             .await
             .map_err(|e| OpError::Failed { reason: "cdp_error", message: format!("{e:#}") })?;
-        let id = created["targetId"].as_str().unwrap_or_default().to_owned();
         driver
             .use_target_keeping(&id, true)
             .await
@@ -1320,8 +1370,25 @@ impl ControlledPage {
     }
 
     /// Closes what this host owns: its Chrome (and a temporary profile), or
-    /// the tab it opened. An attached page is only detached.
+    /// the tab it opened. An attached page is only detached. A Chrome that
+    /// other tasks still use stays until the last of them is done.
     pub async fn close(mut self) {
+        let share = self.driver.as_ref().and_then(|driver| driver.share.clone());
+        if let Some(share) = share.filter(|share| !share.is_guest() && !share.end()) {
+            if let Some(mut chrome) = self.chrome.take() {
+                if let Some(driver) = self.driver.take() {
+                    driver.leave().await;
+                }
+                tokio::spawn(async move {
+                    while chrome.is_running() && !share.end() {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(3), close_browser(&chrome.ws_url)).await;
+                    chrome.shutdown().await;
+                });
+                return;
+            }
+        }
         if let Some(driver) = self.driver.take() {
             driver.close().await;
         }

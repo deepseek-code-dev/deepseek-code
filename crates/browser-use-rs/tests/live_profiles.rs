@@ -34,10 +34,56 @@ async fn live_profiles_keep_sign_ins_and_are_used_once() {
     let status = script(&a, "return await browserUse.status()", json!({})).await.unwrap();
     assert_eq!(status["profile"], "work", "{status}");
     assert_eq!(status["browser"], "started by this task");
-    // Another task cannot open the same profile meanwhile.
+    let tabs = "return (await browserUse.targets()).map(t => t.targetId).sort()";
+    let alone = script(&a, tabs, json!({})).await.unwrap();
+    // Another task gets a window of its own there, signed in as well.
     let b = session::open(&paths("B"), "B").unwrap();
-    let busy = b.ensure_page_with(&opener, work()).await.unwrap_err();
-    assert!(busy.to_string().contains("PROFILE_BUSY"), "{busy:#}");
+    let note = b.ensure_page_with(&opener, work()).await.unwrap().unwrap();
+    assert!(note.contains("another task's browser"), "{note}");
+    let two = script(
+        &b,
+        "await page.goto(browserUse.args.url); const cookie = await page.textContent('#cookie');
+         await browserUse.newTab();
+         return [cookie, (await browserUse.targets()).length, await page.evaluate(() => document.visibilityState), (await browserUse.status()).browser]",
+        json!({"url": site.url("/cookie/get")}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(two, json!(["persisted", 2, "visible", "started by another task on the same profile"]));
+    // Neither sees, takes or closes a tab of the other.
+    let theirs = script(&b, "return (await browserUse.status()).targetId", json!({})).await.unwrap();
+    let mine = script(
+        &a,
+        "let error = ''; try { await browserUse.attach({targetId: browserUse.args.id}); } catch (e) { error = e.message; }
+         return [(await browserUse.targets()).map(t => t.targetId).sort(), error, await page.evaluate(() => document.visibilityState)]",
+        json!({"id": theirs}),
+    )
+    .await
+    .unwrap();
+    assert_eq!((&mine[0], &mine[2]), (&alone, &json!("visible")), "{mine}");
+    assert!(mine[1].as_str().unwrap().contains("No tab of this task"), "{mine}");
+    // The task that started Chrome leaves; the other one works on, and the
+    // first can come back. Chrome ends with the last of them.
+    script(&a, "await browserUse.close({}); return 1", json!({})).await.unwrap();
+    assert!(!a.has_live_page().await);
+    let on = "await page.goto(browserUse.args.url); return await page.textContent('#cookie')";
+    let get = json!({"url": site.url("/cookie/get")});
+    assert_eq!(script(&b, on, get.clone()).await.unwrap(), json!("persisted"));
+    a.ensure_page_with(&opener, work()).await.unwrap();
+    assert_eq!(script(&a, on, get.clone()).await.unwrap(), json!("persisted"));
+    script(&b, "await browserUse.close({}); return 1", json!({})).await.unwrap();
+    assert!(!b.has_live_page().await);
+    assert_eq!(script(&a, on, get).await.unwrap(), json!("persisted"));
+    script(&a, "await browserUse.close({}); return 1", json!({})).await.unwrap();
+    assert!(!a.has_live_page().await);
+    for _ in 0..100 {
+        if !session::profile_in_use(&paths("x"), "work") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!session::profile_in_use(&paths("x"), "work"), "Chrome ended with its last user");
+    a.ensure_page_with(&opener, None).await.unwrap();
     let listed = session::list_profiles(&paths("x"));
     assert!(listed.iter().any(|p| p.name == "work" && p.in_use), "{listed:?}");
     assert!(session::delete_profile(&paths("x"), "work").is_err(), "in use: not deleted");
