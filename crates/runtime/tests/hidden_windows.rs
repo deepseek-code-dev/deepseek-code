@@ -18,6 +18,8 @@ const EXEMPT: &[(&str, &str)] = &[
     ("Command::new(\"x-terminal-emulator\")", ""),
     ("Command::new(\"explorer\")", ""),
     ("Command::new(\"which\")", ""),
+    // The user's Chrome for Computer Use; built on Linux only.
+    ("Command::new(executable)", "tools/cua_repl/browser.rs"),
     // Starts this test binary again.
     (
         "Command::new(std::env::current_exe().unwrap())",
