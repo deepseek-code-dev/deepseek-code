@@ -118,6 +118,29 @@ fn label(condition: &Value, index: usize) -> String {
 }
 
 impl Driver {
+    /// One line on what the page shows, for a wait that ran out. Without it
+    /// the caller spends another call to look. Empty when it cannot be read.
+    pub(crate) async fn page_now(&self) -> String {
+        let look = async {
+            let world = self.world().await.ok()?;
+            let reply = self.helper(&world, None, "pageNow", &[], true).await.ok()?;
+            let page = &reply["value"];
+            let shows: Vec<String> = page["shows"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|text| format!("{text:?}"))
+                .collect();
+            Some(format!(
+                "The page now: {:?} {}{}",
+                page["title"].as_str().unwrap_or_default(),
+                self.show_url(page["url"].as_str().unwrap_or_default()),
+                if shows.is_empty() { " (no text)".into() } else { format!(", showing {}", shows.join(", ")) },
+            ))
+        };
+        tokio::time::timeout(Duration::from_secs(2), look).await.ok().flatten().unwrap_or_default()
+    }
+
     /// The first of `conds` that holds within `timeout`, checked together.
     pub(crate) async fn wait_for_any(
         &self,
@@ -221,9 +244,10 @@ impl Driver {
                 return Err(OpError::failed(
                     "timeout",
                     format!(
-                        "none of [{}] happened within {} ms",
+                        "none of [{}] happened within {} ms. {}",
                         names.join(", "),
-                        timeout.as_millis()
+                        timeout.as_millis(),
+                        self.page_now().await
                     ),
                 ));
             }

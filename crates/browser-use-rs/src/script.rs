@@ -195,6 +195,9 @@ async fn executor(
                     message: "no page is open for this task".into(),
                 }),
             }
+        } else if request.name == "status" && guard.is_none() {
+            // The question is whether a page is open; "no" is an answer.
+            Ok(serde_json::json!({"page": null, "note": "No page is open for this task. A call without ensure_page:false opens one."}))
         } else if request.name == "closeTab" {
             match guard.as_mut() {
                 Some(page) => match page.close_tab().await {
@@ -411,6 +414,12 @@ mod tests {
             Cancellation::new(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn status_without_a_page_is_an_answer() {
+        let run = go("return await browserUse.status()").await.unwrap();
+        assert!(run.result["page"].is_null() && run.result["note"].as_str().unwrap().contains("No page is open"));
     }
 
     #[tokio::test]

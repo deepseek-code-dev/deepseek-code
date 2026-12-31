@@ -198,7 +198,11 @@ const early = await page.evaluate(() => document.querySelector('#save').disabled
 const ready = await page.waitForFunction((id) => !document.querySelector(id).disabled && 'ready', '#save');
 let late = '';
 try { await page.waitForFunction(() => false, null, { timeout: 200 }); } catch (e) { late = e.message; }
-return { snap, early, ready, late, after: await browserUse.snapshot() };"#,
+await page.evaluate(() => { document.title = 'Shop'; document.querySelector('#open').insertAdjacentHTML('afterbegin', '<h2>Pick a  file</h2><h2 hidden>Secret</h2>');
+  document.body.insertAdjacentHTML('afterbegin', '<h1>Orders</h1>'); });
+let none = '';
+try { await page.waitForAny([{ text: 'Pick the file' }], { timeout: 300 }); } catch (e) { none = e.message; }
+return { snap, early, ready, late, none, after: await browserUse.snapshot() };"#,
         json!({"url": site.url("/files"), "file": file}),
     )
     .await
@@ -207,7 +211,10 @@ return { snap, early, ready, late, after: await browserUse.snapshot() };"#,
     assert!(snap.contains("file input \"Choose workbook\" = \"\" [use setInputFiles]"), "{snap}");
     assert!(!snap.contains("Closed dialog") && !snap.contains("Behind"), "{snap}");
     assert_eq!((&out["early"], &out["ready"]), (&json!(true), &json!("ready")), "{out}");
-    assert!(out["late"].as_str().unwrap().contains("still false after 200 ms"), "{out}");
+    assert!(out["late"].as_str().unwrap().contains("still false after 200 ms. The page now: "), "{out}");
+    let none = out["none"].as_str().unwrap();
+    assert!(none.contains("The page now: \"Shop\" http://127.0.0.1"), "{none}");
+    assert!(none.ends_with(", showing \"Pick a file\", \"Orders\""), "{none}");
     assert!(out["after"].as_str().unwrap().contains("= \"orders.xlsx\""), "{out}");
     close(slot).await;
 }

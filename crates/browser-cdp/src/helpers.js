@@ -834,6 +834,15 @@
   text() {
     return this.textContent;
   },
+  // What the page shows, for the message of a wait that ran out: its headings,
+  // those of an open dialog first, or else the start of its text.
+  pageNow() {
+    const short = (s, max) => { const t = (s || '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max) + '…' : t; };
+    const heads = [...document.querySelectorAll('h1,h2,h3,[role=heading]')].filter(visible);
+    const inDialog = (el) => !!el.closest('dialog,[role=dialog],[role=alertdialog]');
+    const shows = [...new Set([...heads.filter(inDialog), ...heads.filter((el) => !inDialog(el))].map((el) => short(el.innerText, 80)))].filter(Boolean).slice(0, 5);
+    return { title: short(document.title, 80), url: location.href, shows: shows.length ? shows : [short(document.body?.innerText, 200)].filter(Boolean) };
+  },
   // A compact, bounded description of the page for browserUse.getBrowserState.
   state(includeElements, limit) {
     const out = { url: location.href, title: document.title };

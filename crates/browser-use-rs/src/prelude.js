@@ -459,7 +459,10 @@
         }
       }`;
       const found = await op('evaluate', { source, hasArg: true, arg: { arg: call.arg, timeout } });
-      if (!found) throw new BrowserError('timeout', `page.waitForFunction: still false after ${timeout} ms`);
+      if (!found) {
+        const now = await op('pageNow', {}).catch(() => '');
+        throw new BrowserError('timeout', `page.waitForFunction: still false after ${timeout} ms. ${now}`.trim());
+      }
       return found.value;
     },
     waitForTimeout: (ms) => {
