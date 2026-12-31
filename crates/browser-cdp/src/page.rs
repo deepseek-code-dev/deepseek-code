@@ -831,12 +831,14 @@ impl Driver {
         Ok(Value::Null)
     }
 
-    /// Chooses an option of a <select> by value or visible label.
+    /// Chooses an option of a <select> by value or visible label; `by` is
+    /// "value", "label" or null for either.
     pub(crate) async fn select_option(
         &self,
         selector: &Spec,
         nth: Option<i64>,
         value: &str,
+        by: &Value,
         timeout: Duration,
     ) -> OpResult<Value> {
         let (world, element, _, _) = self.ready_point(selector, nth, timeout, false).await?;
@@ -845,7 +847,7 @@ impl Driver {
                 &world,
                 Some(&element),
                 "selectOption",
-                &[json!(value)],
+                &[json!(value), by.clone()],
                 true,
             )
             .await
@@ -862,7 +864,9 @@ impl Driver {
             Some("no_option") => OpError::failed(
                 "no_option",
                 format!(
-                    "{selector:?} has no option with value or label {value:?}; values: {}",
+                    "{selector:?} has no option with {} {value:?}; {}s: {}",
+                    by.as_str().unwrap_or("value or label"),
+                    if by == "label" { "label" } else { "value" },
                     reply["options"]
                 ),
             ),

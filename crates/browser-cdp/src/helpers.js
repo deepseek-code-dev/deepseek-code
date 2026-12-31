@@ -801,12 +801,13 @@
     return activeDeep() === this || this.contains(activeDeep());
   },
   // Chooses an <option> by value, else by its visible label, and fires the
-  // events a user's choice fires.
-  selectOption(wanted) {
+  // events a user's choice fires. `by` limits the match to one of the two.
+  selectOption(wanted, by) {
     if (this.tagName !== 'SELECT') return { ok: false, reason: 'not_select' };
     const options = [...this.options];
-    const option = options.find((o) => o.value === wanted) || options.find((o) => o.label.trim() === wanted || o.text.trim() === wanted);
-    if (!option) return { ok: false, reason: 'no_option', options: options.slice(0, 20).map((o) => o.value) };
+    const option = (by !== 'label' && options.find((o) => o.value === wanted))
+      || (by !== 'value' && options.find((o) => o.label.trim() === wanted.trim() || o.text.trim() === wanted.trim()));
+    if (!option) return { ok: false, reason: 'no_option', options: options.slice(0, 20).map((o) => (by === 'label' ? o.label.trim() : o.value)) };
     if (option.disabled) return { ok: false, reason: 'disabled_option' };
     this.focus();
     option.selected = true;

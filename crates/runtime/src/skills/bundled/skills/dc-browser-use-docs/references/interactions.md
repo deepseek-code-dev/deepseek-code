@@ -20,7 +20,7 @@ return await page.waitForAny([
 | 对象 | 方法 |
 |---|---|
 | 定位 | `@引用`、`page.locator(css)`、`getByRole(role, {name})`、`getByText`、`getByLabel`、`getByPlaceholder`、`getByTestId`、`getByAltText`、`getByTitle`，可链式缩小，`nth(i)`、`first()`、`last()` |
-| 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(键或组合键)`、`type`、`check`、`uncheck`、`selectOption`、`setInputFiles`、`dragTo`、`scrollIntoViewIfNeeded`、`screenshot()` |
+| 操作 | `fill`、`clear`、`click`、`dblclick`、`hover`、`press(键或组合键)`、`type`、`check`、`uncheck`、`selectOption('值或显示文字')`（也可写 `{label: …}` 或 `{value: …}`）、`setInputFiles`、`dragTo`、`scrollIntoViewIfNeeded`、`screenshot()` |
 | 读取 | `textContent`、`innerText`、`getAttribute`、`inputValue`、`isVisible`、`isEnabled`、`isChecked`、`count`、`evaluate(fn(el, arg))` |
 | 断言 | `expect(locator).toBeVisible()`、`toHaveText`、`toHaveValue`、`toHaveCount` 等，`expect(page).toHaveURL/toHaveTitle`，支持 `.not` |
 | `page` | `goto`、`goBack`、`goForward`、`reload`、`title()`、`url()`、`content()`、`evaluate(fn, arg)`、`frameLocator(css)`、`frames()`、`waitForURL`、`waitForLoadState`、`waitForFunction(fn, arg, {timeout})`、`keyboard.press/type`、`handleDialogs`、`dialogs()`、`waitForPopup()`、`pdf()` |

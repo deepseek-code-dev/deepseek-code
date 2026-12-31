@@ -295,3 +295,38 @@ async fn live_goto_follows_a_page_that_moves_on_while_loading() {
     assert_eq!(title.result, "stuck");
     close(slot).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a local Chrome"]
+async fn live_select_option_takes_a_label_or_a_value() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot(dir.path()).await;
+    let chosen = script(
+        &slot,
+        "await page.goto(browserUse.args.url);
+         await page.evaluate(() => { document.body.innerHTML =
+           '<select id=s><option value=0>none<option value=1> 2 <option value=2>1</select>'; });
+         const s = page.locator('#s'), out = [];
+         out.push(await page.selectOption('#s', {label: '2'}), await s.selectOption({value: '2'}), await s.selectOption('1'), await s.selectOption('none'));
+         for (const bad of [{label: 'x'}, {label: '0'}, {index: 1}, {label: 'none', value: '0'}, {}, 3])
+           try { await s.selectOption(bad, {timeout: 500}); out.push('chosen'); } catch (e) { out.push(e.message); }
+         return out",
+        json!({"url": site.url("/form")}),
+    )
+    .await
+    .unwrap()
+    .result;
+    println!("{chosen:#}");
+    // The second option shows "2" but its value is "1".
+    assert_eq!(chosen[0], "1");
+    assert_eq!(chosen[1], "2");
+    assert_eq!(chosen[2], "1");
+    assert_eq!(chosen[3], "0");
+    for i in [4, 5] {
+        assert!(chosen[i].as_str().unwrap().contains("no option with label"));
+    }
+    for i in 6..10 {
+        assert!(chosen[i].as_str().unwrap().contains("{label}"), "{chosen}");
+    }
+}

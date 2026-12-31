@@ -911,7 +911,13 @@ impl ControlledPage {
             }
             "selectOption" => {
                 driver
-                    .select_option(&spec()?, nth, text("value")?, timeout(ACTION_TIMEOUT)?)
+                    .select_option(
+                        &spec()?,
+                        nth,
+                        text("value")?,
+                        &args["match"],
+                        timeout(ACTION_TIMEOUT)?,
+                    )
                     .await
             }
             "textContent" => {
