@@ -201,13 +201,6 @@ impl PtySession {
         while let Ok(chunk) = self.rx.try_recv() {
             self.raw_log.extend_from_slice(&chunk);
             self.sync_tail.extend_from_slice(&chunk);
-            // Answer DSR cursor queries (`\x1b[6n`) on Unix PTYs; ConPTY handles it internally.
-            if chunk.windows(4).any(|w| w == b"\x1b[6n") {
-                let (row, col) = self.parser.screen().cursor_position();
-                let reply = format!("\x1b[{};{}R", row + 1, col + 1);
-                let _ = self.writer.write_all(reply.as_bytes());
-                let _ = self.writer.flush();
-            }
             let mut pos = 0;
             while let Some(offset) = self.sync_tail[pos..]
                 .windows(SYNC_END.len())
@@ -219,13 +212,21 @@ impl PtySession {
                 on_frame(&rows);
                 pos = end;
             }
-            if pos > 0 {
-                self.sync_tail.drain(..pos);
-            } else if !open_frame(&self.sync_tail) {
+            self.sync_tail.drain(..pos);
+            if !self.sync_tail.is_empty() && !open_frame(&self.sync_tail) {
                 let pending = std::mem::take(&mut self.sync_tail);
                 self.parser.process(&pending);
                 let rows = self.screen_rows();
                 on_frame(&rows);
+            }
+            // Answer DSR cursor queries (`\x1b[6n`) on Unix PTYs; ConPTY handles it
+            // internally. Like a terminal, only after the output before the
+            // query: a busy computer delivers both in one chunk.
+            if chunk.windows(4).any(|w| w == b"\x1b[6n") {
+                let (row, col) = self.parser.screen().cursor_position();
+                let reply = format!("\x1b[{};{}R", row + 1, col + 1);
+                let _ = self.writer.write_all(reply.as_bytes());
+                let _ = self.writer.flush();
             }
         }
     }

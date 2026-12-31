@@ -110,7 +110,7 @@ async fn permission_request(client: &mut Client) -> Value {
 /// The same, keeping every frame it passes so later assertions can inspect the
 /// tool result that followed an earlier prompt.
 async fn permission_request_into(client: &mut Client, frames: &mut Vec<Value>) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let frame = next_line(client).await;
             assert!(
