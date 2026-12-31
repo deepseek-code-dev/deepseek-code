@@ -51,6 +51,13 @@ pub struct CancelWatch {
 }
 
 impl CancelWatch {
+    #[cfg(test)]
+    pub(crate) fn fixture() -> (oneshot::Sender<()>, Self) {
+        let (sender, signal) = oneshot::channel();
+        let stop = Arc::default();
+        (sender, Self { stop, signal })
+    }
+
     /// Resolves `true` for a cancel key, `false` when the reader stopped
     /// without one. The caller keeps waiting on `false`.
     pub async fn wait(&mut self) -> bool {

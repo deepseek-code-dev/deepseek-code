@@ -301,8 +301,10 @@ async fn print_proxy_loss_recovers_like_a_disconnect_and_protects_tools() {
         ("openai-codex-responses", "summary"),
         ("openai-codex-responses", "text"),
         ("openai-codex-responses", "tool"),
+        ("openai-codex-responses", "hosted"),
         ("openai-responses", "text"),
         ("openai-responses", "tool"),
+        ("openai-responses", "hosted"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -317,6 +319,7 @@ async fn print_proxy_loss_recovers_like_a_disconnect_and_protects_tools() {
             "summary"=>failed.push(json!({"type":"response.reasoning_summary_text.delta","delta":"summary"})),
             "text"=>failed.push(json!({"type":"response.output_text.delta","delta":"text"})),
             "tool"=>failed.push(json!({"type":"response.output_item.added","item":{"type":"function_call","name":"Read","arguments":""}})),
+            "hosted"=>failed.push(json!({"type":"response.output_item.added","item":{"type":"web_search_call"}})),
             _=>(),
         }
         failed.push(json!({"type":"error","status":502,"error":{"type":"server_error","code":"websocket_error","message":"Upstream WebSocket closed"}}));
@@ -342,7 +345,8 @@ async fn print_proxy_loss_recovers_like_a_disconnect_and_protects_tools() {
             .unwrap()
             .unwrap();
         let log = server.log.lock().unwrap();
-        let recovered = kind != "tool";
+        // A local function whose arguments never finished did not run either.
+        let recovered = kind != "hosted";
         assert_eq!(
             out.status.success(),
             recovered,
@@ -432,8 +436,11 @@ async fn print_retries_reasoning_continues_codex_text_and_protects_tools() {
                 .filter_map(|s| serde_json::from_str::<Value>(s).ok())
                 .filter(|v| v["type"] == "result")
                 .collect();
-            let resume = kind == "text";
-            let success = kind == "reasoning" || (codex && kind == "summary") || resume;
+            let resume = matches!(kind, "text" | "text_tool");
+            // Unfinished local arguments may be requested again; a finished call may not.
+            let success = matches!(kind, "reasoning" | "tool" | "arguments")
+                || (codex && kind == "summary")
+                || resume;
             let log = server.log.lock().unwrap();
             assert_eq!(
                 log.sends.len(),

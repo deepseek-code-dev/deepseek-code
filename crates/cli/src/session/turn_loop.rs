@@ -200,12 +200,26 @@ impl Session {
                     }
                     discarded?;
                     if let Some(goal) = goal {
+                        let worker = std::env::var_os(
+                            deepseek_code_core::services::background_sessions::CONTROL_ENV,
+                        )
+                        .is_some();
+                        // With an unlocked Vault this terminal runs the turns
+                        // itself, so its own keys must be able to end the delay.
+                        let keys = match input.as_mut() {
+                            Some(reader)
+                                if !worker
+                                    && crate::session_commands::retryable_goal_error(
+                                        &error, true,
+                                    ) =>
+                            {
+                                reader.watch_cancel_keeping_text().ok().flatten()
+                            }
+                            _ => None,
+                        };
                         if crate::session_commands::retryable_goal_error(
                             &error,
-                            std::env::var_os(
-                                deepseek_code_core::services::background_sessions::CONTROL_ENV,
-                            )
-                            .is_some(),
+                            worker || keys.is_some(),
                         ) {
                             if let Some(retry) =
                                 deepseek_code_core::services::session_goals::arm_retry(
@@ -219,8 +233,14 @@ impl Session {
                                     - chrono::Utc::now().timestamp_millis())
                                 .max(0)
                                     / 1000;
-                                crate::session_commands::goal_notice(&format!("Goal still active: transient connection failure. Retrying in {seconds}s ({}/3). Send a message to retry now, or /goal clear to stop.", retry.retry_attempts));
-                                match crate::session_commands::wait_goal_retry(self, &goal.id).await
+                                let hint = if keys.is_some() {
+                                    "Press Esc to pause the goal; text you type is kept for the next prompt."
+                                } else {
+                                    "Send a message to retry now, or /goal clear to stop."
+                                };
+                                crate::session_commands::goal_notice(&format!("Goal still active: transient connection failure. Retrying in {seconds}s ({}/3). {hint}", retry.retry_attempts));
+                                match crate::session_commands::wait_goal_retry(self, &goal.id, keys)
+                                    .await
                                 {
                                     Ok(true) => {
                                         origin = TurnOrigin::ErrorResume;
@@ -235,6 +255,7 @@ impl Session {
                                             &goal.id,
                                             &cancelled.to_string(),
                                         )?;
+                                        crate::session_commands::goal_notice("Goal paused. Send a message to continue, or /goal clear to remove it.");
                                         return Err(cancelled);
                                     }
                                 }

@@ -1050,10 +1050,11 @@ impl GoalRequests {
 
 /// Only known transient transport failures are retried. Permission denials,
 /// user cancellation, output/context limits and rate limits need explicit handling.
-pub fn retryable_goal_error(error: &anyhow::Error, has_worker_frontend: bool) -> bool {
-    // Direct/focus/screen-reader input is not polled after run_turn returns.
-    // Pause there; only the live worker frontend can interrupt a retry delay.
-    if !has_worker_frontend {
+pub fn retryable_goal_error(error: &anyhow::Error, interruptible: bool) -> bool {
+    // A retry delay lasts minutes, so somebody must be able to end it: the live
+    // worker frontend, or a key watcher in a terminal that runs its own turns.
+    // Piped and screen-reader input has neither and pauses instead.
+    if !interruptible {
         return false;
     }
     if matches!(
@@ -1079,11 +1080,17 @@ pub fn retryable_goal_error(error: &anyhow::Error, has_worker_frontend: bool) ->
         .is_some_and(|status| status == 408 || (500..=599).contains(&status))
 }
 
-pub async fn wait_goal_retry(session: &Session, id: &str) -> Result<bool> {
+pub async fn wait_goal_retry(
+    session: &Session,
+    id: &str,
+    mut keys: Option<crate::terminal::input::CancelWatch>,
+) -> Result<bool> {
     use deepseek_code_core::services::session_goals as goals;
     // Captured before the first poll: each iteration reads the goal and sleeps,
     // and a signal during that work must still stop the retry wait.
     let mut interrupt = crate::signals::interrupt_scope();
+    let cancelled = crate::repl::wait_for_cancel(keys.as_mut());
+    tokio::pin!(cancelled);
     loop {
         let Some(goal) = goals::active(&session.store.db, &session.id)?
             .filter(|g| g.id == id && g.state == "waiting")
@@ -1105,6 +1112,7 @@ pub async fn wait_goal_retry(session: &Session, id: &str) -> Result<bool> {
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
             _ = deepseek_code_core::services::background_sessions::wait_for_cancellation() => anyhow::bail!("Goal retry interrupted"),
             _ = interrupt.interrupted() => anyhow::bail!("Goal retry interrupted"),
+            _ = &mut cancelled => anyhow::bail!("Goal retry interrupted"),
         }
     }
 }
@@ -1732,6 +1740,51 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_key_ends_the_goal_retry_delay_and_a_stopped_reader_does_not() {
+        use clap::Parser;
+        use deepseek_code_core::{runtime::SessionStore, services::session_goals as goals};
+        let directory = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(directory.path().join("data")).unwrap();
+        let provider = serde_json::from_value(serde_json::json!({"id":"fixture","name":"Fixture","base_url":"http://127.0.0.1:1/v1","api_key":"fixture-only","api_format":"openai","enabled":true,"models":[{"id":"fixture-model","name":"Fixture","enabled":true,"supports_vision":false,"supports_web_search":false}]})).unwrap();
+        let selection = crate::config::Selection {
+            providers: vec![provider],
+            provider_id: "fixture".into(),
+            model: "fixture-model".into(),
+        };
+        let cli = crate::args::Cli::parse_from(["dcl", "--print"]);
+        let store = SessionStore::new(paths.open_database().unwrap());
+        let id = store
+            .create(directory.path(), "fixture-model", "fixture")
+            .unwrap();
+        let session = Session::open(&cli, &paths, selection, Some(&id))
+            .await
+            .unwrap();
+        goals::set(&session.store.db, &id, "finish").unwrap();
+        let goal = goals::active(&session.store.db, &id).unwrap().unwrap();
+        goals::arm_retry(&session.store.db, &id, &goal.id, "connection lost")
+            .unwrap()
+            .unwrap();
+        let short = std::time::Duration::from_secs(1);
+
+        let (key, keys) = crate::terminal::input::CancelWatch::fixture();
+        drop(key);
+        assert!(
+            tokio::time::timeout(short, wait_goal_retry(&session, &goal.id, Some(keys)))
+                .await
+                .is_err(),
+            "a reader that stopped without a key ended the delay"
+        );
+
+        let (key, keys) = crate::terminal::input::CancelWatch::fixture();
+        key.send(()).unwrap();
+        let error = tokio::time::timeout(short, wait_goal_retry(&session, &goal.id, Some(keys)))
+            .await
+            .expect("the key did not end the delay")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Goal retry interrupted");
     }
 
     #[test]

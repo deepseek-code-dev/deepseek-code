@@ -572,22 +572,24 @@ impl ToolLoopExecutor {
                                     || failure.is_stream_body_disconnect())
                                 && failure.terminal_marker_observed() != Some(true)
                                 && !request_trace.post_content_recovery_blocked();
-                            // Responses marks a tool start before it has a complete call.
-                            let codex_interrupted =
-                                codex && can_recover && !tool_started && !has_tool_calls;
+                            // Responses marks a tool start before it has a complete call. A
+                            // local function whose arguments were still arriving never ran, so
+                            // a new request may replace it. A stall isn't a disconnect.
+                            let partial_function = (codex || responses)
+                                && pending_function
+                                && failure.is_stream_body_disconnect();
+                            let codex_interrupted = codex
+                                && can_recover
+                                && (!tool_started || partial_function)
+                                && !has_tool_calls;
                             let replay = if codex {
                                 codex_interrupted
                                     && assistant_content.is_none()
-                                    && assistant_reasoning.is_some()
+                                    && (assistant_reasoning.is_some() || partial_function)
                             } else {
-                                // Only plain HTTP Responses can replace an interrupted
-                                // local function before dispatch. A stall isn't a disconnect.
-                                let partial_function = responses
-                                    && pending_function
-                                    && failure.is_stream_body_disconnect();
                                 let committed_call = responses && has_tool_calls;
                                 can_recover
-                                    && !http_attempts.websocket()
+                                    && (!http_attempts.websocket() || partial_function)
                                     && (!tool_started || partial_function)
                                     && !committed_call
                                     && request_trace.openai_recovery_content_observed()
@@ -659,7 +661,9 @@ impl ToolLoopExecutor {
                                 && !self.event_tx.is_closed()
                                 && remaining > 0
                                 && ((can_recover
-                                    && !tool_started
+                                    && (!tool_started
+                                        || (partial_function
+                                            && (codex || http_attempts.websocket())))
                                     && !has_tool_calls
                                     && (codex
                                         || http_attempts.websocket()

@@ -1575,6 +1575,14 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 6. 回合中断时保存已用次数，下一轮由 Supervisor 接手。子代理的提示词不含两个角色的说明。
 7. 新会话的编辑工具按 Operator 的模型选择。
 
+### I82. 连接中断后目标自动重试
+
+改动范围：`crates/cli/src/session/turn_loop.rs`、`crates/cli/src/session_commands.rs`。
+
+1. Vault 已解锁（回合在终端进程内运行）时设一个目标，用本地服务让一次请求在输出正文后断开且重连也失败。终端应提示 `Goal still active: transient connection failure. Retrying in …s (1/3)`，到时自动继续，不停在 `Goal paused`。
+2. 等待期间输入的文字应出现在下一次输入框中；按 Esc 或 Ctrl+C 立即结束等待，并提示 `Goal paused`。
+3. 管道输入和读屏模式仍直接暂停。
+
 ## 本机仓库列表（2026-12-18）
 
 改动范围：`crates/runtime/src/tools/repositories.rs`、`crates/runtime/src/prompt/repositories.md`、`crates/cli/src/repository_commands.rs`。列表存于 `<data_dir>/data/repositories.sqlite`，只有路径和去掉凭据的远程地址；分支、远程和是否存在都在显示时重新读磁盘。
