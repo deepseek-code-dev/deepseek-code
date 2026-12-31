@@ -137,7 +137,7 @@ Typical: await page.goto(browserUse.args.url); return await browserUse.snapshot(
 Core: page.goto/goBack/reload/title/url, page.evaluate(fn, arg) (runs in the page; pass one JSON arg), locators page.locator(css), getByRole(role, {name}), getByText, getByLabel, getByPlaceholder, getByTestId (nth/first/last; open shadow roots included), fill, click, check, selectOption, press, type, textContent, inputValue, inspect(selector) (actionable, covered, focused; no values), expect(locator|page); browserUse.snapshot({limit, scope, mode:'diff'}) (compact view with @N references usable as selectors; STALE_REF after the element is replaced); page.clickAndObserve(selector) and browserUse.observe() (only what changed); page.waitForAny([{type:'account'|'password'|'verification-code'|'error'|'navigation'}, {role, name}, {selector}, {text}], {timeout,frames:'all'}) for nested frames (matched, index, frame path, ref when available); page.frameLocator(css) (iframes of other sites too) and page.frames(); await page.frame({name}).url(); browserUse.signInState(); browserUse.close({}).
 More: browserUse.help(topic) with ensure_page:false; topics snapshot, locators, actions, waiting, frames, network, downloads, uploads, dialogs, popups, keys, expect, signin, human, profiles, addresses.
 Profiles: without profile the page uses a temporary profile removed on close; profile:'name' keeps sign-ins and cookies across closes and restarts (one task at a time). browserUse.close({}) ends this task's browser, browserUse.closeTab() closes a tab this task may close, browserUse.detach() leaves another browser's tab open.
-SSH: for a user-authorized running local browser-use CLI session, use session:'NAME' instead of profile on the first plain call (return await browserUse.status()). CLI run reports BUSY until browserUse.detach(); reuse this page without session, including for foreground Vault with ensure_page:false after checking the HTTPS origin. No raw endpoint. For a new Chrome use display:':N' only on the user's verified local X11 desktop; never guess a display.
+SSH: for a user-authorized running local browser-use CLI session, use session:'NAME' instead of profile on the first plain call (return await browserUse.status()). CLI run reports BUSY until browserUse.detach(); reuse this page without session, including for foreground Vault with ensure_page:false after checking the HTTPS origin. No raw endpoint. A new Chrome opens on the user's own desktop by itself when the terminal has no display; pass display:':N' only when the user names another one.
 Work efficiently: one snapshot per page, then refs and diffs; fill a whole form and submit in one call; return only the fields you need; no fixed sleeps; no full HTML or screenshots unless needed.
 Results are compact (output:'normal' or 'debug' for more). A failure starts with its outcome: NOT_DISPATCHED (that step was not sent; check earlier steps), READ_FAILED, FAILED, HUMAN_REQUIRED, or OUTCOME_UNKNOWN (never replay; look at the page first). Check business results yourself.
 Human verification: never solve or click it; tell the user, and after they complete it in the visible window call browserUse.resumeAfterVerification({timeout}) in a new call.
@@ -357,6 +357,8 @@ fn opener(
     }
     let headless = display.is_none() && std::env::var(HEADLESS_ENV).is_ok_and(|v| v == "1");
     let mut blockers = Vec::new();
+    #[allow(unused_mut)]
+    let mut chosen = display.map(str::to_owned);
     #[cfg(all(unix, not(target_os = "macos")))]
     if !headless
         && display.is_none()
@@ -364,12 +366,14 @@ fn opener(
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
     {
-        blockers.push("No display is available (DISPLAY or WAYLAND_DISPLAY). Use display only for a verified local X11 desktop or session to attach to a running browser-use session.".to_owned());
-        #[cfg(target_os = "linux")]
-        if let Some(candidate) = desktop_display(Path::new("/proc")) {
-            blockers.push(format!(
-                "Desktop candidate: display:\"{candidate}\". Verify with the user before use."
-            ));
+        // Over SSH or in a service: this user's own desktop session names the
+        // one display where a visible Chrome belongs. Unit tests never use it.
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            chosen = desktop_display(Path::new("/proc"));
+        }
+        if chosen.is_none() {
+            blockers.push("No display is available (DISPLAY or WAYLAND_DISPLAY), and this user has no single local desktop session. Use display only for a verified local X11 desktop or session to attach to a running browser-use session.".to_owned());
         }
     }
     if let Some(session::ProfileChoice::Named(name)) = profile {
@@ -379,12 +383,14 @@ fn opener(
     }
     ensure!(blockers.is_empty(), "{}", blockers.join("\n"));
     let mut options = browser_use_rs::LaunchOptions::discover()?;
-    options.display = display.map(str::to_owned);
+    options.display = chosen;
     options.headless = headless;
     Ok(session::Opener::Launch(options))
 }
 
+/// The display of this user's own desktop session, when there is exactly one.
 #[cfg(target_os = "linux")]
+#[cfg_attr(test, allow(dead_code))]
 fn desktop_display(proc: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let uid = rustix::process::geteuid().as_raw();
@@ -813,8 +819,14 @@ async fn call(
         let options = opener(display, &paths, profile.as_ref())
             .map_err(|e| startup_error(mode, "Could not open a native page", e))?;
         match controller.ensure_page_with(&options, profile).await {
-            Ok(Some(note)) => notes.push(note),
-            Ok(None) => {}
+            Ok(note) => {
+                notes.extend(note);
+                if let (None, session::Opener::Launch(launched)) = (display, &options) {
+                    if let Some(found) = &launched.display {
+                        notes.push(format!("This terminal has no display, so Chrome opened on your desktop {found}."));
+                    }
+                }
+            }
             Err(e) => {
                 return Err(startup_error(
                     mode,
