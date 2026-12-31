@@ -37,6 +37,7 @@ pub fn overview() -> String {
             "slack",
             t("Slack app in Socket Mode", "Slack 应用（Socket Mode）"),
         ),
+        ("discord", t("Discord bot (Gateway)", "Discord 机器人（Gateway）")),
         (
             "qq",
             t(
@@ -112,6 +113,32 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   4. dcl im run，然后给机器人发消息。群内发附件须在说明中提及正确的 @机器人用户名。
      同一发送者在同一会话中的同一相册合并处理。",
         ),
+        "discord" => t(
+            "Discord (Gateway, no public callback URL)
+  1. https://discord.com/developers/applications → New Application → Bot.
+     Enable Message Content Intent and save. Leave Interactions Endpoint URL empty.
+  2. OAuth2 URL Generator: scope bot, View Channels, Send Messages, Send Messages in Threads,
+     Attach Files, Read Message History (274878008320). Open the link to invite the bot.
+     Voice adds only Connect (274879056896); no Administrator, Speak or Create Threads.
+  3. Restrict settings.allowed_senders.discord to trusted user IDs (empty allows everyone).
+     Run dcl im login discord and paste the Bot Token at the hidden prompt, never in arguments.
+  4. dcl im run. DM the bot or @mention it in a channel or thread. Uploads: one file ≤10 MiB.
+  5. Optional discord-voice build (off by default): dcl voice-config local --model tinyasr.
+     With consent, join voice and send @bot join in an existing thread. Explicit allowlist
+     required. Recording starts after the public notice. Stop with @bot leave.",
+            "Discord（Gateway，无需公网回调）
+  1. https://discord.com/developers/applications → New Application → Bot。
+     开启 Message Content Intent 并保存。Interactions Endpoint URL 留空。
+  2. OAuth2 URL Generator 选 bot，勾选查看频道、发消息、线程中发消息、附件、读历史
+     （274878008320）。打开生成的链接邀请机器人。语音只额外需要连接（Connect），
+     合计 274879056896，不需要管理员、Speak 或创建线程权限。
+  3. 将 settings.allowed_senders.discord 限制为可信用户 ID（空名单不限制）。
+     运行 dcl im login discord，在不回显的提示符粘贴 Bot Token，不要放入命令参数。
+  4. dcl im run。私聊机器人，或在频道、线程中 @ 它。每次可发一个不超过 10 MiB 的文件。
+  5. 可选 discord-voice 构建（默认关闭）：运行 dcl voice-config local --model tinyasr。
+     征得同意后，白名单用户进入语音频道，在已有文字线程发送 @机器人 join。
+     公开公告后才录音，@机器人 leave 停止。空名单不能入会。",
+        ),
         "slack" if extra == "manifest" => return Some(SLACK_APP_MANIFEST.trim_end().to_string()),
         "slack" => t(
             "Slack (Socket Mode, no public URL needed)
@@ -170,7 +197,7 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
         _ => return None,
     };
     let mut text = steps.to_string();
-    if matches!(channel, "telegram" | "slack" | "qq") {
+    if matches!(channel, "telegram" | "slack" | "discord" | "qq") {
         text.push_str(t(
             "\n  Incoming attachments: optional text, first 10 files, 20 MiB each, 50 MiB total.
   Downloads start after allowed_senders and mention checks. Redirects are refused.

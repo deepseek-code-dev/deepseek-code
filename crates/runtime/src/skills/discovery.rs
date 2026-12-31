@@ -1372,6 +1372,16 @@ mod tests {
         assert!(guide.contains(r#"ImNotify({"action":"send","channel":"qq""#));
         assert!(guide.contains(r#""file_path":"./report.zip""#));
         assert!(guide.contains("queued") && guide.contains("settings.allowed_senders.qq"));
+        let discord = &found["dc-im-discord-docs"];
+        assert!(discord.listed() && discord.model_invocable() && discord.user_invocable);
+        assert!(found["dc-docs"]
+            .content
+            .contains(r#"Skill({"skill":"dc-im-discord-docs"})"#));
+        let guide = discord.render("", "session").unwrap();
+        assert!(guide.contains("dcl im login discord") && guide.contains("Message Content Intent"));
+        assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"discord"})"#));
+        assert!(guide.contains(r#"ImNotify({"action":"send","channel":"discord""#));
+        assert!(guide.contains("settings.allowed_senders.discord"));
         let slack = &found["dc-im-slack-docs"];
         assert!(slack.listed() && slack.model_invocable() && slack.user_invocable);
         assert!(found["dc-docs"]

@@ -74,6 +74,7 @@ struct Watched {
 }
 
 pub struct ImHub {
+    calls: crate::calls::Calls,
     agent: Arc<dyn AgentPort>,
     state: Arc<ImStateStore>,
     interactions: Arc<InteractionManager>,
@@ -106,6 +107,7 @@ impl ImHub {
         let (inbound_tx, mut inbound_rx) = mpsc::channel::<InboundEvent>(256);
 
         let hub = Arc::new(Self {
+            calls: Default::default(),
             agent,
             state,
             interactions,
@@ -219,6 +221,18 @@ impl ImHub {
         &self.state
     }
 
+    pub fn set_call_transcriber(&self, engine: Arc<dyn crate::calls::Transcriber>) {
+        self.calls.set_engine(engine);
+    }
+
+    pub(crate) async fn call_route(&self, target: &ChatTarget) -> ImResult<RouteOutcome> {
+        self.router.route(target, "join", false).await
+    }
+
+    pub(crate) async fn call_directory(&self, id: &str) -> ImResult<PathBuf> {
+        self.agent.call_directory(id).await
+    }
+
     /// Inject an externally received event (e.g. from an HTTP webhook endpoint for
     /// Feishu, Lark, or DingTalk) into the unified `ImHub` processing pipeline.
     pub async fn inject_event(&self, event: InboundEvent) -> ImResult<()> {
@@ -258,6 +272,7 @@ impl ImHub {
     pub async fn start_channel(&self, channel_id: &str) -> ImResult<()> {
         let ch = self.get_channel(channel_id).await?;
         self.stop_channel(channel_id).await;
+        self.calls.start_channel(channel_id);
 
         let cancel = CancellationToken::new();
         self.running
@@ -277,6 +292,7 @@ impl ImHub {
 
     /// Stop a running channel monitor loop.
     pub async fn stop_channel(&self, channel_id: &str) {
+        self.calls.stop_channel(channel_id).await;
         if let Some(cancel) = self.running.write().await.remove(channel_id) {
             cancel.cancel();
         }
@@ -367,6 +383,11 @@ impl ImHub {
     }
 
     async fn handle_card_action(&self, action: CardActionEvent) -> ImResult<()> {
+        if !self.state.read(|s| {
+            s.settings.allows_sender(&action.target.channel_id, &action.sender_id)
+        }).await {
+            return Ok(());
+        }
         let conv_key = action.target.conversation_key();
         // Callback format: "approve|<request_id>|allow|deny|cancel"
         let parts: Vec<&str> = action.callback_data.split('|').collect();
@@ -451,11 +472,7 @@ impl ImHub {
         let (allowed, require_mention, max_reply_chars) = self
             .state
             .read(|s| {
-                let list = s.settings.allowed_senders.get(channel_id);
-                let ok = match list {
-                    Some(ids) if !ids.is_empty() => ids.iter().any(|id| id == &msg.sender_id),
-                    _ => true,
-                };
+                let ok = s.settings.allows_sender(channel_id, &msg.sender_id);
                 (ok, s.settings.group_require_mention, s.settings.max_reply_chars)
             })
             .await;
@@ -470,6 +487,11 @@ impl ImHub {
 
         // A failed attachment must not turn its caption into a command or approval.
         let has_media = !files.is_empty() || !msg.attachments.is_empty();
+        if !has_media && matches!(msg.text.trim(), "join" | "leave")
+            && (ch.calls().is_some() || (msg.is_group && msg.mentioned_bot))
+        {
+            return self.calls.command(self, ch, &msg).await;
+        }
         if !files.is_empty() {
             if let Some(warning) = self.inbox.receive(&self.state, &mut msg, files).await {
                 if self.send_and_cache(&ch, &msg.target, OutboundMessage::text(warning)).await.is_err() {
@@ -585,6 +607,13 @@ impl ImHub {
                     _ => None,
                 };
 
+                let quote_text = if msg.mentioned_bot && msg.is_group && self.state.read(|s| {
+                    s.settings.allowed_senders.get(&msg.target.channel_id).is_some_and(|ids| ids.contains(&msg.sender_id))
+                }).await {
+                    self.calls.quote(&msg.target, &session_id).or(quote_text)
+                } else {
+                    quote_text
+                };
                 let prompt_origin = PromptOrigin {
                     channel_id: msg.target.channel_id.clone(),
                     account_id: msg.target.account_id.clone(),

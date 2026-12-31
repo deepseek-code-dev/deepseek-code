@@ -80,6 +80,8 @@ pub struct AccountPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImSettings {
+    #[serde(default)]
+    pub call_limits: crate::calls::CallLimits,
     #[serde(default = "default_merge_window_ms")]
     pub attachment_merge_window_ms: u64,
     #[serde(default = "default_max_reply_chars")]
@@ -115,9 +117,18 @@ fn default_true() -> bool {
     true
 }
 
+impl ImSettings {
+    pub(crate) fn allows_sender(&self, channel: &str, sender: &str) -> bool {
+        self.allowed_senders
+            .get(channel)
+            .is_none_or(|ids| ids.is_empty() || ids.iter().any(|id| id == sender))
+    }
+}
+
 impl Default for ImSettings {
     fn default() -> Self {
         Self {
+            call_limits: Default::default(),
             attachment_merge_window_ms: default_merge_window_ms(),
             max_reply_chars: default_max_reply_chars(),
             group_require_mention: true,

@@ -12,6 +12,7 @@
 //!   and proactive notifications.
 
 pub mod agent_port;
+pub mod calls;
 pub mod channel;
 pub mod channels;
 pub mod hub;
@@ -50,6 +51,9 @@ pub enum ImError {
 
     #[error("protocol error: {0}")]
     Protocol(String),
+
+    #[error("HTTP {0}")]
+    HttpStatus(u16),
 
     #[error("transport error: {0}")]
     Transport(String),

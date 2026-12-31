@@ -258,6 +258,11 @@ pub trait AgentPort: Send + Sync {
 
     async fn session_exists(&self, session_id: &str) -> ImResult<bool>;
 
+    /// Resolve the host's storage key, never a path supplied by an IM sender.
+    async fn call_directory(&self, _session_id: &str) -> ImResult<PathBuf> {
+        Err(crate::ImError::Unsupported)
+    }
+
     async fn list_models(&self, session_id: Option<&str>) -> ImResult<ModelCatalog>;
 
     async fn select_model(

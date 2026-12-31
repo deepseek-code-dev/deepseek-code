@@ -15,10 +15,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
-struct Capture(Mutex<Vec<PromptInput>>);
+struct Capture(Mutex<Vec<PromptInput>>, Mutex<Vec<PermissionDecision>>, Option<PathBuf>);
+
+mod calls;
 
 #[async_trait]
 impl AgentPort for Capture {
+    async fn call_directory(&self, _: &str) -> ImResult<PathBuf> {
+        self.2.clone().ok_or(ImError::Unsupported)
+    }
+
     async fn create_session(&self, _: Option<&str>, _: Option<&Path>) -> ImResult<SessionSummary> {
         Ok(SessionSummary {
             session_id: "test".into(),
@@ -60,12 +66,136 @@ impl AgentPort for Capture {
     async fn compact(&self, _: &str) -> ImResult<String> {
         unreachable!()
     }
-    async fn respond_permission(&self, _: &str, _: &str, _: PermissionDecision) -> ImResult<()> {
-        unreachable!()
+    async fn respond_permission(
+        &self,
+        _: &str,
+        _: &str,
+        decision: PermissionDecision,
+    ) -> ImResult<()> {
+        self.1.lock().await.push(decision);
+        Ok(())
     }
     async fn respond_question(&self, _: &str, _: &str, _: QuestionAnswer) -> ImResult<()> {
         unreachable!()
     }
+}
+
+#[tokio::test]
+async fn discord_gates_files_and_buttons_by_sender_and_conversation() {
+    use crate::channels::discord::DiscordChannel;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let downloads = hits.clone();
+    let app = Router::new()
+        .route(
+            "/attachments/22/{id}/{name}",
+            get(move |headers: axum::http::HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                downloads.fetch_add(1, Ordering::SeqCst);
+                "bytes"
+            }),
+        )
+        .route(
+            "/channels/22/messages",
+            post(|| async { Json(json!({"id":"55","channel_id":"22"})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+    state
+        .save_account(AccountRecord {
+            channel_id: "discord".into(),
+            account_id: "11".into(),
+            display_name: None,
+            updated_at: Utc::now(),
+            data: json!({"bot_token":"fixture"}),
+        })
+        .await
+        .unwrap();
+    state
+        .update(|s| {
+            s.settings
+                .allowed_senders
+                .insert("discord".into(), vec!["88".into()])
+        })
+        .await
+        .unwrap();
+    let mut inbox = Inbox::new(dir.path().into());
+    inbox.mock_origin = Some(base.parse().unwrap());
+    let agent = Arc::new(Capture::default());
+    let hub = ImHub::with_inbox(agent.clone(), state.clone(), inbox);
+    hub.register_channel(Arc::new(DiscordChannel::local(state, &base)))
+        .await;
+    let mut data = json!({"type":0,"id":"40","author":{"id":"77"},"channel_id":"22","guild_id":"1",
+    "content":"<@!11> /help","mentions":[{"id":"11"}],"attachments":[
+        {"filename":"../pic.png","url":"https://cdn.discordapp.com/attachments/22/1/pic.png?sig=private","size":5},
+        {"filename":"doc.txt","url":"https://cdn.discordapp.com/attachments/22/2/doc.txt"},
+        {"filename":"bad","url":"https://other.invalid/attachments/22/3/bad"}
+    ]});
+    hub.clone()
+        .handle_event(DiscordChannel::message("11", &data).unwrap())
+        .await;
+    data["author"]["id"] = json!("88");
+    data["content"] = json!("<@111> /help");
+    assert!(DiscordChannel::message("11", &data).is_none());
+    data["content"] = json!("<@11> /help");
+    data["author"]["bot"] = json!(true);
+    assert!(DiscordChannel::message("11", &data).is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    data["author"]["bot"] = json!(false);
+    data["id"] = json!("41");
+    for _ in 0..2 {
+        hub.clone()
+            .handle_event(DiscordChannel::message("11", &data).unwrap())
+            .await;
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let inputs = agent.0.lock().await;
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].text, "/help");
+    assert_eq!(inputs[0].attachments.len(), 2);
+    assert_eq!(inputs[0].attachments[0].kind, AttachmentKind::Image);
+    assert_eq!(inputs[0].attachments[0].filename, "pic.png");
+    assert_eq!(inputs[0].attachments[1].kind, AttachmentKind::File);
+    drop(inputs);
+    let target = ChatTarget {
+        channel_id: "discord".into(),
+        account_id: "11".into(),
+        chat_id: "22".into(),
+        thread_id: None,
+    };
+    hub.interactions
+        .register_approval(
+            target.conversation_key(),
+            "test".into(),
+            "req".into(),
+            "tool".into(),
+            "Bash".into(),
+            json!({}),
+        )
+        .await;
+    for (sender, chat, expected) in [
+        ("77", "22", 0),
+        ("88", "23", 0),
+        ("88", "22", 1),
+        ("88", "22", 1),
+    ] {
+        hub.handle_card_action(CardActionEvent {
+            action_id: "99".into(),
+            target: ChatTarget {
+                chat_id: chat.into(),
+                ..target.clone()
+            },
+            sender_id: sender.into(),
+            callback_data: "approve|req|allow".into(),
+            message_id: Some("55".into()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(agent.1.lock().await.len(), expected);
+    }
+    assert_eq!(agent.1.lock().await[0], PermissionDecision::AllowOnce);
 }
 
 #[tokio::test]

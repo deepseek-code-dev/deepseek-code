@@ -208,6 +208,9 @@ pub struct ActionButton {
 pub struct OutboundMessage {
     #[serde(default)]
     pub text: String,
+    /// For retrying a single message only. Never persist or accept from callers.
+    #[serde(skip)]
+    pub delivery_nonce: Option<String>,
     /// Set by the channel's final-reply formatter, not by notification callers.
     #[serde(skip)]
     pub markdown: bool,
@@ -283,6 +286,11 @@ pub trait ImChannel: Send + Sync {
     /// Static capability matrix used by [`crate::hub::ImHub`] for rendering and degradation.
     fn capabilities(&self) -> ChannelCapabilities;
 
+    /// Absent for messaging-only channels and builds without the voice driver.
+    fn calls(&self) -> Option<std::sync::Arc<dyn crate::calls::CallAccess>> {
+        None
+    }
+
     /// Optionally render a completed, non-streaming model reply instead of generic text delivery.
     fn format_final_reply(&self, _text: &str, _limit: usize) -> Option<Vec<OutboundMessage>> {
         None
@@ -305,6 +313,11 @@ pub trait ImChannel: Send + Sync {
 
     /// Send an outbound message (text, media, and/or interactive buttons).
     async fn send(&self, target: &ChatTarget, msg: OutboundMessage) -> ImResult<DeliveryReceipt>;
+
+    /// Opt in only if the server deduplicates sends with this key for at least a minute.
+    fn new_delivery_nonce(&self) -> Option<String> {
+        None
+    }
 
     /// Edit a previously sent message (optional; default returns `Unsupported`).
     async fn edit(

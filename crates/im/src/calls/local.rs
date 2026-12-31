@@ -1,0 +1,195 @@
+//! The model is shared, but a TinySession is neither shared nor Send.
+use super::{Phase, Segment, Transcriber, Transcription};
+use crate::{ImError, ImResult};
+use async_trait::async_trait;
+use deepseek_code_asr::{StreamEvent, TinyAsr};
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::{mpsc, OnceCell};
+
+const INSTALL: &str =
+    "本机 TinyASR 模型未安装或校验失败，请运行 dcl voice-config local --model tinyasr 后重试。";
+
+pub struct LocalTranscriber {
+    directory: PathBuf,
+    models: OnceCell<Arc<TinyAsr>>,
+}
+
+impl LocalTranscriber {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            models: OnceCell::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl Transcriber for LocalTranscriber {
+    async fn prepare(&self) -> Result<(), &'static str> {
+        self.models
+            .get_or_try_init(|| async {
+                let dir = self.directory.clone();
+                tokio::task::spawn_blocking(move || TinyAsr::load(&dir))
+                    .await
+                    .map_err(|_| INSTALL)?
+                    .map(Arc::new)
+                    .map_err(|_| INSTALL)
+            })
+            .await
+            .map(|_| ())
+    }
+
+    fn open(&self) -> ImResult<Box<dyn Transcription>> {
+        let models = self.models.get().ok_or(ImError::Unsupported)?.clone();
+        let (input, mut audio) = mpsc::channel::<(u64, Vec<i16>)>(256);
+        let (output, results) = mpsc::channel(64);
+        // Keep the non-Send session on one blocking worker. The runtime tracks
+        // it through shutdown even if a timed-out stream is dropped mid-decode.
+        let task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut session = models.session(Some("auto"))?;
+            let mut text = Utterance::default();
+            while let Some((at, samples)) = audio.blocking_recv() {
+                if output.is_closed() {
+                    return Ok(());
+                }
+                let pcm: Vec<_> = samples.iter().map(|&s| s as f32 / 32768.).collect();
+                text.origin.get_or_insert(at);
+                let events = session.push(&pcm)?;
+                let lines = text.update(events, at + pcm.len() as u64 / 16);
+                if !lines.is_empty() && output.blocking_send(lines).is_err() {
+                    return Ok(());
+                }
+            }
+            if !output.is_closed() {
+                let lines = text.update(session.finish()?, text.end);
+                let _ = output.blocking_send(lines);
+            }
+            Ok(())
+        });
+        Ok(Box::new(Worker {
+            input: Some(input),
+            results,
+            task,
+        }))
+    }
+}
+
+struct Worker {
+    input: Option<mpsc::Sender<(u64, Vec<i16>)>>,
+    results: mpsc::Receiver<Vec<Segment>>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn failed() -> ImError {
+    ImError::Transport("local transcription stalled or stopped".into())
+}
+
+#[async_trait]
+impl Transcription for Worker {
+    fn push(&mut self, at_ms: u64, pcm: &[i16]) -> ImResult<Vec<Segment>> {
+        let ready = self.poll()?;
+        self.input
+            .as_ref()
+            .ok_or_else(failed)?
+            .try_send((at_ms, pcm.to_vec()))
+            .map_err(|_| failed())?;
+        Ok(ready)
+    }
+
+    fn poll(&mut self) -> ImResult<Vec<Segment>> {
+        let mut ready = vec![];
+        loop {
+            match self.results.try_recv() {
+                Ok(lines) => ready.extend(lines),
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(ready),
+                _ => return Err(failed()),
+            }
+        }
+    }
+
+    async fn finish(&mut self) -> ImResult<Vec<Segment>> {
+        self.input.take();
+        let mut ready = vec![];
+        while let Some(lines) = self.results.recv().await {
+            ready.extend(lines);
+        }
+        (&mut self.task)
+            .await
+            .map_err(|_| failed())?
+            .map_err(|_| failed())?;
+        Ok(ready)
+    }
+
+    fn cancel(&mut self) {
+        // Unblock both blocking_send and blocking_recv. An in-flight native
+        // inference returns cooperatively; queued tasks need not start at all.
+        self.results.close();
+        self.input.take();
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct Utterance {
+    origin: Option<u64>,
+    start: u64,
+    end: u64,
+    id: u64,
+    committed: String,
+    suffix: String,
+}
+
+impl Utterance {
+    fn segment(&self, phase: Phase, text: String, end_ms: u64) -> Segment {
+        Segment {
+            id: self.id.to_string(),
+            start_ms: self.start.max(self.origin.unwrap_or(0)),
+            end_ms,
+            phase,
+            text,
+        }
+    }
+
+    // Commit appends immutable words, Partial replaces only the suffix. Publish
+    // one final per utterance, timed against the call rather than wall-clock ASR.
+    fn update(&mut self, events: Vec<StreamEvent>, end: u64) -> Vec<Segment> {
+        self.end = end;
+        let mut changed = false;
+        let mut lines = vec![];
+        for event in events {
+            match event {
+                StreamEvent::Commit(words) => {
+                    self.committed.push_str(&words);
+                    changed = true;
+                }
+                StreamEvent::Partial(words) => {
+                    self.suffix = words;
+                    changed = true;
+                }
+                StreamEvent::Eou { at, .. } => {
+                    let until = self.origin.unwrap_or(0) + (at * 1000.).round() as u64;
+                    let text = std::mem::take(&mut self.committed);
+                    if !text.trim().is_empty() {
+                        lines.push(self.segment(Phase::Final, text, until));
+                    }
+                    lines.push(self.segment(Phase::SpeechEnd, String::new(), until));
+                    self.suffix.clear();
+                    self.id += 1;
+                    self.start = until;
+                    changed = false;
+                }
+            }
+        }
+        if changed {
+            let text = format!("{}{}", self.committed, self.suffix);
+            lines.push(self.segment(Phase::Partial, text, end));
+        }
+        lines
+    }
+}

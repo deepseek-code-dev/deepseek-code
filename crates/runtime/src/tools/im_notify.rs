@@ -7,6 +7,7 @@ use deepseek_code_im::channel::{
     Attachment, AttachmentKind, ChatTarget, ImChannel, OutboundMessage,
 };
 use deepseek_code_im::channels::dingtalk::DingTalkChannel;
+use deepseek_code_im::channels::discord::DiscordChannel;
 use deepseek_code_im::channels::hula::HulaChannel;
 use deepseek_code_im::channels::feishu::FeishuChannel;
 use deepseek_code_im::channels::qq::{QqAccount, QqChannel};
@@ -46,11 +47,11 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "chat_id": {
                     "type": "string",
-                    "description": "Filter or select the recipient chat ID. Use an explicit verified ID. DingTalk app: staff userId or group:<openConversationId>. A custom webhook always goes to its fixed group."
+                    "description": "Filter or select the recipient chat ID. Use an explicit verified ID. Discord: DM channel or guild channel ID, not a user ID. DingTalk app: staff userId or group:<openConversationId>. A custom webhook always goes to its fixed group."
                 },
                 "thread_id": {
                     "type": "string",
-                    "description": "Known thread from list_targets. Specify its chat_id too. Supported for Lark, Feishu, Slack and Telegram."
+                    "description": "Known thread from list_targets. Specify its chat_id too. Supported for Lark, Feishu, Slack, Discord and Telegram."
                 },
                 "text": {
                     "type": "string",
@@ -58,7 +59,7 @@ pub(super) fn definition() -> super::ToolDefinition {
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "One local file to send on a supported channel. Lark/Feishu: image, Opus, MP4 or file up to 30 MB. DingTalk app (not webhook): image, MP4 or file up to 20 MB; Ogg/AMR voice up to 2 MB. Optional text is sent separately."
+                    "description": "One local file to send on a supported channel. Discord: image or file up to 10 MiB. Lark/Feishu: image, Opus, MP4 or file up to 30 MB. DingTalk app (not webhook): image, MP4 or file up to 20 MB; Ogg/AMR voice up to 2 MB. Optional text is sent separately."
                 }
             },
             "required": ["action"]
@@ -374,6 +375,7 @@ async fn send_message(
     if let Some(id) = thread {
         match channel_id.as_str() {
             "lark" | "feishu" | "slack" => {}
+            "discord" if id.parse::<u64>().is_ok_and(|n| n > 0) => {}
             "telegram" if id.parse::<i64>().is_ok_and(|n| n > 0) => {}
             _ => bail!("Invalid or unsupported thread_id for {channel_id}"),
         }
@@ -430,6 +432,7 @@ async fn send_message(
         "hula" => Box::new(HulaChannel::new(state.clone())?),
         "telegram" => Box::new(TelegramChannel::new(state.clone())?),
         "slack" => Box::new(SlackChannel::new(state.clone())?),
+        "discord" => Box::new(DiscordChannel::new(state.clone())?),
         "qq" => Box::new(QqChannel::new(state.clone())?),
         _ => bail!("Unsupported channel '{channel_id}'"),
     };
@@ -482,6 +485,26 @@ mod tests {
             data: Value::Null,
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn discord_lists_only_known_targets_and_rejects_a_mismatched_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let mut bot = account("discord", "11");
+        bot.data = json!({"bot_token":"fixture-only"});
+        state.save_account(bot).await.unwrap();
+        state.record_sent("discord:11:22:33", "44".into(), "private reply".into()).await.unwrap();
+        let mut input = json!({"channel":"discord", "account_id":"11", "text":"done"});
+        let listed = state.read(|s| list_targets(s, &input)).await.unwrap();
+        assert_eq!(listed["recipients"][0]["chat_id"], "22");
+        assert_eq!(listed["recipients"][0]["thread_id"], "33");
+        assert!(!listed.to_string().contains("fixture-only"));
+        assert!(!listed.to_string().contains("private reply"));
+        input["chat_id"] = json!("23");
+        input["thread_id"] = json!("33");
+        let error = send_message(&state, dir.path(), &input, "").await.unwrap_err();
+        assert!(error.to_string().contains("Unknown thread"));
     }
 
     #[tokio::test]

@@ -458,6 +458,10 @@ python "$SKILL_DIR/scripts/drive_dcl.py" --bin "$DCL" --cwd "$PROJECT" --mock-pr
 
 要用 `ImNotify` 通过 Slack 发送文字和文件、核对私信和话题，或配置应用清单、Socket Mode 和文件权限，先加载 `Skill({"skill":"dc-im-slack-docs"})`。
 
+### Discord 内置机器人
+
+配置 `dcl im` 的 Discord Gateway、核对私信、频道、线程或用 `ImNotify` 推送文字和文件时，先加载 `Skill({"skill":"dc-im-discord-docs"})`。
+
 ### QQ 机器人与附件补发
 
 要扫码绑定 QQ 机器人、用 AppID 接入已有机器人、核对私聊或群聊的 OpenID，或用 `ImNotify` 推送文字和附件、排查待发队列，先加载 `Skill({"skill":"dc-im-qq-docs"})`。

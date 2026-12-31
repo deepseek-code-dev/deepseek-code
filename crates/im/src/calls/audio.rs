@@ -1,0 +1,200 @@
+use super::{Segment, Transcriber, Transcription};
+use crate::{ImError, ImResult};
+use std::f64::consts::PI;
+
+const RATE: u32 = 16_000;
+const TAPS: usize = 81;
+
+/// Streaming windowed-sinc low-pass, followed by rate conversion. Preserve
+/// both filter history and the fractional sample clock across packet boundaries.
+pub(super) struct Converter {
+    rate: u32,
+    taps: [f32; TAPS],
+    history: [f32; TAPS],
+    offset: usize,
+    phase: u32,
+    last: f32,
+}
+
+impl Converter {
+    pub fn new(rate: u32) -> ImResult<Self> {
+        if !(8000..=96000).contains(&rate) {
+            return Err(ImError::Unsupported);
+        }
+        let cutoff = 0.43 * f64::from(RATE.min(rate)) / f64::from(rate);
+        let mut taps = std::array::from_fn(|i| {
+            let x = i as f64 - (TAPS / 2) as f64;
+            let window = 0.5 - 0.5 * (2.0 * PI * i as f64 / (TAPS - 1) as f64).cos();
+            let sinc = if x == 0.0 {
+                2.0 * cutoff
+            } else {
+                (2.0 * PI * cutoff * x).sin() / (PI * x)
+            };
+            (sinc * window) as f32
+        });
+        let sum: f32 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        Ok(Self {
+            rate,
+            taps,
+            history: [0.; TAPS],
+            offset: 0,
+            phase: 0,
+            last: 0.,
+        })
+    }
+
+    pub fn convert(&mut self, pcm: &[i16], channels: u16) -> ImResult<Vec<i16>> {
+        let n = channels as usize;
+        if !(1..=8).contains(&n)
+            || pcm.is_empty()
+            || pcm.len() % n != 0
+            || pcm.len() / n > self.rate as usize
+        {
+            return Err(ImError::Unsupported);
+        }
+        let mut out = Vec::with_capacity(pcm.len() / n * RATE as usize / self.rate as usize + 1);
+        for frame in pcm.chunks_exact(n) {
+            let sample = frame.iter().map(|&s| s as i32).sum::<i32>() as f32 / n as f32;
+            if self.rate == RATE {
+                out.push(sample as i16);
+                continue;
+            }
+            self.history[self.offset] = sample;
+            self.offset = (self.offset + 1) % TAPS;
+            self.phase += RATE;
+            if self.phase < self.rate && self.rate % RATE == 0 {
+                continue;
+            }
+            let (a, b) = self.history.split_at(self.offset);
+            let filtered: f32 = b
+                .iter()
+                .chain(a)
+                .zip(self.taps.iter())
+                .map(|(x, h)| x * h)
+                .sum();
+            while self.phase >= self.rate {
+                self.phase -= self.rate;
+                out.push(
+                    (filtered + (self.last - filtered) * self.phase as f32 / RATE as f32).round()
+                        as i16,
+                );
+            }
+            self.last = filtered;
+        }
+        Ok(out)
+    }
+}
+
+pub(super) struct Track {
+    converter: Converter,
+    stream: Option<Box<dyn Transcription>>,
+    pub epoch: u64,
+    /// First sample not yet covered by a final or an end-of-speech event.
+    pub pending_ms: u64,
+    pub end_ms: u64,
+    silent_samples: usize,
+}
+
+impl Track {
+    pub fn new(rate: u32) -> ImResult<Self> {
+        Ok(Self {
+            converter: Converter::new(rate)?,
+            stream: None,
+            epoch: 0,
+            pending_ms: 0,
+            end_ms: 0,
+            silent_samples: 0,
+        })
+    }
+
+    pub fn convert(&mut self, rate: u32, channels: u16, pcm: &[i16]) -> ImResult<Vec<i16>> {
+        if self.converter.rate != rate {
+            self.converter = Converter::new(rate)?;
+        }
+        self.converter.convert(pcm, channels)
+    }
+
+    pub fn push(
+        &mut self,
+        engine: &dyn Transcriber,
+        at: u64,
+        pcm: &[i16],
+    ) -> ImResult<Vec<Segment>> {
+        self.silent_samples = if pcm.iter().all(|s| s.unsigned_abs() < 32) {
+            self.silent_samples + pcm.len()
+        } else {
+            0
+        };
+        if self.stream.is_none() {
+            if self.silent_samples > 0 {
+                return Ok(vec![]);
+            }
+            self.epoch += 1;
+            self.pending_ms = at;
+            self.stream = Some(engine.open()?);
+        }
+        self.stream.as_mut().unwrap().push(at, pcm)
+    }
+
+    pub fn silent(&self) -> bool {
+        self.silent_samples >= 12_800 && self.stream.is_some()
+    }
+
+    pub fn poll(&mut self) -> ImResult<Vec<Segment>> {
+        self.stream
+            .as_mut()
+            .map_or_else(|| Ok(vec![]), |s| s.poll())
+    }
+
+    pub fn cancel_recognition(&mut self) {
+        // The audio clock and low-pass filter belong to the WAV, not the ASR epoch.
+        if let Some(mut stream) = self.stream.take() {
+            stream.cancel();
+        }
+    }
+
+    pub fn finish(&mut self) -> Option<Box<dyn Transcription>> {
+        self.converter.history.fill(0.);
+        self.converter.last = 0.;
+        self.converter.phase = 0;
+        self.silent_samples = 0;
+        self.stream.take()
+    }
+}
+
+impl Drop for Track {
+    fn drop(&mut self) {
+        self.cancel_recognition();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn low_pass_rejects_aliases_and_keeps_packet_clock() {
+        for (rate, f) in [(48000, 12000.), (48000, 1000.), (44100, 1000.)] {
+            let input: Vec<i16> = (0..rate)
+                .map(|i| (12000. * (i as f64 * 2. * PI * f / rate as f64).sin()) as i16)
+                .collect();
+            let mut c = Converter::new(rate).unwrap();
+            let samples: Vec<i16> = input
+                .chunks(137)
+                .flat_map(|p| c.convert(p, 1).unwrap())
+                .collect();
+            assert_eq!(samples.len(), 16000);
+            let peak = samples[100..]
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap();
+            if f > 8000. {
+                assert!(peak < 100);
+            } else {
+                assert!(peak > 11000);
+            }
+        }
+        assert!(Converter::new(48000).unwrap().convert(&[1], 2).is_err());
+    }
+}

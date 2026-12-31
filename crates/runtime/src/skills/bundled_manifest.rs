@@ -221,6 +221,7 @@ pub(crate) const FILES: &[(&str, &str, &[u8])] = &[
     ("dc-docs", "scripts/test_tmux_sessions.py", include_bytes!("bundled/skills/dc-docs/scripts/test_tmux_sessions.py")),
     ("dc-docs", "scripts/tmux_sessions.py", include_bytes!("bundled/skills/dc-docs/scripts/tmux_sessions.py")),
     ("dc-im-dingtalk-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-dingtalk-docs/SKILL.md")),
+    ("dc-im-discord-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-discord-docs/SKILL.md")),
     ("dc-im-feishu-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-feishu-docs/SKILL.md")),
     ("dc-im-larksuite-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-larksuite-docs/SKILL.md")),
     ("dc-im-qq-docs", "SKILL.md", include_bytes!("bundled/skills/dc-im-qq-docs/SKILL.md")),

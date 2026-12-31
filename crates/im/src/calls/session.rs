@@ -1,0 +1,741 @@
+use super::audio::Track;
+use super::recording::Recording;
+use super::transcript::{publish, Quotes, Transcript, Update};
+use super::*;
+use crate::channel::{ImChannel, InboundMessage, OutboundMessage};
+use crate::hub::ImHub;
+use crate::router::RouteOutcome;
+use crate::ImError;
+use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::time::{interval, timeout, Duration, Instant};
+
+const JOIN_WAIT: Duration = Duration::from_secs(25);
+const ASR_DRAIN: Duration = Duration::from_secs(30);
+const DRAIN: Duration = Duration::from_secs(5);
+// Leave, final thread delivery, stop notice and a scheduling margin.
+pub const CHANNEL_STOP_WAIT: Duration =
+    Duration::from_secs(ASR_DRAIN.as_secs() + 4 * DRAIN.as_secs());
+const DECODE_WARNING: &str = "收到语音包但无法解码，请检查加密会话和解码器。";
+
+struct Active {
+    target: ChatTarget,
+    session: String,
+    stop: CancellationToken,
+    closed: CancellationToken,
+    quotes: Quotes,
+}
+
+#[derive(Default)]
+struct Registry {
+    active: HashMap<String, Active>,
+    stopped: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Calls {
+    registry: Mutex<Registry>,
+    engine: Mutex<Option<Arc<dyn Transcriber>>>,
+}
+
+fn parent(target: &ChatTarget) -> ChatTarget {
+    ChatTarget {
+        thread_id: None,
+        ..target.clone()
+    }
+}
+
+impl Calls {
+    pub fn set_engine(&self, engine: Arc<dyn Transcriber>) {
+        *self.engine.lock().unwrap() = Some(engine);
+    }
+
+    pub fn start_channel(&self, channel: &str) {
+        self.registry.lock().unwrap().stopped.remove(channel);
+    }
+
+    pub async fn stop_channel(&self, channel: &str) {
+        let closed: Vec<_> = {
+            let mut registry = self.registry.lock().unwrap();
+            // Don't admit a new join while the monitor is still needed for leave.
+            registry.stopped.insert(channel.to_owned());
+            registry
+                .active
+                .values()
+                .filter(|c| c.target.channel_id == channel)
+                .map(|c| {
+                    c.stop.cancel();
+                    c.closed.clone().cancelled_owned()
+                })
+                .collect()
+        };
+        let _ = timeout(CHANNEL_STOP_WAIT, futures::future::join_all(closed)).await;
+    }
+
+    pub fn quote(&self, target: &ChatTarget, session: &str) -> Option<String> {
+        let registry = self.registry.lock().unwrap();
+        let call = registry.active.get(&parent(target).conversation_key())?;
+        if call.target != *target || call.session != session || call.stop.is_cancelled() {
+            return None;
+        }
+        call.quotes.snapshot()
+    }
+
+    pub async fn command(
+        &self,
+        hub: &ImHub,
+        ch: Arc<dyn ImChannel>,
+        msg: &InboundMessage,
+    ) -> ImResult<()> {
+        let target = &msg.target;
+        let reply = |s: &str| ch.send(target, OutboundMessage::text(s.to_owned()));
+        let (permitted, limits) = hub
+            .state()
+            .read(|s| {
+                let explicit = s
+                    .settings
+                    .allowed_senders
+                    .get(&target.channel_id)
+                    .is_some_and(|ids| ids.contains(&msg.sender_id));
+                (explicit, s.settings.call_limits)
+            })
+            .await;
+        let Some(access) = ch.calls() else {
+            reply("此渠道或当前构建不支持加入通话。").await?;
+            return Ok(());
+        };
+        let caps = access.capabilities();
+        if !permitted || !msg.is_group || !msg.mentioned_bot {
+            reply("仅允许白名单用户在文字频道明确 @机器人 join 或 leave。").await?;
+            return Ok(());
+        }
+        let key = parent(target).conversation_key();
+        if msg.text.trim() == "leave" {
+            let stopped = self
+                .registry
+                .lock()
+                .unwrap()
+                .active
+                .get(&key)
+                .is_some_and(|call| {
+                    if target.thread_id.is_some() && target != &call.target {
+                        return false;
+                    }
+                    call.stop.cancel();
+                    true
+                });
+            if !stopped {
+                reply("这里没有进行中的通话。").await?;
+            }
+            return Ok(());
+        }
+        if !caps.can_join
+            || !caps.join_via.contains(&JoinVia::Channel)
+            || !(caps.audio || caps.transcript)
+        {
+            reply("当前渠道不支持按所在频道加入通话。").await?;
+            return Ok(());
+        }
+        if target.thread_id.is_none() {
+            reply("请先打开已有文字线程，在里面发送 @机器人 join。").await?;
+            return Ok(());
+        }
+        if limits.seconds == 0 || limits.bytes < 1024 {
+            reply("通话已禁用或本机录音限额不足。").await?;
+            return Ok(());
+        }
+        let RouteOutcome::Prompt { session_id, .. } = hub.call_route(target).await? else {
+            return Ok(());
+        };
+        let stop = CancellationToken::new();
+        let closed = CancellationToken::new();
+        let quotes = Quotes::default();
+        let occupied = {
+            let mut registry = self.registry.lock().unwrap();
+            if registry.stopped.contains(&target.channel_id) {
+                return Ok(());
+            }
+            if registry.active.contains_key(&key) {
+                true
+            } else {
+                registry.active.insert(
+                    key.clone(),
+                    Active {
+                        target: target.clone(),
+                        session: session_id.clone(),
+                        stop: stop.clone(),
+                        closed: closed.clone(),
+                        quotes: quotes.clone(),
+                    },
+                );
+                false
+            }
+        };
+        if occupied {
+            reply("此文字频道已有通话或正在加入。").await?;
+            return Ok(());
+        }
+        let request = Request {
+            ch: ch.clone(),
+            access,
+            target: target.clone(),
+            requester: msg.sender_id.clone(),
+            caps,
+            limits,
+            stop,
+            quotes,
+            engine: self.engine.lock().unwrap().clone(),
+        };
+        let result = request.run(hub, &session_id).await;
+        let reason = match result {
+            Ok(reason) => reason,
+            Err(ImError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull => {
+                "已达到录音和记录的磁盘上限。"
+            }
+            Err(ImError::Io(_)) => "无法安全保存通话文件。",
+            Err(_) => "连接、录音或转写输出失败。",
+        };
+        let _ = timeout(
+            DRAIN,
+            ch.send(
+                &parent(target),
+                OutboundMessage::text(format!("通话已停止或未开始：{reason}")),
+            ),
+        )
+        .await;
+        self.registry.lock().unwrap().active.remove(&key);
+        closed.cancel();
+        Ok(())
+    }
+}
+
+struct Request {
+    ch: Arc<dyn ImChannel>,
+    access: Arc<dyn CallAccess>,
+    target: ChatTarget,
+    requester: String,
+    caps: CallCapabilities,
+    limits: CallLimits,
+    stop: CancellationToken,
+    quotes: Quotes,
+    engine: Option<Arc<dyn Transcriber>>,
+}
+
+impl Request {
+    async fn run(&self, hub: &ImHub, session: &str) -> ImResult<&'static str> {
+        let root = tokio::select! {
+            _ = self.stop.cancelled() => return Ok("已取消。"),
+            root = hub.call_directory(session) => root?,
+        };
+        if self.caps.audio && !self.caps.transcript {
+            let Some(engine) = &self.engine else {
+                return Ok("本机没有配置通话转写引擎。");
+            };
+            tokio::select! {
+                _ = self.stop.cancelled() => return Ok("已取消。"),
+                result = timeout(JOIN_WAIT, engine.prepare()) => match result {
+                    Ok(Ok(())) => (),
+                    Ok(Err(hint)) => return Ok(hint),
+                    Err(_) => return Ok("本地转写引擎加载超时。"),
+                }
+            }
+        }
+        let prepare = async {
+            let Some(call) = self
+                .access
+                .find_current(&self.target, &self.requester)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if call.requester != self.requester
+                || call.target != self.target
+                || call.via != JoinVia::Channel
+            {
+                return Ok(None);
+            }
+            self.ch
+                .send(
+                    &self.target,
+                    OutboundMessage::text(
+                        "准备加入通话。此线程用于记录，发送 @机器人 leave 停止。",
+                    ),
+                )
+                .await?;
+            let conn = self.access.join(&call, self.stop.child_token()).await?;
+            ImResult::Ok(Some((call, conn)))
+        };
+        let (call, mut conn) = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Ok("已取消。"),
+            result = timeout(JOIN_WAIT,prepare) => match result {
+                Ok(Ok(Some(pair))) => pair,
+                Ok(Ok(None)) => return Ok("请先进入本服务器的语音频道。"),
+                _ => return Ok("入会失败，请检查所在频道和权限。"),
+            }
+        };
+        let mode = if !self.caps.audio {
+            "正在记录平台转写"
+        } else {
+            "正在录音和转写"
+        };
+        let announcement =
+            format!("{mode}。文件仅保存在本机，转写文字在发起线程显示。发送 @机器人 leave 停止。");
+        let channel = parent(&self.target);
+        let announced = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => false,
+            sent = timeout(DRAIN,self.ch.send(&channel,OutboundMessage::text(announcement))) => matches!(sent,Ok(Ok(_))),
+        };
+        if !announced || self.stop.is_cancelled() {
+            self.leave(&mut conn).await;
+            return Ok("未完成公开公告，不录音。");
+        }
+        let recording = match Recording::open(&root, self.limits.bytes) {
+            Ok(recording) => recording,
+            Err(err) => {
+                self.leave(&mut conn).await;
+                return Err(err);
+            }
+        };
+        self.capture(&call, &mut conn, recording).await
+    }
+
+    async fn leave(&self, conn: &mut Connection) {
+        self.stop.cancel();
+        conn.events.close();
+        let _ = timeout(DRAIN, conn.control.leave()).await;
+    }
+
+    async fn capture(
+        &self,
+        call: &CallRef,
+        conn: &mut Connection,
+        recording: Recording,
+    ) -> ImResult<&'static str> {
+        let (tx, rx) = mpsc::channel(128);
+        let notes = Transcript {
+            quotes: self.quotes.clone(),
+            updates: tx,
+            spans: Default::default(),
+            finalized: Default::default(),
+        };
+        let mut s = CallSession::new(self.caps, recording, notes, self.engine.clone());
+        let output = publish(self.ch.clone(), self.target.clone(), rx);
+        tokio::pin!(output);
+        let mut tick = interval(Duration::from_secs(1));
+        let deadline = tokio::time::sleep(Duration::from_secs(self.limits.seconds));
+        tokio::pin!(deadline);
+        conn.control.begin();
+        let mut output_failed = false;
+        let result = loop {
+            let outcome = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => break Ok("已收到停止请求。"),
+                _ = &mut deadline => break Ok("已达到时长上限。"),
+                _ = &mut output => {output_failed=true;break Ok("文字线程不可用。");},
+                result = s.closing.next(), if !s.closing.is_empty() => s.completed(result.unwrap()).map(|_| None),
+                _ = tick.tick() => s.poll(),
+                event = conn.events.recv() => match event {
+                    None => break Ok("连接已关闭。"),
+                    Some(e) if e.call_id == call.call_id => s.accept(e),
+                    _ => continue,
+                },
+            };
+            match outcome {
+                Ok(None) => (),
+                Ok(Some(reason)) => break Ok(reason),
+                Err(err) => break Err(err),
+            }
+        };
+        // Stop receiving immediately. Seal WAV headers before waiting for any
+        // model or network operation; only the JSONL file is still needed.
+        let ((), finish) = tokio::join!(self.leave(conn), async {
+            s.recording.close_audio()?;
+            let drain = s.drain();
+            tokio::pin!(drain);
+            tokio::select! {
+                done = &mut drain => done,
+                _ = &mut output, if !output_failed => {
+                    output_failed = true;
+                    drain.await
+                }
+            }
+        });
+        let result = result.and_then(|reason| finish.map(|()| reason));
+        let reason = match &result {
+            Ok(reason) => *reason,
+            Err(ImError::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => "磁盘上限",
+            Err(_) => "记录失败",
+        };
+        let closed = s.recording.close(reason);
+        drop(s.notes);
+        if !output_failed {
+            let _ = timeout(DRAIN, output).await;
+        }
+        closed?;
+        result
+    }
+}
+
+struct Completed {
+    key: String,
+    name: Option<String>,
+    epoch: u64,
+    start_ms: u64,
+    end_ms: u64,
+    segments: ImResult<Vec<Segment>>,
+}
+
+struct CallSession {
+    caps: CallCapabilities,
+    engine: Option<Arc<dyn Transcriber>>,
+    recording: Recording,
+    notes: Transcript,
+    generation: Option<u64>,
+    sequence: Option<u64>,
+    people: HashMap<String, Participant>,
+    bindings: HashMap<u32, String>,
+    tracks: HashMap<String, Track>,
+    closing: FuturesUnordered<BoxFuture<'static, Completed>>,
+    gap_warned: Option<Instant>,
+    reconnect: Option<Instant>,
+    undecoded: u64,
+    activity: Option<Instant>,
+    warned: Option<Instant>,
+}
+
+impl CallSession {
+    fn new(
+        caps: CallCapabilities,
+        recording: Recording,
+        notes: Transcript,
+        engine: Option<Arc<dyn Transcriber>>,
+    ) -> Self {
+        Self {
+            caps,
+            recording,
+            notes,
+            engine,
+            generation: None,
+            sequence: None,
+            people: HashMap::new(),
+            bindings: HashMap::new(),
+            tracks: HashMap::new(),
+            closing: FuturesUnordered::new(),
+            gap_warned: None,
+            reconnect: None,
+            undecoded: 0,
+            activity: None,
+            warned: None,
+        }
+    }
+
+    fn check(&mut self) -> ImResult<Option<&'static str>> {
+        if self
+            .reconnect
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            return Ok(Some("重连超时。"));
+        }
+        let signalled = self
+            .activity
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(5));
+        if (self.undecoded >= 50 || signalled)
+            && self
+                .warned
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            let _ = self
+                .notes
+                .updates
+                .try_send(Update::Warning(if self.undecoded > 0 {
+                    DECODE_WARNING
+                } else {
+                    "检测到发言信号但没有可解码音频，请检查加密会话和语音连接。"
+                }));
+            self.warned = Some(Instant::now());
+            self.activity = None;
+            self.undecoded = 0;
+        }
+        Ok(None)
+    }
+
+    fn record(
+        &mut self,
+        key: &str,
+        epoch: u64,
+        segments: Vec<Segment>,
+        original_name: Option<&str>,
+    ) -> ImResult<()> {
+        for segment in segments {
+            if matches!(segment.phase, Phase::Final | Phase::SpeechEnd) {
+                if let Some(track) = self.tracks.get_mut(key).filter(|t| t.epoch == epoch) {
+                    track.pending_ms = track.pending_ms.max(segment.end_ms.min(track.end_ms));
+                }
+            }
+            let id = if key == "mixed" {
+                self.notes
+                    .label(segment.start_ms, segment.end_ms)
+                    .unwrap_or("未知或多人")
+            } else {
+                key
+            };
+            let name = original_name
+                .or_else(|| self.people.get(id).and_then(|p| p.name.as_deref()))
+                .unwrap_or(id)
+                .to_string();
+            self.notes
+                .record(&mut self.recording, key, epoch, &name, segment)?;
+        }
+        Ok(())
+    }
+
+    fn transcription_gap(&mut self, key: &str, epoch: u64, start: u64, end: u64) -> ImResult<()> {
+        self.recording
+            .line(json!({"transcription_gap":true,"track":key,"epoch":epoch,
+            "start_ms":start,"end_ms":end}))?;
+        let warn = self
+            .gap_warned
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if warn {
+            self.gap_warned = Some(Instant::now());
+        }
+        self.notes.gap(key, epoch, warn);
+        Ok(())
+    }
+
+    fn recognized(&mut self, key: &str, result: ImResult<Vec<Segment>>) -> ImResult<()> {
+        let track = self.tracks.get_mut(key).unwrap();
+        let epoch = track.epoch;
+        match result {
+            Ok(lines) => self.record(key, epoch, lines, None),
+            Err(_) => {
+                track.cancel_recognition();
+                let (start, end) = (track.pending_ms, track.end_ms);
+                self.transcription_gap(key, epoch, start, end)
+            }
+        }
+    }
+
+    fn finish(&mut self, key: &str) -> ImResult<()> {
+        if let Some(track) = self.tracks.get_mut(key) {
+            let epoch = track.epoch;
+            if let Some(mut stream) = track.finish() {
+                let (start_ms, end_ms) = (track.pending_ms, track.end_ms);
+                if self.closing.len() >= 128 {
+                    stream.cancel();
+                    return self.transcription_gap(key, epoch, start_ms, end_ms);
+                }
+                let name = self.people.get(key).and_then(|p| p.name.clone());
+                let key = key.to_owned();
+                // A slow final decode must not stall capture on the other tracks.
+                self.closing.push(Box::pin(async move {
+                    let segments = timeout(ASR_DRAIN, stream.finish())
+                        .await
+                        .unwrap_or(Err(ImError::Unsupported));
+                    if segments.is_err() {
+                        stream.cancel();
+                    }
+                    Completed {
+                        key,
+                        name,
+                        epoch,
+                        start_ms,
+                        end_ms,
+                        segments,
+                    }
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn completed(&mut self, done: Completed) -> ImResult<()> {
+        match done.segments {
+            Ok(lines) => self.record(&done.key, done.epoch, lines, done.name.as_deref()),
+            Err(_) => self.transcription_gap(&done.key, done.epoch, done.start_ms, done.end_ms),
+        }
+    }
+
+    fn poll(&mut self) -> ImResult<Option<&'static str>> {
+        for key in self.tracks.keys().cloned().collect::<Vec<_>>() {
+            let result = self.tracks.get_mut(&key).unwrap().poll();
+            self.recognized(&key, result)?;
+        }
+        self.check()
+    }
+
+    async fn drain(&mut self) -> ImResult<()> {
+        self.finish_all()?;
+        while let Some(done) = self.closing.next().await {
+            self.completed(done)?;
+        }
+        Ok(())
+    }
+
+    fn finish_all(&mut self) -> ImResult<()> {
+        for key in self.tracks.keys().cloned().collect::<Vec<_>>() {
+            self.finish(&key)?;
+        }
+        Ok(())
+    }
+
+    fn audio(&mut self, key: &str, at: u64, rate: u32, channels: u16, pcm: &[i16]) -> ImResult<()> {
+        if !self.tracks.contains_key(key) {
+            self.tracks.insert(key.to_owned(), Track::new(rate)?);
+        }
+        let prev = self.tracks[key].end_ms;
+        let gap = at.saturating_sub(prev);
+        if prev > 0 && gap >= 800 {
+            self.finish(key)?;
+            self.recording
+                .line(json!({"gap_ms":gap,"track":key,"at_ms":at}))?;
+        }
+        let track = self.tracks.get_mut(key).unwrap();
+        let start = if prev > 0 && gap < 800 { prev } else { at };
+        let mut samples = vec![0; (at.saturating_sub(start) * 16) as usize];
+        samples.extend(track.convert(rate, channels, pcm)?);
+        track.end_ms = start + samples.len() as u64 / 16;
+        self.recording.audio(key, start, &samples)?;
+        if !self.caps.transcript {
+            if let Some(engine) = &self.engine {
+                let result = track.push(engine.as_ref(), start, &samples);
+                let silent = track.silent();
+                self.recognized(key, result)?;
+                if silent {
+                    self.finish(key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, e: CallEvent) -> ImResult<Option<&'static str>> {
+        if self.generation.is_some_and(|g| g > e.generation) {
+            return Ok(None);
+        }
+        if self.generation != Some(e.generation) {
+            self.finish_all()?;
+            self.bindings.clear();
+            self.undecoded = 0;
+            self.activity = None;
+            self.sequence = None;
+            self.generation = Some(e.generation);
+        }
+        if self.sequence.is_some_and(|s| s >= e.sequence) {
+            return Ok(None);
+        }
+        self.sequence = Some(e.sequence);
+        match e.kind {
+            Event::Connected => self.reconnect = None,
+            Event::Reconnecting => {
+                self.reconnect.get_or_insert_with(Instant::now);
+                self.finish_all()?;
+                self.bindings.clear();
+            }
+            Event::Participants(list) => {
+                if !list.iter().any(|p| !p.bot) {
+                    return Ok(Some("已无真人参与。"));
+                }
+                self.people = list.into_iter().map(|p| (p.id.clone(), p)).collect();
+            }
+            Event::Joined(p) => {
+                self.people.insert(p.id.clone(), p);
+            }
+            Event::Left(id) => {
+                self.finish(&id)?;
+                self.bindings.retain(|_, p| p != &id);
+                self.people.remove(&id);
+                if !self.people.values().any(|p| !p.bot) {
+                    return Ok(Some("已无真人参与。"));
+                }
+            }
+            Event::Bind { track, participant } => {
+                self.bindings.insert(track, participant);
+            }
+            Event::VoiceActivity => {
+                self.activity.get_or_insert_with(Instant::now);
+            }
+            Event::Silence { track } => {
+                if self.caps.speakers != Speakers::Separate {
+                    self.finish("mixed")?;
+                } else if let Some(key) = self.bindings.get(&track).cloned() {
+                    self.finish(&key)?;
+                }
+            }
+            Event::Gap { track } => {
+                if let Some(key) = self.bindings.get(&track).cloned() {
+                    self.finish(&key)?;
+                }
+                self.recording
+                    .line(json!({"lost_track":track,"at_ms":e.at_ms}))?;
+            }
+            Event::Reception { packets, decoded } => {
+                self.undecoded = if decoded > 0 {
+                    self.activity = None;
+                    0
+                } else {
+                    if packets > 0 {
+                        self.activity.get_or_insert_with(Instant::now);
+                    }
+                    self.undecoded.saturating_add(packets)
+                };
+                return self.check();
+            }
+            Event::Audio {
+                track,
+                participant,
+                rate_hz,
+                channels,
+                pcm,
+            } if self.caps.audio && self.reconnect.is_none() => {
+                let key = match self.caps.speakers {
+                    Speakers::Separate => {
+                        let Some(id) = participant.or_else(|| self.bindings.get(&track).cloned())
+                        else {
+                            return Ok(None);
+                        };
+                        if !self.people.get(&id).is_some_and(|p| !p.bot) {
+                            return Ok(None);
+                        }
+                        id
+                    }
+                    _ => "mixed".to_owned(),
+                };
+                self.audio(&key, e.at_ms, rate_hz, channels, &pcm)?;
+            }
+            Event::SpeakerSpan {
+                start_ms,
+                end_ms,
+                participant,
+            } => {
+                if self.notes.spans.len() >= 256 {
+                    self.notes.spans.pop_front();
+                }
+                self.notes.spans.push_back((start_ms, end_ms, participant));
+            }
+            Event::Transcript {
+                participant,
+                segment,
+            } if self.caps.transcript => self.record(
+                participant.as_deref().unwrap_or("mixed"),
+                0,
+                vec![segment],
+                None,
+            )?,
+            Event::Ended(reason) => {
+                return Ok(Some(match reason {
+                    EndReason::Disconnected => "连接已断开。",
+                    EndReason::Removed => "已被移出通话。",
+                    EndReason::Empty => "已无真人参与。",
+                    EndReason::Failed => "语音连接失败。",
+                }))
+            }
+            _ => (),
+        }
+        Ok(None)
+    }
+}

@@ -1,0 +1,194 @@
+//! Media adapters terminate the platform protocol here. Only the session knows
+//! about recording, time limits, recognition and posting to a text conversation.
+mod audio;
+#[cfg(feature = "local-asr")]
+mod local;
+#[cfg(feature = "local-asr")]
+pub use local::LocalTranscriber;
+mod recording;
+mod session;
+mod transcript;
+
+use crate::channel::ChatTarget;
+use crate::ImResult;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) use session::Calls;
+pub use session::CHANNEL_STOP_WAIT;
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct CallLimits {
+    pub seconds: u64,
+    pub bytes: u64,
+}
+
+impl Default for CallLimits {
+    fn default() -> Self {
+        Self {
+            seconds: 3600,
+            bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinVia {
+    Channel,
+    MeetingNumber,
+    Link,
+    Invitation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speakers {
+    Separate,
+    Labels,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CallCapabilities {
+    pub can_join: bool,
+    pub join_via: &'static [JoinVia],
+    pub speakers: Speakers,
+    pub audio: bool,
+    pub transcript: bool,
+    pub can_speak: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallRef {
+    pub target: ChatTarget,
+    pub requester: String,
+    pub call_id: String,
+    pub via: JoinVia,
+}
+
+#[async_trait]
+pub trait CallAccess: Send + Sync {
+    fn capabilities(&self) -> CallCapabilities;
+    async fn find_current(&self, source: &ChatTarget, sender: &str) -> ImResult<Option<CallRef>>;
+    /// Revalidate the requester at join. Dropping an incomplete join must undo it.
+    async fn join(&self, call: &CallRef, cancel: CancellationToken) -> ImResult<Connection>;
+}
+
+pub struct Connection {
+    pub events: mpsc::Receiver<CallEvent>,
+    pub control: Box<dyn CallControl>,
+}
+
+#[async_trait]
+pub trait CallControl: Send + Sync {
+    /// Never queue pre-announcement audio or text. Start the media clock here.
+    fn begin(&self);
+    async fn leave(&self);
+}
+
+#[derive(Clone)]
+pub struct Participant {
+    pub id: String,
+    pub sender_id: Option<String>,
+    pub name: Option<String>,
+    pub bot: bool,
+}
+
+/// The receiver is scoped to one connection instance. All times are ms from
+/// begin(), including across reconnects. Sequence numbers increase per generation.
+pub struct CallEvent {
+    pub call_id: String,
+    pub generation: u64,
+    pub sequence: u64,
+    pub at_ms: u64,
+    pub kind: Event,
+}
+
+pub enum Event {
+    Connected,
+    Reconnecting,
+    Participants(Vec<Participant>),
+    Joined(Participant),
+    Left(String),
+    Bind {
+        track: u32,
+        participant: String,
+    },
+    Gap {
+        track: u32,
+    },
+    /// A speaker was signalled, even if encrypted frames never reach the decoder.
+    VoiceActivity,
+    Silence {
+        track: u32,
+    },
+    /// Incremental counts, not totals. Silence alone is not a decode failure.
+    Reception {
+        packets: u64,
+        decoded: u64,
+    },
+    Audio {
+        track: u32,
+        participant: Option<String>,
+        rate_hz: u32,
+        channels: u16,
+        pcm: Vec<i16>,
+    },
+    SpeakerSpan {
+        start_ms: u64,
+        end_ms: u64,
+        participant: String,
+    },
+    Transcript {
+        participant: Option<String>,
+        segment: Segment,
+    },
+    Ended(EndReason),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum EndReason {
+    Disconnected,
+    Removed,
+    Empty,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Phase {
+    Partial,
+    Final,
+    SpeechEnd,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Segment {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub phase: Phase,
+    pub text: String,
+}
+
+/// Local recognition only. Implementations must not block the media loop; a
+/// compute-heavy model should run on a worker with a bounded input queue.
+#[async_trait]
+pub trait Transcriber: Send + Sync {
+    /// Check local availability before joining. Only return a safe public hint.
+    async fn prepare(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn open(&self) -> ImResult<Box<dyn Transcription>>;
+}
+
+#[async_trait]
+pub trait Transcription: Send {
+    fn push(&mut self, at_ms: u64, mono_16khz: &[i16]) -> ImResult<Vec<Segment>>;
+    fn poll(&mut self) -> ImResult<Vec<Segment>> {
+        Ok(vec![])
+    }
+    async fn finish(&mut self) -> ImResult<Vec<Segment>>;
+    fn cancel(&mut self);
+}

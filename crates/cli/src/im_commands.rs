@@ -26,6 +26,7 @@ use deepseek_code_im::agent_port::{
 };
 use deepseek_code_im::channel::{AuthState, ImChannel};
 use deepseek_code_im::channels::dingtalk::{DingTalkAccount, DingTalkChannel};
+use deepseek_code_im::channels::discord::DiscordChannel;
 use deepseek_code_im::channels::hula::HulaChannel;
 use deepseek_code_im::channels::feishu::{FeishuAccount, FeishuChannel};
 use deepseek_code_im::channels::qq::QqChannel;
@@ -106,6 +107,12 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             } else {
                 app_secret.clone()
             };
+            if ch == "discord" && (token.is_some() || app_token.is_some() || app_secret.is_some()) {
+                bail!("{}", t(
+                    "Discord: enter the Bot Token at the hidden prompt or via stdin, not as an argument.",
+                    "Discord：请在隐藏提示符下输入 Bot Token 或使用标准输入，不要用命令行参数。"
+                ));
+            }
             let token = &or_channel_env(token, &ch, "TOKEN");
             let app_token = &or_channel_env(app_token, &ch, "APP_TOKEN");
             let required = |value: &Option<String>, flag: &str| {
@@ -178,6 +185,22 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                             updated_at: Utc::now(),
                         })
                         .await?;
+                }
+                "discord" => {
+                    let secret = tokio::task::spawn_blocking(|| -> Result<String> {
+                        use std::io::IsTerminal;
+                        if io::stdin().is_terminal() {
+                            return crate::server_account::read_hidden("Discord Bot Token: ");
+                        }
+                        let mut line = String::new();
+                        io::stdin().read_line(&mut line)?;
+                        Ok(line)
+                    })
+                    .await??;
+                    DiscordChannel::new(state.clone())?
+                        .login(&secret, name.as_deref())
+                        .await
+                        .context(t("Discord login failed. See /im discord.", "Discord 登录失败，请查看 /im discord。"))?;
                 }
                 "slack" => {
                     let bot_token = required(token, "--token")?;
@@ -388,6 +411,7 @@ fn builtin_channels(state: &Arc<ImStateStore>, media_dir: &Path) -> Result<Vec<(
         ("dingtalk", Box::new(DingTalkChannel::new(state.clone())?)),
         ("telegram", Box::new(TelegramChannel::new(state.clone())?)),
         ("slack", Box::new(SlackChannel::new(state.clone())?)),
+        ("discord", Box::new(DiscordChannel::new(state.clone())?)),
         ("qq", Box::new(QqChannel::new(state.clone())?)),
         ("hula", Box::new(HulaChannel::new(state.clone())?)),
     ])
@@ -696,7 +720,12 @@ fn find_fallback_im_run_pids(_self_pid: u32, _data_dir: &Path) -> Vec<u32> {
     Vec::new()
 }
 
-async fn stop_pid_gracefully(pid: u32) -> bool {
+#[cfg(not(unix))]
+fn stop_request(im_dir: &Path, pid: u32) -> PathBuf {
+    im_dir.join(format!("stop-{pid}"))
+}
+
+async fn stop_pid_gracefully(pid: u32, _im_dir: &Path) -> bool {
     if !is_pid_alive(pid) {
         return false;
     }
@@ -707,12 +736,25 @@ async fn stop_pid_gracefully(pid: u32) -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        for _ in 0..50 {
-            if !is_pid_alive(pid) {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // A detached Windows daemon has no shared console for Ctrl+C. Give it the
+    // same graceful exit path before resorting to taskkill.
+    #[cfg(not(unix))]
+    if std::fs::File::create_new(stop_request(_im_dir, pid)).is_err()
+        && !stop_request(_im_dir, pid).is_file()
+    {
+        return false;
+    }
+    let grace = deepseek_code_im::calls::CHANNEL_STOP_WAIT + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + grace;
+    while tokio::time::Instant::now() < deadline {
+        if !is_pid_alive(pid) {
+            return true;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    #[cfg(unix)]
+    {
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &pid.to_string()])
             .stdout(std::process::Stdio::null())
@@ -781,7 +823,7 @@ async fn restart_daemon(
             } else {
                 println!("🛑 Stopping existing `dcl im run` process (PID {pid})...");
             }
-            if !stop_pid_gracefully(*pid).await {
+            if !stop_pid_gracefully(*pid, im_dir).await {
                 bail!(
                     "{}",
                     if is_chinese() {
@@ -849,7 +891,7 @@ async fn restart_daemon(
     .await
 }
 
-async fn wait_for_shutdown_signal() -> Result<()> {
+async fn wait_for_shutdown_signal(_im_dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let mut sigterm =
@@ -862,7 +904,16 @@ async fn wait_for_shutdown_signal() -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await?;
+        let path = stop_request(_im_dir, std::process::id());
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res?,
+            _ = async {
+                while !path.is_file() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let _ = std::fs::remove_file(path);
+            } => (),
+        }
         Ok(())
     }
 }
@@ -923,8 +974,8 @@ async fn run_daemon(
         println!(
             "{}",
             t(
-                "No IM accounts configured yet — daemon will stay running and hot-load newly logged-in WeChat/Telegram/Slack/QQ/HuLa accounts.",
-                "尚未配置任何 IM 账号，服务仍将启动并自动热加载后续登录的微信 / Telegram / Slack / QQ / HuLa 账号。"
+                "No IM accounts configured yet — daemon will stay running and hot-load newly logged-in WeChat/Telegram/Slack/Discord/QQ/HuLa accounts.",
+                "尚未配置任何 IM 账号，服务仍将启动并自动热加载后续登录的微信 / Telegram / Slack / Discord / QQ / HuLa 账号。"
             )
         );
     }
@@ -953,6 +1004,8 @@ async fn run_daemon(
         model: model_override.clone(),
         data_dir: paths.data_dir.clone(),
     };
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(stop_request(im_dir, daemon_record.pid));
     let _ = write_daemon_record(im_dir, &daemon_record);
     let pid_guard = DaemonPidGuard {
         path: daemon_record_path(im_dir),
@@ -973,12 +1026,16 @@ async fn run_daemon(
     let agent: Arc<dyn AgentPort> = port.clone();
 
     let hub = Arc::new(ImHub::new(agent, state.clone(), paths.layout().tool_outputs()));
+    hub.set_call_transcriber(Arc::new(deepseek_code_im::calls::LocalTranscriber::new(
+        paths.layout().resources_dir("voice"),
+    )));
     hub.register_channel(Arc::new(WeChatChannel::new(state.clone(), media_dir.clone())?)).await;
     hub.register_channel(Arc::new(FeishuChannel::feishu(state.clone())?.with_long_connection())).await;
     hub.register_channel(Arc::new(FeishuChannel::lark(state.clone())?.with_long_connection())).await;
     hub.register_channel(Arc::new(DingTalkChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(TelegramChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(SlackChannel::new(state.clone())?)).await;
+    hub.register_channel(Arc::new(DiscordChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(QqChannel::new(state.clone())?)).await;
     hub.register_channel(Arc::new(HulaChannel::new(state.clone())?)).await;
 
@@ -995,7 +1052,7 @@ async fn run_daemon(
             ));
         }
         tokio::select! {
-            res = wait_for_shutdown_signal() => {
+            res = wait_for_shutdown_signal(im_dir) => {
                 res?;
                 return Ok(());
             }
@@ -1019,7 +1076,7 @@ async fn run_daemon(
         }
     }
     // Keep the token and QR channels hot-reloading accounts logged in after startup.
-    for ch_id in ["wechat", "telegram", "slack", "qq", "hula"] {
+    for ch_id in ["wechat", "telegram", "slack", "discord", "qq", "hula"] {
         if !started.contains(&ch_id) {
             let _ = hub.start_channel(ch_id).await;
         }
@@ -1035,7 +1092,7 @@ async fn run_daemon(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(默认)".into())
         );
-        println!("支持热加载新增的 WeChat / Telegram / Slack / QQ / HuLa 账号…（按 Ctrl+C 退出）");
+        println!("支持热加载新增的 WeChat / Telegram / Slack / Discord / QQ / HuLa 账号…（按 Ctrl+C 退出）");
     } else {
         println!(
             "🚀 IM daemon started: configured={:?} (model: {}, workspace: {})",
@@ -1046,7 +1103,7 @@ async fn run_daemon(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(default)".into())
         );
-        println!("Hot-reloading WeChat, Telegram, Slack, QQ & HuLa accounts... (press Ctrl+C to stop)");
+        println!("Hot-reloading WeChat, Telegram, Slack, Discord, QQ & HuLa accounts... (press Ctrl+C to stop)");
     }
 
     if let Some(pending_restart) = take_restart_continue(im_dir) {
@@ -1061,7 +1118,7 @@ async fn run_daemon(
     }
 
     let pending_self_restart = tokio::select! {
-        res = wait_for_shutdown_signal() => {
+        res = wait_for_shutdown_signal(im_dir) => {
             res?;
             None
         }
@@ -1081,9 +1138,7 @@ async fn run_daemon(
                 "正在重启 `dcl im run`…"
             )
         );
-        for ch_id in BUILTIN_CHANNELS {
-            hub.stop_channel(ch_id).await;
-        }
+        futures::future::join_all(BUILTIN_CHANNELS.iter().map(|id| hub.stop_channel(id))).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         stop_mcp(&mcp).await;
         drop(pid_guard);
@@ -1100,9 +1155,7 @@ async fn run_daemon(
             "正在优雅停止 IM 监听…"
         )
     );
-    for ch_id in BUILTIN_CHANNELS {
-        hub.stop_channel(ch_id).await;
-    }
+    futures::future::join_all(BUILTIN_CHANNELS.iter().map(|id| hub.stop_channel(id))).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     stop_mcp(&mcp).await;
     drop(pid_guard);
@@ -1271,6 +1324,15 @@ impl CliAgentPort {
 
 #[async_trait]
 impl AgentPort for CliAgentPort {
+    async fn call_directory(&self, session_id: &str) -> ImResult<PathBuf> {
+        let db = self.db.clone();
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || db.open_session(&id).map(|s| s.call_directory()))
+            .await
+            .map_err(|e| ImError::Other(e.into()))?
+            .map_err(ImError::Other)
+    }
+
     async fn list_workspaces(&self) -> ImResult<Vec<WorkspaceInfo>> {
         let db = self.db.clone();
         let projects = tokio::task::spawn_blocking(move || db.projects())

@@ -20,6 +20,7 @@ use deepseek_code_im::channels::dingtalk::DingTalkChannel;
 use deepseek_code_im::channels::feishu::FeishuChannel;
 use deepseek_code_im::channels::qq::QqChannel;
 use deepseek_code_im::channels::slack::SlackChannel;
+use deepseek_code_im::channels::discord::DiscordChannel;
 use deepseek_code_im::channels::telegram::TelegramChannel;
 use deepseek_code_im::channels::wechat::WeChatChannel;
 use deepseek_code_im::hub::ImHub;
@@ -122,6 +123,15 @@ impl NativeAgentPort {
 
 #[async_trait]
 impl AgentPort for NativeAgentPort {
+    async fn call_directory(&self, session_id: &str) -> ImResult<PathBuf> {
+        let db = self.db.clone();
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || db.open_session(&id).map(|s| s.call_directory()))
+            .await
+            .map_err(|e| ImError::Other(e.into()))?
+            .map_err(ImError::Other)
+    }
+
     async fn list_workspaces(&self) -> ImResult<Vec<WorkspaceInfo>> {
         let db = self.db.clone();
         let projects = tokio::task::spawn_blocking(move || db.projects())
@@ -557,6 +567,9 @@ impl ImRuntime {
         let agent: Arc<dyn AgentPort> = Arc::new(NativeAgentPort::new(db, engine, config));
         deepseek_code_im::i18n::set_language_source(deepseek_code_core::config::ui_language::is_chinese);
         let hub = ImHub::new(agent, state_store.clone(), layout.tool_outputs());
+        hub.set_call_transcriber(Arc::new(deepseek_code_im::calls::LocalTranscriber::new(
+            layout.resources_dir("voice"),
+        )));
 
         let program = std::env::current_exe().ok()
             .and_then(|path| path.file_stem().map(|name| name.to_string_lossy().into_owned()))
@@ -589,6 +602,9 @@ impl ImRuntime {
             }
             if let Ok(slack) = SlackChannel::new(state_init.clone()) {
                 hub_init.register_channel(Arc::new(slack)).await;
+            }
+            if let Ok(discord) = DiscordChannel::new(state_init.clone()) {
+                hub_init.register_channel(Arc::new(discord)).await;
             }
             if let Ok(qq) = QqChannel::new(state_init.clone()) {
                 hub_init.register_channel(Arc::new(qq)).await;

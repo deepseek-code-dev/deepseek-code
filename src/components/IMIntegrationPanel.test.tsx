@@ -112,6 +112,7 @@ it('lists every real channel with its account and state', async () => {
   vi.mocked(listImChannels).mockResolvedValueOnce({ owner: 'dcl im run', channels: [
     channel('feishu', 'Feishu CN', { connected: true, accounts: [{ account_id: 'a1', display_name: 'Bot' }] }),
     channel('slack', 'Slack', { accounts: [{ account_id: 'a2' }] }),
+    channel('discord', 'Discord'),
     channel('qq', 'QQ'),
     channel('lark', 'Lark', { state: { state: 'token_expired', account_id: 'a3', message: 'sign in again' } }),
   ] });
@@ -120,6 +121,8 @@ it('lists every real channel with its account and state', async () => {
   expect(await list.findByText('Connected as Bot')).toBeInTheDocument();
   expect(list.getByText('a2 (Account saved, not connected in this app)')).toBeInTheDocument();
   expect(list.getByText(/dcl im login qq/)).toBeInTheDocument();
+  expect(list.getByText('Discord')).toBeInTheDocument();
+  expect(list.getByText(/dcl im login discord/)).toBeInTheDocument();
   expect(list.getByText(/sign in again/)).toBeInTheDocument();
   expect(list.getByText(/^dcl im run handles/)).toBeInTheDocument();
 });

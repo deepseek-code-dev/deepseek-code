@@ -136,12 +136,13 @@ fn im_slash_command_lists_status_and_guides_without_a_model() {
     let overview = one_shot(dir.path(), "/im");
     let stdout = String::from_utf8_lossy(&overview.stdout);
     assert!(overview.status.success(), "{}", String::from_utf8_lossy(&overview.stderr));
-    for id in ["wechat", "feishu", "lark", "dingtalk", "telegram", "slack", "qq"] {
+    for id in ["wechat", "feishu", "lark", "dingtalk", "telegram", "slack", "discord", "qq"] {
         assert!(stdout.contains(&format!("  {id}: not configured")), "{stdout}");
         assert!(stdout.contains(&format!("/im {id}")), "{stdout}");
     }
     for (prompt, needle) in [
         ("/im slack", "DCL_IM_SLACK_APP_TOKEN"),
+        ("/im discord", "Message Content Intent"),
         ("/im qq", "dcl im login qq"),
         ("/im tg", "dcl im login telegram"),
         ("/im slack manifest", "files:write"),
@@ -152,6 +153,11 @@ fn im_slash_command_lists_status_and_guides_without_a_model() {
         if prompt == "/im slack manifest" {
             assert!(stdout.contains("socket_mode_enabled: true"));
         }
+        if prompt == "/im discord" {
+            for note in ["discord-voice", "274879056896", "dcl voice-config local", "@bot join", "@bot leave"] {
+                assert!(stdout.contains(note), "{stdout}");
+            }
+        }
         if prompt == "/im qq" {
             assert!(stdout.contains("DCL_IM_QQ_APP_SECRET") && stdout.contains("200 MiB"));
         }
@@ -160,4 +166,12 @@ fn im_slash_command_lists_status_and_guides_without_a_model() {
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("Usage: /im"));
     assert!(!dir.path().join("state/im/state.json").exists(), "/im only reads state");
+}
+
+#[test]
+fn discord_login_rejects_credential_flags_and_empty_input_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    im(dir.path(), &["login", "discord", "--token", ""], Some("hidden prompt"));
+    im(dir.path(), &["login", "discord"], Some("Invalid Discord Bot Token"));
+    assert!(!dir.path().join("state/im/state.json").exists());
 }

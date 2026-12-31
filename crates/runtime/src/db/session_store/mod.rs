@@ -568,6 +568,10 @@ impl SessionDb {
         self.stores.sessions().join(&self.key).join("memory")
     }
 
+    pub fn call_directory(&self) -> PathBuf {
+        self.stores.sessions().join(&self.key).join("calls")
+    }
+
     pub(crate) fn hold_turn_wal(
         &self,
         lease: Arc<crate::services::session_messages::ExecutionLease>,

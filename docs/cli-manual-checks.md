@@ -127,6 +127,38 @@ Windows Terminal / ConPTY 另验。按 `A` 后空值报错仍可输入，粘贴 
 2. 真机须另行授权。本人私聊要求分批输出标题、粗体、斜体、删除线、行内代码、带语言的多行代码、链接、引用、列表和表格；核对未闭合代码块期间仍可更新，最终标题加粗、表格等宽，普通 `a_b < x & y > 2 * 3` 原样显示。触发审批并检查按钮；用 ImNotify 检查同样的文字和图片说明。
 3. 用含 emoji 的长回复跨越默认分段点，检查首条原地更新、后续分段各一次，能放入单条的代码块整体换段，超长代码续段仍为代码。按解析后 UTF-16 计，正文最多 4096、说明最多 1024，说明超限应在上传前报错。
 
+### Discord 内置文字渠道（真机另行授权）
+
+自动测试只用临时目录、回环 HTTP / WebSocket 和假凭据。真机验收由账号持有人在隔离服务器和独立数据目录执行，按 [Discord 接入](im-integration.md#313-discord内置无需-dsh-im) 配置最小权限及本人白名单。不要上传真实令牌或完整状态文件作为证据。
+
+离线验证入口（按顺序运行，最后一项只在有足够内存的远端执行）：
+
+- `cargo test --locked --offline -p deepseek-code-im --lib -- discord --test-threads=1`：身份校验、持久化和脱敏，收发、分段、编辑、输入状态、附件、审批、拒绝准入、429、恢复和取消。用例在 `crates/im/src/channels/discord/tests.rs` 和 `crates/im/src/hub/inbound_tests.rs`。
+- `cargo test --locked --offline -p deepseek-code-cli --test tools_cli -- im_login::discord_login_rejects im_login::im_slash_command --test-threads=1`：拒绝参数传密及空输入，`/im` 和 `/im discord` 引导。
+- `node_modules/.bin/vitest run src/components/IMIntegrationPanel.test.tsx --maxWorkers=1`：模拟 Bridge 返回 Discord，核对面板登录提示。
+- 远端：`cargo test --locked -p deepseek-code-runtime --lib -- discord_lists_only_known_targets fresh_bundle_lists_one_skill_creator bundled_defaults_enable_the_always_available_toolkit --test-threads=1`：ImNotify 线程归属、脱敏、技能发现和默认状态。核对三个用例名称，不以编译成功代替。
+
+真机步骤：
+
+1. 查看 `/im discord`，在终端执行 `dcl im login discord`；确认输入不回显，名称正确。检查 `dcl im status --json` 与 Desktop 渠道列表只有账号名和 ID，没有令牌。错误令牌不得替换已保存账号。
+2. `dcl im run` 后私聊、频道 @、两个已有线程分别 @，确认答复不串线。普通频道消息、其他机器人、非白名单用户及其按钮操作不得触发回合、审批或下载。
+3. 请求长回答，检查输入状态、原位编辑、含 emoji 的长代码块和续发。用无害操作触发审批，分别点允许、拒绝；重复点击不重复执行。发 `@机器人 /cancel` 中止一轮。
+4. 双向发无敏感信息的图片和文档。`ImNotify` 先列目标，再分别向已核实的私信、频道和线程发送，核对实际收件位置。超限、拒收不报成功。
+5. 在测试网络中短暂中断再恢复，确认同一会话继续、消息不重复。用模拟服务测 429，不要向真实服务刷请求。退出测试进程，移除测试账号及临时数据。
+
+### Discord 语音与本地转写（真机另行授权）
+
+离线自动检查和编译前提见 [IM 通话](im-calls.md#discord-构建与接入)。以下步骤只在参与者知情同意后进行，使用无敏感内容，勿提供令牌、完整状态文件、原始音频或其他人的转写作为测试报告。
+
+1. 新建专用 Discord 测试服务器，建一个文字频道、一条已有公开线程和一个普通语音频道，限定为测试成员可见。所有人应能看到父频道的公告和线程文字。准备带 `discord-voice` 的测试版 `dcl`，设置独立的 `DEEPSEEK_CODE_DATA_DIR`；不要使用生产机器人或并行启动其他 IM 宿主。
+2. 在 [Developer Portal](https://discord.com/developers/applications) 新建应用和 Bot。启用并保存 **Message Content Intent**，Interactions Endpoint URL 留空。语音版自动请求普通 `GUILD_VOICE_STATES`，不需特权成员或在线状态 Intent。
+3. OAuth2 → URL Generator 选 `bot`，只选 View Channels、Send Messages、Send Messages in Threads、Attach Files、Read Message History、Connect（合计 `274879056896`）。不选 Administrator、Speak 或创建线程权限。用生成的链接邀请到测试服务器，检查频道覆盖权限。
+4. `dcl im login` 选 Discord（或 `dcl im login discord`），只在隐藏输入框粘贴 Bot Token，核对机器人名称。启动监听前，在测试数据目录的 `state/im/state.json` 将 `settings.allowed_senders.discord` 设为测试用户 ID 的字符串数组。空名单对文字不限制，但不能发起通话。由使用者执行 `dcl voice-config local --model tinyasr` 准备本地模型，再 `dcl im run`。也可先在无模型的独立目录试一次，确认提示配置命令、不下载、不入会。
+5. 白名单用户进入语音频道。先试私信、未 @、非白名单、父频道直接请求和没有真人加入的场景，均不得录音。仅在已有线程发送 `@机器人 join` 后加入发起人所在语音频道。确认机器人自身静音、没有发声，父频道公开提示「正在录音和转写」和停止方法。另测允许线程发消息但禁止父频道公告：应退出，不产生通话文件。
+6. 公告后两人先轮流、再同时说不同的中英文短句，停顿后换人，测试中途加入、离开和网络短断恢复。核对逐人文字、临时稿合并、定稿不重发。由白名单用户在同线程 `@机器人 刚才说了什么？`，核对引用；其他线程不附带记录。文字问答会使用已配置的模型，若需完全本地处理请用本地模型。检查真实 DAVE 解码是否有声音；若持续讲话无解码，记录父频道诊断和时间，不把已入会视为解码通过。
+7. 分次测试 `@机器人 leave`、所有真人离开、机器人被移出或移到别处、结束测试进程、短时长和小容量限制。只在监听前改测试状态的 `settings.call_limits`，例如分别设 `seconds: 20`、`bytes: 65536`。核对结束原因、不跟随、不自动重入；恢复默认每通 3600 秒、所有轨和记录合计 536870912 字节。
+8. 停止后在测试数据目录的 `data/sessions/<storage_key>/calls/<通话编号>/` 检查 `track-*.wav`（16 kHz 单声道）和 `transcript.jsonl`（参与者映射、起止时间、定稿、缺口和结束原因）。检查 Unix 目录 0700、文件 0600，Windows ACL 仅当前用户可访问。删除该通话子目录即可清除本地通话文件；另行清理 Discord 消息、问答历史、测试账号和服务器。
+
 ### Telegram、Slack、QQ 入站附件
 
 自动检查只用临时数据目录和回环模拟端点，不启动真实监听。发布后真机检查须另行授权，将 `allowed_senders` 限制为本人，在本人私聊用无敏感信息的小样本。Slack 旧应用先添加 `files:read` 并重新安装授权。

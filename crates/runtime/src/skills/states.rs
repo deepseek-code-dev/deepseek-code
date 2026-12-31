@@ -141,6 +141,7 @@ pub fn bundled_default_state(name: &str) -> SkillState {
         | "dc-browser-use-docs"
         | "dc-docs"
         | "dc-im-dingtalk-docs"
+        | "dc-im-discord-docs"
         | "dc-im-feishu-docs"
         | "dc-im-larksuite-docs"
         | "dc-im-qq-docs"
@@ -496,6 +497,7 @@ mod tests {
             "dc-browser-use-docs",
             "dc-docs",
             "dc-im-dingtalk-docs",
+            "dc-im-discord-docs",
             "dc-im-feishu-docs",
             "dc-im-larksuite-docs",
             "dc-im-qq-docs",

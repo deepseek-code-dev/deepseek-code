@@ -24,6 +24,7 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) enum Source {
     Telegram(String),
     Slack { id: String, url: Option<String> },
+    Discord(String),
     Qq(String),
 }
 
@@ -370,6 +371,14 @@ impl Inbox {
                     url
                 };
                 client.get(self.endpoint(url)).bearer_auth(token)
+            }
+            ("discord", Source::Discord(raw)) => {
+                // Signed attachment links authorize the download, never send Bot credentials.
+                let url = https_url(raw)?;
+                if url.host_str() != Some("cdn.discordapp.com") || !url.path().starts_with("/attachments/") {
+                    return Err(Failure::Invalid);
+                }
+                client.get(self.endpoint(url))
             }
             ("qq", Source::Qq(url)) => client.get(self.endpoint(qq_url(url)?)),
             _ => return Err(Failure::Invalid),

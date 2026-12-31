@@ -1,0 +1,163 @@
+use super::snowflake;
+use crate::channel::{CardActionEvent, ChatTarget, InboundEvent, InboundMessage};
+use crate::inbound::{RemoteFile, Source, MAX_FILES};
+use chrono::Utc;
+use serde_json::Value;
+use std::collections::HashMap;
+
+fn id(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| snowflake(s))
+}
+
+// MESSAGE_CREATE includes the leaf channel ID, not its parent. Keep the
+// Gateway's thread index across RESUME, not across a fresh READY.
+#[derive(Default)]
+pub(super) struct Threads(HashMap<String, String>);
+
+impl Threads {
+    fn add(&mut self, thread: &Value) {
+        if let (Some(leaf), Some(parent)) = (id(&thread["id"]), id(&thread["parent_id"])) {
+            self.0.insert(leaf.into(), parent.into());
+        }
+    }
+
+    pub(super) fn update(&mut self, event: &str, data: &Value) {
+        match event {
+            "GUILD_CREATE" | "THREAD_LIST_SYNC" => {
+                for thread in data["threads"].as_array().into_iter().flatten() {
+                    self.add(thread);
+                }
+            }
+            "THREAD_CREATE" | "THREAD_UPDATE" => self.add(data),
+            "THREAD_DELETE" => {
+                if let Some(leaf) = id(&data["id"]) {
+                    self.0.remove(leaf);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn target(&self, bot: &str, data: &Value) -> Option<ChatTarget> {
+        let leaf = id(&data["channel_id"])?;
+        let parent = self.0.get(leaf).map(String::as_str).or_else(|| {
+            let channel = &data["channel"];
+            if matches!(channel["type"].as_u64(), Some(10..=12)) {
+                id(&channel["parent_id"])
+            } else {
+                None
+            }
+        });
+        Some(ChatTarget {
+            channel_id: "discord".into(),
+            account_id: bot.into(),
+            chat_id: parent.unwrap_or(leaf).into(),
+            thread_id: parent.map(|_| leaf.into()),
+        })
+    }
+
+    pub(super) fn message(&self, bot: &str, data: &Value) -> Option<InboundEvent> {
+        let author = &data["author"];
+        let sender = id(&author["id"])?;
+        if sender == bot
+            || author["bot"] == true
+            || author["system"] == true
+            || !data["webhook_id"].is_null()
+            || !matches!(data["type"].as_u64(), Some(0 | 19))
+        {
+            return None;
+        }
+        let group = !data["guild_id"].is_null();
+        let content = data["content"].as_str().unwrap_or_default();
+        let mention = format!("<@{bot}>");
+        let nick = format!("<@!{bot}>");
+        // A reply ping or a look-alike in a code block is not an explicit mention.
+        let mentioned = (content.contains(&mention) || content.contains(&nick))
+            && data["mentions"]
+                .as_array()?
+                .iter()
+                .any(|user| user["id"] == bot);
+        if group && !mentioned {
+            return None;
+        }
+        let text = content
+            .replace(&mention, "")
+            .replace(&nick, "")
+            .trim()
+            .to_string();
+        // Removing an inline mention must not manufacture a call command
+        // (e.g. `jo<@id>in`). Require a standalone leading mention.
+        if group && matches!(text.as_str(), "join" | "leave") {
+            let mut words = content.split_whitespace();
+            if !words.next().is_some_and(|s| s == mention || s == nick)
+                || words.next() != Some(text.as_str())
+                || words.next().is_some()
+            {
+                return None;
+            }
+        }
+        let files: Vec<_> = data["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_FILES + 1)
+            .map(|file| {
+                RemoteFile::from_metadata(
+                    Source::Discord(file["url"].as_str().unwrap_or_default().into()),
+                    file["filename"].as_str(),
+                    file["content_type"].as_str(),
+                    file["size"].as_u64(),
+                )
+            })
+            .collect();
+        if text.is_empty() && files.is_empty() {
+            return None;
+        }
+        let msg = InboundMessage {
+            message_id: id(&data["id"])?.into(),
+            target: self.target(bot, data)?,
+            sender_id: sender.into(),
+            sender_name: author["username"].as_str().map(str::to_owned),
+            text,
+            attachments: vec![],
+            quote_message_id: id(&data["message_reference"]["message_id"]).map(str::to_owned),
+            quote_text: data["referenced_message"]["content"]
+                .as_str()
+                .map(str::to_owned),
+            timestamp: Utc::now(),
+            is_group: group,
+            mentioned_bot: mentioned,
+        };
+        Some(if files.is_empty() {
+            InboundEvent::Message(msg)
+        } else {
+            InboundEvent::Media(msg, files)
+        })
+    }
+
+    pub(super) fn button(&self, bot: &str, data: &Value) -> Option<CardActionEvent> {
+        if data["type"] != 3
+            || data["data"]["component_type"] != 2
+            || data["application_id"] != bot
+            || data["message"]["author"]["id"] != bot
+        {
+            return None;
+        }
+        let user = if data["guild_id"].is_null() {
+            &data["user"]
+        } else {
+            &data["member"]["user"]
+        };
+        let custom = data["data"]["custom_id"].as_str()?;
+        if user["bot"] == true || !custom.starts_with("approve|") {
+            return None;
+        }
+        Some(CardActionEvent {
+            action_id: id(&data["id"])?.into(),
+            target: self.target(bot, data)?,
+            sender_id: id(&user["id"])?.into(),
+            callback_data: custom.into(),
+            message_id: Some(id(&data["message"]["id"])?.into()),
+        })
+    }
+}

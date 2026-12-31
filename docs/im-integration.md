@@ -17,19 +17,21 @@
 | `router.rs` | `SessionRouter`：统一斜杠命令（`/new` `/list` `/switch` `/model` `/effort` `/permissions` `/mode` `/skills` `/mcp` `/tools` `/workspace` `/current` `/compact` `/cancel` `/help`）、工作区 `realpath` 校验 |
 | `state.rs` | `ImStateStore`：`<data_dir>/state/im/state.json`（`0o600` 原子写入），保存账号、长轮询游标、会话绑定、去重 LRU、引用缓存、待补发通知与配额账本 |
 | `hub.rs` | `ImHub` 单例运行时：管理渠道启停、消息分发、同会话串行排队、长回复按段落拆分、能力自动降级与主动推送 |
-| `inbound.rs` | Telegram、Slack、QQ 共用的受限下载器；与微信共用文件名清理和 `Attachment` 类型 |
+| `inbound.rs` | Telegram、Slack、Discord、QQ 共用的受限下载器；与微信共用文件名清理和 `Attachment` 类型 |
+| `channels/discord.rs`、`channels/discord/` | 内置 Discord Bot，Gateway v10 接收事件，REST 回信、编辑、上传和确认交互 |
 | `channels/wechat/` | 首个内置标准实现：**微信（Tencent iLink 协议）** |
 
 ---
 
 ## 2. 内置监听器的入站附件
 
-微信 iLink 保留自己的 CDN 解密和语音转写流程。Telegram、Slack、QQ 只在解析事件时收集文件引用，`ImHub` 去重并检查 `settings.allowed_senders` 和 `group_require_mention` 后，才解析文件 ID、下载并填充 `InboundMessage.attachments`。未授权的消息不查文件元数据、不落盘。配置时注意：发送者名单为空表示不限制。
+微信 iLink 保留自己的 CDN 解密和语音转写流程。Telegram、Slack、Discord、QQ 只在解析事件时收集文件引用，`ImHub` 去重并检查 `settings.allowed_senders` 和 `group_require_mention` 后，才解析文件 ID、下载并填充 `InboundMessage.attachments`。未授权的消息不查文件元数据、不落盘。配置时注意：发送者名单为空表示不限制。原生审批按钮同样检查发送者名单。
 
 | 渠道 | 接收和鉴权 |
 |---|---|
 | Telegram | 从照片的多个尺寸中选最大的一份，使用 `api.telegram.org` 的 `getFile` 和文件接口。按账号、聊天、话题、发送人和 `media_group_id` 合并相册，按消息 ID 排序去重。窗口从首项起算，`attachment_merge_window_ms` 默认 10 秒，限制在 100–30000 毫秒。群聊默认要求说明中有本机器人用户名的完整 @，斜线指令不能代替。 |
 | Slack | 接收私信和 `app_mention`，保留原话题。使用 `files.slack.com/files-pri/` 私有链接，缺链接时向 `slack.com/api/files.info` 查询。已有应用需加 `files:read` 并重新安装授权；下载用 Bot Token，不用 App Token。 |
+| Discord | 私信、频道和线程中 @ 机器人的消息。只下载 `https://cdn.discordapp.com/attachments/` 签名链接，不携带 Bot Token。 |
 | QQ | 接收 `C2C_MESSAGE_CREATE`、`GROUP_AT_MESSAGE_CREATE`，仅访问允许的 QQ 文件和图片 CDN，协议相对地址补 HTTPS，不发送机器人令牌。实际可收类型取决于网关是否提供下载地址。 |
 
 每条消息或相册处理前 10 件，单件 20 MiB、合计 50 MiB，按声明大小及实际字节检查。最多同时处理 4 批，单件 30 秒，含排队每批 90 秒；不跟随重定向。不向日志、会话或发送者回显下载链接、平台错误正文或令牌。半包在失败、超时或取消时删除；完整文件以随机前缀加清理后的文件名保存在 `<数据目录>/cache/tool-outputs/im-inbound/`，供会话只读访问。
@@ -80,6 +82,17 @@ dcl im disconnect wechat --account <account_id>
 ### 3.1.2 会话来源提醒（`# Session origin`）
 - 所有入口（`cli`、`desktop`、`web`、`h5`、`im`、`dsh-im`）在首条用户消息的 `<system-reminder>` 中会注入 `# Session origin`（位于 `# gitStatus` 之后、`skills` 之前），告知模型会话来源、渠道（如 `wechat`）、会话类型（`direct`/`group`）、账号与发起人（不可信显示名会做单行清洗与长度截断）。
 - 来源信息在首轮持久化冻结至 `session.db`，后续轮次或跨端 `--resume` 不会改写首条消息前缀，保证 Prompt Cache 稳定。
+
+### 3.1.3 Discord（内置，无需 dsh-im）
+
+1. 在 [Developer Portal](https://discord.com/developers/applications) 点 **New Application**。进入 **Bot**，开启并保存 **Message Content Intent**。使用出站 [Gateway](https://docs.discord.com/developers/events/gateway)，Interactions Endpoint URL 留空，按钮也从 Gateway 接收。
+2. OAuth2 → URL Generator 选 `bot`。仅勾选 View Channels、Send Messages、Send Messages in Threads、Attach Files、Read Message History。用生成的邀请链接添加到受控服务器，或替换下方的应用 ID（不是令牌）：
+   `https://discord.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=274878008320`。按[权限位](https://docs.discord.com/developers/topics/permissions)计算，语音另加 Connect 是 `274879056896`，不需要 Administrator 或 Speak。默认仅文字；[可选语音转写](im-calls.md)只用已有线程，不要求创建线程权限，必须明确列入白名单才能入会。
+3. 先限制可见频道，在 `<数据目录>/state/im/state.json` 的 `settings.allowed_senders.discord` 配置可信用户 ID 字符串数组（开发者模式 → 复制用户 ID）。**空名单或未配置等于不限制**，请在允许访问前完成。沿用严格账号隔离与工作区策略；同一频道或线程共享会话，不是每人私有。审批也要通过白名单和对应会话的待处理请求校验。
+4. 运行 `dcl im login discord`，在隐藏提示符输入 Bot 页的 Bot Token（需要时 Reset Token）。也支持由安全管道向标准输入传一行。不要使用 `--token`、命令历史、对话或日志传递凭据。`GET /users/@me` 核对机器人 ID、名称及 bot 身份后才保存，可用 `--name` 设置别名。`dcl im status --json` 及 Desktop 的 IM 渠道列表不展示凭据。`dcl im disconnect discord --account ID` 可移除本地账号；泄露时还需在 Discord 重置令牌。
+5. `dcl im run`；同一数据目录中的 Desktop、Server、CLI 只由一个宿主监听。私聊直接发，频道和线程里每次明确 @机器人，例如 `@机器人 /help`。普通消息不会触发群回复。输入中提示由平台自动过期；进度就地编辑，超过 2000 个 UTF-16 单元分条，长代码块逐条闭合并重开。出站禁止自动提及。断线优先用最近序号恢复，失效后重新 Identify；4004 检查令牌，4014 检查 Intent，403 检查频道权限。[429](https://docs.discord.com/developers/topics/rate-limits) 按秒等待、最多重试三次，网络结果不明不自动重发新消息。
+
+`ImNotify({"action":"list_targets","channel":"discord"})` 先确认目标；`chat_id` 是私聊频道或服务器文字频道 ID，不是用户 ID。线程沿用列出的 `chat_id` 和 `thread_id`，不可猜测。`ImNotify({"action":"send","channel":"discord","account_id":"11","chat_id":"22","thread_id":"33","text":"报告","file_path":"./report.zip"})` 中 ID 为示例，非线程去掉 `thread_id`。每次可上传一个文件或图片，最多 10 MiB。
 
 ### 3.2 Desktop / `dcd-server` HTTP 接口
 

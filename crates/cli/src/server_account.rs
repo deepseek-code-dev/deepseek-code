@@ -500,7 +500,7 @@ async fn read_stdin_line() -> Result<String> {
     .await?
 }
 
-fn read_hidden(prompt: &str) -> Result<String> {
+pub(crate) fn read_hidden(prompt: &str) -> Result<String> {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     if !std::io::stdin().is_terminal() {
         bail!("No terminal to ask for the password. Use --password-stdin or DCL_SERVER_PASSWORD.");

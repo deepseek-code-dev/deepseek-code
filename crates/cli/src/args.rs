@@ -754,9 +754,9 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum ImCommands {
-    /// Login / configure a built-in IM channel (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `qq`, `hula`) and show updated status.
+    /// Login / configure a built-in IM channel (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `discord`, `qq`, `hula`) and show updated status.
     Login {
-        /// Channel identifier: `wechat` (QR), `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `hula`, or `qq` (QR, or --app-id/--app-secret).
+        /// Channel identifier: `wechat` (QR), `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `discord` (hidden Bot Token prompt or stdin, never --token), `hula`, or `qq` (QR, or --app-id/--app-secret).
         #[arg(default_value = "wechat")]
         channel: String,
         /// App ID (`feishu` / `lark` / `qq`) or App Key (`dingtalk`).
@@ -786,7 +786,7 @@ pub enum ImCommands {
     },
     /// Set a friendly display name / alias for an existing IM account.
     Rename {
-        /// Channel identifier (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `qq`, `hula`).
+        /// Channel identifier (`wechat`, `feishu`, `lark`, `dingtalk`, `telegram`, `slack`, `discord`, `qq`, `hula`).
         channel: String,
         /// Account ID to rename (see `dcl im`).
         account_id: String,
