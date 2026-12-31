@@ -674,6 +674,14 @@ async fn chrome_locators() {
     assert!(page.contains("# Sign in") && page.contains("entry \"Email\" = \"old text\""), "{page}");
     assert!(!page.contains("HiddenFixture") && page.contains("\"Next step\" (disabled)"), "{page}");
     assert!(next.contains("Working") || next.contains("All finished"), "{next}");
+    // An error page names its state in the accessible title only.
+    let left = run(&format!(
+        "await app.pressKey('Ctrl+L'); await app.typeText('file:///~123/'); await app.pressKey('Delete'); await app.pressKey('Enter');
+         await app.getByText(/file:\\/\\/\\/~123|ERR_/).waitFor({{scope:'window', timeoutMs:8000}}).catch(() => 0);
+         await app.goto('{base}/done'); return await app.url()"
+    ))
+    .await;
+    assert_eq!(left, json!(format!("{base}/done")));
     // The user's own Chrome, twice: one window, which is not theirs.
     let own = run(&format!(
         "const a = await cua.openBrowser({{profile:'system', url:'{base}/login'}}); const b = await cua.openBrowser({{profile:'system'}});

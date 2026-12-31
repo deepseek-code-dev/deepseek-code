@@ -210,25 +210,45 @@ function checkUrl(url) {
   if (typeof url !== 'string' || !/^https?:\/\/[^\s]+$/i.test(url)) throw TypeError('an http or https URL is required');
 }
 
+// What the focused field outside the page holds, or undefined when the tree
+// does not say. The tree can be a moment behind the keyboard.
+async function addressBar(app, at, wanted) {
+  let text;
+  for (let tries = 0; tries < 3; tries++) {
+    if (tries) await call('__sleep', { ms: 150 });
+    let tree;
+    try { tree = await app.getAXTree({ ...at, textLimit: 'max' }); } catch { continue; }
+    const page = shownPage(tree);
+    const field = tree.nodes.find(n => n.focused && n.role === 'entry' && !n.is_password && !(page && inside(tree.nodes, n, new Set([page.index]))));
+    text = field && String(field.text ?? '');
+    if (text === wanted) break;
+  }
+  return text;
+}
+
 async function openPage(app, url, opts = {}) {
   checkUrl(url);
   const wait = { timeoutMs: 30000, ...opts };
   const at = { windowId: opts.windowId };
   const before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url } }));
   // Another window can take the focus while typing. Nothing went to it, and
-  // Ctrl+L replaces a half-typed address, so starting over once is safe.
-  for (let retry = false; ; retry = true) {
+  // Ctrl+L replaces a half-typed address, so starting over is safe.
+  for (let left = 2; ; left--) {
     await app.pressKey('Ctrl+L', at);
     try {
       await app.typeText(url, at);
-      break;
     } catch (error) {
-      if (retry || !/requires the selected X11 window to be focused/.test(String(error))) throw error;
+      if (left < 2 || !/requires the selected X11 window to be focused/.test(String(error))) throw error;
       await call('__sleep', { ms: 300 });
+      continue;
     }
+    // The address bar may have completed the typed text to another page.
+    await app.pressKey('Delete', at);
+    // A page that finishes loading meanwhile can clear what was typed so far.
+    const typed = await addressBar(app, at, url);
+    if (typed === undefined || typed === url) break;
+    if (!left) throw Error(`the address bar holds ${JSON.stringify(typed.slice(0, 200))} instead of ${url}; Enter was not pressed`);
   }
-  // The address bar may have completed the typed text to another page.
-  await app.pressKey('Delete', at);
   await app.pressKey('Enter', at);
   const sent = Date.now();
   return await poll(app, wait, `${url} to load`, tree => {

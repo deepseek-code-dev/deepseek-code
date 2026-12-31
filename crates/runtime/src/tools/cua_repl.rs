@@ -1809,6 +1809,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goto_presses_enter_only_on_the_address_it_typed() {
+        let result = locate(
+            r#"
+            const visit = async held => {
+                const keys = [];
+                nodes = [...nodes.slice(0, 10), node(10, 0, 'entry', 'Address and search bar', {focused:true, text:''})];
+                app.pressKey = async key => {
+                    keys.push(key);
+                    if (key === 'Enter') nodes = nodes.map(n => n.url ? {...n, id:'new' + held.length, url:'http://a.test/jobs/x'} : n);
+                };
+                app.typeText = async () => { keys.push('type'); nodes[10] = {...nodes[10], text: held.shift()}; };
+                return [await fails(app.goto('http://a.test/jobs/x', {timeoutMs:3000})), keys.filter(k => k !== 'Delete').join()];
+            };
+            const ok = 'http://a.test/jobs/x';
+            return [await visit([ok]), await visit(['/x', ok]), await visit(['/x', '/x', '/x'])];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0], json!(["ok", "Ctrl+L,type,Enter"]), "{result}");
+        assert_eq!(out[1], json!(["ok", "Ctrl+L,type,Ctrl+L,type,Enter"]), "{result}");
+        assert_eq!(out[2][1], "Ctrl+L,type,Ctrl+L,type,Ctrl+L,type", "{result}");
+        assert!(out[2][0].as_str().unwrap().contains("Enter was not pressed"), "{result}");
+    }
+
+    #[tokio::test]
     async fn locators_wait_for_appearing_and_disappearing_controls() {
         let result = locate(
             r#"

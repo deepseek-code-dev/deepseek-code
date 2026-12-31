@@ -234,6 +234,17 @@ async fn extents(conn: &Connection, obj: &Object) -> CuaResult<Rect> {
 
 pub(super) const TITLE_MISMATCH: &str = "no unique title and geometry match";
 
+/// Chrome adds the state of the page to the accessible title only: "Page -
+/// Network error - Google Chrome" for the window "Page - Google Chrome".
+fn annotated(accessible: &str, shown: &str) -> bool {
+    shown.rsplit_once(" - ").is_some_and(|(page, app)| {
+        accessible
+            .strip_prefix(page)
+            .and_then(|rest| rest.strip_suffix(app))
+            .is_some_and(|state| state.len() > 6 && state.starts_with(" - ") && state.ends_with(" - "))
+    })
+}
+
 async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
     let conn = &bus.conn;
     let s = &win.summary;
@@ -264,7 +275,8 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
                 Err(error) if vanished(&error) => continue,
                 Err(error) => return Err(axerr(error)),
             };
-            if title != s.title && !title.is_empty() {
+            let named = title == s.title || annotated(&title, &s.title);
+            if !named && !title.is_empty() {
                 continue;
             }
             let frame = match extents(conn, &window).await {
@@ -274,7 +286,7 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
             if frame != s.bounds && frame != win.frame {
                 continue;
             }
-            if title != s.title {
+            if !named {
                 unnamed.push(window);
                 continue;
             }
@@ -880,6 +892,22 @@ mod vanish_tests;
 #[cfg(test)]
 mod tests {
     use super::{bound_object, local_address, role_name, select_action, CuaError};
+
+    #[test]
+    fn a_page_state_in_the_accessible_title_is_the_same_window() {
+        let shown = "file:///~1/ - Google Chrome";
+        assert!(super::annotated("file:///~1/ - Network error - Google Chrome", shown));
+        for other in [
+            shown,
+            "file:///~1/ -  - Google Chrome",
+            "file:///~2/ - Network error - Google Chrome",
+            "file:///~1/ - Network error - Chromium",
+            "file:///~1/x - Google Chrome",
+        ] {
+            assert!(!super::annotated(other, shown), "{other}");
+        }
+        assert!(!super::annotated("Untitled - x - y", "Untitled"));
+    }
 
     #[test]
     fn paste_requires_live_focused_writable_state() {
