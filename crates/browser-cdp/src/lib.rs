@@ -88,7 +88,7 @@ pub const OPERATIONS: &[(&str, bool)] = &[
     ("detach", false),
     ("closeTab", true),
     ("status", false),
-    ("pageNow", false),
+    ("waitForFunction", false),
     ("events", false),
     ("newTab", true),
     ("extensions", false),
@@ -1042,7 +1042,15 @@ impl ControlledPage {
                     )
                     .await
             }
-            "pageNow" => Ok(json!(driver.page_now().await)),
+            "waitForFunction" => {
+                driver
+                    .wait_for_function(
+                        text("source")?,
+                        &args["arg"],
+                        timeout(Duration::from_secs(10))?,
+                    )
+                    .await
+            }
             "clickAndObserve" => {
                 driver
                     .click_and_observe(&spec()?, nth, args, timeout(ACTION_TIMEOUT)?)

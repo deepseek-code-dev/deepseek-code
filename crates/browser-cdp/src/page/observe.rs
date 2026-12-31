@@ -141,6 +141,41 @@ impl Driver {
         tokio::time::timeout(Duration::from_secs(2), look).await.ok().flatten().unwrap_or_default()
     }
 
+    /// Runs `source` (which polls in the page and returns `{value}` or null)
+    /// until it finds something. It only looks, so when the page moves on it
+    /// starts again in the new document instead of reporting an unknown effect.
+    pub(crate) async fn wait_for_function(
+        &self,
+        source: &str,
+        arg: &Value,
+        timeout: Duration,
+    ) -> OpResult<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let arg = json!({"arg": arg, "timeout": left.as_millis() as u64});
+            match self.evaluate(source, Some(&arg), left + Duration::from_secs(2)).await {
+                Ok(found) if !found.is_null() => return Ok(found),
+                Ok(_) => {}
+                Err(OpError::OutcomeUnknown(_))
+                | Err(OpError::Failed { reason: "page_changed", .. }) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                return Err(OpError::failed(
+                    "timeout",
+                    format!(
+                        "page.waitForFunction: still false after {} ms. {}",
+                        timeout.as_millis(),
+                        self.page_now().await
+                    ),
+                ));
+            }
+        }
+    }
+
     /// The first of `conds` that holds within `timeout`, checked together.
     pub(crate) async fn wait_for_any(
         &self,

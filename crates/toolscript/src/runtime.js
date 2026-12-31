@@ -384,8 +384,14 @@
       if (base !== undefined) {
         const b = base instanceof URL ? base : new URL(base);
         if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
-          if (raw.startsWith('/')) {
+          if (raw.startsWith('//')) {
+            raw = `${b.protocol}${raw}`;
+          } else if (raw.startsWith('/')) {
             raw = `${b.origin}${raw}`;
+          } else if (raw === '' || raw.startsWith('#')) {
+            raw = `${b.origin}${b.pathname}${b.search}${raw}`;
+          } else if (raw.startsWith('?')) {
+            raw = `${b.origin}${b.pathname}${raw}`;
           } else {
             const dir = b.pathname.replace(/[^/]*$/, '');
             raw = `${b.origin}${dir}${raw}`;
@@ -404,7 +410,15 @@
         this.hostname = this.host;
         this.port = '';
       }
-      this.pathname = m[3] || '/';
+      const path = [];
+      const parts = m[3].split('/').slice(1);
+      parts.forEach((part, i) => {
+        const last = i === parts.length - 1;
+        if (part === '..') path.pop();
+        if (part !== '.' && part !== '..') path.push(part);
+        else if (last) path.push('');
+      });
+      this.pathname = `/${path.join('/')}`;
       this.search = m[4] || '';
       this.hash = m[5] || '';
       this.searchParams = new URLSearchParams(this.search);

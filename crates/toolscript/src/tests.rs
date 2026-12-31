@@ -1552,6 +1552,8 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
         const b64 = btoa('hello');
         const unb64 = atob(b64);
         const u = new URL('https://example.com:8443/a/b?k=1&k=2#top');
+        const page = 'https://a.test/x/y.html?k=1#t';
+        const links = ['?d=2', '#n', '', '../z', '/r', '//b.test/p', './q/./w'].map((l) => new URL(l, page).href);
         const joined = path.join('sub', './hello.txt');
         const hash = crypto.createHash('sha256').update('hello').digest('hex');
         const uuid = crypto.randomUUID();
@@ -1582,6 +1584,7 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
             unb64,
             host: u.host,
             kAll: u.searchParams.getAll('k'),
+            links,
             joined,
             hash,
             uuidLen: uuid.length,
@@ -1608,6 +1611,18 @@ fn node_compat_pure_apis_and_sandboxed_fs() {
     assert_eq!(outcome.value["unb64"], json!("hello"));
     assert_eq!(outcome.value["host"], json!("example.com:8443"));
     assert_eq!(outcome.value["kAll"], json!(["1", "2"]));
+    assert_eq!(
+        outcome.value["links"],
+        json!([
+            "https://a.test/x/y.html?d=2",
+            "https://a.test/x/y.html?k=1#n",
+            "https://a.test/x/y.html?k=1",
+            "https://a.test/z",
+            "https://a.test/r",
+            "https://b.test/p",
+            "https://a.test/x/q/w"
+        ])
+    );
     assert_eq!(outcome.value["joined"], json!("sub/hello.txt"));
     assert_eq!(
         outcome.value["hash"],

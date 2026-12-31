@@ -443,7 +443,8 @@
     },
     waitForURL: (pattern, options) => op('waitForURL', { pattern: urlPattern(pattern), ...timeoutOf(options) }).then(() => undefined),
     waitForLoadState: (state, options) => op('waitForLoadState', { state: state === undefined ? 'load' : StringCtor(state), ...timeoutOf(options) }).then(() => undefined),
-    // One step in the page, so waiting costs no round trips.
+    // One step in the page, so waiting costs no round trips. The host starts it
+    // again when the page moves on.
     waitForFunction: async (fn, arg, options) => {
       const { timeout = 10000 } = optionsOf(options);
       if (!Number.isInteger(timeout) || timeout < 1 || timeout > 60000) throw new BrowserError('invalid_argument', 'waitForFunction timeout must be 1..60000 ms');
@@ -458,11 +459,7 @@
           await new Promise((resolve) => setTimeout(resolve, 80));
         }
       }`;
-      const found = await op('evaluate', { source, hasArg: true, arg: { arg: call.arg, timeout } });
-      if (!found) {
-        const now = await op('pageNow', {}).catch(() => '');
-        throw new BrowserError('timeout', `page.waitForFunction: still false after ${timeout} ms. ${now}`.trim());
-      }
+      const found = await op('waitForFunction', { source, arg: call.arg, timeout });
       return found.value;
     },
     waitForTimeout: (ms) => {
@@ -486,7 +483,7 @@
     snapshot: "browserUse.snapshot({limit = 80, scope: css, mode: 'full' | 'diff'}) returns text: 'Page: \"title\" url', an open dialog first, alerts, controls (@N role \"name\" = value [states] (in section)), headings, short texts, frames (other sites marked) and open shadow roots. Secret-like values show as [hidden]. Use @N as a selector: page.click('@3'), page.fill('@4', v), page.locator('@5'). A reference keeps its number while the element lives; after the element or its document is replaced it fails with STALE_REF and nothing is done: take a new snapshot. mode 'diff' (or browserUse.observe) returns only changes: Removed/Added/Changed lines, URL, Title, Dialog, Sign-in; 'OK · unchanged' when nothing changed; a new document gives the whole page.",
     locators: "await page.inspect('@1') or locator.inspect() reports actionable, visible, editable, covered, aria_hidden, inert and focused without values. page.locator(css), getByRole(role, {name, exact}), getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle; chain them (locator.getByRole(...)); nth(i), first(), last(). CSS and the getBy* locators reach into open shadow roots. End a CSS selector with :visible to filter before nth or strict matching, e.g. input:visible. A locator must match exactly one element: otherwise the action fails with AMBIGUOUS, lists the matches and does nothing. Texts match case-insensitively as substrings unless {exact: true}, or take a RegExp.",
     actions: "fill, clear, click, dblclick, hover, press(key), type(text), check, uncheck, selectOption('value or label' or {label}), setInputFiles(paths), dragTo(locator), scrollIntoViewIfNeeded. Actions wait up to 6.5 s ({timeout}) until the element is visible, enabled and not covered, then send real input once. page.clickAndObserve(selector) clicks once and returns what changed. A failed action says whether anything was sent (NOT_DISPATCHED: nothing was done; OUTCOME_UNKNOWN: do not retry, look first).",
-    waiting: "Prefer conditions to sleeps. page.waitForAny([{type: 'account' | 'password' | 'verification-code' | 'error' | 'navigation' | 'dialog' | 'popup' | 'download' | 'js-dialog' | 'human-verification'}, {type: 'url', url}, {role, name}, {selector}, {text}, {label}, {placeholder}, {testId}], {timeout = 10000}) returns {matched, index} (add frames:'all' in options for nested frames, a frame path and ref when available) for the first that happens; add {as: 'name'} to name one. locator.waitFor({state}), page.waitForURL(url | glob | RegExp), page.waitForLoadState(state), page.waitForFunction(fn, arg, {timeout = 10000}) (runs in the page until truthy, returns that value; not across a navigation), browserUse.observe({until: 'changed' | 'stable', timeout = 5000}). A changed page does not prove that a business step succeeded: read the result.",
+    waiting: "Prefer conditions to sleeps. page.waitForAny([{type: 'account' | 'password' | 'verification-code' | 'error' | 'navigation' | 'dialog' | 'popup' | 'download' | 'js-dialog' | 'human-verification'}, {type: 'url', url}, {role, name}, {selector}, {text}, {label}, {placeholder}, {testId}], {timeout = 10000}) returns {matched, index} (add frames:'all' in options for nested frames, a frame path and ref when available) for the first that happens; add {as: 'name'} to name one. locator.waitFor({state}), page.waitForURL(url | glob | RegExp), page.waitForLoadState(state), page.waitForFunction(fn, arg, {timeout = 10000}) (runs in the page until truthy, returns that value; goes on in the next page after a navigation, so fn must only read), browserUse.observe({until: 'changed' | 'stable', timeout = 5000}). A changed page does not prove that a business step succeeded: read the result.",
     frames: "await page.frame({name}).url(), .title(), .name() read live metadata. page.frameLocator(css) enters an iframe, also one from another site that runs in its own process (input still goes to the page; nothing is loaded separately). Chain it for nested frames. page.frame({name} | {url}) finds a frame of the page by name or address; await page.frames() lists every frame (nested and other sites too), each usable like a frameLocator with name(), url(), title(), isCrossSite(). browserUse.frames() returns the same list as data. A frame behind an open modal dialog cannot be used until the dialog closes.",
     network: "Start the wait, act, then await it: const r = page.waitForResponse(url | glob | RegExp); await page.click(...); const res = await r; res.status(), res.ok(), await res.json(), await res.text(). page.waitForRequest likewise. page.route and context.cookies/addCookies/clearCookies work only when the host allows them.",
     downloads: "const d = page.waitForDownload(); await page.click(...); const file = await d; returns the saved file path. Downloads are saved only in a Chrome this host started (or with a host download folder). page.pdf() and page.screenshot({fullPage}) return saved file paths.",

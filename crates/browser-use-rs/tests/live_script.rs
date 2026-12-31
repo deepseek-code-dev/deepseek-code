@@ -330,3 +330,32 @@ async fn live_select_option_takes_a_label_or_a_value() {
         assert!(chosen[i].as_str().unwrap().contains("{label}"), "{chosen}");
     }
 }
+
+/// Signing out loads another page while the wait is still looking at the old one.
+#[tokio::test]
+#[ignore = "needs a real Chrome and a display"]
+async fn live_wait_for_function_goes_on_after_a_navigation() {
+    let site = support::site::start();
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot(dir.path()).await;
+    let done = script(
+        &slot,
+        "await page.goto(browserUse.args.child);
+         await page.evaluate(url => { setTimeout(() => { location.href = url; }, 300); }, browserUse.args.form);
+         const name = await page.waitForFunction(s => document.querySelector(s)?.id, '#submit');
+         let error;
+         try { await page.waitForFunction(() => false, undefined, {timeout: 300}); } catch (e) { error = [e.reason, e.message]; }
+         let thrown;
+         try { await page.waitForFunction(() => { throw new Error('boom'); }); } catch (e) { thrown = e.message; }
+         return {name, error, thrown};",
+        json!({"child": site.url("/child"), "form": site.url("/form")}),
+    )
+    .await
+    .unwrap()
+    .result;
+    assert_eq!(done["name"], "submit", "{done}");
+    assert_eq!(done["error"][0], "timeout", "{done}");
+    assert!(done["error"][1].as_str().unwrap().contains("/form"), "{done}");
+    assert!(done["thrown"].as_str().unwrap().contains("boom"), "{done}");
+    close(slot).await;
+}
