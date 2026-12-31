@@ -1068,7 +1068,9 @@ mod tests {
     fn the_cursor_stays_hidden_while_nothing_can_be_typed() {
         let frame = refresh_frame(&["a".into()], &["b".into()], false);
         assert_eq!(TurnProgress::new(true).with_cursor(&frame), frame);
-        let work = TurnProgress::for_work();
+        // Without a terminal `for_work` gives nothing, so set what it sets.
+        let mut work = TurnProgress::new(true);
+        work.hide_cursor = true;
         let hidden = work.with_cursor(&frame);
         assert!(hidden.starts_with("\x1b[?25l") && !hidden.contains("\x1b[?25h"));
         assert_eq!(work.with_cursor(""), "");
