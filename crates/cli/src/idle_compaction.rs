@@ -229,11 +229,7 @@ impl IdleCompaction {
     /// or the session is no longer idle. If compaction already finished right
     /// before submission, delivers its notice so the turn uses the compacted
     /// context seamlessly.
-    pub fn cancel_or_drain(
-        &mut self,
-        session: &Session,
-        input: Option<&TerminalInput>,
-    ) {
+    pub fn cancel_or_drain(&mut self, session: &Session, input: Option<&TerminalInput>) {
         let Some(mut in_flight) = self.in_flight.take() else {
             return;
         };

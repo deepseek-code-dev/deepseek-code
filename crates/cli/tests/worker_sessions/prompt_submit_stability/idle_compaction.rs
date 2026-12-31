@@ -150,7 +150,8 @@ async fn a_waiting_prompt_compacts_once_and_keeps_text_typed_meanwhile() {
         "a running clock above the draft",
         |rows| {
             let at = |text: &str| rows.iter().position(|row| row.contains(text));
-            let clock = at("Compacting idle conversation… (").filter(|row| !rows[*row].contains("(0s)"));
+            let clock =
+                at("Compacting idle conversation… (").filter(|row| !rows[*row].contains("(0s)"));
             matches!((clock, at("sending a message cancels it"), at("next step")),
                 (Some(clock), Some(hint), Some(draft)) if hint == clock + 1 && hint < draft)
         },
@@ -172,7 +173,9 @@ async fn a_waiting_prompt_compacts_once_and_keeps_text_typed_meanwhile() {
                 && screen.contains("⎿  /config → Idle compaction turns this off")
                 && !screen.contains("Compacting idle conversation")
                 && rows.iter().any(|row| row.contains("IDLE_SUMMARY"))
-                && rows.iter().any(|row| row.contains('❯') && row.contains("next step"))
+                && rows
+                    .iter()
+                    .any(|row| row.contains('❯') && row.contains("next step"))
         },
         |_| {},
     )
