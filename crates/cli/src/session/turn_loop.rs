@@ -401,7 +401,13 @@ impl Session {
     pub(crate) async fn execute_queued(&self, cli: &Cli, item: deepseek_code_core::services::input_queue::QueueItem, input: &mut Option<TerminalInput>) -> Result<()> {
         let (prompt, _) =
             deepseek_code_core::db::message_repo::prepare_user_message(&item.content)?;
-        if item.prompt_origin == "task_notification"
+        // `dcl sessions send` and input left over from a finished turn come this
+        // way. Like typed input, they take up a paused goal again.
+        let typed = item.prompt_origin == "typed";
+        if typed {
+            deepseek_code_core::services::session_goals::begin_input(&self.store.db, &self.id)?;
+        }
+        if (typed || item.prompt_origin == "task_notification")
             && deepseek_code_core::services::session_goals::active(&self.store.db, &self.id)?
                 .is_some_and(|g| g.state == "active")
         {

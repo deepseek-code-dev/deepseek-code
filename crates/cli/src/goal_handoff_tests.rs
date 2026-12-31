@@ -142,6 +142,24 @@ async fn terminal_task_notifications_wake_once_without_starting_a_new_goal_run()
         assert_eq!(seen.len(), i + 1);
         assert!(seen[i].to_string().contains(&format!("build-{i}")));
     }
+    // A paused goal ignores reports. A queued message takes it up again, as a
+    // typed one does.
+    goals::pause(&session.store.db, &session.id, &goal.id, "connection lost")?;
+    for (origin, state) in [
+        (QueueOrigin::TaskNotification, "paused"),
+        (QueueOrigin::User, "active"),
+    ] {
+        let shard = session.selected_session()?;
+        shard.enqueue_cli_input(origin, "please continue")?;
+        let item = shard
+            .queue_items()?
+            .into_iter()
+            .find(|item| item.state == deepseek_code_core::services::input_queue::QueueState::Queued)
+            .unwrap();
+        session.dispatch_input(&cli, item, &mut None).await?;
+        let current = goals::active(&session.store.db, &session.id)?.unwrap();
+        assert_eq!(current.state, state);
+    }
     server.abort();
     session.close().await
 }
