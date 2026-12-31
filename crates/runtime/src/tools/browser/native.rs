@@ -1201,6 +1201,16 @@ fn compact(reply: &Value) -> String {
         lines.push(format!("{outcome}{reason}: {step}{message}"));
         if outcome == "OUTCOME_UNKNOWN" {
             lines.push("Do not retry. Verify the result on the page first.".into());
+        } else if let Some(done) = data["failedStep"]["completed_steps"]
+            .as_u64()
+            .or_else(|| data["steps"].as_u64())
+            .filter(|done| *done > 0)
+        {
+            // Without this the model cannot tell whether to start over.
+            lines.push(format!(
+                "{done} page {} before the error. Continue from the page as it is now.",
+                if done == 1 { "step ran" } else { "steps ran" }
+            ));
         }
     }
     if let Some(logs) = data["logs"].as_array().filter(|l| !l.is_empty()) {
@@ -1351,6 +1361,25 @@ impl super::CheckOrigin for Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_tells_how_many_steps_the_page_already_took() {
+        let failed = |data: Value| compact(&json!({"ok": false, "msg": "Error: bad option", "data": data}));
+        // The script threw between two actions.
+        let thrown = failed(json!({"outcome": "FAILED", "steps": 3}));
+        assert!(thrown.starts_with("FAILED: Error: bad option\n3 page steps ran before the error."), "{thrown}");
+        let step = json!({"method": "click", "reason": "not_found", "failed_step": 2, "completed_steps": 1});
+        let missing = failed(json!({"outcome": "NOT_DISPATCHED", "steps": 2, "failedStep": step}));
+        assert!(missing.contains("\n1 page step ran before the error."), "{missing}");
+        let first = json!({"method": "click", "reason": "not_found", "failed_step": 1, "completed_steps": 0});
+        for data in [
+            json!({"outcome": "FAILED", "steps": 0}),
+            json!({"outcome": "NOT_DISPATCHED", "steps": 1, "failedStep": first}),
+            json!({"outcome": "OUTCOME_UNKNOWN", "steps": 2}),
+        ] {
+            assert!(!failed(data.clone()).contains("before the error"), "{data}");
+        }
+    }
 
     fn files(root: &Path) -> Vec<String> {
         fn walk(dir: &Path, out: &mut Vec<String>) {
