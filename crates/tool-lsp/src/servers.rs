@@ -277,19 +277,33 @@ pub fn locate(language: &Language, workspace: &Path) -> Option<Launch> {
     if language.id == "java" {
         return jdtls_launch(&root, workspace);
     }
+    if matches!(language.id, "typescript" | "vue") && !has_tsserver(&root, workspace) {
+        return None;
+    }
     managed_executable(&root, language).map(|command| Launch {
         command,
         args: args(),
     })
 }
 
+/// TypeScript 7 has no lib/tsserver.js, which both servers run. An install that
+/// got version 7 counts as missing, so the usual hint replaces it.
+fn has_tsserver(root: &Path, workspace: &Path) -> bool {
+    [root.join("node"), workspace.to_path_buf()]
+        .iter()
+        .any(|dir| {
+            dir.join("node_modules/typescript/lib/tsserver.js")
+                .is_file()
+        })
+}
+
 /// Packages installed with npm for languages served by Node.js servers.
 fn npm_packages(language: &Language) -> Option<&'static [&'static str]> {
     match language.id {
-        "typescript" => Some(&["typescript", "typescript-language-server"]),
+        "typescript" => Some(&["typescript@6", "typescript-language-server"]),
         "html" | "css" => Some(&["vscode-langservers-extracted"]),
         // Version 3 only works through a TypeScript server plugin.
-        "vue" => Some(&["typescript", "@vue/language-server@2"]),
+        "vue" => Some(&["typescript@6", "@vue/language-server@2"]),
         _ => None,
     }
 }
@@ -312,11 +326,13 @@ pub fn initialization_options(language: &Language) -> Option<Value> {
     let managed = install_dir()
         .ok()
         .map(|root| root.join("node/node_modules/typescript/lib"));
-    let tsdk = managed.filter(|path| path.is_dir()).or_else(|| {
-        // A global tsc lives at <prefix>/node_modules/typescript/bin/tsc.
-        let tsc = find_on_path("tsc")?.canonicalize().ok()?;
-        Some(tsc.parent()?.parent()?.join("lib")).filter(|path| path.is_dir())
-    })?;
+    let tsdk = managed
+        .filter(|path| path.join("tsserver.js").is_file())
+        .or_else(|| {
+            // A global tsc lives at <prefix>/node_modules/typescript/bin/tsc.
+            let tsc = find_on_path("tsc")?.canonicalize().ok()?;
+            Some(tsc.parent()?.parent()?.join("lib")).filter(|path| path.is_dir())
+        })?;
     Some(json!({"typescript": {"tsdk": tsdk.to_string_lossy()}, "vue": {"hybridMode": false}}))
 }
 
@@ -358,9 +374,9 @@ pub fn install_hint(language: &Language) -> String {
     match language.id {
         "rust" => "rustup component add rust-analyzer".into(),
         "python" => "pip install --user python-lsp-server".into(),
-        "typescript" => "npm install -g typescript typescript-language-server".into(),
+        "typescript" => "npm install -g typescript@6 typescript-language-server".into(),
         "html" | "css" => "npm install -g vscode-langservers-extracted".into(),
-        "vue" => "npm install -g typescript @vue/language-server@2".into(),
+        "vue" => "npm install -g typescript@6 @vue/language-server@2".into(),
         "go" => "go install golang.org/x/tools/gopls@latest".into(),
         "cpp" if cfg!(windows) => "winget install LLVM.LLVM".into(),
         "cpp" if cfg!(target_os = "macos") => "brew install llvm (or xcode-select --install)".into(),
@@ -376,9 +392,9 @@ pub fn install_description(language: &Language) -> String {
     match language.id {
         "rust" => "runs `rustup component add rust-analyzer`".into(),
         "python" => "creates a Python virtual environment and installs python-lsp-server from PyPI".into(),
-        "typescript" => "installs typescript and typescript-language-server from npm".into(),
+        "typescript" => "installs typescript@6 and typescript-language-server from npm".into(),
         "html" | "css" => "installs vscode-langservers-extracted (HTML, CSS, SCSS and Less servers) from npm".into(),
-        "vue" => "installs typescript and @vue/language-server@2 from npm".into(),
+        "vue" => "installs typescript@6 and @vue/language-server@2 from npm".into(),
         "go" => "runs `go install golang.org/x/tools/gopls@latest`".into(),
         "csharp" => "runs `dotnet tool install csharp-ls` into the managed directory; needs the .NET SDK".into(),
         "java" => "downloads Red Hat's Java language support from open-vsx.org (about 140 MB: jdtls plus its own Java runtime)".into(),

@@ -123,3 +123,86 @@ fn project_summary_names_only_languages_in_use_and_respects_plugins() {
     assert!(text.find("Python") < text.find("C#"), "{text}");
     assert!(!text.contains("Go ") && !text.contains("Rust"), "{text}");
 }
+
+#[test]
+fn a_typescript_without_tsserver_counts_as_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let lib = |dir: &Path| dir.join("node_modules/typescript/lib");
+    let managed = lib(&root.path().join("node"));
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("tsc.js"), "").unwrap();
+    assert!(!has_tsserver(root.path(), workspace.path()));
+    // The project's own TypeScript is enough for the server.
+    std::fs::create_dir_all(lib(workspace.path())).unwrap();
+    std::fs::write(lib(workspace.path()).join("tsserver.js"), "").unwrap();
+    assert!(has_tsserver(root.path(), workspace.path()));
+    std::fs::write(managed.join("tsserver.js"), "").unwrap();
+    assert!(has_tsserver(root.path(), root.path()));
+    for id in ["typescript", "vue"] {
+        assert!(npm_packages(by_id(id).unwrap())
+            .unwrap()
+            .contains(&"typescript@6"));
+    }
+}
+
+/// Upgrades a managed install that got TypeScript 7, then queries both servers.
+#[tokio::test]
+#[ignore = "downloads from npm; needs no typescript-language-server on PATH"]
+async fn live_npm_install_replaces_typescript_7_and_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let npm = find_on_path("npm").unwrap();
+    let prefix = root.path().join("node").to_string_lossy().into_owned();
+    run(
+        &npm,
+        &[
+            "install",
+            "--prefix",
+            &prefix,
+            "typescript@7",
+            "typescript-language-server",
+        ],
+        &[],
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("a.js"),
+        "function total(a) { return a; }\ntotal(1);\ntotal(2);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("b.vue"),
+        "<script setup lang=\"ts\">\nconst count = 1;\nconsole.log(count);\n</script>\n<template>{{ count }}</template>\n",
+    )
+    .unwrap();
+    // Names in a template are resolved only when the project has vue itself.
+    let project = workspace.path().to_string_lossy().into_owned();
+    run(
+        &npm,
+        &["install", "--prefix", &project, "vue@3"],
+        &[],
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    INSTALL_DIR
+        .scope(Some(root.path().to_path_buf()), async {
+            let typescript = by_id("typescript").unwrap();
+            assert!(locate(typescript, workspace.path()).is_none());
+            for (id, file, line, character) in [("typescript", "a.js", 1, 10), ("vue", "b.vue", 2, 7)] {
+                install(by_id(id).unwrap(), &|_| {}).await.unwrap();
+                let result = crate::execute(
+                    json!({"operation":"findReferences","filePath":file,"line":line,"character":character,"timeout_secs":60}),
+                    &workspace.path().to_string_lossy(),
+                )
+                .await
+                .unwrap();
+                println!("{id}: {result}");
+                assert!(result["result"].as_array().is_some_and(|found| found.len() == 3), "{result}");
+            }
+        })
+        .await;
+}
