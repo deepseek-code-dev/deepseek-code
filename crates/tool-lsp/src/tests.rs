@@ -441,6 +441,33 @@ fn rust_defaults_avoid_compilation_but_allow_reload() {
 }
 
 #[test]
+fn only_default_rust_workspace_searches_start_primed() {
+    let defaults = servers::initialization_options(servers::by_id("rust").unwrap()).unwrap();
+    let options = |operation: &str, options: &Value, low_memory: bool| {
+        let input = json!({"server":"rust-analyzer","language_id":"rust","operation":operation,"initialization_options":options});
+        session::startup_options(&input, low_memory)
+    };
+    for operation in [
+        "findReferences",
+        "goToImplementation",
+        "incomingCalls",
+        "workspaceSymbol",
+    ] {
+        let mut primed = options(operation, &defaults, false);
+        assert_eq!(primed["cachePriming"]["enable"], true, "{operation}");
+        assert!((1..=4).contains(&primed["cachePriming"]["numThreads"].as_u64().unwrap()));
+        primed["cachePriming"] = defaults["cachePriming"].clone();
+        assert_eq!(primed, defaults);
+        assert_eq!(options(operation, &defaults, true), defaults);
+    }
+    for operation in ["goToDefinition", "hover", "documentSymbol", "diagnostics"] {
+        assert_eq!(options(operation, &defaults, false), defaults);
+    }
+    let custom = json!({"cachePriming":{"enable":false}});
+    assert_eq!(options("findReferences", &custom, false), custom);
+}
+
+#[test]
 fn plugin_rust_analyzer_inherits_defaults_unless_overridden() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_str().unwrap();
@@ -613,14 +640,15 @@ async fn installed_rust_analyzer_resolves_external_call() {
         .unwrap()
         .parse()
         .unwrap();
-    for operation in [
-        "documentSymbol",
-        "goToDefinition",
-        "findReferences",
-        "hover",
-    ] {
-        let input = json!({"filePath":file,"operation":operation,"line":line,"character":character,"reuse":operation!="hover"});
+    // Name one operation to time it on a cold server.
+    let operations = std::env::var("LSP_TEST_OPERATIONS")
+        .unwrap_or("documentSymbol,goToDefinition,findReferences,hover".into());
+    let last = operations.split(',').count() - 1;
+    for (index, operation) in operations.split(',').enumerate() {
+        let input = json!({"filePath":file,"operation":operation,"line":line,"character":character,"reuse":index!=last});
+        let start = std::time::Instant::now();
         let reply = execute(input, &cwd).await.unwrap();
+        eprintln!("{operation} took {} ms", start.elapsed().as_millis());
         if operation != "documentSymbol" {
             assert_eq!(reply["complete"], true, "{reply}");
         }

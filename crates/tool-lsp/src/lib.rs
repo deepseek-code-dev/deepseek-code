@@ -78,6 +78,16 @@ struct Runtime {
 }
 fn runtime() -> &'static Arc<Runtime> {
     static RUNTIME: OnceLock<Arc<Runtime>> = OnceLock::new();
+    // Tests share this pool; at the normal limit they would evict each other's
+    // idle servers. Tests of the limits themselves make their own runtime.
+    #[cfg(test)]
+    return RUNTIME.get_or_init(|| {
+        let mut runtime = Runtime::default();
+        runtime.limits.max = 64;
+        runtime.limits.slots = tokio::sync::Semaphore::new(64);
+        Arc::new(runtime)
+    });
+    #[cfg(not(test))]
     RUNTIME.get_or_init(Default::default)
 }
 fn pool() -> &'static tokio::sync::Mutex<Pool> {

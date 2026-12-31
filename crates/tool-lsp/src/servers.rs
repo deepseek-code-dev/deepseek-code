@@ -320,6 +320,16 @@ pub fn initialization_options(language: &Language) -> Option<Value> {
     Some(json!({"typescript": {"tsdk": tsdk.to_string_lossy()}, "vue": {"hybridMode": false}}))
 }
 
+/// Default options for a rust-analyzer started by a search of the whole
+/// workspace. Such a search computes every crate's names anyway, but on one
+/// thread; priming does the same work in parallel first. Other queries need
+/// only a few crates, so they start without it and stay small.
+pub(super) fn primed(mut options: Value) -> Value {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    options["cachePriming"] = json!({"enable":true,"numThreads":(cores / 4).clamp(1, 4)});
+    options
+}
+
 /// Resolves a configured or requested server command. Known servers that are
 /// missing from PATH fall back to a managed install; others are left as given.
 pub fn resolve_command(command: &str, workspace: &Path) -> Option<Launch> {

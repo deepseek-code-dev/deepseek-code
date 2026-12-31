@@ -78,33 +78,47 @@ async fn probe(path: &Path, workspace: &Path, args: &[&str]) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{io::Write, process::Command};
+
+    /// Another process writes the file: a server started by a parallel test
+    /// could inherit our open handle, and Linux refuses to run a file that is
+    /// open for writing (ETXTBSY).
+    fn script(path: &Path, text: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 700 \"$0\""])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[tokio::test]
     async fn rustup_which_diagnoses_shadowing_without_rejecting_standalone_servers() {
         let dir = tempfile::tempdir().unwrap();
         let analyzer = dir.path().join("rust-analyzer");
         let rustup = dir.path().join("rustup");
-        fs::write(
+        script(
             &analyzer,
             "#!/bin/sh\necho 'unknown binary rust-analyzer' >&2\nexit 1\n",
-        )
-        .unwrap();
-        fs::write(
+        );
+        script(
             &rustup,
             "#!/bin/sh\ntest \"$*\" = 'which rust-analyzer' && test \"$RUSTUP_AUTO_INSTALL\" = 0\n",
-        )
-        .unwrap();
-        for path in [&analyzer, &rustup] {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let error = rust_health(&analyzer, dir.path(), Some(&rustup))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("first on PATH"));
         assert!(!error.to_string().contains("lsp install"));
-        fs::write(&rustup, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::write(&analyzer, "#!/bin/sh\ntest \"$1\" = --version\n").unwrap();
+        script(&rustup, "#!/bin/sh\nexit 1\n");
+        script(&analyzer, "#!/bin/sh\ntest \"$1\" = --version\n");
         rust_health(&analyzer, dir.path(), Some(&rustup))
             .await
             .unwrap();
@@ -114,15 +128,14 @@ mod tests {
     async fn rustup_shim_is_not_ready_and_stderr_is_bounded_and_redacted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rust-analyzer");
-        fs::write(&path, "#!/bin/sh\necho 'unknown binary rust-analyzer private-marker' >&2\nhead -c 1000000 /dev/zero >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        script(&path, "#!/bin/sh\necho 'unknown binary rust-analyzer private-marker' >&2\nhead -c 1000000 /dev/zero >&2\nexit 1\n");
         let err = rust_health(&path, dir.path(), None)
             .await
             .unwrap_err()
             .to_string();
         assert_eq!(err, crate::servers::RUST_ANALYZER_MISSING);
         assert!(!err.contains("private-marker") && err.len() < 300);
-        fs::write(&path, "#!/bin/sh\ntest \"$1\" = --version\n").unwrap();
+        script(&path, "#!/bin/sh\ntest \"$1\" = --version\n");
         rust_version(&path, dir.path()).await.unwrap();
     }
 }

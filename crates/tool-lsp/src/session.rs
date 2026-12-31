@@ -95,6 +95,37 @@ pub(super) async fn execute_in(
     Ok(result)
 }
 
+fn searches_workspace(input: &Value) -> bool {
+    matches!(
+        input["operation"].as_str(),
+        Some(
+            "findReferences"
+                | "references"
+                | "goToImplementation"
+                | "incomingCalls"
+                | "workspaceSymbol"
+        )
+    )
+}
+
+/// What to start the server with. The pool key keeps the original options, so
+/// later queries of any kind reuse this server. Explicit options are kept.
+pub(super) fn startup_options(input: &Value, low_memory: bool) -> Value {
+    let options = input
+        .get("initialization_options")
+        .cloned()
+        .unwrap_or(json!({}));
+    let defaults = || servers::by_id("rust").and_then(servers::initialization_options);
+    if !low_memory
+        && is_rust_analyzer(input)
+        && searches_workspace(input)
+        && defaults().as_ref() == Some(&options)
+    {
+        return servers::primed(options);
+    }
+    options
+}
+
 pub(super) fn request_timeout_secs(input: &Value) -> Result<u64> {
     if let Some(value) = input.get("timeout_secs") {
         return value
@@ -104,18 +135,7 @@ pub(super) fn request_timeout_secs(input: &Value) -> Result<u64> {
     }
     // With eager cache priming disabled, rust-analyzer can spend more than
     // 30s resolving workspace-wide uses *after* it reports quiescence.
-    if is_rust_analyzer(input)
-        && matches!(
-            input["operation"].as_str(),
-            Some(
-                "findReferences"
-                    | "references"
-                    | "goToImplementation"
-                    | "incomingCalls"
-                    | "workspaceSymbol"
-            )
-        )
-    {
+    if is_rust_analyzer(input) && searches_workspace(input) {
         Ok(90)
     } else {
         Ok(30)
@@ -606,7 +626,7 @@ async fn start_server(
         ..Default::default()
     };
     let initialize = async {
-        send(&mut writer,&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":std::process::id(),"rootUri":root_uri.as_str(),"clientInfo":{"name":"deepseek-code"},"initializationOptions":input.get("initialization_options").cloned().unwrap_or(json!({})),"capabilities":{"window":{"workDoneProgress":true},"experimental":{"serverStatusNotification":true},"general":{"positionEncodings":["utf-16"]},"textDocument":{"diagnostic":{},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{}},"workspace":{"applyEdit":false,"configuration":true,"workspaceFolders":true}},"workspaceFolders":state.workspace_folders}})).await?;
+        send(&mut writer,&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":std::process::id(),"rootUri":root_uri.as_str(),"clientInfo":{"name":"deepseek-code"},"initializationOptions":startup_options(input, runtime().limits.low_memory()),"capabilities":{"window":{"workDoneProgress":true},"experimental":{"serverStatusNotification":true},"general":{"positionEncodings":["utf-16"]},"textDocument":{"diagnostic":{},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{}},"workspace":{"applyEdit":false,"configuration":true,"workspaceFolders":true}},"workspaceFolders":state.workspace_folders}})).await?;
         let initialized = response(&mut reader, &mut writer, 1, &mut state).await?;
         // A semantic response can precede the first serverStatus notification.
         if initialized["serverInfo"]["name"] == "rust-analyzer" {
