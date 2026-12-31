@@ -118,7 +118,18 @@ dcl 自己的会话进程，以及用户在终端里主动使用的外部编辑�
 
 ## 语音
 
-使用原生 CPAL 麦克风采集（Windows WASAPI），把 PCM 编码为 WAV；文件输入支持 WAV、WebM、Ogg、MP3、MP4/M4A。识别走 **OpenAI-compatible 音频转写 multipart API**，不会向聊天 API 发送音频占位字符串。后端必须提供 `file`、`model`、`response_format=json` 接口并返回 `{"text":"..."}`；可部署自己的兼容 STT 服务。没有配置后端或凭据时明确报错，不自动连接付费服务。
+本地转写不需要 API 密钥。首次配置 `local` 默认 TinyASR（约 75 MB），已有本地配置省略 `--model` 时保留当前引擎。只在显式配置时检查并下载缺失或损坏的权重，全部成功才保存；识别不会联网或回退到远端。文件需为 16 位 PCM WAV，8–192 kHz，可多声道。麦克风使用原生 CPAL 采集并编码为 WAV。
+
+```sh
+dcl voice-config local --model tinyasr --language auto
+dcl voice --file recording.wav
+dcl voice-config local --language zh
+dcl voice-config local --model whisper --language en
+```
+
+`--language` 可选 `auto`（默认）、`zh`、`en`。TinyASR 在明显的语音停顿处分段，自动模式每段只选一种语言，不保证句内英文专名正确。Whisper Small（约 190 MB）在本次小样本的英文词错误率更低。见[模型、实时接口和对比实测](local-asr.md)。
+
+**远程转写会上传音频**，支持 WAV、WebM、Ogg、MP3、MP4/M4A。仅在指定 OpenAI-compatible 音频转写地址时使用 multipart API；后端须接受 `file`、`model`、`response_format=json` 并返回 `{"text":"..."}`。缺少配置或凭据时明确报错，不自动连接付费服务。
 
 ```powershell
 $env:VOICE_API_KEY = '<audio backend credential>'
@@ -131,7 +142,7 @@ dcl --resume <session-id> voice --file D:\audio\recording.wav --send
 
 `--push-to-talk`（兼容 `-p`）以 Enter 开始/停止一段录音；`--continuous` 连续采集多个片段，`/exit` 退出。`--send` 将识别文本交给同一个共享引擎会话；不指定时输出 JSON 转写结果。Ctrl+C 取消采集或转写，采集线程退出并释放设备。录音/文件上限 25 MiB；转写请求超时 120 秒。原生音频依赖已包含在 CLI 构建中；Linux 构建需 ALSA 开发库，macOS 使用 CoreAudio，两平台尚未验收。
 
-Desktop 在「设置 → 服务与团队」配置地址、模型及凭据（系统安全存储或宿主环境变量，失败不会降级写入配置文件），再点聊天输入框麦克风。MediaRecorder 采集真实音频，每段最多 60 秒；停止后释放设备，再转写。支持编辑结果、继续录音、使用文本和取消。关闭面板或组件卸载会释放麦克风并取消转写。Windows 原生麦克风采集/再次打开已测试；WebView2 的真实权限交互和真实 STT 识别仍需验收。
+Desktop 在「设置 → 服务与团队」勾选本地，选择 TinyASR 或 Whisper Small 和语言，点击下载并保存。选择远程时配置地址、模型及凭据（系统安全存储或宿主环境变量，失败不会降级写入配置文件）。再点聊天输入框麦克风，每段最多 60 秒；停止后释放设备，再转写。支持编辑结果、继续录音、使用文本和取消。关闭面板或组件卸载会释放麦克风并取消转写。
 
 ## 团队同步与服务宿主
 

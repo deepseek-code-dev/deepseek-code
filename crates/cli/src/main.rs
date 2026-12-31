@@ -134,7 +134,6 @@ mod tool_settings;
 mod voice;
 mod watch;
 mod worker_binding;
-use deepseek_code_core::db::session_store::GlobalSetting;
 use deepseek_code_core::native_engine::session_binding::store as binding_store;
 mod worker_frontend;
 mod workflow_commands;
@@ -1118,30 +1117,14 @@ async fn run(cli: &mut Cli) -> Result<()> {
             credential,
             language,
         }) => {
-            let context = services::context(&paths)?;
-            use deepseek_code_core::services::voice as speech;
-            let local = endpoint == "local";
-            let config = speech::VoiceConfig {
-                endpoint: endpoint.clone(),
-                model: if local {
-                    speech::MODEL.into()
-                } else {
-                    model.clone()
-                },
-                credential: if local {
-                    String::new()
-                } else {
-                    credential.clone()
-                },
-                language: language.clone(),
-            };
-            config.validate()?;
-            if local {
-                eprintln!("Checking local Whisper model (downloads 190 MB if missing)…");
-                speech::install(&paths).await?;
-            }
-            context.save_global_setting(GlobalSetting::MachinePreference("voice"), &config)?;
-            return services::print(&config);
+            return voice::configure(
+                &services::context(&paths)?,
+                endpoint,
+                model.as_deref(),
+                credential,
+                language.clone(),
+            )
+            .await;
         }
         Some(Commands::Voice {
             file,

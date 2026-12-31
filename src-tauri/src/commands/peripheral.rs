@@ -57,16 +57,18 @@ pub async fn peripheral_command(
 
 /// Native only: do not expose model installation to remote Bridge clients.
 #[tauri::command]
-pub async fn voice_setup_local(app: tauri::AppHandle, language: String) -> Result<(), String> {
+pub async fn voice_setup_local(
+    app: tauri::AppHandle,
+    language: String,
+    model: Option<String>,
+) -> Result<(), String> {
     let context = context(&app).map_err(|e| e.to_string())?;
-    let config = voice::VoiceConfig {
-        endpoint: "local".into(),
-        model: voice::MODEL.into(),
-        credential: String::new(),
-        language: Some(language),
-    };
-    config.validate().map_err(|e| e.to_string())?;
-    voice::install(&context.paths)
+    // Clients predating the model selector only offer Whisper.
+    let config =
+        voice::VoiceConfig::local(model.as_deref().unwrap_or(voice::MODEL), Some(language))
+            .map_err(|e| e.to_string())?;
+    config
+        .install(&context.paths)
         .await
         .map_err(|e| e.to_string())?;
     context
@@ -103,6 +105,14 @@ pub fn peripheral_credential_delete(app: tauri::AppHandle, name: String) -> Resu
         .map_err(|e| e.to_string())
 }
 
+fn local_job_prefix(config: &voice::VoiceConfig) -> String {
+    format!(
+        "local-{}-{}-",
+        config.model,
+        config.language.as_deref().unwrap_or("auto")
+    )
+}
+
 #[tauri::command]
 pub fn voice_begin(
     app: tauri::AppHandle,
@@ -115,8 +125,15 @@ pub fn voice_begin(
             .context("请先在设置 → 服务与团队中配置音频转写后端")?;
         config.prepare(context.credentials.as_ref())?;
         #[cfg(mobile)]
-        anyhow::ensure!(config.is_local(), "Select local Whisper in voice settings first");
-        let prefix = if config.is_local() { "local-" } else { "" };
+        anyhow::ensure!(
+            config.is_local(),
+            "Select local recognition in voice settings first"
+        );
+        let prefix = if config.is_local() {
+            local_job_prefix(&config)
+        } else {
+            String::new()
+        };
         let id = format!("{prefix}{}", uuid::Uuid::new_v4());
         host.begin_voice_job(id.clone());
         Ok(id)
@@ -162,7 +179,11 @@ pub async fn voice_transcribe(
             .global_setting(GlobalSetting::MachinePreference("voice"))?
             .context("Voice backend is not configured")?;
         anyhow::ensure!(
-            config.is_local() == id.starts_with("local-"),
+            if config.is_local() {
+                id.starts_with(&local_job_prefix(&config))
+            } else {
+                !id.starts_with("local-")
+            },
             "Voice backend changed; record again"
         );
         tokio::select! {

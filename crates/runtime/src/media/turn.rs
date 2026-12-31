@@ -54,11 +54,21 @@ pub(crate) async fn scope<F: Future>(
     .await
 }
 
-pub(super) fn voice() -> Result<Option<crate::services::voice::VoiceConfig>> {
+pub(super) fn voice() -> Result<
+    Option<(
+        crate::services::voice::VoiceConfig,
+        crate::runtime::RuntimePaths,
+    )>,
+> {
     let Ok(Some(stores)) = TURN.try_with(|turn| turn.stores.clone()) else {
         return Ok(None);
     };
-    stores.global_preference(GlobalSetting::MachinePreference("voice"))
+    // The recording and its weights belong to the same account, even when the
+    // process default differs from this session's --data-dir.
+    let paths = crate::runtime::RuntimePaths::new(stores.data_dir().to_owned())?;
+    Ok(stores
+        .global_preference(GlobalSetting::MachinePreference("voice"))?
+        .map(|config| (config, paths)))
 }
 
 pub(super) fn progress(message: String) {

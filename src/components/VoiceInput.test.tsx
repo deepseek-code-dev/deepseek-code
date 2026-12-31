@@ -43,16 +43,18 @@ describe('audio recording lifecycle', () => {
     vi.stubGlobal('OfflineAudioContext', class {
       async decodeAudioData() { return {numberOfChannels: 2, length: 2, sampleRate: 16000, getChannelData: (i: number) => i ? [0, -1] : [1, -1]}; }
     });
-    vi.mocked(invoke).mockImplementation(async cmd => cmd === 'voice_begin' ? 'local-job' : '你好 hello');
+    vi.mocked(invoke).mockImplementation(async cmd => cmd === 'voice_begin' ? 'local-tinyasr-auto-job' : '你好 hello');
     const result = vi.fn();
     render(<VoiceInput isOpen onResult={result} onClose={vi.fn()} />);
     fireEvent.click(screen.getByText('开始录音'));
-    fireEvent.click(await screen.findByText('停止并转写'));
+    await screen.findByText('停止并转写');
+    expect(screen.getByRole('status')).toHaveTextContent('TinyASR');
+    fireEvent.click(screen.getByText('停止并转写'));
     await waitFor(() => expect(screen.getByLabelText('转写文本')).toHaveValue('你好 hello'));
     const [, raw, options] = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === 'voice_transcribe')!;
     const bytes = raw as Uint8Array;
     expect([...bytes.slice(44)]).toEqual([0, 64, 0, 128]);
-    expect(options).toEqual({headers:{'x-voice-id':'local-job','x-voice-mime':'audio/wav'}});
+    expect(options).toEqual({headers:{'x-voice-id':'local-tinyasr-auto-job','x-voice-mime':'audio/wav'}});
     expect(result).not.toHaveBeenCalled();
   });
   it.each([true, false])('does not offer recording on the web (secure: %s)', secure => {

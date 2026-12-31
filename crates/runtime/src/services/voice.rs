@@ -4,12 +4,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use deepseek_code_asr::Transcript;
-pub use deepseek_code_asr::MODEL;
-
-pub async fn install(paths: &crate::runtime::RuntimePaths) -> Result<()> {
-    deepseek_code_asr::install(&paths.layout().resources_dir("voice")).await
-}
+use deepseek_code_asr::{Engine, Transcript};
+pub use deepseek_code_asr::{MODEL, TINYASR};
 
 pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -21,6 +17,26 @@ pub struct VoiceConfig {
     pub language: Option<String>,
 }
 impl VoiceConfig {
+    pub fn local(model: &str, language: Option<String>) -> Result<Self> {
+        let config = Self {
+            endpoint: "local".into(),
+            model: if model == "whisper" { MODEL } else { model }.into(),
+            credential: String::new(),
+            language,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Called only by explicit local setup, before saving the new preference.
+    pub async fn install(&self, paths: &crate::runtime::RuntimePaths) -> Result<()> {
+        ensure!(self.is_local(), "Only local voice models can be installed");
+        self.validate()?;
+        Engine::from_model(&self.model)?
+            .install(&paths.layout().resources_dir("voice"))
+            .await
+    }
+
     pub fn is_local(&self) -> bool {
         self.endpoint == "local"
     }
@@ -35,7 +51,7 @@ impl VoiceConfig {
 
     pub fn validate(&self) -> Result<()> {
         if self.is_local() {
-            ensure!(self.model == MODEL, "Unsupported local speech model");
+            Engine::from_model(&self.model)?;
             ensure!(
                 matches!(self.language.as_deref(), None | Some("auto" | "zh" | "en")),
                 "Local voice language must be auto, zh or en"
@@ -75,7 +91,7 @@ pub async fn transcribe_with<D>(
         bytes,
         mime,
         false,
-        Some(&context.paths),
+        &context.paths,
     )
     .await?;
     Ok(result.text)
@@ -87,7 +103,7 @@ pub(crate) async fn request(
     bytes: Vec<u8>,
     mime: &str,
     timed: bool,
-    paths: Option<&crate::runtime::RuntimePaths>,
+    paths: &crate::runtime::RuntimePaths,
 ) -> Result<Transcript> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_AUDIO_BYTES,
@@ -104,21 +120,13 @@ pub(crate) async fn request(
     config.validate()?;
     if config.is_local() {
         ensure!(extension == "wav", "Local voice requires PCM WAV audio");
-        let fallback;
-        let paths = match paths {
-            Some(paths) => paths,
-            None => {
-                fallback =
-                    crate::runtime::RuntimePaths::new(crate::runtime::resolve_default_data_dir()?)?;
-                &fallback
-            }
-        };
-        return deepseek_code_asr::recognize(
-            &paths.layout().resources_dir("voice"),
-            bytes,
-            config.language.as_deref(),
-        )
-        .await;
+        return Engine::from_model(&config.model)?
+            .recognize(
+                &paths.layout().resources_dir("voice"),
+                bytes,
+                config.language.as_deref(),
+            )
+            .await;
     }
     let token = credentials.get(&config.credential)?;
     let client = reqwest::Client::builder()
@@ -191,14 +199,40 @@ mod tests {
             credential: String::new(),
             language: None,
         };
-        for lang in ["auto", "zh", "en"] {
-            config.language = Some(lang.into());
-            config.prepare(&NoSecrets).unwrap();
+        for model in [MODEL, TINYASR] {
+            config.model = model.into();
+            for lang in ["auto", "zh", "en"] {
+                config.language = Some(lang.into());
+                config.prepare(&NoSecrets).unwrap();
+            }
         }
         config.language = Some("bad".into());
         assert!(config.validate().is_err());
         config.language = None;
         config.model = "../untrusted".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn old_whisper_and_remote_preferences_keep_their_meaning() {
+        let old: VoiceConfig = serde_json::from_str(
+            r#"{"endpoint":"local","model":"ggml-small-q5_1.bin","credential":""}"#,
+        )
+        .unwrap();
+        old.validate().unwrap();
+        assert_eq!(Engine::from_model(&old.model).unwrap(), Engine::Whisper);
+        assert_eq!(
+            VoiceConfig::local("whisper", None).unwrap().model,
+            old.model
+        );
+        let remote = VoiceConfig {
+            endpoint: "https://example.com/v1/audio/transcriptions".into(),
+            model: TINYASR.into(),
+            credential: "VOICE_API_KEY".into(),
+            language: Some("fr".into()),
+        };
+        assert!(!remote.is_local());
+        remote.validate().unwrap();
+        assert!(VoiceConfig::local(TINYASR, Some("fr".into())).is_err());
     }
 }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/foundation", "crates/design-converter", "crates/toolscript", "crates/computer-use", "crates/computer-control", "crates/ocr-protocol", "crates/ocr-worker", "crates/im", "crates/core", "crates/platform", "crates/remote-host", "crates/users", "crates/server", "crates/cli", "src-tauri",
     "crates/headless", "crates/app-server-protocol", "crates/app-server", "crates/acp", "crates/tts", "crates/vault", "crates/embedded-python",
     "crates/runtime", "crates/browser-cdp", "crates/browser-use-rs", "crates/browser-fixtures", "crates/tool-lsp", "crates/cli-lite", "crates/tui", "crates/provider-config", "crates/provider-client",
-    "crates/dc-web", "crates/asr"]
+    "crates/dc-web", "crates/asr", "crates/tinyasr"]
 default-members = ["crates/core", "crates/runtime", "crates/cli"]
 exclude = ["legacy/claude-code-cli", "vendor/brush-core", "vendor/brush-parser", "vendor/crossterm", "vendor/rquickjs-sys"]
 
@@ -36,6 +36,10 @@ debug = 0
 
 [profile.test.package."*"]
 debug = 0
+
+# TinyASR's inference kernels are Rust (unlike Whisper's optimized native code).
+[profile.dev.package.tinyasr]
+opt-level = 2
 
 # The symbol table is about a fifth of dcl and dcd. Crash backtraces show only
 # addresses; for names build with CARGO_PROFILE_RELEASE_STRIP=false.

@@ -2,14 +2,16 @@
 name = "deepseek-code-asr"
 version.workspace = true
 edition.workspace = true
-description = "Local multilingual speech recognition with Whisper"
+description = "Offline speech recognition with TinyASR or Whisper"
 
 [dependencies]
 anyhow = "1"
+flate2 = "1"
 hound = "3.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tempfile = "3"
+tinyasr = { path = "../tinyasr" }
 tokio = { version = "1", features = ["fs", "io-util", "rt", "sync"] }
 whisper-rs = "0.16"

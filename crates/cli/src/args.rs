@@ -642,11 +642,12 @@ pub enum Commands {
         #[arg(long)]
         send: bool,
     },
-    /// Use `local` to install offline multilingual Whisper (~190 MB), or a remote URL.
+    /// Use `local` to install offline speech recognition, or a remote URL.
     VoiceConfig {
         endpoint: String,
-        #[arg(long, default_value = "whisper-1")]
-        model: String,
+        /// Local: tinyasr (~75 MB) or whisper (~190 MB). Remote: provider model (default whisper-1).
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long, default_value = "VOICE_API_KEY")]
         credential: String,
         /// Local: auto (default), zh, en. Remote: provider-specific language code.
@@ -1468,6 +1469,28 @@ pub enum PluginCommands {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_config_distinguishes_an_omitted_model_from_an_explicit_switch() {
+        use clap::Parser;
+        for model in [None, Some("tinyasr"), Some("whisper")] {
+            let mut args = vec!["dcl", "voice-config", "local", "--language", "zh"];
+            if let Some(name) = model {
+                args.extend(["--model", name]);
+            }
+            let cli = super::Cli::try_parse_from(args).unwrap();
+            let Some(super::Commands::VoiceConfig {
+                model: parsed,
+                language,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected voice-config");
+            };
+            assert_eq!(parsed.as_deref(), model);
+            assert_eq!(language.as_deref(), Some("zh"));
+        }
+    }
+
     #[test]
     fn alias_help_explains_the_interactive_command_and_optional_classifier() {
         use clap::Parser;

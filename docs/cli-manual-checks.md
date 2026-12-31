@@ -6,10 +6,11 @@
 
 ## 本地中英文语音
 
-1. 临时数据目录运行 `dcl voice-config local`，首次从 [whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small-q5_1.bin) 下载约 190 MB 到 `resources/voice`，验证 SHA-256 后才替换配置。构建需 CMake、C++ 和 libclang。可事先放入同名、同摘要的文件。离线再次配置应直接复用。
+1. 临时数据目录运行 `dcl voice-config local`，首次下载 TinyASR 的四个文件（约 75 MB）到 `resources/voice`。逐个验证压缩包和展开文件的大小与 SHA-256，全部通过后才替换配置。`--model whisper` 切换到约 190 MB 的 Whisper Small，再次只改语言应保留旧引擎。离线配置复用已验证文件。下载中 Ctrl+C、磁盘不足或损坏时应保留旧配置；下次可重试。构建需 CMake、C++ 和 libclang。
 2. 断网、无 API 凭据分别用 `dcl voice --file en.wav` 与 `dcl voice --file zh.wav` 转写中英文 16 位 PCM WAV。默认自动判断，不翻译。用 `dcl voice-config local --language zh` 或 `--language en` 固定语言，`--language auto` 恢复。损坏模型、静音、非 WAV 必须报错，不能回退至网络。
 3. `dcl voice --push-to-talk` 按回车开始和结束录音，Ctrl+C 取消；`--continuous` 连续输入。默认只打印文字，另加 `--send` 才发送转写文本。`dcl voice-config URL --model MODEL --credential ENV_NAME` 可切回远程。
 4. 在首帧有延迟的输入设备上，`Recording` 出现后立即按 Ctrl+C：退出码为 0，不出现 `Microphone returned no audio`，也不转写或发送。再次启动可正常录音。按 Enter 确认空录音仍应报错。
+5. 不用麦克风的实测见[本地 ASR](local-asr.md)。以 `--model tinyasr --language auto` 识别有停顿的中英拼接文件，检查语言顺序；再识别带英文词的中文句子，记录真实拼写。对长 WAV 在 `Transcribing…` 后按 Ctrl+C，不应输出迟到的文本；立即转写另一文件应可用。
 
 ## 怎样在真实终端里测
 

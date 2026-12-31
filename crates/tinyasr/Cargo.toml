@@ -1,0 +1,12 @@
+# DeepSeek Code: local Rust library only; see README.md for the upstream revision.
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+
+[features]
+default = ["std"]
+std = []

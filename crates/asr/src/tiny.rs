@@ -1,0 +1,361 @@
+use crate::weights::{EN, LID, VAD, ZH};
+use crate::{check_cancel, language, threads, Segment, Transcript, RATE};
+use anyhow::{ensure, Result};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use tinyasr::{lid, Event, Files, Models, Session, Transcription, Vad, VadState, Word};
+
+// Silero processes 32 ms at a time. Keep the consonants just before onset,
+// and don't change languages on short pauses within a phrase.
+const FRAME: usize = 512;
+const PRE_ROLL: usize = 6 * FRAME;
+const PAUSE: usize = 19 * FRAME;
+const LIVE_PREFIX: usize = 2 * RATE;
+const CHINESE: &str = "zh-Hans";
+
+#[derive(Default)]
+struct Activity {
+    state: VadState,
+    speaking: bool,
+    quiet: usize,
+}
+
+impl Activity {
+    /// True once per speech-to-silence transition, never on leading silence.
+    fn ended(&mut self, vad: &Vad, frame: &[f32]) -> bool {
+        let p = vad.chunk(&mut self.state, frame);
+        self.update(p)
+    }
+
+    fn update(&mut self, p: f32) -> bool {
+        if p >= 0.5 || (self.speaking && p > 0.35) {
+            self.speaking = true;
+            self.quiet = 0;
+        } else if self.speaking {
+            self.quiet += FRAME;
+            if self.quiet >= PAUSE {
+                self.speaking = false;
+                self.quiet = 0;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct Detector {
+    vad: Vad,
+    lid: lid::Model,
+}
+
+impl Detector {
+    fn load(dir: &Path, vad: &[u8], cancel: &AtomicBool) -> Result<Self> {
+        let vad = Vad::from_onnx(vad).map_err(anyhow::Error::msg)?;
+        let mut lid =
+            lid::Model::from_bytes(&LID.load(dir, cancel)?).map_err(anyhow::Error::msg)?;
+        lid.set_threads(threads());
+        Ok(Self { vad, lid })
+    }
+
+    fn choose(&self, audio: &[f32]) -> Result<&'static str> {
+        // Our VAD already isolated this utterance. Ask for the exact decoder codes.
+        match self.lid.detect(audio, &[CHINESE, "en"]) {
+            Some((code, _)) if code == CHINESE => Ok(CHINESE),
+            Some((code, _)) if code == "en" => Ok("en"),
+            _ => anyhow::bail!("Could not identify speech language"),
+        }
+    }
+}
+
+fn decoder(dir: &Path, vad: &[u8], lang: &str, cancel: &AtomicBool) -> Result<Models> {
+    let asset = if lang == CHINESE { ZH } else { EN };
+    let asr = asset.load(dir, cancel)?;
+    check_cancel(cancel)?;
+    let mut model = Models::load(Files { asr: &asr, vad }).map_err(anyhow::Error::msg)?;
+    // Require the exact writing system rather than accepting a base-language fallback.
+    ensure!(
+        model.langs().contains(&lang),
+        "Missing TinyASR language {lang}"
+    );
+    model.set_threads(threads());
+    Ok(model)
+}
+
+fn text(words: impl IntoIterator<Item = Word>, after_commit: bool) -> String {
+    let mut out = String::new();
+    for word in words {
+        if (after_commit || !out.is_empty()) && !word.join {
+            out.push(' ');
+        }
+        out.push_str(&word.text);
+    }
+    out
+}
+
+fn seconds(samples: usize) -> f64 {
+    samples as f64 / RATE as f64
+}
+
+pub(super) fn transcribe(
+    dir: &Path,
+    audio: &[f32],
+    lang: &str,
+    cancel: &AtomicBool,
+) -> Result<Transcript> {
+    let vad = VAD.load(dir, cancel)?;
+    let detector = (lang == "auto")
+        .then(|| Detector::load(dir, &vad, cancel))
+        .transpose()?;
+    // Single-language recordings need only one decoder. Reuse it across pauses.
+    let (mut zh, mut en) = (None, None);
+    let mut segments = Vec::new();
+    let mut decode = |start: usize, end: usize| -> Result<()> {
+        check_cancel(cancel)?;
+        let part = &audio[start..end];
+        let code = match &detector {
+            Some(d) => d.choose(part)?,
+            None if lang == "zh" => CHINESE,
+            None => "en",
+        };
+        let slot = if code == CHINESE { &mut zh } else { &mut en };
+        if slot.is_none() {
+            *slot = Some(decoder(dir, &vad, code, cancel)?);
+        }
+        check_cancel(cancel)?;
+        let model = slot.as_ref().unwrap();
+        let mut transcription =
+            Transcription::new(model, code, tinyasr::DEFAULT_BEAM).map_err(anyhow::Error::msg)?;
+        // Drain ready pieces between pushes to bound the decoder's audio window.
+        let mut chunks = part.chunks(RATE).peekable();
+        while let Some(chunk) = chunks.next() {
+            check_cancel(cancel)?;
+            transcription.push(chunk);
+            if chunks.peek().is_none() {
+                transcription.finish();
+            }
+            for words in transcription.by_ref() {
+                check_cancel(cancel)?;
+                if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                    segments.push(Segment {
+                        start: seconds(start) + first.start as f64,
+                        end: (seconds(start) + last.end as f64).min(seconds(end)),
+                        text: text(words, false),
+                    });
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Some(d) = &detector {
+        let mut activity = Activity::default();
+        let mut start = 0;
+        for (i, frame) in audio.chunks_exact(FRAME).enumerate() {
+            check_cancel(cancel)?;
+            let end = (i + 1) * FRAME;
+            if activity.ended(&d.vad, frame) {
+                decode(start, end)?;
+                start = end;
+            } else if !activity.speaking {
+                start = start.max(end.saturating_sub(PRE_ROLL));
+            }
+        }
+        if activity.speaking {
+            decode(start, audio.len())?;
+        }
+    } else {
+        decode(0, audio.len())?;
+    }
+    let text = segments
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    ensure!(!text.trim().is_empty(), "No speech was recognized");
+    Ok(Transcript { text, segments })
+}
+
+/// Shared read-only weights. Load once, then start a session on each speaker's
+/// worker thread. No microphone, runtime, or network is involved.
+pub struct TinyAsr {
+    detector: Detector,
+    zh: Models,
+    en: Models,
+}
+
+impl TinyAsr {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let cancel = AtomicBool::new(false);
+        let vad = VAD.load(dir, &cancel)?;
+        Ok(Self {
+            detector: Detector::load(dir, &vad, &cancel)?,
+            zh: decoder(dir, &vad, CHINESE, &cancel)?,
+            en: decoder(dir, &vad, "en", &cancel)?,
+        })
+    }
+
+    pub fn session(&self, lang: Option<&str>) -> Result<TinySession<'_>> {
+        Ok(TinySession {
+            models: self,
+            lang: language(lang)?,
+            activity: Activity::default(),
+            decoder: None,
+            frame: Vec::with_capacity(FRAME),
+            prefix: Vec::new(),
+            samples: 0,
+            probability: None,
+            committed: false,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StreamEvent {
+    /// Append to final text. Never revised.
+    Commit(String),
+    /// Replace the entire provisional suffix, including when empty.
+    Partial(String),
+    /// Pause or explicit finish. `at` is seconds from session start; the model
+    /// may not have reported a turn-end probability before the final flush.
+    Eou { at: f64, probability: Option<f32> },
+}
+
+/// Per-speaker state. Drop to discard unfinished speech without flushing it.
+pub struct TinySession<'a> {
+    models: &'a TinyAsr,
+    lang: &'static str,
+    activity: Activity,
+    decoder: Option<Session<'a>>,
+    frame: Vec<f32>,
+    prefix: Vec<f32>,
+    samples: usize,
+    probability: Option<f32>,
+    committed: bool,
+}
+
+impl TinySession<'_> {
+    /// Feed any number of mono 16 kHz samples. Invalid input consumes nothing.
+    pub fn push(&mut self, mut audio: &[f32]) -> Result<Vec<StreamEvent>> {
+        ensure!(
+            audio.iter().all(|s| (-1.0..=1.0).contains(s)),
+            "Expected finite PCM in [-1, 1]"
+        );
+        let mut output = Vec::new();
+        while !audio.is_empty() {
+            let (part, rest) = audio.split_at(audio.len().min(FRAME - self.frame.len()));
+            self.frame.extend_from_slice(part);
+            self.samples += part.len();
+            audio = rest;
+            if self.frame.len() == FRAME {
+                let end = self.activity.ended(&self.models.detector.vad, &self.frame);
+                self.feed(end, &mut output)?;
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn finish(mut self) -> Result<Vec<StreamEvent>> {
+        let mut output = Vec::new();
+        if self.activity.speaking {
+            self.feed(true, &mut output)?;
+        }
+        Ok(output)
+    }
+
+    fn feed(&mut self, end: bool, output: &mut Vec<StreamEvent>) -> Result<()> {
+        if let Some(session) = &mut self.decoder {
+            let events = session.push(&self.frame);
+            self.frame.clear();
+            self.events(events, output);
+        } else {
+            self.prefix.append(&mut self.frame);
+            if !end && !self.activity.speaking {
+                self.prefix
+                    .drain(..self.prefix.len().saturating_sub(PRE_ROLL));
+                return Ok(());
+            }
+            if !end && self.lang == "auto" && self.prefix.len() < LIVE_PREFIX {
+                return Ok(());
+            }
+            let code = match self.lang {
+                "auto" => self.models.detector.choose(&self.prefix)?,
+                "zh" => CHINESE,
+                _ => "en",
+            };
+            let model = if code == CHINESE {
+                &self.models.zh
+            } else {
+                &self.models.en
+            };
+            let mut session =
+                Session::new(model, code, Default::default()).map_err(anyhow::Error::msg)?;
+            self.events(session.push(&self.prefix), output);
+            self.prefix.clear();
+            self.decoder = Some(session);
+        }
+        if end {
+            let events = self.decoder.take().unwrap().finish();
+            self.events(events, output);
+            self.committed = false;
+            output.push(StreamEvent::Eou {
+                at: seconds(self.samples),
+                probability: self.probability.take(),
+            });
+        }
+        Ok(())
+    }
+
+    fn events(&mut self, events: Vec<Event>, output: &mut Vec<StreamEvent>) {
+        for event in events {
+            match event {
+                Event::Commit(words) => {
+                    let chunk = text(words, self.committed);
+                    self.committed |= !chunk.is_empty();
+                    output.push(StreamEvent::Commit(chunk));
+                }
+                Event::Partial { open, tail } => output.push(StreamEvent::Partial(text(
+                    open.into_iter().chain(tail),
+                    self.committed,
+                ))),
+                Event::Eou { p, .. } => self.probability = Some(p),
+                // No paragraph formatter is loaded.
+                Event::Replace(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sustained_pause_ends_a_turn_once() {
+        let mut activity = Activity::default();
+        assert!(!(0..40).any(|_| activity.update(0.1)));
+        assert!(!activity.update(0.9));
+        assert!(!(0..18).any(|_| activity.update(0.1)));
+        assert!(!activity.update(0.4)); // still speech by hysteresis
+        assert!(!(0..18).any(|_| activity.update(0.1)));
+        assert!(activity.update(0.1));
+        assert!(!(0..40).any(|_| activity.update(0.1)));
+        assert!(!activity.speaking);
+    }
+
+    #[test]
+    fn preserves_word_boundaries_without_spacing_chinese_characters() {
+        let word = |s: &str, join| Word {
+            text: s.into(),
+            join,
+            start: 0.,
+            end: 0.,
+        };
+        assert_eq!(text([word("你", false), word("好", true)], false), "你好");
+        assert_eq!(text([word("好", true)], true), "好");
+        assert_eq!(text([word("world", false)], true), " world");
+        assert_eq!(text([], true), "");
+        assert_eq!(
+            text([word("hello", false), word("world", false)], false),
+            "hello world"
+        );
+    }
+}

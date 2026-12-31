@@ -2568,11 +2568,13 @@ name = "deepseek-code-asr"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "hound",
  "reqwest 0.12.28",
  "serde",
  "sha2 0.10.9",
  "tempfile",
+ "tinyasr",
  "tokio",
  "whisper-rs",
 ]
@@ -10854,6 +10856,10 @@ checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
 dependencies = [
  "crunchy",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

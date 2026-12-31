@@ -5,6 +5,13 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 The crates in vendor/ keep their own licenses.
 
+TinyASR (crates/tinyasr) incorporates Rust inference code from
+https://github.com/dkaraush/tinyasr at c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+under the Apache License, Version 2.0. See crates/tinyasr/LICENSE and
+crates/tinyasr/README.md for the original license and local changes.
+Model files are not bundled. Local speech setup downloads TinyASR weights
+(Apache-2.0) and Silero VAD (https://github.com/snakers4/silero-vad, MIT).
+
 Versions published before 2026-12-25 were under the MIT License. Code from
 them keeps this notice:
 

@@ -7,7 +7,7 @@ const snapshot = {voice:null,team:{endpoint:'http://127.0.0.1:5000',team:'alpha'
 const action = (args: unknown) => (args as {request?: {action: string}})?.request?.action;
 beforeEach(() => {vi.unstubAllGlobals();vi.stubGlobal('__TAURI_INTERNALS__', {});vi.resetAllMocks();vi.mocked(invoke).mockImplementation(async (cmd,args) => cmd === 'peripheral_command' && action(args) === 'status' ? snapshot : {});});
 describe('shared service controls', () => {
-  it('selects local bilingual Whisper without staging a credential', async () => {
+  it('defaults new local settings to TinyASR and installs only on save', async () => {
     render(<ServicesSettings />);
     const toggle = screen.getByRole('checkbox', {name: /Whisper Small/});
     await waitFor(() => expect(toggle).toBeEnabled());
@@ -15,10 +15,30 @@ describe('shared service controls', () => {
     expect(screen.queryByLabelText('Voice credential')).toBeNull();
     const language = screen.getByRole('combobox', {name: 'Language'});
     expect(language).toHaveValue('auto');
+    expect(screen.getByRole('combobox', {name: 'Transcription model'})).toHaveValue('tinyasr');
     fireEvent.change(language, {target:{value:'zh'}});
-    fireEvent.click(screen.getByText(/Download .*190 MB/));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('voice_setup_local', {language:'zh'}));
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'voice_setup_local')).toBe(false);
+    fireEvent.click(screen.getByText(/Download .*75 MB/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('voice_setup_local', {model:'tinyasr',language:'zh'}));
     expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === 'peripheral_credential')).toBe(false);
+  });
+  it('preserves Whisper, reports a failed switch and lets the user retry', async () => {
+    const old = {endpoint:'local', model:'ggml-small-q5_1.bin', credential:'', language:'en'};
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === 'voice_setup_local' && (args as {model:string}).model === 'tinyasr') throw new Error('disk full');
+      return {...snapshot, voice:old};
+    });
+    render(<ServicesSettings />);
+    const model = await screen.findByRole('combobox', {name:'Transcription model'});
+    expect(model).toHaveValue(old.model);
+    expect(screen.getByRole('combobox', {name:'Language'})).toHaveValue('en');
+    fireEvent.change(model, {target:{value:'tinyasr'}});
+    fireEvent.click(screen.getByText(/Download .*75 MB/));
+    expect(await screen.findByRole('alert')).toHaveTextContent('disk full');
+    expect(screen.queryByText('Saved')).toBeNull();
+    fireEvent.change(model, {target:{value:old.model}});
+    fireEvent.click(screen.getByText(/Download .*190 MB/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('voice_setup_local', {model:old.model,language:'en'}));
   });
   it('labels team memory storage as saving an entry in Japanese', async () => {
     const { language } = useUIStore.getState();

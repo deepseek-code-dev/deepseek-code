@@ -23,6 +23,7 @@ interface Snapshot {
   memories: Memory[]; conflicts: {local: Memory; remote: Memory}[];
 }
 const button = 'btn btn-secondary';
+const whisper = 'ggml-small-q5_1.bin';
 const command = (request: Record<string, unknown>) => invoke('peripheral_command', {request});
 // Keep the active credential intact when endpoint validation or authentication fails.
 async function configure(action: string, config: Record<string, unknown>, value: string) {
@@ -62,6 +63,7 @@ export default function ServicesSettings() {
   const [error, setError] = useState(''); const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false);
   const [voiceUrl, setVoiceUrl] = useState(''); const [voiceModel, setVoiceModel] = useState('whisper-1'); const [voiceKey, setVoiceKey] = useState('');
   const [localVoice, setLocalVoice] = useState(phone);
+  const [localModel, setLocalModel] = useState('tinyasr');
   const [voiceLanguage, setVoiceLanguage] = useState('auto');
   const [teamUrl, setTeamUrl] = useState(''); const [teamId, setTeamId] = useState(''); const [teamKey, setTeamKey] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
@@ -75,6 +77,7 @@ export default function ServicesSettings() {
     refresh().then(data => {
       if (data.voice?.endpoint === 'local') {
         setLocalVoice(true);
+        setLocalModel(data.voice.model);
         setVoiceLanguage(data.voice.language || 'auto');
       } else if (data.voice) {setVoiceUrl(data.voice.endpoint); setVoiceModel(data.voice.model);}
       if (data.team) {setTeamUrl(data.team.endpoint); setTeamId(data.team.team);}
@@ -117,20 +120,25 @@ export default function ServicesSettings() {
       <ToolRow label={t('services.diagnostics.title')} description={t('services.diagnostics.summary')}><PeripheralDiagnostics /></ToolRow>
     </SettingsSection>
 
-    <SettingsSection title={t('services.voice.title')} description={!desktop && !phone ? t('services.voice.desktopRecording') : localVoice ? 'Whisper Small · CPU · 中文 / English' : t('services.voice.description')}>
+    <SettingsSection title={t('services.voice.title')} description={!desktop && !phone ? t('services.voice.desktopRecording') : localVoice ? 'CPU · 中文 / English' : t('services.voice.description')}>
       <div className={card}>
         {desktop && <label className="flex items-center gap-2 text-[13px]">
           <input type="checkbox" checked={localVoice} disabled={busy || !snapshot} onChange={e => {setLocalVoice(e.target.checked); setVoiceKey('');}} />
-          {t('chatChrome.local')} · Whisper Small
+          {t('chatChrome.local')} · TinyASR / Whisper Small
         </label>}
         {localVoice ? <>
+          <label className="grid gap-1 text-[13px] text-deepseek-textSecondary">{t('services.voice.model')}
+            <select className="field-control" value={localModel} disabled={busy || !snapshot || (!desktop && !phone)} onChange={e => setLocalModel(e.target.value)}>
+              <option value="tinyasr">TinyASR · 75 MB</option><option value={whisper}>Whisper Small · 190 MB</option>
+            </select>
+          </label>
           <label className="grid gap-1 text-[13px] text-deepseek-textSecondary">{t('settings.language')}
-            <select className="field-control" value={voiceLanguage} disabled={busy || (!desktop && !phone)} onChange={e => setVoiceLanguage(e.target.value)}>
+            <select className="field-control" value={voiceLanguage} disabled={busy || !snapshot || (!desktop && !phone)} onChange={e => setVoiceLanguage(e.target.value)}>
               <option value="auto">{t('settings.auto')}</option><option value="zh">中文</option><option value="en">English</option>
             </select>
           </label>
-          {(desktop || phone) && <button disabled={busy || !snapshot} className="btn btn-primary" onClick={() => run(() => invoke('voice_setup_local', {language: voiceLanguage}), t('codeWorkspace.saved'))}>
-            {snapshot?.voice?.endpoint !== 'local' && `${t('codePanel.download')} (190 MB) · `}{t('services.voice.save')}{busy && '…'}
+          {(desktop || phone) && <button disabled={busy || !snapshot} className="btn btn-primary" onClick={() => run(() => invoke('voice_setup_local', {model: localModel, language: voiceLanguage}), t('codeWorkspace.saved'))}>
+            {`${t('codePanel.download')} (${localModel === whisper ? 190 : 75} MB) · `}{t('services.voice.save')}{busy && '…'}
           </button>}
         </> : <>
         {field(t('services.voice.endpoint'), voiceUrl, setVoiceUrl)}{field(t('services.voice.model'), voiceModel, setVoiceModel)}

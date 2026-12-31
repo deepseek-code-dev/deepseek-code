@@ -285,7 +285,7 @@ Desktop 与 CLI 共用 `crates/runtime` 的监控服务。Bridge 在 `src-tauri/
 
 ## 本地语音识别
 
-在 Desktop「服务与团队」勾选本地 Whisper Small，手机本地引擎直接选语言并下载保存（约 190 MB）。首次失败不应改掉原设置。断网重启后录制中英文，停止后可编辑，点使用文本才填入输入框。检查拒绝麦克风、取消转写、录音中切换本地/远程时都不上传音频或插入迟到结果。Android、iOS 分别检查系统授权和实际录音格式。网页和连接远程服务器时不可调用本地录音命令。
+在 Desktop「服务与团队」勾选本地，手机本地引擎直接选择模型和语言。新本地设置默认 TinyASR（约 75 MB），旧 Whisper Small（约 190 MB）保持原模型。切换下拉框不联网；点下载并保存才安装，失败不应改掉原设置。两引擎分别验证 `auto`、中文及 English，重开设置确认持久化。断网重启后录制中英文，停止后可编辑，点使用文本才填入输入框。检查拒绝麦克风、取消转写、录音中切换本地/远程或本地模型、语言时都不上传本地音频或插入迟到结果。Android、iOS 分别检查系统授权和实际录音格式。网页和连接远程服务器时不可调用本地录音或安装命令。组件测试：`npm run test:run -- src/components/ServicesSettings.test.tsx src/components/VoiceInput.test.tsx`。
 
 ## 会话 Bash 授权与工具结果
 

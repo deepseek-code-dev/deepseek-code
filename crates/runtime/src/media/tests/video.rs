@@ -358,11 +358,12 @@ async fn transcript_uses_absolute_times_and_caches_only_for_this_range_and_servi
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
     let digest = blob(dir.path(), b"RIFFsample").unwrap();
+    let paths = crate::runtime::RuntimePaths::new(dir.path().to_owned()).unwrap();
     for (time, expected) in [(5., 1), (5., 1), (10., 2), (10., 3)] {
         if expected == 3 {
             config.model = "other".into();
         }
-        let text = transcript::cached(dir.path(), &digest, time, time + 1., &config, &Fixture)
+        let text = transcript::cached(dir.path(), &digest, time, time + 1., &config, &Fixture, &paths)
             .await
             .unwrap();
         assert!(text.contains(&format!("[{time}.250–{time}.750s] words")));

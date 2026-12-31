@@ -4,16 +4,24 @@ use super::*;
 use crate::services::{voice, EnvironmentCredentials};
 use delivery::Part;
 
-pub(super) const SETUP: &str = "Audio not sent: use dcl voice-config URL for transcription or enable Audio (/provider, Ctrl+O).";
+pub(super) const SETUP: &str = "Audio not sent: use dcl voice-config local or dcl voice-config URL for transcription, or enable Audio (/provider, Ctrl+O).";
 
 pub(super) async fn fallback(dir: &Path, digest: &str, start: f64, end: f64) -> Part {
     let future = async {
-        let Some(config) = turn::voice()? else {
+        let Some((config, paths)) = turn::voice()? else {
             return Ok(Part::Notice(SETUP.into()));
         };
-        cached(dir, digest, start, end, &config, &EnvironmentCredentials)
-            .await
-            .map(Part::Text)
+        cached(
+            dir,
+            digest,
+            start,
+            end,
+            &config,
+            &EnvironmentCredentials,
+            &paths,
+        )
+        .await
+        .map(Part::Text)
     };
     match tokio::time::timeout(std::time::Duration::from_secs(20), future).await {
         Ok(Ok(part)) => part,
@@ -28,6 +36,7 @@ pub(super) async fn cached(
     end: f64,
     config: &voice::VoiceConfig,
     credentials: &dyn crate::services::Credentials,
+    paths: &crate::runtime::RuntimePaths,
 ) -> Result<String> {
     // The digest identifies the actual decoded samples, including after resume.
     // Scope by absolute range and settings too; never persist a credential.
@@ -39,7 +48,7 @@ pub(super) async fn cached(
         return Ok(tokio::fs::read_to_string(path).await?);
     }
     let wav = load_blob(dir, digest, 10 * 1024 * 1024).await?;
-    let result = voice::request(config, credentials, wav, "audio/wav", true, None).await?;
+    let result = voice::request(config, credentials, wav, "audio/wav", true, paths).await?;
     let mut text = String::new();
     for s in result.segments {
         let from = start + s.start.max(0.);

@@ -161,6 +161,44 @@ fn wav(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
     out
 }
 
+pub async fn configure(
+    context: &deepseek_code_core::services::ServiceContext,
+    endpoint: &str,
+    model: Option<&str>,
+    credential: &str,
+    language: Option<String>,
+) -> Result<()> {
+    use deepseek_code_core::services::voice::{VoiceConfig, TINYASR};
+    let config = if endpoint == "local" {
+        let previous = context
+            .global_setting::<VoiceConfig>(GlobalSetting::MachinePreference("voice"))?
+            .filter(VoiceConfig::is_local);
+        let model = model
+            .or_else(|| previous.as_ref().map(|c| c.model.as_str()))
+            .unwrap_or(TINYASR);
+        let config = VoiceConfig::local(model, language)?;
+        let size = if config.model == TINYASR { 75 } else { 190 };
+        eprintln!("Checking {} (downloads ~{size} MB if missing)…", config.model);
+        tokio::select! {
+            biased;
+            _ = crate::signals::interrupted() => return Ok(()),
+            result = config.install(&context.paths) => result?,
+        }
+        config
+    } else {
+        let config = VoiceConfig {
+            endpoint: endpoint.into(),
+            model: model.unwrap_or("whisper-1").into(),
+            credential: credential.into(),
+            language,
+        };
+        config.validate()?;
+        config
+    };
+    context.save_global_setting(GlobalSetting::MachinePreference("voice"), &config)?;
+    crate::services::print(&config)
+}
+
 pub async fn run(
     cli: &crate::args::Cli,
     paths: &deepseek_code_core::runtime::RuntimePaths,
