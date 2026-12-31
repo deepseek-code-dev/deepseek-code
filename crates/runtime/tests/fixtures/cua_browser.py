@@ -59,12 +59,19 @@ def main(binary):
         script.write('#!/bin/sh\nexec /usr/bin/google-chrome-stable --password-store=basic "$@"\n')
     os.chmod(chrome, 0o755)
     env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home + '/.config', DEEPSEEK_CODE_BROWSER_CHROME=chrome, BROWSER_USE_HOME=home, DEEPSEEK_CODE_DATA_DIR=home + '/data', CUA_ISOLATED='1',
-               AT_SPI_BUS_ADDRESS=str(dbus.Interface(bus, 'org.a11y.Bus').GetAddress()),
                CUA_TEST_URL=f'http://127.0.0.1:{server.server_port}')
+    # As in a terminal service started at boot: the bus is there, but only the
+    # runtime folder says where.
+    dbus.Interface(bus, 'org.a11y.Bus').GetAddress()
+    env.pop('AT_SPI_BUS_ADDRESS', None)
+    socket = env.pop('DBUS_SESSION_BUS_ADDRESS').split('path=')[1].split(',')[0]
+    os.symlink(socket, os.environ['XDG_RUNTIME_DIR'] + '/bus')
     Page.env = env
-    wm = sp.Popen(['xfwm4', '--compositor=off'], env=env, stderr=sp.DEVNULL)
+    wm = sp.Popen(['xfwm4', '--compositor=off'], stderr=sp.DEVNULL)
     try:
         time.sleep(.8)
+        # Started by systemd, the AT-SPI launcher leaves no address on the display.
+        sp.run(['xprop', '-root', '-remove', 'AT_SPI_BUS'], stderr=sp.DEVNULL)
         done = sp.run([binary, 'chrome_locators', '--ignored', '--nocapture', '--exact'], env=env)
         assert done.returncode == 0
         assert Page.clicks == 2, Page.clicks

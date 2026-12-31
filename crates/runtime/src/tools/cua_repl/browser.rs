@@ -50,7 +50,9 @@ pub(super) fn system_profile() -> Result<(PathBuf, PathBuf)> {
 /// running takes the request over and this process ends at once.
 pub(super) fn open_system_window(executable: &Path, display: &str) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new(executable)
+    let mut command = std::process::Command::new(executable);
+    chrome::name_session_bus(&mut command);
+    let mut child = command
         .args([
             "--force-renderer-accessibility",
             "--new-window",

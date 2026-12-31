@@ -103,6 +103,26 @@ fn chrome_command(
     command
 }
 
+/// Chrome turns D-Bus off, and with it AT-SPI, when nothing names the session
+/// bus. A terminal started at boot often lacks the name although the bus is at
+/// its usual place in the runtime folder.
+#[cfg(target_os = "linux")]
+pub fn name_session_bus(command: &mut std::process::Command) {
+    let named = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    if let (false, Some(address)) = (named, runtime.and_then(|dir| bus_in(&dir))) {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bus_in(runtime: &Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let socket = runtime.join("bus");
+    let is_socket = std::fs::metadata(&socket).is_ok_and(|m| m.file_type().is_socket());
+    (runtime.is_absolute() && is_socket).then(|| format!("unix:path={}", socket.display()))
+}
+
 /// An ordinary Chrome for Computer Use: no debugging port, page controls exposed
 /// to AT-SPI, and in its own process session so it outlives the host. It reads
 /// cookies like [`chrome_command`], so both can use the same profile in turn.
@@ -135,6 +155,7 @@ pub fn desktop_command(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    name_session_bus(&mut command);
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -575,6 +596,20 @@ pub fn parse_active_port(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_session_bus_is_found_only_as_a_socket_in_the_runtime_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bus_in(dir.path()), None);
+        std::fs::write(dir.path().join("bus"), "").unwrap();
+        assert_eq!(bus_in(dir.path()), None);
+        std::fs::remove_file(dir.path().join("bus")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("bus")).unwrap();
+        let expected = format!("unix:path={}/bus", dir.path().display());
+        assert_eq!(bus_in(dir.path()), Some(expected));
+        assert_eq!(bus_in(Path::new("relative")), None);
+    }
 
     /// After a restart the old Chrome is an uncollected child: its lock must
     /// not keep the profile busy, while a running owner still does.
