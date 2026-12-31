@@ -478,6 +478,19 @@ fn terminal_tail(text: &str, limit: TextLimit) -> String {
     format!("(first {} characters left out)…{tail}", total - limit)
 }
 
+/// The value as a listing shows it: shortened, never of a password field.
+pub(crate) fn shown_value(node: &ElementNode, limit: TextLimit) -> Option<String> {
+    let value = node.value.as_ref().filter(|value| !value.is_empty())?;
+    if node.is_password {
+        return None;
+    }
+    Some(if node.role.eq_ignore_ascii_case("terminal") {
+        terminal_tail(value, limit)
+    } else {
+        truncate_text(value, limit)
+    })
+}
+
 pub fn render_ax_tree(elements: &[ElementNode], text_limit: TextLimit, truncated: bool) -> String {
     let mut lines = Vec::with_capacity(elements.len() + 1);
     for node in elements {
@@ -487,15 +500,8 @@ pub fn render_ax_tree(elements: &[ElementNode], text_limit: TextLimit, truncated
             let name = truncate_text(&node.name, text_limit);
             line.push_str(&format!(" {name:?}"));
         }
-        if let Some(val) = &node.value {
-            if !node.is_password && !val.is_empty() {
-                let shown = if node.role.eq_ignore_ascii_case("terminal") {
-                    terminal_tail(val, text_limit)
-                } else {
-                    truncate_text(val, text_limit)
-                };
-                line.push_str(&format!(" value={shown:?}"));
-            }
+        if let Some(shown) = shown_value(node, text_limit) {
+            line.push_str(&format!(" value={shown:?}"));
         }
         if node.frame.is_valid() {
             line.push_str(&format!(

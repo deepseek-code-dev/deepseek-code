@@ -25,6 +25,7 @@ n.onclick=()=>{fetch('/clicked');s.textContent='Working';setTimeout(()=>location
 
 class Page(BaseHTTPRequestHandler):
     clicks = 0
+    env = None
 
     def log_message(self, *_):
         pass
@@ -32,6 +33,8 @@ class Page(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/clicked':
             Page.clicks += 1
+        if self.path == '/steal':
+            threading.Timer(2, sp.Popen, [['xterm']], {'env': Page.env}).start()
         if self.path.startswith('/done'):
             time.sleep(.6)
         body = LOGIN if self.path == '/login' else b'<title>Done</title><p>All finished</p><a href=/login>Back</a>'
@@ -50,6 +53,7 @@ def main(binary):
     env = dict(os.environ, HOME=home, BROWSER_USE_HOME=home, DEEPSEEK_CODE_DATA_DIR=home + '/data', CUA_ISOLATED='1',
                AT_SPI_BUS_ADDRESS=str(dbus.Interface(bus, 'org.a11y.Bus').GetAddress()),
                CUA_TEST_URL=f'http://127.0.0.1:{server.server_port}')
+    Page.env = env
     wm = sp.Popen(['xfwm4', '--compositor=off'], env=env, stderr=sp.DEVNULL)
     try:
         time.sleep(.8)

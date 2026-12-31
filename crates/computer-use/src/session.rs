@@ -2,7 +2,8 @@
 //! and unified JSON tool dispatcher.
 
 use crate::contract::{
-    diff_ax_tree, is_denied_password_manager, render_ax_tree, validate_png_dimensions,
+    diff_ax_tree, is_denied_password_manager, render_ax_tree, shown_value, truncate_text,
+    validate_png_dimensions,
     ActionOutcome, AppSnapshot, AppSummary, ClickRequest, CuaError, CuaResult, DragRequest,
     ElementIdentity, MouseButton, ObserveRequest, PlatformBackend, PressKeyRequest, Rect,
     ScreenshotPayload, ScrollDirection, ScrollRequest, SecondaryActionRequest, SetValueRequest,
@@ -736,6 +737,7 @@ impl CuaSession {
                         screenshot: None,
                     });
                 }
+                let text_limit = req.text_limit;
                 let mut snap = self
                     .get_app_state_with_options(req, disable_diffing || query.is_some())
                     .await?;
@@ -752,6 +754,8 @@ impl CuaSession {
                         .map(|(node, line)| {
                             json!({
                                 "index": node.index, "role": node.role, "line": line.trim(),
+                                "name": truncate_text(&node.name, text_limit),
+                                "value": shown_value(node, text_limit), "focused": node.focused,
                                 "enabled": node.enabled, "editable": node.editable,
                                 "frame": node.frame, "actions": node.actions,
                             })

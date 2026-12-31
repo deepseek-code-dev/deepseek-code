@@ -84,6 +84,7 @@ type ActionOutcome = {
 
 type Match = {
   index: number; role: string; line: string;
+  name?: string; value?: string; focused?: boolean; // use these, do not parse line
   enabled?: boolean; editable?: boolean; frame?: Rect; actions?: string[];
 };
 type SearchInfo = Pick<AppSnapshot, 'pid' | 'window_id' | 'tree_truncated' | 'notes' | 'profile'> & {
@@ -134,6 +135,7 @@ interface Locator extends Finders {
 interface AppHandle extends Finders {
   // Linux X11 browsers: types the address, waits until the page has loaded (default 30 s).
   goto(url: string, opts?: LocatorOptions): Promise<{ url: string; title: string }>;
+  url(opts?: LocatorOptions): Promise<string>; // address of the page shown, without query
   waitForURL(url: string | RegExp, opts?: LocatorOptions): Promise<string>; // part of the URL, without query
   readonly app: string;
   readonly windowId: string | null;

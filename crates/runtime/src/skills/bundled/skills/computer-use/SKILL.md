@@ -50,7 +50,7 @@ return await app.getByRole('heading').first().textContent();
 - `fill` replaces the text of a one-line field and checks it. Passwords only through `cua.fillFromVault()`: `await app.getByRole('password').click()`, then the separate Vault call.
 - If typing stops because a key or button is held down, the user is at the computer: look at the field before continuing.
 
-For a Chrome that is already open, bind its PID and window ID. Start with `await app.findMany(queries)` or `await app.diagnostics()` without screenshots. For `no_controls`, renderer accessibility may be disabled. Get the user's confirmation before closing the browser. Only then fully quit it and start it with `--force-renderer-accessibility` (no CDP or debugging port needed). Rebind the new window.
+For a Chrome that is already open, bind its PID and window ID; `goto`, `url()`, `waitForURL` and the locators work there too. Start with `await app.findMany(queries)` or `await app.diagnostics()` without screenshots. For `no_controls`, renderer accessibility may be disabled. Get the user's confirmation before closing the browser. Only then fully quit it and start it with `--force-renderer-accessibility` (no CDP or debugging port needed). Rebind the new window.
 
 Batch known steps in one `cua_js` call. Find controls by AX, including off-screen controls. Use `clickAndWait({target, expect})` with exact names and roles or `waitForAX` with a read-only predicate. Check the result before continuing; never repeat uncertain input. A script ending in input already reports control changes as text. Take a screenshot only if the needed controls are missing. Never read back passwords.
 

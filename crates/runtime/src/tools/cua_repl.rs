@@ -103,6 +103,7 @@ const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locato
       getByLabel(text, opts) { return finders(this).getByLabel(text, opts); },
       getByText(text, opts) { return finders(this).getByText(text, opts); },
       async goto(url, opts) { return await openPage(this, url, opts); },
+      async url(opts) { return await pageUrl(this, opts); },
       async waitForURL(url, opts) { return await waitForUrl(this, url, opts); },
       async listWindows() {
         return await call('list_windows', { app: appName });
@@ -1165,7 +1166,7 @@ Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) al
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
 If the script ends with input and does not look itself, the result reports the window after the last input: changed controls as text, or the path of a saved screenshot (not attached; `Read` it only if you need to see it). When you already know you must see the result, end with `await app.getScreenshot({settle:true})`, which attaches the image: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (returns `rendered_tree`; `fallbackScreenshot:false` disables the automatic image for an empty tree; `disableDiffing:true` for the full tree, `textLimit:<chars>|'max'`, `maxTreeNodes`, `maxTreeDepth`), `await app.getScreenshot()` (preserves same-window indexes; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
-On Linux X11, for browser pages and other windows with controls, write steps like Playwright, all in one call: `var app = await cua.openBrowser({profile,url})` (ordinary Chrome without a debugging port, on the Browser tool's persistent profiles; reuses its open window; default profile from the user's settings; PROFILE_BUSY means another task has it), `await app.goto(url)`, `await app.getByLabel('Email').fill('a@b.c')`, `await app.getByRole('button',{name:'Next'}).click()`, `await app.getByText('Done').waitFor()`, `await app.waitForURL('/done')`. Locators wait for one enabled match, fail with the candidates they saw and send input once; also nth/first/last, count, isVisible, textContent, inputValue, allTextContents, press and nested getBy*. In a browser they search the page; `scope:'window'` adds the toolbar and browser prompts. They have no CSS, page JS or DOM. Do not write your own polling or window checks around them.\n\
+On Linux X11, for browser pages and other windows with controls, write steps like Playwright, all in one call: `var app = await cua.openBrowser({profile,url})` (ordinary Chrome without a debugging port, on the Browser tool's persistent profiles; reuses its open window; default profile from the user's settings; PROFILE_BUSY means another task has it), `await app.goto(url)`, `await app.getByLabel('Email').fill('a@b.c')`, `await app.getByRole('button',{name:'Next'}).click()`, `await app.getByText('Done').waitFor()`, `await app.waitForURL('/done')`, `await app.url()`. Locators wait for one enabled match, fail with the candidates they saw and send input once; also nth/first/last, count, isVisible, textContent, inputValue, allTextContents, press and nested getBy*. In a browser they search the page; `scope:'window'` adds the toolbar and browser prompts. They have no CSS, page JS or DOM. Do not write your own polling or window checks around them.\n\
 Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels. On Linux X11, for an off-screen point call `await app.fitWindow()` on a bound non-menu window, then take a fresh screenshot.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Batch pre-fill checks in one cua_js call. On Linux X11 prefer submit:true for a requested sign-in with the password field focused. Never type or paste a secret.\n\
@@ -1693,6 +1694,34 @@ mod tests {
         ] {
             assert!(out[index].as_str().unwrap().contains(text), "{text}: {result}");
         }
+    }
+
+    #[tokio::test]
+    async fn goto_starts_over_once_when_another_window_takes_the_focus() {
+        let result = locate(
+            r#"
+            const lost = 'typed 3 of 14 characters, then stopped: safety denial: XTEST requires the selected X11 window to be focused.';
+            const visit = async errors => {
+                const keys = [];
+                app.pressKey = async key => {
+                    keys.push(key);
+                    if (key === 'Enter') nodes = nodes.map(n => n.url ? {...n, id:'new', url:'http://a.test/x'} : n);
+                };
+                app.typeText = async () => { keys.push('type'); if (errors.length) throw Error(errors.shift()); };
+                return [await fails(app.goto('http://a.test/x', {timeoutMs:2000})), keys.join()];
+            };
+            return [await app.url(), await visit([lost]), await visit([lost, lost]), await visit(['a key is held down'])];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0], "http://a.test/", "{result}");
+        assert_eq!(
+            out[1],
+            json!(["ok", "Ctrl+L,type,Ctrl+L,type,Delete,Enter"]),
+            "{result}"
+        );
+        assert_eq!(out[2][1], "Ctrl+L,type,Ctrl+L,type", "{result}");
+        assert_eq!(out[3][1], "Ctrl+L,type", "{result}");
     }
 
     #[tokio::test]

@@ -212,8 +212,18 @@ async function openPage(app, url, opts = {}) {
   const wait = { timeoutMs: 30000, ...opts };
   const at = { windowId: opts.windowId };
   const before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url } }));
-  await app.pressKey('Ctrl+L', at);
-  await app.typeText(url, at);
+  // Another window can take the focus while typing. Nothing went to it, and
+  // Ctrl+L replaces a half-typed address, so starting over once is safe.
+  for (let retry = false; ; retry = true) {
+    await app.pressKey('Ctrl+L', at);
+    try {
+      await app.typeText(url, at);
+      break;
+    } catch (error) {
+      if (retry || !/requires the selected X11 window to be focused/.test(String(error))) throw error;
+      await call('__sleep', { ms: 300 });
+    }
+  }
   // The address bar may have completed the typed text to another page.
   await app.pressKey('Delete', at);
   await app.pressKey('Enter', at);
@@ -227,6 +237,13 @@ async function openPage(app, url, opts = {}) {
     if (!moved && Date.now() - sent < 1000) return { reason: 'the page has not changed yet' };
     if (!sameRoute(page.url, url) && !(moved && page.url)) return { reason: `still at ${page.url || 'the previous page'}` };
     return { value: { url: page.url, title: tree.window_title } };
+  });
+}
+
+async function pageUrl(app, opts) {
+  return await poll(app, opts, 'the page address', tree => {
+    const url = shownPage(tree)?.url;
+    return url ? { value: url } : { reason: 'no page yet' };
   });
 }
 

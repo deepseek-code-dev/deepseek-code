@@ -658,6 +658,21 @@ async fn chrome_locators() {
     rejected("await app.getByRole('button',{name:'Nope'}).click({timeoutMs:400})", "Next step").await;
     rejected("await app.getByLabel('Password').fill('x',{timeoutMs:400})", "field Password").await;
     rejected("await app.getByRole('password').fill('x')", "never types passwords").await;
+    let found = run(&format!(
+        "const [email, password] = (await app.findMany(['Email','Password'])).results.map(r => r.matches.find(m => /entry|password/.test(m.role)));
+         return [email.name, email.value, password.value ?? null, (await app.url()) === '{base}/login']"
+    ))
+    .await;
+    assert_eq!(found, json!(["Email", "old text", null, true]));
+    // A window that opens while the address is typed takes the focus.
+    let path = "x".repeat(600);
+    rejected(&format!("await app.goto('{base}/steal'); await app.pressKey('Ctrl+L'); await app.typeText('{path}')"), "window to be focused").await;
+    let moved = run(&format!(
+        "await app.goto('{base}/steal'); await app.goto('{base}/done?{path}');
+         return [await app.url(), (await cua.listApps()).apps.some(a => /xterm/i.test(a.name))]"
+    ))
+    .await;
+    assert_eq!(moved, json!([format!("{base}/done"), true]));
     let tree = run("return JSON.stringify(await app.getAXTree())").await;
     assert!(!tree.as_str().unwrap().contains("HiddenFixture"));
     // Another holder of the profile, such as the Browser tool, is told who has it.
