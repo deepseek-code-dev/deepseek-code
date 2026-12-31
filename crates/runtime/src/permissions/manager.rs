@@ -826,6 +826,9 @@ impl PermissionManager {
             || Self::is_file_edit_tool(tool)
             || Self::is_own_state_tool(tool)
             || (shell && context.tool_input["command"].as_str().is_some())
+            // The same code runs unasked as `python3 -c` or `node -e` in Bash, and
+            // these tools cannot leave the sandbox.
+            || matches!(tool, "Python" | "Node")
             || delegation
             || matches!(
                 tool,
@@ -2917,6 +2920,26 @@ mod policy_tests {
                 assert!(!explicit.classifier_eligible);
                 assert_ne!(explicit.result, PermissionResult::Granted);
                 manager.set_session_rules("session", HashMap::new());
+            }
+        }
+    }
+
+    #[test]
+    fn auto_runs_python_and_node_like_shell_but_keeps_explicit_rules() {
+        for tool in ["Python", "Node"] {
+            let mut call = context(tool);
+            call.tool_input = serde_json::json!({"code":"1"});
+            let auto = manager(PermissionMode::Auto);
+            let decision = auto.evaluate_permission(&call);
+            assert_eq!(decision.result, PermissionResult::Granted, "{tool}");
+            assert!(!decision.classifier_eligible);
+            assert_ne!(
+                manager(PermissionMode::AskPermissions).check_permission(&call),
+                PermissionResult::Granted
+            );
+            for action in [PermissionAction::Confirm, PermissionAction::Deny] {
+                auto.set_session_rules("session", HashMap::from([(tool.into(), action)]));
+                assert_ne!(auto.check_permission(&call), PermissionResult::Granted);
             }
         }
     }
