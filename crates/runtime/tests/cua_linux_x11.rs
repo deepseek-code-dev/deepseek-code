@@ -648,8 +648,8 @@ async fn chrome_locators() {
     println!("one call: {steps} in {:?}", start.elapsed());
     assert_eq!(steps, json!(["Back", 0]));
     let again = run(&format!(
-        "const pid = app.name; app = await cua.openBrowser({{profile:'fixture'}}); await app.goto('{base}/login');
-         return [pid === app.name, await app.getByLabel('Email').inputValue()]"
+        "const pid = app.app; app = await cua.openBrowser({{profile:'fixture'}}); await app.goto('{base}/login');
+         return [pid === app.app, await app.getByLabel('Email').inputValue()]"
     ))
     .await;
     assert_eq!(again, json!([true, "old text"]));
@@ -664,6 +664,23 @@ async fn chrome_locators() {
     ))
     .await;
     assert_eq!(found, json!(["Email", "old text", null, true]));
+    let read = run(&format!(
+        "const page = await app.readPage(); await app.goto('{base}/login'); await app.getByLabel('Email').fill('x@b.example');
+         await app.getByRole('button', {{name:'next'}}).click(); return [page, await app.readPage()]"
+    ))
+    .await;
+    println!("{read:#}");
+    let (page, next) = (read[0].as_str().unwrap(), read[1].as_str().unwrap());
+    assert!(page.contains("# Sign in") && page.contains("entry \"Email\" = \"old text\""), "{page}");
+    assert!(!page.contains("HiddenFixture") && page.contains("\"Next step\" (disabled)"), "{page}");
+    assert!(next.contains("Working") || next.contains("All finished"), "{next}");
+    // The user's own Chrome, twice: one window, which is not theirs.
+    let own = run(&format!(
+        "const a = await cua.openBrowser({{profile:'system', url:'{base}/login'}}); const b = await cua.openBrowser({{profile:'system'}});
+         return [a.windowId === b.windowId, a.app !== app.app, (await b.readPage()).includes('# Sign in')]"
+    ))
+    .await;
+    assert_eq!(own, json!([true, true, true]));
     // A window that opens while the address is typed takes the focus.
     let path = "x".repeat(600);
     rejected(&format!("await app.goto('{base}/steal'); await app.pressKey('Ctrl+L'); await app.typeText('{path}')"), "window to be focused").await;

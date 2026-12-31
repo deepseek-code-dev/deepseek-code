@@ -50,7 +50,15 @@ def main(binary):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     home = tempfile.mkdtemp()
-    env = dict(os.environ, HOME=home, BROWSER_USE_HOME=home, DEEPSEEK_CODE_DATA_DIR=home + '/data', CUA_ISOLATED='1',
+    own = home + '/.config/google-chrome'
+    os.makedirs(own)
+    open(own + '/First Run', 'w').close()
+    # A desktop keyring would ask for a password and hold the keyboard.
+    chrome = home + '/google-chrome'
+    with open(chrome, 'w') as script:
+        script.write('#!/bin/sh\nexec /usr/bin/google-chrome-stable --password-store=basic "$@"\n')
+    os.chmod(chrome, 0o755)
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home + '/.config', DEEPSEEK_CODE_BROWSER_CHROME=chrome, BROWSER_USE_HOME=home, DEEPSEEK_CODE_DATA_DIR=home + '/data', CUA_ISOLATED='1',
                AT_SPI_BUS_ADDRESS=str(dbus.Interface(bus, 'org.a11y.Bus').GetAddress()),
                CUA_TEST_URL=f'http://127.0.0.1:{server.server_port}')
     Page.env = env
@@ -59,12 +67,12 @@ def main(binary):
         time.sleep(.8)
         done = sp.run([binary, 'chrome_locators', '--ignored', '--nocapture', '--exact'], env=env)
         assert done.returncode == 0
-        assert Page.clicks == 1, Page.clicks
+        assert Page.clicks == 2, Page.clicks
     finally:
-        lock = home + '/profiles/fixture/SingletonLock'
-        if os.path.islink(lock):
-            # The profile is in this run's own temporary home.
-            os.kill(int(os.readlink(lock).rsplit('-', 1)[1]), signal.SIGTERM)
+        for lock in (home + '/profiles/fixture/SingletonLock', own + '/SingletonLock'):
+            if os.path.islink(lock):
+                # The profile is in this run's own temporary home.
+                os.kill(int(os.readlink(lock).rsplit('-', 1)[1]), signal.SIGTERM)
         wm.terminate()
 
 

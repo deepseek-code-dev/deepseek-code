@@ -135,6 +135,9 @@ interface Locator extends Finders {
 interface AppHandle extends Finders {
   // Linux X11 browsers: types the address, waits until the page has loaded (default 30 s).
   goto(url: string, opts?: LocatorOptions): Promise<{ url: string; title: string }>;
+  // Linux X11: the whole page or its open dialog as text, once it has reacted and settled.
+  // [12] in a line works with click(12) until the next read. Password values are left out.
+  readPage(opts?: LocatorOptions & { maxChars?: number }): Promise<string>;
   url(opts?: LocatorOptions): Promise<string>; // address of the page shown, without query
   waitForURL(url: string | RegExp, opts?: LocatorOptions): Promise<string>; // part of the URL, without query
   readonly app: string;
@@ -201,6 +204,7 @@ declare const cua: {
   listWindows(app: string): Promise<{ app: string; windows: WindowSummary[] }>;
   // Linux X11. An ordinary Chrome (no debugging port, controls exposed) on a persistent
   // profile shared with the Browser tool. Reuses the profile's open window.
+  // profile 'system': the user's everyday Chrome, in a new window.
   openBrowser(opts?: { profile?: string; url?: string; timeoutMs?: number }): Promise<AppHandle>;
   getApp(
     app: string | { name?: string; app?: string; windowId?: string },

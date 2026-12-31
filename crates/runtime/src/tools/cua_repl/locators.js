@@ -240,6 +240,86 @@ async function openPage(app, url, opts = {}) {
   });
 }
 
+const CONTROLS = new Set([...LABELLED, ...ARIA_ROLES.button, ...ARIA_ROLES.tab, ...ARIA_ROLES.option, ...ARIA_ROLES.menuitem,
+  'link', 'password text', 'tree item']);
+const SHOWN_STATES = ['checked', 'selected', 'expanded', 'pressed', 'required', 'invalid', 'busy'];
+
+// The page as short lines: what it says and what can be used, in page order.
+// `[12]` works with click(12) until the next read. An open dialog comes alone.
+function outline(tree, maxChars) {
+  const page = shownPage(tree);
+  const nodes = page ? searched(tree.nodes, {}) : tree.nodes;
+  const visible = nodes.filter(shown);
+  const dialog = visible.filter(n => ['dialog', 'alert'].includes(n.role) && n.states?.includes('modal')).pop();
+  const scope = dialog && new Set([dialog.index]);
+  const told = new Set(), lines = [];
+  let last;
+  for (const node of visible) {
+    if (scope && !inside(tree.nodes, node, scope)) continue;
+    // The text of a control or heading is its name; do not say it twice.
+    if (inside(tree.nodes, node, told)) continue;
+    const name = plain(node.name).slice(0, 200);
+    if (node.role === 'combo box') {
+      // Its options are in the tree, though hidden while the list is closed.
+      const options = tree.nodes.filter(n => ARIA_ROLES.option.includes(n.role) && inside(tree.nodes, n, new Set([node.index])));
+      const chosen = options.find(n => n.states?.includes('selected')), names = options.map(n => plain(n.name).slice(0, 60));
+      const value = plain(node.text) || plain(chosen?.name);
+      lines.push(`[${node.index}] combo box${name && ' ' + JSON.stringify(name)}${value ? ` = ${JSON.stringify(value.slice(0, 200))}` : ''}${node.enabled ? '' : ' (disabled)'}`
+        + (names.length ? `; options: ${names.slice(0, 20).join(' | ')}${names.length > 20 ? ` | … ${names.length - 20} more` : ''}` : ''));
+      told.add(node.index);
+      last = undefined;
+    } else if (CONTROLS.has(node.role)) {
+      const value = node.role === 'password text' ? '' : plain(node.text).slice(0, 200);
+      const notes = SHOWN_STATES.filter(s => node.states?.includes(s));
+      if (['check box', 'radio button', 'switch'].includes(node.role) && !notes.includes('checked')) notes.push('not checked');
+      if (node.focused) notes.push('focused');
+      if (!node.enabled) notes.push('disabled');
+      lines.push(`[${node.index}] ${node.role}${name && ' ' + JSON.stringify(name)}${value && value !== name ? ` = ${JSON.stringify(value)}` : ''}${notes.length ? ` (${notes.join(', ')})` : ''}`);
+      if (node.role !== 'list box') told.add(node.index);
+      last = undefined;
+    } else if (node.role === 'heading' && name) {
+      lines.push(`# ${name}`);
+      // A heading may hold a link or a button.
+      if (!tree.nodes.some(n => CONTROLS.has(n.role) && inside(tree.nodes, n, new Set([node.index])))) told.add(node.index);
+      last = undefined;
+    } else if (node.role === 'static' && (name || plain(node.text))) {
+      const text = name || plain(node.text).slice(0, 200);
+      // Pieces of one sentence, such as "ready in " + "3 days".
+      if (last === node.parent && lines.length) lines[lines.length - 1] += ` ${text}`;
+      else if (lines[lines.length - 1] !== text) lines.push(text);
+      last = node.parent;
+    }
+  }
+  const head = `Page ${JSON.stringify(plain(tree.window_title || page?.name))} ${page?.url || ''}`.trim();
+  if (dialog) lines.unshift(`Open dialog${dialog.name ? ' ' + JSON.stringify(plain(dialog.name)) : ''}, the page behind it is left out:`);
+  let size = head.length, kept = 0;
+  while (kept < lines.length && (size += lines[kept].length + 1) <= maxChars) kept++;
+  if (kept < lines.length) lines.splice(kept, Infinity, `… ${lines.length - kept} more lines; pass {maxChars} or use findMany`);
+  return [head, ...lines].join('\n');
+}
+
+// Waits until the page has stopped changing. After input it first gives the
+// page time to react, and then longer to finish: a dialog often closes at once
+// and the next step appears a second later. That is far cheaper than a new call.
+const lastRead = new Map();
+async function readPage(app, opts = {}) {
+  const { maxChars = 8000, ...rest } = opts;
+  if (!Number.isInteger(maxChars) || maxChars < 200 || maxChars > 50000) throw RangeError('maxChars must be 200..50000');
+  const key = `${app.app} ${app.windowId}`, before = lastRead.get(key), start = Date.now();
+  const reacting = before && before.inputs !== inputs;
+  let previous, since;
+  const text = await poll(app, { timeoutMs: 15000, maxTreeNodes: 5000, ...rest }, 'the page to be readable', tree => {
+    const now = outline(tree, maxChars), at = Date.now();
+    if (now !== previous) { previous = now; since = at; }
+    if (at - start > 5000) return { value: now };
+    if (shownPage(tree)?.states?.includes('busy')) return { reason: 'still loading' };
+    if (reacting && now === before.text && at - start < 1500) return { reason: 'no reaction yet' };
+    return at - since >= (reacting ? 1200 : 300) ? { value: now } : { reason: 'still changing' };
+  });
+  lastRead.set(key, { text, inputs });
+  return text;
+}
+
 async function pageUrl(app, opts) {
   return await poll(app, opts, 'the page address', tree => {
     const url = shownPage(tree)?.url;

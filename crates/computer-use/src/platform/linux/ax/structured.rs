@@ -71,11 +71,17 @@ impl Details {
         for (bit, name) in [
             (1, "active"),
             (3, "busy"),
+            (4, "checked"),
             (6, "defunct"),
+            (10, "expanded"),
+            (16, "modal"),
+            (20, "pressed"),
             (23, "selected"),
             (25, "showing"),
             (27, "stale"),
             (30, "visible"),
+            (33, "required"),
+            (36, "invalid"),
             (43, "readOnly"),
         ] {
             if state

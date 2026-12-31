@@ -26,6 +26,49 @@ pub(super) fn configured_profile(root: &Path) -> Result<Option<String>> {
     }
 }
 
+/// The profile name for the user's everyday Chrome.
+pub(super) const SYSTEM: &str = "system";
+
+/// The installed browser and the folder it uses when started from the desktop.
+pub(super) fn system_profile() -> Result<(PathBuf, PathBuf)> {
+    let executable = chrome::availability()?;
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+        .context("No home folder")?;
+    let name = executable.file_name().unwrap_or_default().to_string_lossy();
+    let dir = config.join(if name.contains("chromium") {
+        "chromium"
+    } else {
+        "google-chrome"
+    });
+    Ok((executable, dir))
+}
+
+/// Opens a window as the desktop launcher would. A Chrome that is already
+/// running takes the request over and this process ends at once.
+pub(super) fn open_system_window(executable: &Path, display: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new(executable)
+        .args([
+            "--force-renderer-accessibility",
+            "--new-window",
+            "about:blank",
+        ])
+        .env("DISPLAY", display)
+        .env("ACCESSIBILITY_ENABLED", "1")
+        .env_remove("NO_AT_BRIDGE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("Cannot start {}", executable.display()))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// Starts Chrome on `profile`, or finds the one already running for Computer
 /// Use. Returns its process ID and whether it was running.
 pub(super) fn open(root: &Path, profile: &str, display: &str) -> Result<(u32, bool)> {

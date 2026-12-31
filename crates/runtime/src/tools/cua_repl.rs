@@ -30,7 +30,13 @@ mod skill;
 
 const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locators.js"), r#"
   const baseWrite = globalThis.nodeRepl.write;
-  const call = globalThis.tools.call;
+  const send = globalThis.tools.call;
+  const INPUTS = new Set(['click', 'perform_secondary_action', 'scroll', 'drag', 'type_text', 'press_key', 'set_value', 'insert_text', 'paste_text']);
+  let inputs = 0;
+  const call = (name, args) => {
+    if (INPUTS.has(name)) inputs++;
+    return send(name, args);
+  };
 
   async function emitImage(opts) {
     if (!opts || typeof opts !== 'object') {
@@ -103,6 +109,7 @@ const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locato
       getByLabel(text, opts) { return finders(this).getByLabel(text, opts); },
       getByText(text, opts) { return finders(this).getByText(text, opts); },
       async goto(url, opts) { return await openPage(this, url, opts); },
+      async readPage(opts) { return await readPage(this, opts); },
       async url(opts) { return await pageUrl(this, opts); },
       async waitForURL(url, opts) { return await waitForUrl(this, url, opts); },
       async listWindows() {
@@ -526,6 +533,9 @@ static VAULT_FILLED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 struct CuaToolHandler {
     session: Arc<CuaSession>,
+    /// The window opened in the user's own Chrome.
+    #[cfg(target_os = "linux")]
+    system_window: Arc<Mutex<Option<String>>>,
     screenshots: Arc<Mutex<Screenshots>>,
 }
 
@@ -546,6 +556,9 @@ impl CuaToolHandler {
             .filter(|_| state.value["x11_ready"] == true)
             .ok_or_else(|| anyhow!("openBrowser needs a ready X11 display; check cua.diagnostics()"))?
             .to_owned();
+        if profile == browser::SYSTEM {
+            return self.open_system_browser(&display).await;
+        }
         let name = profile.clone();
         let (pid, running) =
             tokio::task::spawn_blocking(move || browser::open(&profiles, &name, &display)).await??;
@@ -560,6 +573,37 @@ impl CuaToolHandler {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// The user's everyday Chrome, in a window of its own, so that no page the
+    /// user has open is replaced. Later calls find that window again.
+    #[cfg(target_os = "linux")]
+    async fn open_system_browser(&self, display: &str) -> Result<Value> {
+        let start = tokio::time::Instant::now();
+        let windows = async |pid: u32| self.session.list_windows(&pid.to_string()).await.unwrap_or_default();
+        let (executable, dir) = browser::system_profile()?;
+        let running = browser_use_rs::chrome::profile_owner(&dir);
+        let before = match running {
+            Some(pid) => windows(pid).await,
+            None => Vec::new(),
+        };
+        let known = self.system_window.lock().unwrap().clone();
+        if let Some(window) = before.iter().find(|w| Some(&w.window_id) == known.as_ref()) {
+            return Ok(json!({"pid":window.pid, "window_id":window.window_id, "profile":browser::SYSTEM, "already_running":true}));
+        }
+        browser::open_system_window(&executable, display)?;
+        while start.elapsed() < Duration::from_secs(20) {
+            if let Some(pid) = browser_use_rs::chrome::profile_owner(&dir) {
+                let now = windows(pid).await;
+                let new = now.iter().filter(|w| !before.iter().any(|b| b.window_id == w.window_id));
+                if let Some(window) = new.max_by_key(|w| w.focused) {
+                    *self.system_window.lock().unwrap() = Some(window.window_id.clone());
+                    return Ok(json!({"pid":pid, "window_id":window.window_id, "profile":browser::SYSTEM, "already_running":running.is_some()}));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(anyhow!("The user's Chrome opened no new window on {display}; it may be running on another display"))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -748,7 +792,7 @@ impl CuaToolHandler {
                     tree.trim_end()
                 )
             } else {
-                "[Window after the last input: Many controls changed; use findMany or getAXState.]"
+                "[Window after the last input: Many controls changed; use readPage() in a browser, else findMany or getAXState.]"
                     .into()
             });
         };
@@ -988,6 +1032,8 @@ pub struct CuaReplRuntime {
 impl CuaReplRuntime {
     pub fn new(session: Arc<CuaSession>) -> Result<Self> {
         let handler = CuaToolHandler {
+            #[cfg(target_os = "linux")]
+            system_window: Arc::default(),
             session,
             screenshots: Arc::default(),
         };
@@ -1161,12 +1207,12 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             summary: Some("Run stateful JavaScript to observe and control desktop apps via native Accessibility Computer Use; use it before xdotool or screenshot commands".into()),
             name: CUA_JS_NAME.to_string(),
-            description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`). Load the `computer-use` skill before first use.\n\
+            description: "Run stateful JavaScript inside an embedded QuickJS REPL bound to native cross-platform Computer Use (`cua.*`). For reading and filling web pages on Linux this text is enough. Load the `computer-use` skill before other desktop work and before an action that may need the user's confirmation.\n\
 Plain JavaScript (ES2020+, top-level await, JSON/Math/RegExp/data processing) also runs directly inside this isolated sandbox (no filesystem, network, or process access).\n\
 Every call is a model round trip of several seconds, while one UI step takes well under a second. Put all steps you can already predict in one call, such as known clicks, typing and the check at the end; stop to look only when the next step depends on what appears.\n\
 If the script ends with input and does not look itself, the result reports the window after the last input: changed controls as text, or the path of a saved screenshot (not attached; `Read` it only if you need to see it). When you already know you must see the result, end with `await app.getScreenshot({settle:true})`, which attaches the image: it waits until the window reacts and stops changing, so do not guess `cua.sleep` times. Raise `changeMs` (default 300) for slow actions and `timeoutMs` (default 2000) for long animations. Add `keep:true` to also attach an intermediate screenshot; otherwise only the last one is attached.\n\
 Use `cua.diagnostics()` (check OS permissions & screen lock), `cua.listApps()` (returns `{ apps: [...] }`), `cua.listWindows(app)` (returns `{ windows: [...] }`), `cua.sleep(ms)` (or `setTimeout`), `var app = await cua.getApp(name, { windowId? })`, `await app.listWindows()`, `await app.getAXState(opts?)` (returns `rendered_tree`; `fallbackScreenshot:false` disables the automatic image for an empty tree; `disableDiffing:true` for the full tree, `textLimit:<chars>|'max'`, `maxTreeNodes`, `maxTreeDepth`), `await app.getScreenshot()` (preserves same-window indexes; returns `window_id`, `window_bounds`, `screenshot_size`, `notes`), `await app.click(elementIndex)`, `await app.setValue(elementIndex, text)`, `await app.typeText(text)`, `await app.pressKey(key)`, `await app.scroll(dir)`, `await app.drag(...)`, and `await app.waitForSettledState()`.\n\
-On Linux X11, for browser pages and other windows with controls, write steps like Playwright, all in one call: `var app = await cua.openBrowser({profile,url})` (ordinary Chrome without a debugging port, on the Browser tool's persistent profiles; reuses its open window; default profile from the user's settings; PROFILE_BUSY means another task has it), `await app.goto(url)`, `await app.getByLabel('Email').fill('a@b.c')`, `await app.getByRole('button',{name:'Next'}).click()`, `await app.getByText('Done').waitFor()`, `await app.waitForURL('/done')`, `await app.url()`. Locators wait for one enabled match, fail with the candidates they saw and send input once; also nth/first/last, count, isVisible, textContent, inputValue, allTextContents, press and nested getBy*. In a browser they search the page; `scope:'window'` adds the toolbar and browser prompts. They have no CSS, page JS or DOM. Do not write your own polling or window checks around them.\n\
+On Linux X11, for browser pages and other windows with controls, write steps like Playwright, all in one call: `var app = await cua.openBrowser({profile,url})` (ordinary Chrome without a debugging port, on the Browser tool's persistent profiles; reuses its open window; default profile from the user's settings; PROFILE_BUSY means another task has it; profile:'system' is the user's everyday Chrome with their sign-ins, in a new window, only for a task that needs those; never use desktop menus for this), `await app.goto(url)`, `await app.getByLabel('Email').fill('a@b.c')`, `await app.getByRole('button',{name:'Next'}).click()`, `await app.getByText('Done').waitFor()`, `await app.waitForURL('/done')`, `await app.url()`. On a page you do not know, end every call with `return await app.readPage()`: it waits for the page to react and settle and returns all its text and controls (`[12] push button \"Next\"`, usable as `app.click(12)`), so do not search it with guessed words. Locators wait for one enabled match, fail with the candidates they saw and send input once; also nth/first/last, count, isVisible, textContent, inputValue, allTextContents, press and nested getBy*. In a browser they search the page; `scope:'window'` adds the toolbar and browser prompts. They have no CSS, page JS or DOM. Do not write your own polling or window checks around them.\n\
 Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels. On Linux X11, for an off-screen point call `await app.fitWindow()` on a bound non-menu window, then take a fresh screenshot.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Batch pre-fill checks in one cua_js call. On Linux X11 prefer submit:true for a requested sign-in with the password field focused. Never type or paste a secret.\n\
@@ -1697,6 +1743,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_page_tells_the_page_once_and_waits_for_a_reaction() {
+        let result = locate(
+            r#"
+            nodes.push(node(10, 2, 'heading', 'Fees'), node(11, 10, 'static', 'Fees'), node(12, 2, 'paragraph', ''),
+                node(13, 12, 'static', 'ready in '), node(14, 12, 'static', '3 days'),
+                node(15, 2, 'link', 'Help'), node(16, 15, 'static', 'Help'),
+                node(17, 2, 'check box', 'I agree', {enabled:false}), node(18, 2, 'combo box', 'Type'),
+                node(19, 18, 'menu item', 'Pick one', {states:['visible','showing','selected']}), node(20, 18, 'menu item', 'Savings', {states:[]}));
+            const first = await app.readPage();
+            const all = nodes;
+            nodes = nodes.map(n => n.index === 3 ? {...n, states:['visible','showing','modal']} : n);
+            const dialog = await app.readPage();
+            // The page answers a click only after a while.
+            nodes = all;
+            await app.readPage();
+            await base.pressKey('Tab');
+            let reads = 0;
+            app.getAXTree = async () => ({nodes: ++reads < 4 ? all : all.slice(0, 3)});
+            const after = await app.readPage();
+            return [first, dialog, after, await fails(app.readPage({maxChars:1}))];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(
+            out[0],
+            "Page \"Shop\" http://a.test/\n[4] push button \"Save card\"\n[5] push button \"Save\"\n[6] entry \"Email\"\n[7] password text\nAll done\n# Fees\nready in 3 days\n[15] link \"Help\"\n[17] check box \"I agree\" (not checked, disabled)\n[18] combo box \"Type\" = \"Pick one\"; options: Pick one | Savings",
+            "{result}"
+        );
+        assert_eq!(
+            out[1],
+            "Page \"Shop\" http://a.test/\nOpen dialog \"Pay\", the page behind it is left out:\n[4] push button \"Save card\"",
+            "{result}"
+        );
+        assert_eq!(out[2], "Page \"Shop\" http://a.test/", "{result}");
+        assert!(out[3].as_str().unwrap().contains("maxChars"), "{result}");
+    }
+
+    #[tokio::test]
     async fn goto_starts_over_once_when_another_window_takes_the_focus() {
         let result = locate(
             r#"
@@ -1860,6 +1944,8 @@ mod tests {
     #[tokio::test]
     async fn combined_observation_returns_the_settled_image_and_rejects_window_changes() {
         let handler = CuaToolHandler {
+            #[cfg(target_os = "linux")]
+            system_window: Arc::default(),
             session: Arc::new(CuaSession::new(Arc::new(StubBackend))),
             screenshots: Arc::default(),
         };
@@ -1901,6 +1987,8 @@ mod tests {
         );
 
         let handler = CuaToolHandler {
+            #[cfg(target_os = "linux")]
+            system_window: Arc::default(),
             session: Arc::new(CuaSession::new(Arc::new(StubBackend))),
             screenshots: Default::default(),
         };
@@ -1942,6 +2030,8 @@ mod tests {
     async fn settled_screenshot_waits_for_the_reaction_and_reports_a_busy_window() {
         let screenshots = Arc::new(Mutex::new(Screenshots::default()));
         let handler = CuaToolHandler {
+            #[cfg(target_os = "linux")]
+            system_window: Arc::default(),
             session: Arc::new(CuaSession::new(Arc::new(StubBackend))),
             screenshots: screenshots.clone(),
         };

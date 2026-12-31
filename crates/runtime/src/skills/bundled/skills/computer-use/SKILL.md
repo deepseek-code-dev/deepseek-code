@@ -46,6 +46,8 @@ return await app.getByRole('heading').first().textContent();
 ```
 
 - `openBrowser` uses the persistent profiles of the Browser tool, one user at a time. It returns the already open window of the profile when there is one, and the window stays open afterwards. Without `profile` it takes `computerUse.browser.profile` from the user's `settings.json`, else `default`. On `PROFILE_BUSY` close your own Browser page with that profile first (`browserUse.close({})`), or ask the user; never kill Chrome or remove locks.
+- `profile: 'system'` is the user's everyday Chrome with their sign-ins. It opens a window of its own and finds it again later. Use it only when the task needs those sign-ins; never open Chrome through desktop menus or screenshots.
+- On a page you do not know, end each call with `return await app.readPage()`. It waits until the page has reacted and settled and returns its text and controls, so the next call can fill and click everything at once. Do not search a page with guessed words.
 - Locators wait for one visible, enabled match and send input once, so they need no polling, sleeps or window checks of your own. An error names the candidates: narrow it with `exact`, a parent locator or `nth()`. They search the page; `scope:'window'` adds the toolbar and browser prompts.
 - `fill` replaces the text of a one-line field and checks it. Passwords only through `cua.fillFromVault()`: `await app.getByRole('password').click()`, then the separate Vault call.
 - If typing stops because a key or button is held down, the user is at the computer: look at the field before continuing.
