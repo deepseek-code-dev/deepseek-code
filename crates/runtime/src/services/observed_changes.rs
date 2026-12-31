@@ -4,7 +4,8 @@
 //! the files it writes, so the model would need another call to look. Compare
 //! the project before and after instead. This only observes: another process
 //! may have written at the same time, so the result never claims ownership and
-//! never feeds `/rewind`, write receipts or permission checks.
+//! never feeds write receipts or permission checks. `/rewind` uses it only to
+//! recognize a new version of a file the turn already edited.
 //!
 //! Everything runs in this process. iOS cannot start `git`, and a project need
 //! not be a repository.
@@ -337,6 +338,11 @@ pub(crate) fn report(
                 json!({"path":dunce::simplified(name).to_string_lossy(),"kind":change.kind});
             if !change.comparable || !readable(&change.path) {
                 return entry;
+            }
+            if change.kind != "created" {
+                let digest = |bytes: &Option<Vec<u8>>| bytes.as_deref().map(file_change::digest);
+                entry["baseline"] =
+                    json!({"before":digest(&change.before),"after":digest(&change.after)});
             }
             let text =
                 |bytes: &Option<Vec<u8>>| String::from_utf8(bytes.clone().unwrap_or_default()).ok();

@@ -1,9 +1,10 @@
 //! Conflict-checked turn checkpoints. Ignored files and repository metadata are never backed up.
+use super::observed_changes;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -20,6 +21,8 @@ pub struct Capture {
     /// Content before the turn's first edit of each file.
     originals: BTreeMap<String, Option<Vec<u8>>>,
     tracked: BTreeMap<String, Option<String>>,
+    /// Every version of a tracked file that this turn is known to have left.
+    versions: BTreeMap<String, BTreeSet<Option<String>>>,
     conflict: Option<String>,
 }
 impl Capture {
@@ -33,7 +36,8 @@ impl Capture {
         {
             return Ok(());
         }
-        if name == "Bash" && !output.contains("\"file_tool_results\"") {
+        let native = output.contains("\"file_tool_results\"");
+        if name == "Bash" && !native && !output.contains(observed_changes::FIELD) {
             return Ok(());
         }
         let output = output.strip_prefix("Error: ").unwrap_or(output);
@@ -44,7 +48,12 @@ impl Capture {
         // Error coaching can follow the structured result. Only consume the
         // first top-level object, never JSON embedded in shell stdout.
         let result =
-            serde_json::Value::deserialize(&mut serde_json::Deserializer::from_str(output))?;
+            match serde_json::Value::deserialize(&mut serde_json::Deserializer::from_str(output)) {
+                Ok(result) => result,
+                // The command wrote nothing through the file tools.
+                Err(_) if name == "Bash" && !native => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
         if name == "Bash" {
             if let Some(entries) = result["file_tool_results"].as_array() {
                 for entry in entries {
@@ -54,9 +63,34 @@ impl Capture {
                     )?;
                 }
             }
+            self.record_observed(&result[observed_changes::FIELD]);
             return Ok(());
         }
         self.record_native(name, &result)
+    }
+
+    /// A formatter often rewrites a file right after an edit. Accept that only
+    /// for a file this turn already edited, and only when the command started
+    /// from a version the turn left. Whatever else changed during the command
+    /// may be someone else's work and is never recorded.
+    fn record_observed(&mut self, observed: &serde_json::Value) {
+        use crate::tools::file_change::Baseline;
+        for file in observed["files"].as_array().into_iter().flatten() {
+            let Some(path) = file["path"].as_str() else {
+                continue;
+            };
+            let Ok(baseline) = serde_json::from_value::<Baseline>(file["baseline"].clone()) else {
+                continue;
+            };
+            let Ok(name) = self.relative(path) else {
+                continue;
+            };
+            if let Some(versions) = self.versions.get_mut(&name) {
+                if versions.contains(&baseline.before) {
+                    versions.insert(baseline.after);
+                }
+            }
+        }
     }
 
     fn record_native(&mut self, name: &str, result: &serde_json::Value) -> Result<()> {
@@ -92,12 +126,8 @@ impl Capture {
         Ok(())
     }
 
-    fn record_path(
-        &mut self,
-        raw: &str,
-        before: Option<String>,
-        after: Option<String>,
-    ) -> Result<()> {
+    /// The name of a file inside the workspace, with `/` on every platform.
+    fn relative(&self, raw: &str) -> Result<String> {
         let path = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
@@ -127,6 +157,16 @@ impl Capture {
         let relative = relative.to_str().context("Checkpoint path is not UTF-8")?;
         let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
         scoped(&self.workspace, &relative)?;
+        Ok(relative)
+    }
+
+    fn record_path(
+        &mut self,
+        raw: &str,
+        before: Option<String>,
+        after: Option<String>,
+    ) -> Result<()> {
+        let relative = self.relative(raw)?;
         if !self.tracked.contains_key(&relative) {
             // Taken at the edit itself, so an earlier change by the user is
             // part of what a rewind returns to.
@@ -140,13 +180,15 @@ impl Capture {
             self.originals.insert(relative.clone(), original.flatten());
             self.tracked.insert(relative.clone(), before.clone());
         }
+        let versions = self.versions.entry(relative.clone()).or_default();
         let expected = self.tracked.get_mut(&relative).context("Untracked edit")?;
-        if *expected != before {
+        if *expected != before && !versions.contains(&before) {
             self.conflict = Some(relative.clone());
             anyhow::bail!(
                 "File changed outside native edits: {relative}; rewind disabled for this turn"
             );
         }
+        versions.extend([before, after.clone()]);
         *expected = after;
         Ok(())
     }
@@ -313,6 +355,7 @@ pub fn capture(
         replaced: crate::tools::file_change::Replaced::new(MAX_BYTES),
         originals: BTreeMap::new(),
         tracked: BTreeMap::new(),
+        versions: BTreeMap::new(),
         conflict: None,
     })
 }
@@ -344,11 +387,17 @@ pub fn finish(capture: Capture) -> Result<Checkpoint> {
         let original = capture.originals.get(&name).and_then(Option::as_ref);
         let path = scoped(&capture.workspace, &name)?;
         let excluded = path.starts_with(&capture.data_root) || ignored(root, &path);
+        ensure!(
+            !excluded || expected.is_none(),
+            "{name} is ignored by Git and has no backup, so this turn's code cannot be rewound"
+        );
         let final_bytes = if excluded { None } else { current(&path)? };
         let final_bytes = final_bytes.as_ref();
+        let digest = final_bytes.map(|bytes| crate::tools::file_change::digest(bytes));
+        let ours = |versions: &BTreeSet<_>| versions.contains(&digest);
         ensure!(
-            final_bytes.map(|bytes| crate::tools::file_change::digest(bytes)) == expected,
-            "File changed after native edit or is excluded from checkpoints: {name}; refusing unsafe rewind"
+            digest == expected || capture.versions.get(&name).is_some_and(ours),
+            "{name} was changed by something else after dcl edited it, so this turn's code cannot be rewound"
         );
         if original != final_bytes {
             changes.push(Change {
@@ -655,6 +704,125 @@ mod tests {
             assert!(list(data.path(), &session).unwrap().is_empty());
             assert_eq!(fs::read_to_string(&path).unwrap(), "peer: c");
         }
+    }
+
+    /// What a foreground Bash call reports about files that changed while it ran.
+    fn observed(path: &str, kind: &str, before: &str, after: Option<&str>) -> String {
+        let digest = |text: &str| crate::tools::file_change::digest(text.as_bytes());
+        serde_json::json!({"stdout":"","observed_file_changes":{"files":[{
+            "path":path,"kind":kind,
+            "baseline":{"before":digest(before),"after":after.map(digest)}
+        }]}})
+        .to_string()
+    }
+
+    fn edit(turn: &mut Capture, old: &str, new: &str) -> Result<()> {
+        let result = crate::tools::execute_tool(
+            "Edit",
+            serde_json::json!({"file_path":"file","old_string":old,"new_string":new}),
+            turn.workspace.to_str().unwrap(),
+        )?;
+        turn.record_result("Edit", &result.to_string(), false)
+    }
+
+    #[test]
+    fn a_formatter_run_after_an_edit_keeps_the_turn_rewindable() {
+        let (work, data, session) = fixture();
+        let path = work.path().join("file");
+        fs::write(&path, "a").unwrap();
+        let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+        edit(&mut turn, "a", "b").unwrap();
+        fs::write(&path, "b\n").unwrap();
+        turn.record_result(
+            "Bash",
+            &observed("file", "modified", "b", Some("b\n")),
+            false,
+        )
+        .unwrap();
+        // Another edit continues from the formatted version, then a failed
+        // command rewrites that one too.
+        edit(&mut turn, "b", "c").unwrap();
+        fs::write(&path, "c;\n").unwrap();
+        let failed = format!(
+            "Error: {}",
+            observed("file", "modified", "c\n", Some("c;\n"))
+        );
+        turn.record_result("Bash", &failed, true).unwrap();
+        let checkpoint = finish(turn).unwrap();
+        assert_eq!(checkpoint.changes.len(), 1);
+        restore(data.path(), &session, &checkpoint.id).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_command_that_deletes_an_edited_file_can_be_rewound() {
+        let (work, data, session) = fixture();
+        let path = work.path().join("file");
+        fs::write(&path, "a").unwrap();
+        let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+        edit(&mut turn, "a", "b").unwrap();
+        fs::remove_file(&path).unwrap();
+        turn.record_result("Bash", &observed("file", "deleted", "b", None), false)
+            .unwrap();
+        let checkpoint = finish(turn).unwrap();
+        restore(data.path(), &session, &checkpoint.id).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_command_cannot_claim_other_files_or_versions_the_turn_did_not_leave() {
+        let (work, data, session) = fixture();
+        fs::write(work.path().join("file"), "a").unwrap();
+        fs::write(work.path().join("other"), "user").unwrap();
+        let start = || {
+            fs::write(work.path().join("file"), "a").unwrap();
+            let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+            edit(&mut turn, "a", "b").unwrap();
+            turn
+        };
+        // A file the turn never edited stays out of the checkpoint.
+        let mut turn = start();
+        turn.record_result(
+            "Bash",
+            &observed("other", "modified", "x", Some("user")),
+            false,
+        )
+        .unwrap();
+        let names: Vec<_> = finish(turn).unwrap().changes;
+        assert_eq!(names.iter().map(|c| &*c.path).collect::<Vec<_>>(), ["file"]);
+        // The user saved the file before the command started.
+        let mut turn = start();
+        fs::write(work.path().join("file"), "peer\n").unwrap();
+        turn.record_result(
+            "Bash",
+            &observed("file", "modified", "peer", Some("peer\n")),
+            false,
+        )
+        .unwrap();
+        let error = finish(turn).unwrap_err().to_string();
+        assert!(
+            error.starts_with("file was changed by something else"),
+            "{error}"
+        );
+        // Or changed it again after the command.
+        let mut turn = start();
+        turn.record_result(
+            "Bash",
+            &observed("file", "modified", "b", Some("b\n")),
+            false,
+        )
+        .unwrap();
+        fs::write(work.path().join("file"), "b\npeer").unwrap();
+        assert!(finish(turn).is_err());
+    }
+
+    #[test]
+    fn unreadable_plain_bash_output_is_not_an_error() {
+        let (work, data, session) = fixture();
+        let mut turn = capture(data.path(), &session, "edit", work.path()).unwrap();
+        turn.record_result("Bash", "cut off: observed_file_changes", false)
+            .unwrap();
+        assert!(finish(turn).unwrap().changes.is_empty());
     }
 
     /// The project around an edit must not decide whether it can be undone.

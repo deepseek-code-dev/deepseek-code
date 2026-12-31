@@ -256,3 +256,28 @@ async fn databases_in_use_are_not_opened() {
         .unwrap();
     assert!(read(&root.join("live.db")).is_none());
 }
+
+#[tokio::test]
+async fn versions_are_recorded_for_rewind_but_not_shown_to_the_model() {
+    let (_dir, root) = repository();
+    let (value, _) = observe(&root, || {
+        fs::write(root.join("clean.rs"), "one\n2\nthree\n").unwrap();
+        fs::write(root.join("new.rs"), "new\n").unwrap();
+        fs::remove_file(root.join("gone.rs")).unwrap();
+    })
+    .await;
+    let value = value.unwrap();
+    let digest = |text: &str| json!(file_change::digest(text.as_bytes()));
+    let baseline = |name: &str| {
+        let files = value["files"].as_array().unwrap();
+        files.iter().find(|file| file["path"] == name).unwrap()["baseline"].clone()
+    };
+    let old = digest("one\ntwo\nthree\n");
+    assert_eq!(
+        baseline("clean.rs"),
+        json!({"before":old,"after":digest("one\n2\nthree\n")})
+    );
+    assert_eq!(baseline("gone.rs"), json!({"before":old,"after":null}));
+    assert!(baseline("new.rs").is_null());
+    assert!(!model_text(&value).unwrap().contains(old.as_str().unwrap()));
+}
