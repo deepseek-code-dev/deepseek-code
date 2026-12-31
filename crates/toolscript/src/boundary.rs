@@ -79,8 +79,10 @@ pub(super) fn js_to_json<'js>(
     convert_json(value, trusted_prototype, max_depth, max_bytes, false)
 }
 
-/// Only the final script result may omit undefined fields and map other
-/// undefined values to null. All other boundary checks still apply.
+/// Only the final script result may omit undefined fields, and map other
+/// undefined values, array holes and non-finite numbers to null, as
+/// `JSON.stringify` does: the script has already acted, so failing here would
+/// lose what it did. All other boundary checks still apply.
 pub(super) fn script_result_to_json<'js>(
     value: JsValue<'js>,
     trusted_prototype: &JsValue<'js>,
@@ -163,7 +165,14 @@ impl<'js> Converter<'js, '_> {
                 // does not change the numeric value. 2^63 stays a float.
                 Number::from(number as i64)
             } else {
-                Number::from_f64(number).ok_or(BoundaryError::NonFiniteNumber)?
+                match Number::from_f64(number) {
+                    Some(json) => json,
+                    None if self.script_result => {
+                        self.charge(4)?;
+                        return Ok(Value::Null);
+                    }
+                    None => return Err(BoundaryError::NonFiniteNumber),
+                }
             };
             self.charge(json.to_string().len())?;
             return Ok(Value::Number(json));
@@ -250,14 +259,14 @@ impl<'js> Converter<'js, '_> {
                 continue;
             };
             let index = index as usize;
-            if index != next_expected || index >= len {
+            if (index != next_expected && !self.script_result) || index >= len {
                 return Err(BoundaryError::NonJson {
                     kind: "sparse array",
                 });
             }
             next_expected += 1;
         }
-        if next_expected != len {
+        if next_expected != len && !self.script_result {
             return Err(BoundaryError::NonJson {
                 kind: "sparse array",
             });
@@ -276,6 +285,11 @@ impl<'js> Converter<'js, '_> {
             // immediately before each read. Nothing runs user code between this
             // check and `get`, and the check does not invoke getters.
             if !has_own_index(&value, index)? {
+                if self.script_result {
+                    self.charge(4)?;
+                    out.push(Value::Null);
+                    continue;
+                }
                 return Err(BoundaryError::NonJson {
                     kind: "sparse array",
                 });

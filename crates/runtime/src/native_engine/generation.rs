@@ -2006,12 +2006,17 @@ pub(crate) fn is_truncated_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Truncated>())
 }
 
+/// Whether the model did not answer before the deadline.
+pub(crate) fn is_timeout_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<tokio::time::error::Elapsed>())
+}
+
 /// Whether a generation failure is a summary failure a caller may replace with
-/// bounded fallback text: the output limit, or a finished response with no
-/// usable body (empty or oversized). An HTTP error is not covered, because it
+/// bounded fallback text: the deadline, the output limit, or a finished
+/// response with no usable body (empty or oversized). An HTTP error is not covered, because it
 /// needs a different response.
 pub(crate) fn is_summary_fallback_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
+    is_timeout_error(error) || error.chain().any(|cause| {
         cause.downcast_ref::<Truncated>().is_some()
             || cause.downcast_ref::<InvalidSummary>().is_some()
     })
@@ -2683,10 +2688,10 @@ mod tests {
             let result = generation_deadline(operation, short).await;
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             if short {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("Generation timed out"));
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("Generation timed out"));
+                // WebFetch then returns the page text it already has.
+                assert!(is_summary_fallback_error(&error));
             } else {
                 assert_eq!(result.unwrap(), "Completed summary");
                 assert!(start.elapsed() > Duration::from_secs(120));

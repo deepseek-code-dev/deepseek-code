@@ -1017,6 +1017,9 @@ impl Driver {
                 ),
             ));
         }
+        if self.goto_part(&parsed).await? {
+            return Ok(Value::Null);
+        }
         let before = tokio::time::timeout(Duration::from_secs(2), self.main_loader())
             .await
             .ok()
@@ -1093,6 +1096,57 @@ impl Driver {
             return Err(human_check(&check));
         }
         Ok(Value::Null)
+    }
+
+    /// Goes to another `#part` of the page that is open, like a click on such a
+    /// link. No document loads then, and the CDP client would wait for one
+    /// until it times out. `false`: `wanted` is another page, nothing was sent.
+    async fn goto_part(&self, wanted: &url::Url) -> OpResult<bool> {
+        let here = || async {
+            let read = self.call(
+                "Runtime.evaluate",
+                json!({"expression": "location.href", "returnByValue": true}),
+            );
+            let reply = tokio::time::timeout(Duration::from_secs(2), read).await.ok()?.ok()?;
+            url::Url::parse(reply["result"]["value"].as_str()?).ok()
+        };
+        let Some(open) = here().await else {
+            return Ok(false);
+        };
+        let page = |url: &url::Url| {
+            let mut url = url.clone();
+            url.set_fragment(None);
+            url
+        };
+        // Without a part the page is loaded again.
+        if wanted.fragment().is_none() || page(&open) != page(wanted) {
+            return Ok(false);
+        }
+        if open == *wanted {
+            return Ok(true);
+        }
+        self.call(
+            "Runtime.evaluate",
+            json!({"expression": format!("location.assign({})", json!(wanted.as_str())), "userGesture": true}),
+        )
+        .await
+        .map_err(|e| {
+            OpError::OutcomeUnknown(format!(
+                "navigation was sent but not confirmed: {}",
+                bounded(&format!("{e:#}"), 200)
+            ))
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // The page may replace the part at once by another one of its own.
+        while here().await.is_none_or(|now| now == open) {
+            if Instant::now() >= deadline {
+                return Err(OpError::OutcomeUnknown(
+                    "navigation within the page was sent but its address did not change".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        Ok(true)
     }
 
     /// Whether a navigation that got no answer still opened a new, fully

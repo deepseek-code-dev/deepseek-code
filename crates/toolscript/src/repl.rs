@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::boundary::js_to_json;
+use crate::boundary::{js_to_json, script_result_to_json};
 use crate::host::HostState;
 use rquickjs::context::EvalOptions;
 use rquickjs::convert::Coerced;
@@ -716,9 +716,9 @@ async fn repl_worker_loop(
                                 message: format!("Object.prototype lookup failed: {e}"),
                             }
                         })?;
-                        js_to_json(resolved, &proto, max_depth, max_result_bytes).map_err(|e| {
+                        script_result_to_json(resolved, &proto, max_depth, max_result_bytes).map_err(|e| {
                             ToolScriptError::Script {
-                                message: format!("invalid return value: {e:?}"),
+                                message: format!("the script ran, but {}; return a plain JSON value", e.message("its return value")),
                                 name: "TypeError".to_string(),
                                 stack: None,
                                 code: Some("invalid_result".to_string()),

@@ -237,6 +237,8 @@ async fn deliver_web_page(
         Err(error) if crate::native_engine::generation::is_summary_fallback_error(&error) => {
             let reason = if crate::native_engine::generation::is_truncated_error(&error) {
                 "Summary exceeded its output token limit"
+            } else if crate::native_engine::generation::is_timeout_error(&error) {
+                "The model did not summarize the page in time"
             } else {
                 "Summary was empty or above the character limit"
             };

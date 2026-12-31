@@ -51,6 +51,18 @@ async fn live_tabs_oauth_popup_new_tab_and_closed_tab_recovery() {
     script(&slot, "await page.goto(browserUse.args.url); return 1", json!({"url": site.url("/popup")}))
         .await
         .unwrap();
+    // Another part of the same page: no new document loads.
+    let base = site.url("/popup");
+    let parts = script(
+        &slot,
+        "const out = []; for (const part of ['#a', '#b', '#b', '']) { await page.goto(browserUse.args.base + part); out.push(await page.evaluate(() => location.hash)); }
+         await page.evaluate(() => { window.kept = 1; }); await page.goto(browserUse.args.base + '#c');
+         const kept = await page.evaluate(() => window.kept); await page.goto(browserUse.args.base); return [out, kept]",
+        json!({"base": base}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parts, json!([["#a", "#b", "#b", ""], 1]));
     // A sign-in popup: switch to it, allow, and it closes itself.
     let popup = script(
         &slot,

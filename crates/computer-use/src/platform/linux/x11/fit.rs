@@ -27,7 +27,10 @@ impl X11 {
     pub(super) fn screen_point(&self, win: &X11WindowInfo, p: Point) -> CuaResult<(i16, i16)> {
         let bounds = win.summary.bounds;
         if !(0..bounds.width).contains(&p.0) || !(0..bounds.height).contains(&p.1) {
-            return Err(CuaError::InvalidArgument("point outside X11 client".into()));
+            return Err(CuaError::InvalidArgument(format!(
+                "the point ({}, {}) is outside the {}x{} window, so nothing was sent; scroll it into view or use a locator, which does that",
+                p.0, p.1, bounds.width, bounds.height
+            )));
         }
         let (x, y) = (bounds.x + p.0, bounds.y + p.1);
         let screen = self.screen()?;

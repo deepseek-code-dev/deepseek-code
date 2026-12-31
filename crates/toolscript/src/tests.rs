@@ -587,6 +587,10 @@ fn only_script_results_normalize_undefined() {
         block_on(engine.run("return undefined;", &json!(null), &Cancellation::new())).unwrap();
     assert_eq!(result.value, json!(null));
 
+    let source = "const a = [1, , 3]; a[4] = NaN; return [a, 1 / 0];";
+    let result = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(result.value, json!([[1, null, 3, null, null], null]));
+
     let source = "return { missing: undefined, fn: () => 1 };";
     let error = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap_err();
     assert!(
@@ -869,16 +873,9 @@ fn getter_mutation_cannot_resurrect_a_result_hole_from_the_prototype() {
         return { value: mutated };
     "#;
 
-    let error = block_on(engine.run(source, &json!(null), &Cancellation::new()))
-        .expect_err("the result must be rejected");
-
-    match error {
-        ToolScriptError::Script { code, message, .. } => {
-            assert_eq!(code.as_deref(), Some("non_json_value"));
-            assert!(message.contains("sparse array"), "{message}");
-        }
-        other => panic!("expected a sparse-array script error, got {other:?}"),
-    }
+    // The hole stays empty; the inherited value never shows.
+    let outcome = block_on(engine.run(source, &json!(null), &Cancellation::new())).unwrap();
+    assert_eq!(outcome.value, json!({"value": [0, null]}));
 }
 
 #[test]
