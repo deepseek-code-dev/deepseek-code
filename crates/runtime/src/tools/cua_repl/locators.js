@@ -48,7 +48,10 @@ async function poll(app, opts, what, check) {
     const left = deadline - Date.now();
     if (left <= 0) throw Error(`Timed out after ${timeoutMs} ms waiting for ${what}${last && ': ' + last}`);
     try {
-      const tree = await app.getAXTree({ textLimit: 'max', maxTreeNodes: 2500, ...opts, timeoutMs: left }, true);
+      // One read of a browser takes about 0.4 s. The first may finish after a
+      // short timeout, so that the error tells what is wrong with the control.
+      const budget = last ? left : Math.max(left, 3000);
+      const tree = await app.getAXTree({ textLimit: 'max', maxTreeNodes: 2500, ...opts, timeoutMs: budget }, true);
       const { value, reason } = await check(tree);
       if (value !== undefined) return value;
       last = reason || last;
