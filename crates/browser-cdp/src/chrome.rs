@@ -146,6 +146,8 @@ pub fn desktop_command(
     command
         .args(launch_args(profile, allow_extensions).filter(|arg| KEEP.contains(arg)))
         .arg("--force-renderer-accessibility")
+        // A window behind another keeps its page and its controls up to date.
+        .arg("--disable-backgrounding-occluded-windows")
         .arg("--ozone-platform=x11")
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
@@ -625,7 +627,7 @@ mod tests {
         };
         let plain = args(false);
         assert!(!plain.iter().any(|a| a.contains("debugging") || a.contains("no-sandbox")));
-        for arg in ["--force-renderer-accessibility", "--password-store=basic", "--disable-extensions"] {
+        for arg in ["--force-renderer-accessibility", "--disable-backgrounding-occluded-windows", "--password-store=basic", "--disable-extensions"] {
             assert!(plain.iter().any(|a| a == arg), "{arg}");
         }
         std::fs::write(dir.path().join(".use-system-keyring"), "").unwrap();

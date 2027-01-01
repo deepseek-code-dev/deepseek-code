@@ -55,6 +55,7 @@ pub(super) fn open_system_window(executable: &Path, display: &str) -> Result<()>
     let mut child = command
         .args([
             "--force-renderer-accessibility",
+            "--disable-backgrounding-occluded-windows",
             "--new-window",
             "about:blank",
         ])
