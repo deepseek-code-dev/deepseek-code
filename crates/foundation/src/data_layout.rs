@@ -194,9 +194,14 @@ impl DataLayout {
         self.data_path("pasted-images")
     }
 
-    /// Files people sent in chats. Unlike a cache, these cannot be made again.
-    pub fn im_attachments(&self) -> PathBuf {
-        self.data_path("im-attachments")
+    /// What chats leave behind, one folder per session.
+    pub fn im_data(&self) -> PathBuf {
+        self.data_path("im")
+    }
+
+    /// Files people sent to a session in chats. Unlike a cache, these cannot be made again.
+    pub fn im_attachments(&self, session: &str) -> PathBuf {
+        self.im_data().join(session).join("attachments")
     }
 
     pub fn screenshots(&self) -> PathBuf {

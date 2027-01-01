@@ -79,7 +79,7 @@ async fn peer(app: Router) -> Url {
 #[tokio::test]
 async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
     let dir = tempfile::tempdir().unwrap();
-    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
+    let mut inbox = Inbox::new(dir.path().join("im"));
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
     let app = Router::new()
         .route("/botfixture/getFile", post(|Json(input): Json<Value>| async move {
@@ -143,7 +143,7 @@ async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
         };
         let mut msg = message(channel);
         let error = inbox
-            .receive(&state, &mut msg, files)
+            .receive(&state, "s1", &mut msg, files)
             .await
             .unwrap_or_default();
         assert!(!error.contains("SECRET") && !error.contains("fixture"));
@@ -165,7 +165,7 @@ async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
         for file in msg.attachments {
             assert_eq!(
                 file.path.parent().unwrap(),
-                inbox.directory.canonicalize().unwrap()
+                inbox.directory.canonicalize().unwrap().join("s1/attachments")
             );
             assert_eq!(fs::read(&file.path).unwrap(), b"DATA");
             assert!(matches!(file.filename.as_str(), "a_.png" | "voice.ogg"));
@@ -179,13 +179,13 @@ async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
             }
         }
     }
-    assert_eq!(fs::read_dir(inbox.directory).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(inbox.directory.join("s1/attachments")).unwrap().count(), 4);
 }
 
 #[tokio::test]
 async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
     let dir = tempfile::tempdir().unwrap();
-    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
+    let mut inbox = Inbox::new(dir.path().join("im"));
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -229,6 +229,7 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
     let error = inbox
         .receive(
             &state,
+            "s1",
             &mut msg,
             vec![
                 file("redirect"),
@@ -252,16 +253,17 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
         .unwrap();
     // A file of unknown size stops when the disk fills up.
     inbox.room = Some(DISK_RESERVE + 3);
-    let result = inbox.download(&client, "qq", None, file("chunked")).await;
+    let result = inbox.download(&client, "qq", None, file("chunked"), &inbox.directory.join("s1/attachments")).await;
     assert_eq!(result.unwrap_err(), Failure::NoSpace);
     inbox.room = None;
-    let stalled = inbox.download(&client, "qq", None, file("stall"));
+    let folder = inbox.directory.join("s1/attachments");
+    let stalled = inbox.download(&client, "qq", None, file("stall"), &folder);
     assert!(tokio::time::timeout(Duration::from_millis(500), stalled)
         .await
         .is_err());
-    assert_eq!(fs::read_dir(&inbox.directory).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(inbox.directory.join("s1/attachments")).unwrap().count(), 0);
     let error = inbox
-        .receive(&state, &mut msg, vec![file("ok"); MAX_FILES + 1])
+        .receive(&state, "s1", &mut msg, vec![file("ok"); MAX_FILES + 1])
         .await
         .unwrap();
     assert!(error.contains("10"));
@@ -273,7 +275,7 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
 async fn download_timeout_is_reported_without_remote_details() {
     let dir = tempfile::tempdir().unwrap();
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
-    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
+    let mut inbox = Inbox::new(dir.path().join("im"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     inbox.mock_origin = Some(
         peer(Router::new().route(
@@ -289,7 +291,7 @@ async fn download_timeout_is_reported_without_remote_details() {
     let files = vec![remote(Source::Qq(
         "https://gchat.qpic.cn/stall?key=SECRET".into(),
     ))];
-    let (notice, _) = tokio::join!(inbox.receive(&state, &mut msg, files), async {
+    let (notice, _) = tokio::join!(inbox.receive(&state, "s1", &mut msg, files), async {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -311,11 +313,11 @@ async fn a_link_cannot_redirect_the_download_directory() {
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
     let data = dir.path().join("data");
     std::os::unix::fs::symlink(outside.path(), &data).unwrap();
-    let mut inbox = Inbox::new(data.join("im-attachments"));
+    let mut inbox = Inbox::new(data.join("im"));
     inbox.mock_origin = Some(peer(Router::new().route("/x", get(|| async { "data" }))).await);
     let mut msg = message("qq");
     let files = vec![remote(Source::Qq("https://gchat.qpic.cn/x".into()))];
-    let notice = inbox.receive(&state, &mut msg, files).await.unwrap();
+    let notice = inbox.receive(&state, "s1", &mut msg, files).await.unwrap();
     assert!(notice.contains("无法保存"));
     assert!(msg.attachments.is_empty());
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);

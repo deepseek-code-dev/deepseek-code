@@ -5,7 +5,7 @@ use crate::i18n::t;
 use crate::state::ImStateStore;
 use reqwest::{Client, RequestBuilder, Response, Url};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
@@ -177,6 +177,7 @@ impl Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+/// Keeps files in `<directory>/<session>/attachments`.
 pub(crate) struct Inbox {
     directory: PathBuf,
     slots: Semaphore,
@@ -202,6 +203,7 @@ impl Inbox {
     pub(crate) async fn receive(
         &self,
         state: &ImStateStore,
+        session: &str,
         msg: &mut InboundMessage,
         files: Vec<RemoteFile>,
     ) -> Option<String> {
@@ -223,6 +225,7 @@ impl Inbox {
                     .map(str::to_owned)
             })
             .await;
+        let folder = self.directory.join(sanitize_filename(session)).join("attachments");
         let mut failures = Vec::new();
         if files.len() > MAX_FILES {
             failures.push(
@@ -239,6 +242,7 @@ impl Inbox {
                 &target.channel_id,
                 token.as_deref(),
                 file,
+                &folder,
             );
             match download.await {
                 Ok(attachment) => msg.attachments.push(attachment),
@@ -368,6 +372,7 @@ impl Inbox {
         channel: &str,
         token: Option<&str>,
         mut file: RemoteFile,
+        folder: &Path,
     ) -> Result<Attachment> {
         let token = token.filter(|v| !v.is_empty());
         let request = match (channel, &file.source) {
@@ -416,13 +421,14 @@ impl Inbox {
             ("slack", Failure::Refused) => Failure::SlackAccess,
             (_, other) => other,
         })?;
-        self.save(response, file).await
+        self.save(response, file, folder).await
     }
 
     async fn save(
         &self,
         mut response: Response,
         file: RemoteFile,
+        folder: &Path,
     ) -> Result<Attachment> {
         self.check_room(response.content_length().unwrap_or(0))?;
         let content_type = response
@@ -436,16 +442,15 @@ impl Inbox {
             return Err(Failure::Refused);
         }
 
-        // Don't write through a link in data/im-attachments. The
+        // Don't write through a link in data/im/<session>/attachments. The
         // runtime's read grant is anchored below the real data root too.
-        if self.directory.ancestors().take(2).any(|p| p.is_symlink()) {
+        if folder.ancestors().take(4).any(|p| p.is_symlink()) {
             return Err(Failure::Storage);
         }
-        tokio::fs::create_dir_all(&self.directory)
+        tokio::fs::create_dir_all(folder)
             .await
             .map_err(|_| Failure::Storage)?;
-        let directory = self
-            .directory
+        let directory = folder
             .canonicalize()
             .map_err(|_| Failure::Storage)?;
         // Private temporary file, automatically removed on error, timeout or cancellation.

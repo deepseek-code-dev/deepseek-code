@@ -81,6 +81,61 @@ impl AgentPort for Capture {
 }
 
 #[tokio::test]
+async fn a_large_file_is_announced_and_then_confirmed_once() {
+    use crate::channels::discord::DiscordChannel;
+    const SIZE: usize = 21 * 1024 * 1024;
+    let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+    let posts = sent.clone();
+    let app = Router::new()
+        .route("/attachments/22/1/{name}", get(|| async { vec![7u8; SIZE] }))
+        .route(
+            "/channels/22/messages",
+            post(move |Json(body): Json<Value>| async move {
+                posts.lock().await.push(body["content"].as_str().unwrap_or_default().into());
+                Json(json!({"id":"55","channel_id":"22"}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+    state
+        .save_account(AccountRecord {
+            channel_id: "discord".into(),
+            account_id: "11".into(),
+            display_name: None,
+            updated_at: Utc::now(),
+            data: json!({"bot_token":"fixture"}),
+        })
+        .await
+        .unwrap();
+    state
+        .update(|s| s.settings.allowed_senders.insert("discord".into(), vec!["88".into()]))
+        .await
+        .unwrap();
+    let mut inbox = Inbox::new(dir.path().join("im"));
+    inbox.mock_origin = Some(base.parse().unwrap());
+    let agent = Arc::new(Capture::default());
+    let hub = ImHub::with_inbox(agent.clone(), state.clone(), inbox);
+    hub.register_channel(Arc::new(DiscordChannel::local(state, &base))).await;
+    let data = json!({"type":0,"id":"41","author":{"id":"88"},"channel_id":"22","guild_id":"1",
+    "content":"<@!11> summarise","mentions":[{"id":"11"}],"attachments":[
+        {"filename":"lesson.mp3","url":"https://cdn.discordapp.com/attachments/22/1/lesson.mp3","size":SIZE}
+    ]});
+    hub.clone().handle_event(DiscordChannel::message("11", &data).unwrap()).await;
+
+    let prompts = agent.0.lock().await;
+    let folder = dir.path().join("im/test/attachments").canonicalize().unwrap();
+    assert_eq!(prompts[0].attachments[0].path.parent(), Some(folder.as_path()));
+    let sent = sent.lock().await;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].contains("lesson.mp3") && sent[0].contains("21 MiB"), "{sent:?}");
+    assert!(sent[1].contains("文件接收完成"), "{sent:?}");
+    assert!(sent[2].contains("answer"), "{sent:?}");
+}
+
+#[tokio::test]
 async fn discord_gates_files_and_buttons_by_sender_and_conversation() {
     use crate::channels::discord::DiscordChannel;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -121,7 +176,7 @@ async fn discord_gates_files_and_buttons_by_sender_and_conversation() {
         })
         .await
         .unwrap();
-    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
+    let mut inbox = Inbox::new(dir.path().join("im"));
     inbox.mock_origin = Some(base.parse().unwrap());
     let agent = Arc::new(Capture::default());
     let hub = ImHub::with_inbox(agent.clone(), state.clone(), inbox);
@@ -250,7 +305,7 @@ async fn gate_precedes_metadata_and_download_and_failed_captions_are_not_command
         })
         .await
         .unwrap();
-    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
+    let mut inbox = Inbox::new(dir.path().join("im"));
     inbox.mock_origin = Some(base.parse().unwrap());
     let agent = Arc::new(Capture::default());
     let hub = ImHub::with_inbox(agent.clone(), state.clone(), inbox);
@@ -278,7 +333,7 @@ async fn gate_precedes_metadata_and_download_and_failed_captions_are_not_command
         .await;
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     assert!(replies.lock().await.is_empty());
-    assert!(!dir.path().join("im-attachments").exists());
+    assert!(!dir.path().join("im").exists());
     hub.clone()
         .handle_event(event("3", "U", "", true, false))
         .await;

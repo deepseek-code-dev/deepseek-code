@@ -610,8 +610,13 @@ mod tests {
         manager.set_mode(crate::permissions::PermissionMode::AcceptEdits);
         with_scope_sync(scope, || {
             PERMISSIONS.sync_scope(Some(manager), || {
-                let attachments = data.path().join("data/im-attachments");
-                for dir in [&outputs, &outputs.join("session"), &attachments] {
+                let old = data.path().join("data/im-attachments");
+                let attachments = data.path().join("data/im/session/attachments");
+                let other = data.path().join("data/im/session/other.txt");
+                std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+                std::fs::write(&other, "private").unwrap();
+                assert!(execute_tool("Read", json!({"file_path": other}), cwd).is_err());
+                for dir in [&outputs, &outputs.join("session"), &old, &attachments] {
                     let path = crate::performance::save_output_in(dir, b"cached marker\n").unwrap();
                     let read = execute_tool("Read", json!({"file_path": path}), cwd).unwrap();
                     assert_eq!(read["content"], "     1\tcached marker");

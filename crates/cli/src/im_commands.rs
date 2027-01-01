@@ -1080,7 +1080,7 @@ async fn run_daemon(
     });
     let agent: Arc<dyn AgentPort> = port.clone();
 
-    let hub = Arc::new(ImHub::new(agent, state.clone(), paths.layout().im_attachments()));
+    let hub = Arc::new(ImHub::new(agent, state.clone(), paths.layout().im_data()));
     hub.set_call_transcriber(Arc::new(deepseek_code_im::calls::LocalTranscriber::new(
         paths.layout().resources_dir("voice"),
     )));
@@ -1924,7 +1924,7 @@ mod tests {
             .await
             .unwrap()
             .session_id;
-        let dir = port.paths.layout().im_attachments();
+        let dir = port.paths.layout().im_attachments(&session);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.canonicalize().unwrap().join("photo.png");
         let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=";

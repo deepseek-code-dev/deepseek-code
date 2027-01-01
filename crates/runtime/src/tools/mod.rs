@@ -1785,10 +1785,18 @@ fn saved_tool_output_path(path: &Path) -> Option<PathBuf> {
     let target = path.canonicalize().ok()?;
     // Anchor at the real data directory so a symlink cannot redirect the grant.
     (target.starts_with(data.join("cache/tool-outputs"))
-        || target.starts_with(data.join("data/im-attachments"))
+        || in_chat_attachments(&data, &target)
         || crate::large_paste::is_attachment(&data, &target)
         || in_installed_skill(&data, path, &target))
         .then_some(target)
+}
+
+/// `data/im/<session>/attachments`, or the one folder older versions used.
+fn in_chat_attachments(data: &Path, target: &Path) -> bool {
+    target.starts_with(data.join("data/im-attachments"))
+        || target.strip_prefix(data.join("data/im")).is_ok_and(|rest| {
+            rest.components().nth(1).is_some_and(|part| part.as_os_str() == "attachments")
+        })
 }
 
 /// The skills in the data directory are the model's to read: loading one names

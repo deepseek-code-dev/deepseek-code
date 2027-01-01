@@ -495,22 +495,30 @@ impl ImHub {
         {
             return self.calls.command(self, ch, &msg).await;
         }
+        let mut arrived = false;
+        let mut routed = None;
         if !files.is_empty() {
+            // The files belong to the session they were sent to, even if the
+            // chat switches to another one before they have arrived.
+            let route = self.router.route(&msg.target, &msg.text, true).await?;
+            let RouteOutcome::Prompt { session_id, .. } = &route else {
+                return Ok(());
+            };
+            let session = session_id.clone();
+            routed = Some(route);
             let notice = crate::inbound::slow_notice(&files);
-            let slow = notice.is_some();
+            arrived = notice.is_some();
             if let Some(notice) = notice {
                 let _ = self.send_and_cache(&ch, &msg.target, OutboundMessage::text(notice)).await;
             }
-            if let Some(warning) = self.inbox.receive(&self.state, &mut msg, files).await {
+            if let Some(warning) = self.inbox.receive(&self.state, &session, &mut msg, files).await {
+                arrived = false;
                 if self.send_and_cache(&ch, &msg.target, OutboundMessage::text(warning)).await.is_err() {
                     tracing::warn!(module = "IM_Hub", "Could not send attachment failure notice");
                 }
                 if msg.text.trim().is_empty() && msg.attachments.is_empty() {
                     return Ok(());
                 }
-            } else if slow {
-                let done = t("✅ Received. Working on it…", "✅ 已收到，开始处理…");
-                let _ = self.send_and_cache(&ch, &msg.target, OutboundMessage::text(done)).await;
             }
         }
 
@@ -567,11 +575,11 @@ impl ImHub {
         }
 
         // 5. Route slash commands vs agent prompt
-        match self
-            .router
-            .route(&msg.target, &msg.text, has_media)
-            .await?
-        {
+        let route = match routed {
+            Some(route) => route,
+            None => self.router.route(&msg.target, &msg.text, has_media).await?,
+        };
+        match route {
             RouteOutcome::Reply(reply) => {
                 self.send_and_cache(&ch, &msg.target, OutboundMessage::text(reply))
                     .await?;
@@ -592,7 +600,14 @@ impl ImHub {
                 // Answer at once; the model may need minutes. Sent in the
                 // background so it neither delays nor fails the turn.
                 let busy = self.session_lock(&session_id).await.try_lock().is_err();
-                let ack = if busy {
+                let ack = if arrived && busy {
+                    t(
+                        "✅ File received. Queued, starting after the current reply…",
+                        "✅ 文件接收完成，已排队，当前回复完成后开始处理…",
+                    )
+                } else if arrived {
+                    t("✅ File received, working on it…", "✅ 文件接收完成，开始处理…")
+                } else if busy {
                     t(
                         "⏳ Queued, starting after the current reply…",
                         "⏳ 已排队，当前回复完成后开始处理…",
