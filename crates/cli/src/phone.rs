@@ -139,6 +139,7 @@ pub async fn run(
             max_seconds,
             silence_seconds,
         } => {
+            deepseek_code_phone::setup::supported()?;
             let protocol = match transport.as_str() {
                 "udp" => Protocol::Udp,
                 "tcp" => Protocol::Tcp,

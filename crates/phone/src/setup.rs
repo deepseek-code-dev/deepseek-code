@@ -33,7 +33,7 @@ const MODEL: Asset = Asset {
     hash: "f606ea3981aa42762b16db9a94826d2d560eb60f0b102001618f40d5a2f78cc6",
 };
 
-fn supported() -> Result<()> {
+pub fn supported() -> Result<()> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     if std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("f16c")
@@ -41,7 +41,7 @@ fn supported() -> Result<()> {
     {
         return Ok(());
     }
-    anyhow::bail!("speech.cpp 0.21.0 requires Linux x86-64 glibc 2.34+, AVX2, FMA and F16C")
+    anyhow::bail!("phone speech worker unavailable: speech.cpp 0.21.0 requires Linux x86-64 glibc 2.34+, AVX2, FMA and F16C")
 }
 
 impl Asset {
@@ -127,8 +127,12 @@ pub(crate) fn command(dir: &Path) -> Result<tokio::process::Command> {
     supported()?;
     let binary = dir.join(WORKER.name);
     let model = dir.join(MODEL.name);
-    WORKER.verify(&binary)?;
-    MODEL.verify(&model)?;
+    WORKER
+        .verify(&binary)
+        .context("phone speech worker missing or invalid; run dcl phone setup")?;
+    MODEL
+        .verify(&model)
+        .context("phone speech model missing or invalid; run dcl phone setup")?;
     let mut cmd = tokio::process::Command::new(binary);
     cmd.env_clear()
         .arg("worker")
@@ -143,6 +147,9 @@ mod tests {
     #[test]
     fn never_run_unverified_worker() {
         let dir = tempfile::tempdir().unwrap();
+        let error = command(dir.path()).err().unwrap().to_string();
+        assert!(error.contains("phone speech worker"));
+        assert!(error.contains("dcl phone setup") || error.contains("Linux x86-64"));
         File::create(dir.path().join("speech"))
             .unwrap()
             .set_len(WORKER.size)

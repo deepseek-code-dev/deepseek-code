@@ -67,6 +67,7 @@ impl Local {
     }
 
     async fn load(&self) -> Result<Arc<dyn Speech>> {
+        setup::supported().inspect_err(|e| eprintln!("[phone] {e}"))?;
         let mut cache = self.cache.lock().await;
         if let Some((last, models)) = &mut *cache {
             *last = Instant::now();
@@ -75,9 +76,12 @@ impl Local {
         let dir = self.dir.clone();
         let load = tokio::task::spawn_blocking(move || PhoneAsr::load(&dir));
         let (asr, worker) = tokio::join!(load, Worker::open(self.dir.clone()));
+        let worker = worker.inspect_err(|_| eprintln!("[phone] speech worker unavailable; run dcl phone setup and check executable permissions"))?;
         let models = Arc::new(Models {
-            asr: Arc::new(asr??),
-            worker: Mutex::new(Some(worker?)),
+            asr: Arc::new(asr?.inspect_err(|_| {
+                eprintln!("[phone] speech recognition unavailable; run dcl phone setup")
+            })?),
+            worker: Mutex::new(Some(worker)),
             dir: self.dir.clone(),
         });
         *cache = Some((Instant::now(), models.clone()));
