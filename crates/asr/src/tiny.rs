@@ -1,4 +1,5 @@
 use crate::weights::{EN, LID, VAD, ZH};
+use crate::gguf::Finisher;
 use crate::{check_cancel, language, threads, Segment, Transcript, RATE};
 use anyhow::{ensure, Result};
 use std::path::Path;
@@ -10,6 +11,9 @@ use tinyasr::{lid, Event, Files, Models, Session, Transcription, Vad, VadState, 
 const FRAME: usize = 512;
 const PRE_ROLL: usize = 6 * FRAME;
 const PAUSE: usize = 19 * FRAME;
+// After this much speech without a pause, the next short one ends the turn.
+const LONG_TURN: usize = 15 * RATE;
+const SHORT_PAUSE: usize = 6 * FRAME;
 const LIVE_PREFIX: usize = 2 * RATE;
 const CHINESE: &str = "zh-Hans";
 
@@ -22,18 +26,18 @@ struct Activity {
 
 impl Activity {
     /// True once per speech-to-silence transition, never on leading silence.
-    fn ended(&mut self, vad: &Vad, frame: &[f32]) -> bool {
+    fn ended(&mut self, vad: &Vad, frame: &[f32], pause: usize) -> bool {
         let p = vad.chunk(&mut self.state, frame);
-        self.update(p)
+        self.update(p, pause)
     }
 
-    fn update(&mut self, p: f32) -> bool {
+    fn update(&mut self, p: f32, pause: usize) -> bool {
         if p >= 0.5 || (self.speaking && p > 0.35) {
             self.speaking = true;
             self.quiet = 0;
         } else if self.speaking {
             self.quiet += FRAME;
-            if self.quiet >= PAUSE {
+            if self.quiet >= pause {
                 self.speaking = false;
                 self.quiet = 0;
                 return true;
@@ -152,7 +156,7 @@ pub(super) fn transcribe(
         for (i, frame) in audio.chunks_exact(FRAME).enumerate() {
             check_cancel(cancel)?;
             let end = (i + 1) * FRAME;
-            if activity.ended(&d.vad, frame) {
+            if activity.ended(&d.vad, frame, PAUSE) {
                 decode(start, end)?;
                 start = end;
             } else if !activity.speaking {
@@ -175,11 +179,14 @@ pub(super) fn transcribe(
 }
 
 /// Shared read-only weights. Load once, then start a session on each speaker's
-/// worker thread. No microphone, runtime, or network is involved.
+/// worker thread. With Qwen3-ASR or Whisper in the same folder,
+/// TinyASR supplies the provisional text and that model the final text of each
+/// turn. No microphone, runtime, or network is involved.
 pub struct TinyAsr {
     detector: Detector,
     zh: Models,
     en: Models,
+    finisher: Option<Finisher>,
 }
 
 impl TinyAsr {
@@ -190,6 +197,7 @@ impl TinyAsr {
             detector: Detector::load(dir, &vad, &cancel)?,
             zh: decoder(dir, &vad, CHINESE, &cancel)?,
             en: decoder(dir, &vad, "en", &cancel)?,
+            finisher: Finisher::load(dir)?,
         })
     }
 
@@ -204,6 +212,8 @@ impl TinyAsr {
             samples: 0,
             probability: None,
             committed: false,
+            speech: Vec::new(),
+            draft: String::new(),
         })
     }
 }
@@ -230,6 +240,9 @@ pub struct TinySession<'a> {
     samples: usize,
     probability: Option<f32>,
     committed: bool,
+    /// The turn so far, for the finisher. Unused without one.
+    speech: Vec<f32>,
+    draft: String,
 }
 
 impl TinySession<'_> {
@@ -246,7 +259,13 @@ impl TinySession<'_> {
             self.samples += part.len();
             audio = rest;
             if self.frame.len() == FRAME {
-                let end = self.activity.ended(&self.models.detector.vad, &self.frame);
+                let pause = if self.models.finisher.is_some() && self.speech.len() > LONG_TURN {
+                    SHORT_PAUSE
+                } else {
+                    PAUSE
+                };
+                let vad = &self.models.detector.vad;
+                let end = self.activity.ended(vad, &self.frame, pause);
                 self.feed(end, &mut output)?;
             }
         }
@@ -263,6 +282,9 @@ impl TinySession<'_> {
 
     fn feed(&mut self, end: bool, output: &mut Vec<StreamEvent>) -> Result<()> {
         if let Some(session) = &mut self.decoder {
+            if self.models.finisher.is_some() {
+                self.speech.extend_from_slice(&self.frame);
+            }
             let events = session.push(&self.frame);
             self.frame.clear();
             self.events(events, output);
@@ -289,13 +311,25 @@ impl TinySession<'_> {
             let mut session =
                 Session::new(model, code, Default::default()).map_err(anyhow::Error::msg)?;
             self.events(session.push(&self.prefix), output);
-            self.prefix.clear();
+            let prefix = std::mem::take(&mut self.prefix);
+            if self.models.finisher.is_some() {
+                self.speech = prefix;
+            }
             self.decoder = Some(session);
         }
         if end {
             let events = self.decoder.take().unwrap().finish();
             self.events(events, output);
             self.committed = false;
+            if let Some(finisher) = &self.models.finisher {
+                let speech = std::mem::take(&mut self.speech);
+                let draft = std::mem::take(&mut self.draft);
+                let text = finisher.text(&speech, self.lang).unwrap_or_default();
+                let text = if text.is_empty() { draft } else { text };
+                if !text.is_empty() {
+                    output.push(StreamEvent::Commit(text));
+                }
+            }
             output.push(StreamEvent::Eou {
                 at: seconds(self.samples),
                 probability: self.probability.take(),
@@ -310,11 +344,17 @@ impl TinySession<'_> {
                 Event::Commit(words) => {
                     let chunk = text(words, self.committed);
                     self.committed |= !chunk.is_empty();
-                    output.push(StreamEvent::Commit(chunk));
+                    output.push(if self.models.finisher.is_some() {
+                        self.draft.push_str(&chunk);
+                        StreamEvent::Partial(self.draft.clone())
+                    } else {
+                        StreamEvent::Commit(chunk)
+                    });
                 }
-                Event::Partial { open, tail } => output.push(StreamEvent::Partial(text(
-                    open.into_iter().chain(tail),
-                    self.committed,
+                Event::Partial { open, tail } => output.push(StreamEvent::Partial(format!(
+                    "{}{}",
+                    self.draft,
+                    text(open.into_iter().chain(tail), self.committed)
                 ))),
                 Event::Eou { p, .. } => self.probability = Some(p),
                 // No paragraph formatter is loaded.
@@ -331,13 +371,13 @@ mod tests {
     #[test]
     fn only_a_sustained_pause_ends_a_turn_once() {
         let mut activity = Activity::default();
-        assert!(!(0..40).any(|_| activity.update(0.1)));
-        assert!(!activity.update(0.9));
-        assert!(!(0..18).any(|_| activity.update(0.1)));
-        assert!(!activity.update(0.4)); // still speech by hysteresis
-        assert!(!(0..18).any(|_| activity.update(0.1)));
-        assert!(activity.update(0.1));
-        assert!(!(0..40).any(|_| activity.update(0.1)));
+        assert!(!(0..40).any(|_| activity.update(0.1, PAUSE)));
+        assert!(!activity.update(0.9, PAUSE));
+        assert!(!(0..18).any(|_| activity.update(0.1, PAUSE)));
+        assert!(!activity.update(0.4, PAUSE)); // still speech by hysteresis
+        assert!(!(0..18).any(|_| activity.update(0.1, PAUSE)));
+        assert!(activity.update(0.1, PAUSE));
+        assert!(!(0..40).any(|_| activity.update(0.1, PAUSE)));
         assert!(!activity.speaking);
     }
 

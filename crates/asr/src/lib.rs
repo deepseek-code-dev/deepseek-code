@@ -1,4 +1,5 @@
 //! Offline speech recognition. Only explicit setup can access the network.
+mod gguf;
 mod tiny;
 mod weights;
 
@@ -9,16 +10,19 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 pub use tiny::{StreamEvent, TinyAsr, TinySession};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext};
+use transcribe_cpp::CancelToken;
 
 pub const MODEL: &str = "ggml-small-q5_1.bin";
 pub const TINYASR: &str = "tinyasr";
+pub const QWEN: &str = "qwen3-asr";
 const RATE: usize = 16_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Whisper,
     TinyAsr,
+    /// Qwen3-ASR 0.6B: the most accurate, and the largest.
+    Qwen,
 }
 
 impl Engine {
@@ -26,6 +30,7 @@ impl Engine {
         match model {
             MODEL => Ok(Self::Whisper),
             TINYASR => Ok(Self::TinyAsr),
+            QWEN => Ok(Self::Qwen),
             _ => anyhow::bail!("Unsupported local speech model"),
         }
     }
@@ -114,16 +119,14 @@ fn samples(wav: &[u8], flag: &AtomicBool) -> Result<Vec<f32>> {
         .collect()
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+/// Stops the checks between steps, and a running transcribe.cpp decode.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>, CancelToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+        self.1.cancel();
     }
-}
-
-unsafe extern "C" fn cancelled(data: *mut std::ffi::c_void) -> bool {
-    // SAFETY: recognize keeps the Arc alive for the synchronous full() call.
-    unsafe { &*data.cast::<AtomicBool>() }.load(Ordering::Relaxed)
 }
 
 /// Backwards-compatible Whisper transcription.
@@ -142,8 +145,8 @@ impl Engine {
         let language = language(lang)?;
         static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let permit = SLOT.acquire().await?;
-        let cancel = CancelOnDrop(Arc::default());
-        let flag = cancel.0.clone();
+        let cancel = CancelOnDrop::default();
+        let (flag, token) = (cancel.0.clone(), cancel.1.clone());
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -153,43 +156,13 @@ impl Engine {
             if self == Engine::TinyAsr {
                 return tiny::transcribe(&dir, &audio, language, &flag);
             }
-            let model = weights::WHISPER.load(&dir, &flag)?;
-            whisper_rs::install_logging_hooks();
-            let ctx = WhisperContext::new_from_buffer_with_params(&model, Default::default())?;
-            drop(model);
-            check_cancel(&flag)?;
-            let mut state = ctx.create_state()?;
-            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            params.set_language(Some(language));
-            params.set_n_threads(threads() as i32);
-            params.set_translate(false);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            params.set_print_timestamps(false);
-            params.set_print_special(false);
-            params.set_suppress_nst(true);
-            // SAFETY: the callback only reads this atomic; flag outlives full().
-            unsafe {
-                params.set_abort_callback(Some(cancelled));
-                params.set_abort_callback_user_data(Arc::as_ptr(&flag).cast_mut().cast());
-            }
-            state.full(params, &audio)?;
-            let mut segments = Vec::new();
-            let mut text = String::new();
-            for segment in state.as_iter() {
-                let part = segment.to_str_lossy()?.into_owned();
-                text.push_str(&part);
-                segments.push(Segment {
-                    start: segment.start_timestamp() as f64 / 100.0,
-                    end: segment.end_timestamp() as f64 / 100.0,
-                    text: part,
-                });
-            }
-            ensure!(!text.trim().is_empty(), "No speech was recognized");
-            Ok(Transcript {
-                text: text.trim().to_owned(),
-                segments,
-            })
+            let asset = match self {
+                Engine::Qwen => weights::QWEN,
+                _ => weights::WHISPER,
+            };
+            let result = gguf::transcribe(asset, &dir, &audio, language, &flag, &token)?;
+            ensure!(!result.text.is_empty(), "No speech was recognized");
+            Ok(result)
         })
         .await?
     }

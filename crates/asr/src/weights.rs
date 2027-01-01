@@ -1,10 +1,10 @@
-//! Only explicit setup downloads. Inference uses the exact bytes it verified.
+//! Only explicit setup downloads, and every load checks the files again.
 use crate::{check_cancel, Engine, MODEL};
 use anyhow::{ensure, Context, Result};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
@@ -12,6 +12,9 @@ use tokio::io::AsyncWriteExt;
 const TINY_URL: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models";
 const WHISPER_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1";
+
+const QWEN_URL: &str =
+    "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/e4e16599b900eb0cb36e524514756bb92eb092b7";
 
 #[derive(Clone, Copy)]
 struct Fingerprint {
@@ -25,6 +28,15 @@ pub(super) struct Asset {
     gzip: Option<Fingerprint>,
     raw: Fingerprint,
 }
+
+pub(super) const QWEN: Asset = Asset {
+    name: "Qwen3-ASR-0.6B-Q8_0.gguf",
+    gzip: None,
+    raw: Fingerprint {
+        size: 850_423_456,
+        sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8",
+    },
+};
 
 pub(super) const WHISPER: Asset = Asset {
     name: MODEL,
@@ -81,36 +93,61 @@ pub(super) const LID: Asset = Asset {
 
 impl Fingerprint {
     fn read(self, path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(self.size as usize);
+        self.check(path, cancel, |chunk| bytes.extend_from_slice(chunk))?;
+        Ok(bytes)
+    }
+
+    fn check(self, path: &Path, cancel: &AtomicBool, mut keep: impl FnMut(&[u8])) -> Result<()> {
         let mut file = std::fs::File::open(path)?;
         ensure!(
             file.metadata()?.len() == self.size,
             "Wrong speech model size"
         );
-        let mut bytes = vec![0; self.size as usize];
+        let mut chunk = vec![0; 256 * 1024];
+        let mut left = self.size as usize;
         let mut hash = Sha256::new();
-        for chunk in bytes.chunks_mut(256 * 1024) {
+        while left > 0 {
             check_cancel(cancel)?;
-            file.read_exact(chunk)?;
-            hash.update(chunk);
+            let part = &mut chunk[..left.min(256 * 1024)];
+            file.read_exact(part)?;
+            hash.update(&*part);
+            keep(part);
+            left -= part.len();
         }
         ensure!(
             format!("{:x}", hash.finalize()) == self.sha256,
             "Speech model SHA-256 mismatch"
         );
-        Ok(bytes)
+        Ok(())
     }
 }
 
 impl Asset {
+    fn invalid(self) -> String {
+        format!(
+            "Missing or invalid {}; install the voice model again",
+            self.name
+        )
+    }
+
     pub(super) fn load(self, dir: &Path, cancel: &AtomicBool) -> Result<Vec<u8>> {
         self.raw
             .read(&dir.join(self.name), cancel)
-            .with_context(|| {
-                format!(
-                    "Missing or invalid {}; install the voice model again",
-                    self.name
-                )
-            })
+            .with_context(|| self.invalid())
+    }
+
+    pub(super) fn exists(self, dir: &Path) -> bool {
+        dir.join(self.name).is_file()
+    }
+
+    /// For models too large to hold twice: check the file, then map it.
+    pub(super) fn verify(self, dir: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+        let path = dir.join(self.name);
+        self.raw
+            .check(&path, cancel, |_| ())
+            .with_context(|| self.invalid())?;
+        Ok(path)
     }
 
     // Never publish from a detached blocking task. Dropping setup, even during
@@ -126,7 +163,7 @@ impl Asset {
             download
         };
         raw.as_file().sync_all()?;
-        self.raw.read(raw.path(), &never)?;
+        self.raw.check(raw.path(), &never, |_| ())?;
         Ok(raw)
     }
 
@@ -143,7 +180,9 @@ impl Asset {
         let path = dir.join(self.name);
         let check = path.clone();
         if tokio::task::spawn_blocking(move || {
-            self.raw.read(&check, &AtomicBool::new(false)).is_ok()
+            self.raw
+                .check(&check, &AtomicBool::new(false), |_| ())
+                .is_ok()
         })
         .await?
         {
@@ -152,7 +191,12 @@ impl Asset {
         let url = if self.gzip.is_some() {
             format!("{TINY_URL}/{}.gz", self.name)
         } else {
-            format!("{WHISPER_URL}/{}", self.name)
+            let base = if self.name == QWEN.name {
+                QWEN_URL
+            } else {
+                WHISPER_URL
+            };
+            format!("{base}/{}", self.name)
         };
         let mut response = reqwest::Client::builder()
             .https_only(true)
@@ -190,6 +234,7 @@ impl Engine {
         tokio::fs::create_dir_all(dir).await?;
         let files: &[Asset] = match self {
             Self::Whisper => &[WHISPER],
+            Self::Qwen => &[QWEN],
             Self::TinyAsr => &[VAD, LID, ZH, EN],
         };
         for file in files {
@@ -257,7 +302,7 @@ mod tests {
     fn dropping_recognition_interrupts_model_verification() {
         let mut raw = NamedTempFile::new().unwrap();
         raw.write_all(b"valid").unwrap();
-        let request = crate::CancelOnDrop(Default::default());
+        let request = crate::CancelOnDrop::default();
         let cancel = request.0.clone();
         drop(request);
         let err = TEST.raw.read(raw.path(), &cancel).unwrap_err();
