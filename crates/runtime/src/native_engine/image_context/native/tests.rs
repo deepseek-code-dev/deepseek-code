@@ -46,19 +46,19 @@ fn input(rows: Vec<Value>, expected: usize) -> Vec<Value> {
 
 #[test]
 fn mixed_budget_survives_two_cuts_and_restart_without_touching_gateway_items() {
-    let mut saved = window(21);
+    let mut saved = window(31);
     let original = saved["items"].clone();
     seal_native_window(&mut saved, None, "s");
     assert_eq!(saved["items"], original);
     let mut restored: Value = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
     prepare_native_window(&mut restored, None, "s");
     let mut history = rows(restored);
-    // 21 -> 12 in the sealed model copy; the fresh image triggers 12+1 -> 4.
-    let request = input(history.clone(), 9);
+    // 31 -> 20 in the sealed model copy; the fresh image triggers 20+1 -> 10.
+    let request = input(history.clone(), 11);
     let content = &request[0]["content"];
-    assert_eq!(content[18]["text"], OMITTED_TOOL_IMAGE);
-    assert_eq!(content[19]["image_url"], "old-18");
-    assert_eq!(content[23]["image_url"], "user-photo");
+    assert_eq!(content[22]["text"], OMITTED_TOOL_IMAGE);
+    assert_eq!(content[23]["image_url"], "old-22");
+    assert_eq!(content[33]["image_url"], "user-photo");
     assert_eq!(request[1], original[1]);
     assert_eq!(request[2]["content"][1]["image_url"], "fresh");
 
@@ -76,12 +76,12 @@ fn mixed_budget_survives_two_cuts_and_restart_without_touching_gateway_items() {
         0,
     );
     assert_eq!(replay, next);
-    assert_eq!(replay[0]["content"][21]["text"], OMITTED_TOOL_IMAGE);
+    assert_eq!(replay[0]["content"][31]["text"], OMITTED_TOOL_IMAGE);
     assert!(replay[0]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("/old.png"));
-    assert_eq!(replay[0]["content"][23]["image_url"], "user-photo");
+    assert_eq!(replay[0]["content"][33]["image_url"], "user-photo");
     assert_eq!(saved["items"], original);
 }
 
@@ -89,7 +89,7 @@ fn mixed_budget_survives_two_cuts_and_restart_without_touching_gateway_items() {
 fn only_byte_budget_applies_below_the_count_limit() {
     let mut large = window(2);
     // Together over the limit; the newer one alone fits after the cleanup.
-    for (n, size) in [(1, 2_100_000), (2, 1_900_000)] {
+    for (n, size) in [(1, 3_100_000), (2, 2_900_000)] {
         large["items"][0]["content"][n]["image_url"] = json!("x".repeat(size));
     }
     assert_eq!(

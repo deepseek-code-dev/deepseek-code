@@ -1,6 +1,6 @@
 //! The compact window is a prefix, before any regular tool exchanges. Only
 //! visit plaintext tool-image groups, not arbitrary user or encrypted items.
-use super::{omitted_count, parse_tool_image_header, OMITTED_TOOL_IMAGE};
+use super::{omitted_count, parse_tool_image_header, OMITTED_TOOL_IMAGE, SEEN};
 use serde_json::{json, Value};
 
 fn visit(window: &mut Value, mut f: impl FnMut(&mut Value)) {
@@ -35,9 +35,9 @@ fn visit(window: &mut Value, mut f: impl FnMut(&mut Value)) {
     }
 }
 
-pub(super) fn collect(window: &mut Value, sizes: &mut Vec<usize>) {
+pub(super) fn collect(window: &mut Value, sizes: &mut Vec<(usize, usize)>) {
     visit(window, |part| {
-        sizes.push(part["image_url"].as_str().map_or(0, str::len))
+        sizes.push((part["image_url"].as_str().map_or(0, str::len), SEEN))
     });
 }
 

@@ -19,11 +19,15 @@ const MAX_PIXELS: u64 = 1_150_000;
 /// Leaving out an image changes the history and costs the prompt cache from
 /// there on. So images collect up to `MAX_TOOL_IMAGES`, then all but the newest
 /// `KEPT_TOOL_IMAGES` go at once, instead of one with every new screenshot.
-const MAX_TOOL_IMAGES: usize = 12;
-const KEPT_TOOL_IMAGES: usize = 4;
+const MAX_TOOL_IMAGES: usize = 20;
+/// Enough for the pages a task is comparing. Fewer made the model read the same
+/// screenshots again, several requests in a row.
+const KEPT_TOOL_IMAGES: usize = 10;
 /// Charge the encoded bytes as sent. Always allow the newest single result,
 /// even if oversized, so a fresh Read can still show the model its image.
-const MAX_TOOL_IMAGE_BYTES: usize = 4_000_000;
+const MAX_TOOL_IMAGE_BYTES: usize = 6_000_000;
+/// The step of an image in a compacted window, which the model has seen.
+const SEEN: usize = usize::MAX;
 /// A cleanup goes down to this. Stopping just below the limit would make every
 /// later screenshot leave out one more image.
 const KEPT_TOOL_IMAGE_BYTES: usize = MAX_TOOL_IMAGE_BYTES / 2;
@@ -44,21 +48,33 @@ pub(crate) struct Scaled {
     pub to: (u32, u32),
 }
 
-/// How many of the oldest tool images to leave out, given the size of each in
-/// order. Adding an image never brings an omitted one back, and between two
-/// cleanups the answer stays the same.
-fn omitted_count(sizes: impl IntoIterator<Item = usize>) -> usize {
+/// How many of the oldest tool images to leave out, given the size and model
+/// step of each in order. Adding an image never brings an omitted one back, and
+/// between two cleanups the answer stays the same. Images of the newest step
+/// were never shown to the model, so a cleanup takes them only when that step
+/// alone is over the limit.
+fn omitted_count(images: impl IntoIterator<Item = (usize, usize)>) -> usize {
     let mut live = std::collections::VecDeque::new();
     let (mut omitted, mut bytes) = (0, 0);
-    for size in sizes {
-        live.push_back(size);
+    for (size, step) in images {
+        live.push_back((size, step));
         bytes += size;
-        if live.len() > MAX_TOOL_IMAGES || bytes > MAX_TOOL_IMAGE_BYTES {
-            while live.len() > KEPT_TOOL_IMAGES || (bytes > KEPT_TOOL_IMAGE_BYTES && live.len() > 1)
-            {
-                bytes -= live.pop_front().unwrap_or(0);
-                omitted += 1;
+        if live.len() <= MAX_TOOL_IMAGES && bytes <= MAX_TOOL_IMAGE_BYTES {
+            continue;
+        }
+        while live.len() > 1 {
+            let (oldest, from) = live[0];
+            let (count, size) = if from == step && step != SEEN {
+                (MAX_TOOL_IMAGES, MAX_TOOL_IMAGE_BYTES)
+            } else {
+                (KEPT_TOOL_IMAGES, KEPT_TOOL_IMAGE_BYTES)
+            };
+            if live.len() <= count && bytes <= size {
+                break;
             }
+            live.pop_front();
+            bytes -= oldest;
+            omitted += 1;
         }
     }
     omitted
@@ -334,14 +350,17 @@ pub(super) fn prepare_compaction(
     // budget before expiry so old batch evictions cannot be undone.
     let mut expired = sizes.len();
     let cutoff = stale_prefix(rows, |row| row["role"] == "assistant");
+    let mut step = 0;
     for (index, row) in rows.iter_mut().enumerate() {
+        step += usize::from(row["role"] == "assistant");
         for_each_image(std::slice::from_mut(row), |image, from_tool| {
             if from_tool {
-                sizes.push(if image["type"] == "image" {
+                let size = if image["type"] == "image" {
                     block_length(image)
                 } else {
                     image["image_url"]["url"].as_str().map_or(0, sent_url_length)
-                });
+                };
+                sizes.push((size, step));
             }
         });
         if index < cutoff {
@@ -469,7 +488,9 @@ fn openai_tool_image_labels(messages: &[OpenAIMessage]) -> HashMap<String, Strin
 pub(crate) fn trim_anthropic_tool_images(messages: &mut [AnthropicMessage]) -> usize {
     let mut positions: Vec<(usize, usize, usize, Option<String>)> = Vec::new();
     let mut sizes = Vec::new();
+    let mut step = 0;
     for (msg_idx, message) in messages.iter().enumerate() {
+        step += usize::from(message.role == "assistant");
         let AnthropicContent::Blocks(blocks) = &message.content else {
             continue;
         };
@@ -485,7 +506,7 @@ pub(crate) fn trim_anthropic_tool_images(messages: &mut [AnthropicMessage]) -> u
                 for (part_idx, part) in parts.iter().enumerate() {
                     if part["type"] == "image" {
                         positions.push((msg_idx, block_idx, part_idx, label.clone()));
-                        sizes.push(block_length(part));
+                        sizes.push((block_length(part), step));
                     }
                 }
             }
@@ -517,7 +538,9 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
     for window in messages.iter_mut().filter_map(|m| m.provider_content.as_mut()) {
         native::collect(window, &mut sizes);
     }
+    let mut step = 0;
     for (msg_idx, message) in messages.iter().enumerate() {
+        step += usize::from(message.role == "assistant");
         let OpenAIContent::Multi(parts) = &message.content else {
             continue;
         };
@@ -541,7 +564,7 @@ pub(crate) fn trim_openai_tool_images(messages: &mut [OpenAIMessage]) -> usize {
                         continue;
                     }
                     positions.push((msg_idx, part_idx, current_id.clone(), current_label.clone()));
-                    sizes.push(sent_url_length(&image_url.url));
+                    sizes.push((sent_url_length(&image_url.url), step));
                 }
             }
         }
@@ -661,19 +684,23 @@ mod tests {
                 data: "pasted".into(),
             },
         };
-        let mut messages = vec![AnthropicMessage {
-            role: "user".into(),
-            content: AnthropicContent::Blocks(
-                vec![user_image]
-                    .into_iter()
-                    .chain((0..13).map(result))
-                    .collect(),
-            ),
-        }];
-        assert_eq!(trim_anthropic_tool_images(&mut messages), 9);
-        let AnthropicContent::Blocks(blocks) = &messages[0].content else {
-            panic!()
+        let say = |role: &str, blocks| AnthropicMessage {
+            role: role.into(),
+            content: AnthropicContent::Blocks(blocks),
         };
+        let mut messages = vec![say("user", vec![user_image])];
+        for n in 0..21 {
+            messages.push(say("assistant", Vec::new()));
+            messages.push(say("user", vec![result(n)]));
+        }
+        assert_eq!(trim_anthropic_tool_images(&mut messages), 11);
+        let blocks: Vec<_> = messages
+            .iter()
+            .flat_map(|message| match &message.content {
+                AnthropicContent::Blocks(blocks) => blocks.iter(),
+                _ => panic!(),
+            })
+            .collect();
         assert!(
             matches!(blocks[0], ContentBlock::Image { .. }),
             "a pasted image stays"
@@ -687,20 +714,21 @@ mod tests {
                 _ => panic!(),
             })
             .collect();
-        assert!(kept[..9].iter().all(|kind| kind == "text"), "{kept:?}");
-        assert_eq!(kept[9..], ["image", "image", "image", "image"]);
+        assert!(kept[..11].iter().all(|kind| kind == "text"), "{kept:?}");
+        assert_eq!(kept[11..], ["image"; 10]);
 
         let part = |url: &str| OpenAIContentPart::Image {
             image_url: ImageUrl { url: url.into() },
         };
-        let message = |parts: Vec<OpenAIContentPart>| OpenAIMessage {
-            role: "user".into(),
+        let say = |role: &str, parts: Vec<OpenAIContentPart>| OpenAIMessage {
+            role: role.into(),
             content: OpenAIContent::Multi(parts),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
             provider_content: None,
         };
+        let message = |parts| say("user", parts);
         let header = |id: &str| OpenAIContentPart::Text {
             text: format!("{OPENAI_TOOL_IMAGES}{id}:"),
         };
@@ -713,12 +741,13 @@ mod tests {
             ]),
             message(
                 std::iter::once(header("a"))
-                    .chain((0..10).map(|n| part(&format!("a{n}"))))
+                    .chain((0..18).map(|n| part(&format!("a{n}"))))
                     .collect(),
             ),
+            say("assistant", Vec::new()),
             message(vec![header("b"), part("b1"), part("b2"), part("b3")]),
         ];
-        assert_eq!(trim_openai_tool_images(&mut messages), 9);
+        assert_eq!(trim_openai_tool_images(&mut messages), 11);
         let urls: Vec<_> = messages
             .iter()
             .flat_map(|message| match &message.content {
@@ -730,25 +759,43 @@ mod tests {
                 OpenAIContentPart::Text { .. } => None,
             })
             .collect();
-        assert_eq!(urls, ["pasted", "a9", "b1", "b2", "b3"]);
+        assert_eq!(
+            urls,
+            ["pasted", "a11", "a12", "a13", "a14", "a15", "a16", "a17", "b1", "b2", "b3"]
+        );
     }
 
     #[test]
     fn old_images_go_in_batches_so_that_the_history_rarely_changes() {
-        let small = |count: usize| omitted_count(std::iter::repeat_n(200_000, count));
+        let steps = |size: usize, count: usize| omitted_count((0..count).map(|n| (size, n)));
+        let small = |count: usize| steps(200_000, count);
         let counts: Vec<_> = (1..=40).map(small).collect();
-        assert_eq!(counts[..12], [0; 12]);
-        assert_eq!(counts[12..21], [9; 9]);
-        assert_eq!(counts[21..30], [18; 9]);
-        // Four cleanups in forty screenshots, not thirty-four.
-        assert_eq!(counts.windows(2).filter(|w| w[0] != w[1]).count(), 4);
+        assert_eq!(counts[..20], [0; 20]);
+        assert_eq!(counts[20..31], [11; 11]);
+        // Two cleanups in forty screenshots, not twenty.
+        assert_eq!(counts[31..], [22; 9]);
         // Large images leave room too, instead of one going with every new one.
-        let medium = |count: usize| omitted_count(std::iter::repeat_n(700_000, count));
-        let counts: Vec<_> = (1..=12).map(medium).collect();
-        assert_eq!(counts, [0, 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8]);
+        let medium = |count: usize| steps(700_000, count);
+        let counts: Vec<_> = (1..=14).map(medium).collect();
+        assert_eq!(counts, [0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 5, 10]);
         // Large images go earlier; keep an oversized fresh Read usable.
-        let large = |count: usize| omitted_count(std::iter::repeat_n(9_000_000, count));
+        let large = |count: usize| steps(9_000_000, count);
         assert_eq!((large(1), large(2), large(9)), (0, 1, 8));
+    }
+
+    #[test]
+    fn images_the_model_has_not_seen_yet_are_not_cleared() {
+        // Images of earlier steps, then several from one step.
+        let count = |size: usize, old: usize, new: usize| {
+            omitted_count((0..old + new).map(|n| (size, n.min(old))))
+        };
+        assert_eq!(count(200_000, 18, 15), 18);
+        assert_eq!(count(1_000_000, 2, 5), 2);
+        // One step alone over the limit still has to fit.
+        assert_eq!(count(200_000, 0, 25), 5);
+        assert_eq!(count(1_000_000, 3, 8), 5);
+        // Nothing marks a compacted window's images as new.
+        assert_eq!(omitted_count([(200_000, SEEN); 21]), 11);
     }
 
     #[test]
@@ -919,6 +966,8 @@ mod tests {
                     img("b6"),
                     img("b7"),
                     img("b8"),
+                    img("b9"),
+                    img("b10"),
                 ]),
                 tool_calls: None,
                 tool_call_id: None,
@@ -926,16 +975,22 @@ mod tests {
                 provider_content: None,
             },
             OpenAIMessage {
+                role: "assistant".into(),
+                content: OpenAIContent::Text("next".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                provider_content: None,
+            },
+            OpenAIMessage {
                 role: "user".into(),
-                content: OpenAIContent::Multi(vec![
-                    OpenAIContentPart::Text {
+                content: OpenAIContent::Multi(
+                    std::iter::once(OpenAIContentPart::Text {
                         text: "Image content from tool result call-c (D:/docs/c.png):".into(),
-                    },
-                    img("img-c"),
-                    img("c2"),
-                    img("c3"),
-                    img("c4"),
-                ]),
+                    })
+                    .chain((0..10).map(|n| img(&format!("c{n}"))))
+                    .collect(),
+                ),
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
@@ -943,12 +998,12 @@ mod tests {
             },
         ];
 
-        assert_eq!(trim_openai_tool_images(&mut messages), 9);
+        assert_eq!(trim_openai_tool_images(&mut messages), 11);
         let OpenAIContent::Multi(parts) = &messages[2].content else {
             panic!("expected Multi parts");
         };
-        // Without their two headers, the nine omitted images take nine blocks.
-        assert_eq!(parts.len(), 9, "{parts:?}");
+        // Without their two headers, the eleven omitted images take eleven blocks.
+        assert_eq!(parts.len(), 11, "{parts:?}");
         assert!(matches!(
             &parts[0],
             OpenAIContentPart::Text { text }

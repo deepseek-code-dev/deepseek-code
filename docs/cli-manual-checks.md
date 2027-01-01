@@ -153,7 +153,7 @@ Windows Terminal / ConPTY 另验。按 `A` 后空值报错仍可输入，粘贴 
 1. 新建专用 Discord 测试服务器，建一个文字频道、一条已有公开线程和一个普通语音频道，限定为测试成员可见。所有人应能看到父频道的公告和线程文字。准备带 `discord-voice` 的测试版 `dcl`，设置独立的 `DEEPSEEK_CODE_DATA_DIR`；不要使用生产机器人或并行启动其他 IM 宿主。
 2. 在 [Developer Portal](https://discord.com/developers/applications) 新建应用和 Bot。启用并保存 **Message Content Intent**，Interactions Endpoint URL 留空。语音版自动请求普通 `GUILD_VOICE_STATES`，不需特权成员或在线状态 Intent。
 3. OAuth2 → URL Generator 选 `bot`，只选 View Channels、Send Messages、Send Messages in Threads、Attach Files、Read Message History、Connect（合计 `274879056896`）。不选 Administrator、Speak 或创建线程权限。用生成的链接邀请到测试服务器，检查频道覆盖权限。
-4. `dcl im login` 选 Discord（或 `dcl im login discord`），只在隐藏输入框粘贴 Bot Token，核对机器人名称。启动监听前，在测试数据目录的 `state/im/state.json` 将 `settings.allowed_senders.discord` 设为测试用户 ID 的字符串数组。空名单对文字不限制，但不能发起通话。由使用者执行 `dcl voice-config local --model tinyasr` 准备本地模型，再 `dcl im run`。也可先在无模型的独立目录试一次，确认提示配置命令、不下载、不入会。
+4. 登录前，在同一测试数据目录运行 `dcl im allow discord <用户ID>`（替换为测试用户本人的 Discord 数字 ID），再用 `dcl im allow discord` 确认名单只含获准的测试用户。空名单对文字不限制，但不能发起通话。由使用者执行 `dcl voice-config local --model tinyasr --language auto` 准备本地模型。运行 `dcl im login discord`，只在隐藏输入框粘贴 Bot Token，核对机器人名称，再运行 `dcl im run`。也可先在已设名单但无模型的独立目录试一次，确认提示配置命令、不下载、不入会。
 5. 白名单用户进入语音频道。先试私信、未 @、非白名单、父频道直接请求和没有真人加入的场景，均不得录音。仅在已有线程发送 `@机器人 join` 后加入发起人所在语音频道。确认机器人自身静音、没有发声，父频道公开提示「正在录音和转写」和停止方法。另测允许线程发消息但禁止父频道公告：应退出，不产生通话文件。
 6. 公告后两人先轮流、再同时说不同的中英文短句，停顿后换人，测试中途加入、离开和网络短断恢复。核对逐人文字、临时稿合并、定稿不重发。由白名单用户在同线程 `@机器人 刚才说了什么？`，核对引用；其他线程不附带记录。文字问答会使用已配置的模型，若需完全本地处理请用本地模型。检查真实 DAVE 解码是否有声音；若持续讲话无解码，记录父频道诊断和时间，不把已入会视为解码通过。
 7. 分次测试 `@机器人 leave`、所有真人离开、机器人被移出或移到别处、结束测试进程、短时长和小容量限制。只在监听前改测试状态的 `settings.call_limits`，例如分别设 `seconds: 20`、`bytes: 65536`。核对结束原因、不跟随、不自动重入；恢复默认每通 3600 秒、所有轨和记录合计 536870912 字节。

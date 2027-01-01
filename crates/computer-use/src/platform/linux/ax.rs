@@ -308,7 +308,7 @@ async fn window_root(bus: &Registry, win: &X11WindowInfo) -> CuaResult<Object> {
             ))
         } else {
             axerr(format!(
-                "PID {} is not registered on the {} accessibility bus",
+                "PID {} is not registered on the {} accessibility bus, so its controls cannot be read; it joins when it is restarted",
                 s.pid, bus.source
             ))
         }

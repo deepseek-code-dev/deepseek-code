@@ -73,16 +73,16 @@ fn crossing_the_count_limit_rewrites_each_protocol_prefix_once() {
         let mut rows = Vec::new();
         let mut previous = Vec::new();
         let mut changes = Vec::new();
-        for step in 1..=20 {
+        for step in 1..=30 {
             rows.push(json!({"role":"assistant","content":"step"}));
             rows.push(screenshot(step, api == "anthropic"));
-            let input = request(api, &rows, if step > MAX_TOOL_IMAGES { 9 } else { 0 });
+            let input = request(api, &rows, if step > MAX_TOOL_IMAGES { 11 } else { 0 });
             if !input.starts_with(&previous) {
                 changes.push(step);
             }
             previous = input;
         }
-        assert_eq!(changes, [13], "{api}");
+        assert_eq!(changes, [21], "{api}");
     }
 }
 
@@ -100,17 +100,19 @@ fn aging_out_one_image_does_not_undo_a_larger_budget_eviction() {
         if step == 1 {
             history.push(screenshot(1, false));
         } else if step == 17 {
-            history.extend((2..=13).map(|n| screenshot(n, false)));
+            history.extend((2..=11).map(|n| screenshot(n, false)));
+        } else if step == 18 {
+            history.extend((12..=21).map(|n| screenshot(n, false)));
         }
         if step >= 31 {
-            let live = request("openai-responses", &history, 9);
+            let live = request("openai-responses", &history, 11);
             let mut compact = history.clone();
             prepare_compaction(&mut compact, &model);
             for rows in [live, compact] {
                 let payload = serde_json::to_string(&rows).unwrap();
                 assert!(payload.contains("pasted"));
-                for n in 1..=13 {
-                    assert_eq!(payload.contains(&format!("\"shot-{n}\"")), n >= 10);
+                for n in 1..=21 {
+                    assert_eq!(payload.contains(&format!("\"shot-{n}\"")), n >= 12);
                 }
             }
         }

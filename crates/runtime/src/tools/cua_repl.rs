@@ -1882,6 +1882,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goto_keeps_a_window_whose_controls_cannot_be_read() {
+        let result = locate(
+            r#"
+            const keys = [], lost = 'platform error: AT-SPI2: PID 7 is not registered on the session accessibility bus';
+            app.getAXTree = async () => { throw Error(lost); };
+            app.pressKey = async key => { keys.push(key); };
+            app.typeText = async text => { keys.push(text); };
+            app.getScreenshot = async () => { keys.push('shot'); return {window_title:'A'}; };
+            const opened = await app.goto('http://a.test/x');
+            app.getAXTree = async () => { throw Error('platform error: AT-SPI2: broken'); };
+            return [opened, keys.splice(0), await fails(app.goto('http://a.test/x', quick)), keys];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0], json!({"title":"A", "verified":false}), "{result}");
+        assert_eq!(
+            out[1],
+            json!(["Ctrl+L", "http://a.test/x", "Delete", "Enter", "shot"]),
+            "{result}"
+        );
+        assert!(result["output"].to_string().contains("exposes no controls"), "{result}");
+        assert!(out[2].as_str().unwrap().contains("broken"), "{result}");
+        assert_eq!(out[3], json!([]), "{result}");
+    }
+
+    #[tokio::test]
     async fn goto_presses_enter_only_on_the_address_it_typed() {
         let result = locate(
             r#"

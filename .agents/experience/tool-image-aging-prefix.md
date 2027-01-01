@@ -14,5 +14,7 @@ Apply age only during compaction. Replay count and byte evictions in order on or
 
 A byte cleanup must go well below its limit (`KEPT_TOOL_IMAGE_BYTES`). It once stopped just below, so with large screenshots every new one left out one more: five lost prefixes in a session with twelve images. Bytes are counted as sent, after large opaque PNGs become JPEGs.
 
+A cleanup must not take images of the newest step: the model asked for them and has not seen them. A session that compared screenshots read the same files 47 times with 4 kept images; replaying it with 10 kept avoids 29 of those reads.
+
 ## Verification
 Runtime `image_context::age_tests::sparse_screenshots_expire_only_during_compaction` checks serialized prefixes through 49 steps and compaction for Responses, Chat and Anthropic. Native window tests cover mixed budgets and restart.

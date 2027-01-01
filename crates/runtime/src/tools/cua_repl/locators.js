@@ -226,11 +226,32 @@ async function addressBar(app, at, wanted) {
   return text;
 }
 
+// A program started before the accessibility service never joins it. Its
+// windows still take keys and show in screenshots.
+const UNREGISTERED = /is not registered on the \w+ accessibility bus/;
+
+async function openUnread(app, url, opts, at) {
+  for (const key of ['Ctrl+L', undefined, 'Delete', 'Enter']) {
+    if (key) await app.pressKey(key, at);
+    else await app.typeText(url, at);
+  }
+  const shot = await app.getScreenshot({ ...at, settle: true, timeoutMs: Math.min(opts.timeoutMs ?? 10000, 30000) });
+  baseWrite('This window exposes no controls, because its program started before the accessibility service; only restarting that program changes this. '
+    + 'The address was typed and Enter pressed once, and the app is bound to the window: check the page in the screenshot, then continue with app.clickScreenshot([x,y]), app.pressKey() and app.typeText(). Locators and readPage() cannot work here.');
+  return { title: shot.window_title, verified: false };
+}
+
 async function openPage(app, url, opts = {}) {
   checkUrl(url);
   const wait = { timeoutMs: 30000, ...opts };
   const at = { windowId: opts.windowId };
-  const before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url, platform: tree.platform } }));
+  let before;
+  try {
+    before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url, platform: tree.platform } }));
+  } catch (error) {
+    if (!UNREGISTERED.test(String(error))) throw error;
+    return await openUnread(app, url, opts, at);
+  }
   // Another window can take the focus while typing. Nothing went to it, and
   // Ctrl+L replaces a half-typed address, so starting over is safe.
   // macOS opens the address in a window behind others, where keys do not arrive.
