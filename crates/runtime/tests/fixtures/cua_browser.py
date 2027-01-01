@@ -22,6 +22,17 @@ e.oninput=()=>setTimeout(()=>n.disabled=!e.value,600);
 n.onclick=()=>{fetch('/clicked');s.textContent='Working';setTimeout(()=>location='/done?who='+encodeURIComponent(e.value),700)}
 </script>"""
 
+VAULT = b"""<!doctype html><meta charset=utf-8><title>Vault</title><div id=top></div>
+<form id=f><label id=l>Account <input id=e></label><button>Continue</button></form><p id=s></p>
+<script>
+const box=document.getElementById('top');
+document.addEventListener('input',()=>{box.innerHTML='<button>Clear</button><p>Typing</p>';box.style.height='40px'});
+f.onsubmit=ev=>{ev.preventDefault();
+ if(window.p){s.textContent=p.value==='Vault-Test_42!'?'Signed in':'Wrong';return}
+ if(e.value!=='user@b.example'){s.textContent='Unknown';return}
+ f.innerHTML='<label>Secret <input type=password id=p></label><button>Sign in</button>'}
+</script>"""
+
 
 class Page(BaseHTTPRequestHandler):
     clicks = 0
@@ -37,7 +48,7 @@ class Page(BaseHTTPRequestHandler):
             threading.Timer(2, sp.Popen, [['xterm']], {'env': Page.env}).start()
         if self.path.startswith('/done'):
             time.sleep(.6)
-        body = LOGIN if self.path == '/login' else b'<title>Done</title><p>All finished</p><a href=/login>Back</a>'
+        body = LOGIN if self.path == '/login' else VAULT if self.path == '/vault' else b'<title>Done</title><p>All finished</p><a href=/login>Back</a>'
         self.send_response(200)
         self.send_header('content-type', 'text/html')
         self.end_headers()

@@ -2018,9 +2018,17 @@ pub fn approval(
                     }
                 }
             }
-            if name == "cua_js" && input["code"] == "cua.fillFromVault()" && input["submit"] == true
+            if name == "cua_js"
+                && input["code"] == "cua.fillFromVault()"
+                && (input["submit"] == true || input["visible"] == true)
             {
-                "Fill the password and submit with Enter once if the same password field stays focused?".to_owned()
+                let shown = if input["visible"] == true { " in a visible text field" } else { "" };
+                let enter = if input["submit"] == true {
+                    " and submit with Enter once if the same field stays focused"
+                } else {
+                    ""
+                };
+                format!("Fill this Vault value{shown}{enter}?")
             } else if name == "WebFetch" && fetch_host(input).is_some() {
                 "Do you want to allow DeepSeek Code to fetch this content?".to_owned()
             } else if name == "SandboxNetwork" {
@@ -2737,6 +2745,10 @@ mod tests {
         for submit in [true, false] {
             let input = serde_json::json!({"code":"cua.fillFromVault()", "submit":submit});
             let menu = approval("cua_js", &input, None, false);
+            assert_eq!(menu.question.contains("submit with Enter once"), submit);
+            let input = serde_json::json!({"code":"cua.fillFromVault()", "submit":submit, "visible":true});
+            let menu = approval("cua_js", &input, None, false);
+            assert!(menu.question.contains("visible text field"));
             assert_eq!(menu.question.contains("submit with Enter once"), submit);
         }
     }

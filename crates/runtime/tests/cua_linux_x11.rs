@@ -674,6 +674,24 @@ async fn chrome_locators() {
     assert!(page.contains("# Sign in") && page.contains("entry \"Email\" = \"old text\""), "{page}");
     assert!(!page.contains("HiddenFixture") && page.contains("\"Next step\" (disabled)"), "{page}");
     assert!(next.contains("Working") || next.contains("All finished"), "{next}");
+    // A two-step sign-in from the Vault; the page moves each field as it is filled.
+    let win = run(&format!("await app.goto('{base}/vault'); await app.getByLabel('Account').click(); return app.windowId")).await;
+    use deepseek_code_computer_use::platform::linux::{fill_secure_field_with_submit, SecureFill, SecureTarget};
+    let pid: u32 = win.as_str().unwrap().split('/').nth(1).unwrap().parse().unwrap();
+    let target: SecureTarget = serde_json::from_value(json!({"app":pid.to_string(), "pid":pid, "window_id":win,
+        "exe":std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()})).unwrap();
+    let put = |visible, text: &str| {
+        let (target, text) = (target.clone(), text.to_owned());
+        async move { fill_secure_field_with_submit(target, visible, true, || Some(text.into())).await }
+    };
+    assert!(put(false, SECRET).await.unwrap_err().to_string().contains("not a password field"));
+    assert_eq!(put(true, "user@b.example").await.unwrap(), SecureFill::EnterSent);
+    run("await app.getByRole('password').click(); return 1").await;
+    assert!(put(true, SECRET).await.unwrap_err().to_string().contains("ordinary text field"));
+    assert_eq!(put(false, SECRET).await.unwrap(), SecureFill::EnterSent);
+    run("await app.getByText('Signed in').waitFor(); return 1").await;
+    run("await app.pressKey('Ctrl+L'); return 1").await;
+    assert!(put(true, "user@b.example").await.unwrap_err().to_string().contains("address bar"));
     // An error page names its state in the accessible title only.
     let left = run(&format!(
         "await app.pressKey('Ctrl+L'); await app.typeText('file:///~123/'); await app.pressKey('Delete'); await app.pressKey('Enter');

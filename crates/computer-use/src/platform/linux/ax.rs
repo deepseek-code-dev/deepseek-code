@@ -682,6 +682,25 @@ pub(super) async fn verify(
     x11: Option<&str>,
     target: &ElementIdentity,
 ) -> CuaResult<Target> {
+    rebind(win, x11, target, false).await
+}
+
+/// The same live object, still in this window. Typing into a field may move or
+/// rename it, or add controls before it, so its place and name do not count.
+pub(super) async fn verify_object(
+    win: &X11WindowInfo,
+    x11: Option<&str>,
+    target: &ElementIdentity,
+) -> CuaResult<Target> {
+    rebind(win, x11, target, true).await
+}
+
+async fn rebind(
+    win: &X11WindowInfo,
+    x11: Option<&str>,
+    target: &ElementIdentity,
+    may_move: bool,
+) -> CuaResult<Target> {
     let bus = tokio::time::timeout(
         Duration::from_secs(3),
         registry(x11, |pid| pid == win.summary.pid),
@@ -694,16 +713,24 @@ pub(super) async fn verify(
     let nodes = walk(
         &bus,
         win,
-        target.index + 1,
+        if may_move { crate::DEFAULT_MAX_TREE_NODES } else { target.index + 1 },
         crate::DEFAULT_MAX_TREE_DEPTH,
         false,
         None,
     )
     .await?
     .nodes;
-    let node = nodes
-        .get(target.index)
-        .filter(|n| n.enabled && n.identity() == *target)
+    let node = if may_move {
+        nodes.iter().find(|n| {
+            n.runtime_id == target.runtime_id
+                && n.role == target.role
+                && n.is_password == target.is_password
+        })
+    } else {
+        nodes.get(target.index).filter(|n| n.identity() == *target)
+    };
+    let node = node
+        .filter(|n| n.enabled)
         .ok_or_else(|| {
             CuaError::StaleElement("AT-SPI2 element changed or disabled; refresh AX".into())
         })?;
@@ -724,15 +751,13 @@ fn paste_state(state: &[u32]) -> bool {
 }
 
 impl Target {
-    pub(super) async fn focused_password(&self) -> CuaResult<bool> {
-        let frame = proxy(&self.conn, &self.root, ACCESSIBLE).await?;
-        let root: Vec<u32> = frame.call("GetState", &()).await.map_err(axerr)?;
+    /// Still the focused field of the kind that was filled. Chrome does not mark
+    /// its frame active, so the caller checks the window's focus through X11.
+    pub(super) async fn focused_field(&self, visible: bool) -> CuaResult<bool> {
         let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
         let role: u32 = acc.call("GetRole", &()).await.map_err(axerr)?;
         let state: Vec<u32> = acc.call("GetState", &()).await.map_err(axerr)?;
-        Ok(root.first().is_some_and(|flags| flags & (1 << 1) != 0)
-            && role_name(role) == "password text"
-            && paste_state(&state))
+        Ok((role_name(role) == "password text") != visible && paste_state(&state))
     }
 
     /// Recheck the same live objects before each conversion. A popup can own

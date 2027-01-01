@@ -2,7 +2,8 @@
 //!
 //! Many Linux apps expose no accessibility tree, so the window is identified by
 //! its X11 ID, process and executable. Where a tree exists, the focused control
-//! must also be a password field.
+//! must also be a password field, or a visible text field when
+//! the caller says so.
 use super::{ax, LinuxBackend, X11};
 use crate::contract::{is_denied_password_manager, CuaError, CuaResult, ElementNode};
 use serde::Deserialize;
@@ -61,13 +62,29 @@ fn focused_password(nodes: &[ElementNode]) -> Option<bool> {
     focused.any(|n| n.editable).then_some(false)
 }
 
+/// In a window that shows a web page, whether the focused field is not part of
+/// it: what is typed into the address bar goes to a search engine.
+fn outside_page(nodes: &[ElementNode]) -> bool {
+    let is_page = |n: &ElementNode| n.role.starts_with("document");
+    let Some(at) = nodes.iter().position(|n| n.focused && n.editable) else {
+        return false;
+    };
+    let mut depth = nodes[at].depth;
+    let inside = nodes[..at].iter().rev().any(|n| {
+        let ancestor = n.depth < depth;
+        depth = depth.min(n.depth);
+        ancestor && is_page(n)
+    });
+    !inside && nodes.iter().any(is_page)
+}
+
 /// Called only by the foreground host, outside the JS and MCP dispatch tables.
 /// Returns whether the accessibility tree confirmed a password field.
 pub async fn fill_secure_field(
     target: SecureTarget,
     resolve: impl FnOnce() -> Option<Zeroizing<String>>,
 ) -> CuaResult<bool> {
-    Ok(fill_secure_field_with_submit(target, false, resolve).await? == SecureFill::Filled)
+    Ok(fill_secure_field_with_submit(target, false, false, resolve).await? == SecureFill::Filled)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,8 +97,11 @@ pub enum SecureFill {
 }
 
 /// One host action. Once typing succeeds, never return a retryable fill failure.
+/// With `visible` the value goes only into an ordinary text field, such as an
+/// account name; without it only into a password field.
 pub async fn fill_secure_field_with_submit(
     target: SecureTarget,
+    visible: bool,
     submit: bool,
     resolve: impl FnOnce() -> Option<Zeroizing<String>>,
 ) -> CuaResult<SecureFill> {
@@ -114,9 +134,14 @@ pub async fn fill_secure_field_with_submit(
     .await;
     let (nodes, partial) = tree.ok().and_then(Result::ok).unwrap_or_default();
     let verified = focused_password(&nodes);
-    if verified == Some(false) {
+    if visible && (partial || verified != Some(false) || outside_page(&nodes)) {
         return Err(CuaError::SafetyDenied(
-            "the focused text field is not a password field; nothing filled, Enter not pressed; click the password field first".into(),
+            "visible needs a focused ordinary text field, not a password field or the browser's address bar; nothing filled, Enter not pressed; click the field first".into(),
+        ));
+    }
+    if !visible && verified == Some(false) {
+        return Err(CuaError::SafetyDenied(
+            "the focused text field is not a password field; nothing filled, Enter not pressed; click the password field first, or pass visible:true if this text field is meant".into(),
         ));
     }
     let mut fields = nodes
@@ -126,7 +151,11 @@ pub async fn fill_secure_field_with_submit(
         .next()
         .filter(|n| {
             !partial
-                && n.role.eq_ignore_ascii_case("password text")
+                && if visible {
+                    !n.is_password
+                } else {
+                    n.role.eq_ignore_ascii_case("password text")
+                }
                 && n.enabled
                 && n.editable
                 && fields.next().is_none()
@@ -144,17 +173,17 @@ pub async fn fill_secure_field_with_submit(
             Ok((win, target))
         })
         .await?;
-    if !submit && verified == Some(true) {
+    if !submit && verified.is_some() {
         return Ok(SecureFill::Filled);
     }
     let Some(field) = field.filter(|_| submit) else {
         return Ok(SecureFill::UnconfirmedField);
     };
-    // Rebind by bus, object path, identity and window, without reading text.
+    // Rebind by bus, object path, role and window, without reading text.
     let check = async {
-        ax::verify(&win, addr.as_deref(), &field)
+        ax::verify_object(&win, addr.as_deref(), &field)
             .await?
-            .focused_password()
+            .focused_field(visible)
             .await
     };
     if !matches!(
@@ -241,5 +270,30 @@ mod tests {
         assert_eq!(focused_password(&[idle.clone(), password]), Some(true));
         assert_eq!(focused_password(&[idle.clone(), visible]), Some(false));
         assert_eq!(focused_password(&[idle, node(true, false, false)]), None);
+    }
+
+    #[test]
+    fn the_address_bar_of_a_browser_is_not_a_page_field() {
+        let node = |depth: usize, role: &str, focused: bool| -> ElementNode {
+            serde_json::from_value(json!({
+                "index":0, "depth":depth, "role":role, "runtime_id":"1",
+                "frame":{"x":0, "y":0, "width":1, "height":1},
+                "focused":focused, "editable":role == "entry"
+            }))
+            .unwrap()
+        };
+        let window = |bar: bool, field: bool| {
+            vec![
+                node(0, "frame", false),
+                node(1, "document web", false),
+                node(2, "section", false),
+                node(3, "entry", field),
+                node(1, "tool bar", false),
+                node(2, "entry", bar),
+            ]
+        };
+        assert!(outside_page(&window(true, false)));
+        assert!(!outside_page(&window(false, true)));
+        assert!(!outside_page(&[node(0, "frame", false), node(1, "entry", true)]));
     }
 }
