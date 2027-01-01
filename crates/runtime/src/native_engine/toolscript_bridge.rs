@@ -97,7 +97,8 @@ fn bridge_limits(execution_timeout: Duration) -> ToolScriptLimits {
         max_boundary_depth: 64,
         max_diagnostic_bytes: 4096,
         execution_timeout,
-        call_timeout: Duration::from_secs(600),
+        // One call may take all the time the script has.
+        call_timeout: execution_timeout,
         memory_limit_bytes: 64 * 1024 * 1024,
         max_stack_size_bytes: 1024 * 1024,
     }
