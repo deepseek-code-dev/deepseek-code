@@ -13,6 +13,9 @@ Local speech recognition links transcribe-cpp (MIT) with ggml (MIT).
 Model files are not bundled. Local speech setup downloads TinyASR weights
 (Apache-2.0), Silero VAD (https://github.com/snakers4/silero-vad, MIT),
 Whisper Small (MIT) or Qwen3-ASR 0.6B (Apache-2.0).
+Phone calls link rsipstack (MIT). `dcl phone setup` downloads speech.cpp
+(https://github.com/nyosegawa/speech.cpp, MIT) and Qwen3-TTS 0.6B weights
+(Apache-2.0); neither is bundled.
 
 Versions published before 2026-12-25 were under the MIT License. Code from
 them keeps this notice:
