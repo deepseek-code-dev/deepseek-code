@@ -180,6 +180,10 @@ function locator(app, query) {
           // These editors take keys only once they hold a selection.
           if (rich) await app.pressKey('Ctrl+A', at);
           await app.typeText(value, { ...at, keys: true });
+        } else if (drop && rich && !/^\s/.test(value)) {
+          // ProseMirror keeps its empty first line in front of the dropped text.
+          node = await until('the text in', live => plain(live.text), 'no text');
+          if (/^\s*[\r\n]/.test(node.text)) for (const key of ['Ctrl+Home', 'Delete']) await app.pressKey(key, at);
         }
       }
       await poll(app, { ...opts, timeoutMs: Math.min(opts?.timeoutMs ?? 3000, 3000) }, `${query.label} to show the value; it was typed once, check it before typing again`,

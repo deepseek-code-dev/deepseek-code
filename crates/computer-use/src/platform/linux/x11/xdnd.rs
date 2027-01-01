@@ -140,6 +140,7 @@ impl X11 {
         offer.send(position, hover)?;
         release()?;
 
+        let mut ignored = false;
         let deliver = async {
             let mut transferred = false;
             let mut updated = false;
@@ -230,7 +231,7 @@ impl X11 {
                 }
             }
             // Editors may show the text in steps or split its lines into blocks.
-            let shown = tokio::time::Instant::now() + Duration::from_millis(800);
+            let shown = tokio::time::Instant::now() + Duration::from_millis(1200);
             loop {
                 let actual = field.paste_value().await?;
                 if same_words(&actual, value) {
@@ -240,16 +241,23 @@ impl X11 {
                     }
                     return release();
                 }
-                if !is_blank(&actual) && tokio::time::Instant::now() > shown {
-                    return Err(xerr("insert readback mismatch"));
+                if tokio::time::Instant::now() > shown {
+                    // Some editors, such as Quill, take a drop and insert nothing.
+                    ignored = is_blank(&actual);
+                    return Err(xerr(if ignored {
+                        "the page ignored the drop"
+                    } else {
+                        "insert readback mismatch"
+                    }));
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         };
         let delivered = deliver.await;
         delivered.map_err(|err| {
-            if offer.pending {
-                // The page sees the text only with the drop, which was not sent.
+            if offer.pending || ignored {
+                // The page sees the text only with the drop, which was not sent
+                // or left the field empty.
                 return CuaError::Unsupported(format!("{err}; nothing was inserted"));
             }
             CuaError::UncertainDelivery(format!(

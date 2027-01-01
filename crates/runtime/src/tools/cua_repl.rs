@@ -626,7 +626,7 @@ impl CuaToolHandler {
                 return Ok(());
             }
             if waited > Duration::from_secs(20) {
-                return Err(anyhow!("Chrome was closed for the restart but shows no window yet; tell the user"));
+                return Err(anyhow!("Chrome was started again but shows no window yet; it may wait behind a system dialog such as the keyring. Tell the user"));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
