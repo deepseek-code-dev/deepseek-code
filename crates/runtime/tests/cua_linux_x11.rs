@@ -697,19 +697,28 @@ async fn chrome_locators() {
     );
     // A two-step sign-in from the Vault; the page moves each field as it is filled.
     let win = run(&format!("await app.goto('{base}/vault'); await app.getByLabel('Account').click(); return app.windowId")).await;
-    use deepseek_code_computer_use::platform::linux::{fill_secure_field_with_submit, SecureFill, SecureTarget};
+    use deepseek_code_computer_use::platform::linux::{SecureFill, SecureTarget};
+    use deepseek_code_core::tools::cua_repl::next_step::fill_and_report;
     let pid: u32 = win.as_str().unwrap().split('/').nth(1).unwrap().parse().unwrap();
     let target: SecureTarget = serde_json::from_value(json!({"app":pid.to_string(), "pid":pid, "window_id":win,
         "exe":std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()})).unwrap();
     let put = |visible, text: &str| {
         let (target, text) = (target.clone(), text.to_owned());
-        async move { fill_secure_field_with_submit(target, visible, true, || Some(text.into())).await }
+        async move { fill_and_report(target, visible, true, || Some(text.clone().into())).await }
     };
     assert!(put(false, SECRET).await.unwrap_err().to_string().contains("not a password field"));
-    assert_eq!(put(true, "user@b.example").await.unwrap(), SecureFill::EnterSent);
+    let (done, next) = put(true, "user@b.example").await.unwrap();
+    assert_eq!(done, SecureFill::EnterSent);
+    // The next step comes with the fill: the password field, not the account.
+    let next = next.unwrap();
+    assert!(next.contains("now shows") && next.ends_with("Field: password text"), "{next}");
+    assert!(!next.contains("user@b") && !next.contains("Account"), "{next}");
     run("await app.getByRole('password').click(); return 1").await;
     assert!(put(true, SECRET).await.unwrap_err().to_string().contains("ordinary text field"));
-    assert_eq!(put(false, SECRET).await.unwrap(), SecureFill::EnterSent);
+    let (done, next) = put(false, SECRET).await.unwrap();
+    assert_eq!(done, SecureFill::EnterSent);
+    let next = next.unwrap();
+    assert!(next.contains("have not changed") && !next.contains(SECRET), "{next}");
     run("await app.getByText('Signed in').waitFor(); return 1").await;
     run("await app.pressKey('Ctrl+L'); return 1").await;
     assert!(put(true, "user@b.example").await.unwrap_err().to_string().contains("address bar"));

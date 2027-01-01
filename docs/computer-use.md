@@ -105,7 +105,7 @@ nodeRepl.write(shot.settled); // false 表示到 timeoutMs 时画面仍在变
 - 窗口有控件树：先读控件，不截图；超过 4000 字符时只提示用 `findMany` 或 `getAXState` 查看。
 - 没有控件树：截图存到数据目录，给出路径和画面有没有变化，图片不发给模型。模型需要时自己用 `Read` 打开。
 - Linux X11：输入已投递但回读时找不到绑定窗口，工具会按 PID 重新列窗。只有确认原 `window_id` 已消失，才会报告 `window_closed`。这不代表应用已退出或操作已成功，不要据此重发输入。
-- `cua.fillFromVault()` 之后，直到模型主动观察窗口前，不自动截图或读取控件。
+- `cua.fillFromVault()` 之后，直到模型主动观察窗口前，不自动截图或读取控件。唯一的例外：Linux 上按下 Enter 后，结果附上窗口标题、各级标题和字段名称（最多等 5 秒），不含字段内容；含有所填值的文字整条略去。
 
 Linux 按 PID、标题和位置在 AT-SPI 中找窗口。用 AccessKit 的程序（如 egui）不给窗口命名，也没有 `GetRoleName`：此时只接受唯一一个位置吻合的窗口，角色按标准编号取名。
 

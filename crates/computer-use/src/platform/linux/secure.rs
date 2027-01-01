@@ -12,6 +12,9 @@ use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 1024;
 
+/// A Vault value, wiped from memory when dropped.
+pub type SecretText = Zeroizing<String>;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecureTarget {
@@ -35,10 +38,18 @@ impl SecureTarget {
     }
 
     /// Window IDs read `:display/pid/0xwindow`; the PID must be the stated one.
-    fn display(&self) -> Option<&str> {
+    pub fn display(&self) -> Option<&str> {
         let (display, rest) = self.window_id.split_once('/')?;
         let (pid, window) = rest.split_once('/')?;
         (pid.parse() == Ok(self.pid) && window.starts_with("0x")).then_some(display)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn window_id(&self) -> &str {
+        &self.window_id
     }
 
     fn check_program(&self, client_pid: u32) -> CuaResult<()> {

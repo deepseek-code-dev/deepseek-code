@@ -11,7 +11,7 @@ use crate::contract::{
     SetValueRequest, StructuredSnapshot, TypeTextRequest, WindowSummary,
 };
 use async_trait::async_trait;
-pub use secure::{fill_secure_field, fill_secure_field_with_submit, SecureFill, SecureTarget};
+pub use secure::{fill_secure_field, fill_secure_field_with_submit, SecretText, SecureFill, SecureTarget};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;

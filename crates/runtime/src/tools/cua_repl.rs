@@ -28,6 +28,8 @@ pub const CUA_JS_RESET_NAME: &str = "cua_js_reset";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod browser;
 #[cfg(target_os = "linux")]
+pub mod next_step;
+#[cfg(target_os = "linux")]
 mod skill;
 
 const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locators.js"), r#"
@@ -1280,7 +1282,7 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
                         "description": "One vault://name/field reference for cua.fillFromVault() only."
                     },
                     "target": vault_target_schema(),
-                    "submit": {"type":"boolean", "default":false, "description":"Only for cua.fillFromVault() on Linux X11: press Enter once after filling if the same field still has focus. Does not verify sign-in."},
+                    "submit": {"type":"boolean", "default":false, "description":"Only for cua.fillFromVault() on Linux X11: press Enter once after filling if the same field still has focus. The result then lists the title, headings and field names the window shows next, without field contents. Does not verify sign-in."},
                     "visible": {"type":"boolean", "default":false, "description":"Only for cua.fillFromVault() on Linux X11: the focused field is an ordinary text field that shows the value, such as an account name. Without it only a password field is filled."},
                     "skill": {"type":"string", "description":"Linux cua.runSkill() only: installed personal skill name, not a path."},
                     "sha256": {"type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Expected digest of the reviewed scripts/cua.js."},
@@ -1317,7 +1319,7 @@ Top-level `var` bindings live in this worker only. After restart, reset or timeo
 use deepseek_code_computer_use::ipc::{fill_secure_field, SecureTarget};
 #[cfg(target_os = "linux")]
 use deepseek_code_computer_use::platform::linux::{
-    fill_secure_field_with_submit, SecureFill, SecureTarget,
+    SecureFill, SecureTarget,
 };
 
 const FILL_FROM_VAULT: &str = "cua.fillFromVault()";
@@ -1380,7 +1382,12 @@ async fn fill_from_vault(input: &Value) -> Result<Value> {
     #[cfg(target_os = "linux")]
     let visible = input["visible"] == true;
     #[cfg(target_os = "linux")]
-    let (message, enter) = match fill_secure_field_with_submit(target, visible, submit, || refs.resolve_exact(reference).ok()).await? {
+    let (done, next) =
+        next_step::fill_and_report(target, visible, submit, || refs.resolve_exact(reference).ok()).await?;
+    #[cfg(target_os = "macos")]
+    let next: Option<String> = None;
+    #[cfg(target_os = "linux")]
+    let (message, enter) = match done {
         SecureFill::Filled if visible => ("Filled the visible text field. Enter not pressed. Do not read or capture it unless the value is not secret.", Some(false)),
         SecureFill::EnterSent if visible => ("Filled the visible text field. Enter pressed once. Check which step the page shows next.", Some(true)),
         SecureFill::Filled => ("Filled the password field. Enter not pressed. Verify sign-in separately.", Some(false)),
@@ -1388,6 +1395,10 @@ async fn fill_from_vault(input: &Value) -> Result<Value> {
         SecureFill::TargetChanged => ("Filled the field. Target or focus changed or could not be reverified; Enter not pressed. Do not refill or take a screenshot.", Some(false)),
         SecureFill::EnterSent => ("Filled the password field. Enter pressed once. Verify sign-in separately.", Some(true)),
         SecureFill::EnterUncertain => ("Filled the field. Enter delivery uncertain; do not replay or take a screenshot. Verify sign-in separately.", None),
+    };
+    let message = match next {
+        Some(next) => format!("{message}\n{next}"),
+        None => message.to_owned(),
     };
     Ok(json!({"success":true, "filled":true, "enter_pressed":enter, "message":message}))
 }
