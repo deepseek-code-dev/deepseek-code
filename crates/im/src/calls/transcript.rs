@@ -89,8 +89,9 @@ impl Transcript {
             return Ok(());
         }
         let text = format!(
-            "[{} ms] {}：{}",
-            segment.start_ms,
+            "[{}:{:02}] {}：{}",
+            segment.start_ms / 60_000,
+            segment.start_ms / 1000 % 60,
             speaker,
             segment.text.trim()
         );

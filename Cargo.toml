@@ -5,7 +5,7 @@ members = ["crates/foundation", "crates/design-converter", "crates/toolscript", 
     "crates/runtime", "crates/browser-cdp", "crates/browser-use-rs", "crates/browser-fixtures", "crates/tool-lsp", "crates/cli-lite", "crates/tui", "crates/provider-config", "crates/provider-client",
     "crates/dc-web", "crates/asr", "crates/tinyasr"]
 default-members = ["crates/core", "crates/runtime", "crates/cli"]
-exclude = ["legacy/claude-code-cli", "vendor/brush-core", "vendor/brush-parser", "vendor/crossterm", "vendor/rquickjs-sys"]
+exclude = ["legacy/claude-code-cli", "vendor/brush-core", "vendor/brush-parser", "vendor/crossterm", "vendor/rquickjs-sys", "vendor/songbird"]
 
 [patch.crates-io]
 # Lets a shell script that only runs builtins be cancelled.
@@ -15,6 +15,8 @@ brush-parser = { path = "vendor/brush-parser" }
 crossterm = { path = "vendor/crossterm" }
 # Adds pre-generated Android/iOS target bindings so embedded QuickJS builds on mobile.
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
+# Received Discord speech was decoded together with its encryption trailer.
+songbird = { path = "vendor/songbird" }
 
 [workspace.package]
 version = "1.0.0"
