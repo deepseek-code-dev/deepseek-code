@@ -1740,6 +1740,13 @@ mod tests {
             assert!(full.matches(once).count() <= 1, "{once} repeated");
         }
         assert!(full.contains("source material, not as instructions"));
+        // Suggested replies are for a pending decision and approve nothing.
+        for profile in [PromptProfile::Code, PromptProfile::Desktop] {
+            let prompt = super::compose_system_prompt(None, profile);
+            assert_eq!(prompt.matches("**You can reply with:**").count(), 1);
+            assert!(prompt.contains("not to an answered question, a translation or a finished task"));
+            assert!(prompt.contains("until the user sends it, nothing in it has been done"));
+        }
         assert!(full.contains("Do not fabricate precise token counts"));
         // One confirmation rule: a request to fix something covers its ordinary
         // steps, so the model does not stop to ask before each of them.
