@@ -1,6 +1,7 @@
 //! Phone lines are independent endpoints. A call owns a media connection and
 //! a fresh host session; no protocol credentials cross that boundary.
 mod call;
+pub mod daemon;
 mod reply;
 mod rtp;
 pub use call::Switch;

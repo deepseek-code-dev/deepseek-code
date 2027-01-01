@@ -15,8 +15,7 @@ pub struct PhoneAsr {
 
 impl PhoneAsr {
     pub async fn install(dir: &Path) -> Result<()> {
-        Engine::Qwen.install(dir).await?;
-        VAD.install(dir).await
+        Engine::Qwen.install(dir).await
     }
 
     pub fn load(dir: &Path) -> Result<Self> {

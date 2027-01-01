@@ -53,6 +53,7 @@
 1	crates/cli/src/orchestration_panel.rs	status	role::load(&shard,&session.id)
 1	crates/cli/src/permission_commands.rs	load_rules	select_session(session)
 1	crates/cli/src/permission_commands.rs	save	select_session(session)
+1	crates/cli/src/phone.rs	append	open_session(&id)
 1	crates/cli/src/prompt_suggestion.rs	foreground_worker	authorize_job(&session.paths.data_dir,&job,&session.id)
 1	crates/cli/src/repl.rs	a_resumed_read_only_view_seeds_the_observer_without_replaying	open_session(&id)
 1	crates/cli/src/repl.rs	new	open_session(id)

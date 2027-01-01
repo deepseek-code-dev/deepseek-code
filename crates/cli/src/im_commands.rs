@@ -46,7 +46,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// Resolve `<data_dir>/state/im` and transparently migrate any legacy `<data_dir>/im/state.json`.
-fn resolve_im_dir(paths: &RuntimePaths) -> PathBuf {
+pub(crate) fn resolve_im_dir(paths: &RuntimePaths) -> PathBuf {
     let target = paths.layout().state_root().join("im");
     let legacy = paths.data_dir.join("im");
     let legacy_state = legacy.join("state.json");
@@ -1021,7 +1021,7 @@ async fn run_daemon(
             break;
         }
     }
-    if !any_configured {
+    if !any_configured && state.list_channel_accounts("phone").await.is_empty() {
         println!(
             "{}",
             t(
@@ -1118,6 +1118,10 @@ async fn run_daemon(
     };
     state.sync_accounts_from_disk().await?;
 
+    let phones = deepseek_code_phone::daemon::Daemon::start(
+        state.clone(), port.clone(), im_dir.to_owned(), paths.layout().resources_dir("voice"),
+    );
+
     // Start the MCP servers now, so the first question does not wait for them.
     let warm = default_ws.clone();
     tokio::spawn(async move { port.prepare_mcp(warm.as_deref()).await });
@@ -1182,6 +1186,7 @@ async fn run_daemon(
         res = restart_rx => res.ok(),
     };
 
+    phones.shutdown().await;
     if let Some(req) = pending_self_restart {
         // Allow the "Restarting..." outbound message to flush before stopping channels.
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -1385,6 +1390,28 @@ impl CliAgentPort {
 
 #[async_trait]
 impl AgentPort for CliAgentPort {
+    async fn call_turn(
+        &self,
+        session_id: &str,
+        system: String,
+        history: Vec<deepseek_code_im::agent_port::CallMessage>,
+    ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
+        let selection = self.resolve_session_selection(session_id).await;
+        let provider = self.engine.resolved_provider(
+            selection.provider_id.as_deref().unwrap_or_default(), &selection.model_id,
+        ).await.map_err(ImError::Other)?;
+        crate::phone::turn(provider, system, history).await.map_err(ImError::Other)
+    }
+
+    async fn append_call_message(&self, session_id: &str, message: deepseek_code_im::agent_port::CallMessage) -> ImResult<()> {
+        let role = if message.assistant { "assistant" } else { "user" };
+        crate::phone::append(self.db.clone(), session_id, role, message.text).await
+    }
+
+    async fn call_ended(&self, session_id: &str, reason: &str, seconds: u64) -> ImResult<()> {
+        crate::phone::append(self.db.clone(), session_id, "system", format!("Call ended: {reason} ({seconds}s)")).await
+    }
+
     async fn call_directory(&self, session_id: &str) -> ImResult<PathBuf> {
         let db = self.db.clone();
         let id = session_id.to_owned();

@@ -127,6 +127,7 @@ mod status_commands;
 mod statusline_commands;
 mod super_agent_tick;
 mod im_commands;
+mod phone;
 mod im_guide;
 mod task_commands;
 #[allow(dead_code)]
@@ -803,6 +804,9 @@ async fn run(cli: &mut Cli) -> Result<()> {
     // imports anything automatically.
     if let Some(Commands::Tasks { action }) = &cli.command {
         return task_commands::run(&paths, action);
+    }
+    if let Some(Commands::Phone { action }) = &cli.command {
+        return phone::run(&paths, action).await;
     }
     if let Some(Commands::Im { json, action }) = &cli.command {
         let resolved = action

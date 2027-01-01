@@ -1,6 +1,6 @@
 use crate::speech::{Playback, Speech};
 use crate::Line;
-use anyhow::{bail, Result};
+use anyhow::bail;
 use deepseek_code_im::agent_port::{AgentPort, AgentTurnEvent, CallMessage};
 use futures::StreamExt;
 use regex::Regex;

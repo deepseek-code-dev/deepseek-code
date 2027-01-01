@@ -522,6 +522,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: TasksCommands,
     },
+    /// Manage SIP lines, speech models and individual phone calls.
+    Phone {
+        #[command(subcommand)]
+        action: crate::phone::Action,
+    },
     /// Built-in IM channel management (`dcl im` shows status; `dcl im login|run|disconnect`).
     Im {
         /// Output status as JSON when invoked without a subcommand (`dcl im --json`).
