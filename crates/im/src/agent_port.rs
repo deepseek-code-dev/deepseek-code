@@ -252,6 +252,12 @@ pub struct CallMessage {
     pub text: String,
 }
 
+pub struct CallRequest {
+    pub system: String,
+    pub history: Vec<CallMessage>,
+    pub effort: Option<String>,
+}
+
 /// Abstract agent backend interface consumed by [`crate::hub::ImHub`].
 #[async_trait]
 pub trait AgentPort: Send + Sync {
@@ -272,12 +278,21 @@ pub trait AgentPort: Send + Sync {
         Err(crate::ImError::Unsupported)
     }
 
+    /// Pin the call's model without changing the operator's defaults.
+    async fn create_call_session(
+        &self,
+        title: &str,
+        project: &Path,
+        _model: Option<&str>,
+    ) -> ImResult<SessionSummary> {
+        self.create_session(Some(title), Some(project)).await
+    }
+
     /// Dropping the stream cancels generation. Never persist generated text here.
     async fn call_turn(
         &self,
         _session_id: &str,
-        _system: String,
-        _history: Vec<CallMessage>,
+        _request: CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
         Err(crate::ImError::Unsupported)
     }

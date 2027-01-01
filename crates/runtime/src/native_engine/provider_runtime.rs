@@ -73,7 +73,7 @@ pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 
 /// Outer `None`: unknown model (the caller may probe). Inner `None`: known
 /// model without a declared effort floor; omit the parameter rather than guess.
-pub(crate) fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'static str>> {
+pub fn auxiliary_effort(provider: &ResolvedProvider) -> Option<Option<&'static str>> {
     let policy = provider.effort_policy();
     if !policy.enabled() || provider.model.thinking_level_map.is_some() {
         return Some(policy.resolve(Some("off")));

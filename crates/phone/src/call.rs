@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use deepseek_code_asr::PhoneEvent;
 use deepseek_code_im::{
-    agent_port::{AgentPort, CallMessage},
+    agent_port::{AgentPort, CallMessage, CallRequest},
     calls::{Phase, Recording, Segment},
 };
 use serde_json::json;
@@ -94,7 +94,7 @@ impl Switch {
             );
             let run = async {
                 let session = host
-                    .create_session(Some(&title), Some(&line.project))
+                    .create_call_session(&title, &line.project, line.model.as_deref())
                     .await?
                     .session_id;
                 let mut about = String::new();
@@ -260,8 +260,11 @@ impl Call {
             &self.line.language,
             self.host.clone(),
             self.session.clone(),
-            system,
-            self.history.iter().cloned().collect(),
+            CallRequest {
+                system,
+                history: self.history.iter().cloned().collect(),
+                effort: self.line.effort.clone(),
+            },
         )
     }
     async fn run(

@@ -1,17 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
-use deepseek_code_core::{
-    db::session_store::Stores,
-    native_engine::{
-        anthropic_client::{AnthropicClient, AnthropicContent, AnthropicMessage},
-        openai_client::{OpenAIClient, OpenAIContent, OpenAIMessage},
-        provider_manager::{ApiFormat, ResolvedProvider},
-        provider_runtime,
-    },
-    runtime::RuntimePaths,
-    streaming::sse_parser::consume_sse_payloads,
-};
+use deepseek_code_core::{db::session_store::Stores, runtime::RuntimePaths};
 use deepseek_code_im::{
-    agent_port::{AgentTurnEvent, CallMessage},
     state::{AccountRecord, ImStateStore},
     ImError, ImResult,
 };
@@ -19,7 +8,8 @@ use deepseek_code_phone::{
     daemon::{self, Command},
     number, Line, Protocol,
 };
-use futures::{stream::BoxStream, StreamExt};
+mod model;
+pub use model::turn;
 use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
@@ -28,7 +18,7 @@ use std::{
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
-    /// Register one project line. No inbound callers are allowed by default.
+    /// Register one project line. Optional --model PROVIDER::MODEL and --effort apply to calls only.
     Add {
         number: String,
         #[arg(long)]
@@ -112,7 +102,12 @@ fn public_brief(_: &std::path::Path) -> Result<String> {
     bail!("public phone briefing requires a Unix project directory")
 }
 
-pub async fn run(paths: &RuntimePaths, action: &Action) -> Result<()> {
+pub async fn run(
+    paths: &RuntimePaths,
+    action: &Action,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<()> {
     let dir = crate::im_commands::resolve_im_dir(paths);
     std::fs::create_dir_all(&dir)?;
     let state = ImStateStore::open(dir.join("state.json"))?;
@@ -164,6 +159,8 @@ pub async fn run(paths: &RuntimePaths, action: &Action) -> Result<()> {
             };
             let line = Line {
                 number: number.clone(),
+                model,
+                effort,
                 brief: if *use_phone_md {
                     public_brief(&project)?
                 } else {
@@ -308,68 +305,6 @@ pub async fn append(db: Arc<Stores>, id: &str, role: &'static str, text: String)
     .await
     .map_err(|e| ImError::Other(e.into()))?
     .map_err(ImError::Other)
-}
-
-// Direct text transport, not NativeEngine::chat. No system prompt composition,
-// memory, MCP, tool execution, permission manager or generated turn persistence.
-pub async fn turn(
-    provider: ResolvedProvider,
-    system: String,
-    history: Vec<CallMessage>,
-) -> Result<BoxStream<'static, AgentTurnEvent>> {
-    let anthropic = provider.provider.builtin_id.is_none()
-        && matches!(provider.provider.api_format, ApiFormat::Anthropic);
-    let mut stream = if anthropic {
-        let messages = history
-            .into_iter()
-            .map(|m| AnthropicMessage {
-                role: role(m.assistant),
-                content: AnthropicContent::Text(m.text),
-            })
-            .collect();
-        AnthropicClient::new()
-            .send_message_stream(&provider, messages, Some(&system), vec![], 256)
-            .await?
-    } else {
-        let messages = history
-            .into_iter()
-            .map(|m| OpenAIMessage {
-                role: role(m.assistant),
-                content: OpenAIContent::Text(m.text),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                provider_content: None,
-            })
-            .collect();
-        if provider.provider.builtin_id.is_some() {
-            provider_runtime::stream(&provider, messages, Some(&system), vec![], 256).await?
-        } else {
-            OpenAIClient::new()
-                .send_message_stream(&provider, messages, Some(&system), vec![], 256)
-                .await?
-        }
-    };
-    Ok(Box::pin(async_stream::stream! {
-        let mut buffer=String::new();
-        while let Some(chunk)=stream.next().await {
-            let Ok(chunk)=chunk else {break};
-            buffer.push_str(&chunk);
-            if buffer.len()>1024*1024 {break}
-            let batch=consume_sse_payloads(&buffer);
-            buffer=batch.remainder;
-            for payload in batch.payloads {
-                if payload=="[DONE]" {return}
-                let Ok(event)=serde_json::from_str::<serde_json::Value>(&payload) else {continue};
-                let text=if anthropic && event["delta"]["type"]=="text_delta" {&event["delta"]["text"]} else {&event["choices"][0]["delta"]["content"]};
-                if let Some(s)=text.as_str(){yield AgentTurnEvent::TextDelta(s.into());}
-            }
-        }
-    }))
-}
-
-fn role(assistant: bool) -> String {
-    if assistant { "assistant" } else { "user" }.into()
 }
 
 #[cfg(all(test, unix))]

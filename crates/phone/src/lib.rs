@@ -38,6 +38,10 @@ pub struct Line {
     pub project: PathBuf,
     #[serde(default)]
     pub brief: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub server: String,
     pub port: u16,
     pub protocol: Protocol,
@@ -65,6 +69,16 @@ pub fn number(s: &str) -> Result<()> {
 impl Line {
     pub fn validate(&self) -> Result<()> {
         number(&self.number)?;
+        if let Some(model) = &self.model {
+            ensure!(
+                model.len() <= 512
+                    && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && model
+                        .split_once("::")
+                        .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty() && !m.contains("::")),
+                "expected --model PROVIDER::MODEL"
+            );
+        }
         for caller in &self.callers {
             number(caller)?;
         }

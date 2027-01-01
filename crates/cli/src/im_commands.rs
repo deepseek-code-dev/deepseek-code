@@ -1311,6 +1311,43 @@ struct CliAgentPort {
 }
 
 impl CliAgentPort {
+    async fn new_session(
+        &self,
+        title: Option<&str>,
+        workspace: Option<&Path>,
+        model: Option<&str>,
+    ) -> ImResult<SessionSummary> {
+        let summary = SessionSummary {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            title: title.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("IM Session").into(),
+            workspace_path: workspace.map(Path::to_path_buf),
+            updated_at: Utc::now(),
+            archived: false,
+        };
+        let model_key = model.map(str::to_owned).unwrap_or_else(|| match &self.default_model.0 {
+            Some(p) if !p.is_empty() && !self.default_model.1.contains("::") => format!("{p}::{}", self.default_model.1),
+            _ => self.default_model.1.clone(),
+        });
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            use deepseek_code_core::db::session_store::{CreateOptions, ProjectSelection};
+            db.create(
+                &summary.session_id,
+                CreateOptions {
+                    title: Some(summary.title.clone()),
+                    research: false,
+                    workspace_mode: Some(WorkspaceMode::Code.as_str().into()),
+                    project: summary.workspace_path.clone().map(ProjectSelection::Workspace),
+                    ..CreateOptions::from_desktop_model(Some(&model_key))?
+                },
+            )?;
+            Ok(summary)
+        })
+        .await
+        .map_err(|e| ImError::Other(e.into()))?
+        .map_err(ImError::Other)
+    }
+
     /// Applies configuration changes and starts the MCP servers of the
     /// workspace's mode. Each mode's servers are tried once, so a broken
     /// server does not delay every question.
@@ -1390,17 +1427,28 @@ impl CliAgentPort {
 
 #[async_trait]
 impl AgentPort for CliAgentPort {
+    async fn create_call_session(
+        &self,
+        title: &str,
+        project: &Path,
+        model: Option<&str>,
+    ) -> ImResult<SessionSummary> {
+        self.new_session(Some(title), Some(project), model).await
+    }
+
     async fn call_turn(
         &self,
         session_id: &str,
-        system: String,
-        history: Vec<deepseek_code_im::agent_port::CallMessage>,
+        request: deepseek_code_im::agent_port::CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
         let selection = self.resolve_session_selection(session_id).await;
         let provider = self.engine.resolved_provider(
             selection.provider_id.as_deref().unwrap_or_default(), &selection.model_id,
-        ).await.map_err(ImError::Other)?;
-        crate::phone::turn(provider, system, history).await.map_err(ImError::Other)
+        ).await.map_err(|e| {
+            eprintln!("[phone] selected provider or model unavailable");
+            ImError::Other(e)
+        })?;
+        Ok(crate::phone::turn(provider, request))
     }
 
     async fn append_call_message(&self, session_id: &str, message: deepseek_code_im::agent_port::CallMessage) -> ImResult<()> {
@@ -1479,45 +1527,7 @@ impl AgentPort for CliAgentPort {
         title: Option<&str>,
         workspace: Option<&Path>,
     ) -> ImResult<SessionSummary> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let title_str = title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("IM Session")
-            .to_string();
-        let model_key = match &self.default_model.0 {
-            Some(p) if !p.is_empty() => Some(format!("{p}::{}", self.default_model.1)),
-            _ => Some(self.default_model.1.clone()),
-        };
-        let db = self.db.clone();
-        let id_c = id.clone();
-        let title_c = title_str.clone();
-        let ws_c = workspace.map(|p| p.to_path_buf());
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            use deepseek_code_core::db::session_store::{CreateOptions, ProjectSelection};
-            db.create(
-                &id_c,
-                CreateOptions {
-                    title: Some(title_c),
-                    research: false,
-                    workspace_mode: Some(WorkspaceMode::Code.as_str().into()),
-                    project: ws_c.map(ProjectSelection::Workspace),
-                    ..CreateOptions::from_desktop_model(model_key.as_deref())?
-                },
-            )?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| ImError::Other(e.into()))?
-        .map_err(ImError::Other)?;
-
-        Ok(SessionSummary {
-            session_id: id,
-            title: title_str,
-            workspace_path: workspace.map(|p| p.to_path_buf()),
-            updated_at: Utc::now(),
-            archived: false,
-        })
+        self.new_session(title, workspace, None).await
     }
 
     async fn session_exists(&self, session_id: &str) -> ImResult<bool> {

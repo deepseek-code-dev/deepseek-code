@@ -806,7 +806,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         return task_commands::run(&paths, action);
     }
     if let Some(Commands::Phone { action }) = &cli.command {
-        return phone::run(&paths, action).await;
+        return phone::run(&paths, action, cli.model.clone(), cli.effort.clone()).await;
     }
     if let Some(Commands::Im { json, action }) = &cli.command {
         let resolved = action

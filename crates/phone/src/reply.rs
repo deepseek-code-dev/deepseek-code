@@ -1,7 +1,7 @@
 use crate::speech::{Playback, Speech};
 use crate::Line;
 use anyhow::bail;
-use deepseek_code_im::agent_port::{AgentPort, AgentTurnEvent, CallMessage};
+use deepseek_code_im::agent_port::{AgentPort, AgentTurnEvent, CallRequest};
 use futures::StreamExt;
 use regex::Regex;
 use std::sync::{Arc, LazyLock};
@@ -215,15 +215,14 @@ impl Reply {
         lang: &str,
         host: Arc<dyn AgentPort>,
         session: String,
-        system: String,
-        history: Vec<CallMessage>,
+        request: CallRequest,
     ) -> Self {
         let zh = lang == "zh";
         let (reply, text, tx) = Self::start(speech, lang.to_owned());
         let cancel = reply.model.clone();
         tokio::spawn(async move {
             let generate = async {
-                let mut stream = host.call_turn(&session, system, history).await?;
+                let mut stream = host.call_turn(&session, request).await?;
                 let mut clauses = Clauses::default();
                 let mut first = true;
                 let mut tool = false;
@@ -271,6 +270,7 @@ impl Reply {
             tokio::select! {
                 _=cancel.cancelled()=>(),
                 r=timeout(Duration::from_secs(30),generate)=>if !matches!(r,Ok(Ok(()))) {
+                    if r.is_err() { eprintln!("[phone] model turn timed out"); }
                     let _=text.send(if zh {"抱歉，我暂时无法回答。"}else{"Sorry, I can't answer that right now."}.into()).await;
                 }
             }

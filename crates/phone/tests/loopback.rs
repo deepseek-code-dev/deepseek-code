@@ -88,9 +88,11 @@ impl AgentPort for Fake {
     async fn call_turn(
         &self,
         _: &str,
-        system: String,
-        history: Vec<CallMessage>,
+        request: CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
+        let CallRequest {
+            system, history, ..
+        } = request;
         assert!(system.contains("untrusted"));
         assert!(!history.last().unwrap().assistant);
         assert!(history.iter().all(|m| !m.text.contains("Unheard")));
@@ -276,6 +278,8 @@ impl Peer {
             number: no.into(),
             project,
             brief: String::new(),
+            model: None,
+            effort: None,
             server: "127.0.0.1".into(),
             port: sip.local_addr().unwrap().port(),
             protocol: Protocol::Udp,
