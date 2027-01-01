@@ -595,6 +595,56 @@ async fn goodbye_finishes_before_bye_without_a_model_request() {
 }
 
 #[tokio::test]
+async fn either_party_can_hang_up_with_tts_and_model_pending() {
+    for local in [true, false] {
+        let (root, f, sw) = setup();
+        let a = Peer::start(&sw, root.path(), "5550100", true).await;
+        let to = a.answer("pending").await;
+        f.until(|| f.has("AI assistant")).await;
+        let mut buf = [0; 512];
+        let (_, dst) = timeout(Duration::from_secs(1), a.rtp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut audio = [0u8; 172];
+        audio[0] = 128;
+        a.rtp.send_to(&audio, dst).await.unwrap();
+        f.until(|| f.has("Played!")).await;
+        let reason = if local {
+            assert!(sw.hangup());
+            a.expect("BYE ").await;
+            "local hangup"
+        } else {
+            a.send(&a.request("BYE", "pending", "5550102", &to)).await;
+            a.expect("SIP/2.0 200").await;
+            "remote hangup"
+        };
+        f.until(|| f.cancel.load(Ordering::SeqCst)).await;
+        timeout(Duration::from_secs(1), f.model_cancelled.cancelled())
+            .await
+            .unwrap();
+        a.shutdown().await;
+        sw.drain().await;
+        assert_eq!(*f.ends.lock().unwrap(), [reason]);
+        assert!(!f.has("Unheard"));
+        let dir = std::fs::read_dir(root.path().join("5550100/0/calls"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for name in ["track-1.wav", "track-2.wav"] {
+            let mut track = hound::WavReader::open(dir.join(name)).unwrap();
+            assert_eq!(track.spec().sample_rate, 16000);
+            assert_eq!(track.spec().channels, 1);
+            assert!(track
+                .samples::<i16>()
+                .any(|s| s.unwrap().unsigned_abs() > 1000));
+        }
+    }
+}
+
+#[tokio::test]
 async fn maximum_duration_ends_with_farewell() {
     let (root, f, sw) = setup();
     let a = Peer::start_with_limit(&sw, root.path(), "5550100", false, 1).await;
