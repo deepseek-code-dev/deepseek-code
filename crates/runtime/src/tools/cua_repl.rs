@@ -1841,7 +1841,7 @@ mod tests {
                 await fails(app.getByRole('button', {name:'Reload'}).click(quick)),
                 await fails(app.getByRole('button', {name:'Buy'}).click(quick)),
                 await fails(app.getByRole('password').fill('x', quick)),
-                await fails(app.getByLabel('Email').fill('a\nb', quick))];
+                (nodes[6].states.push('singleLine'), await fails(app.getByLabel('Email').fill('a\nb', quick)))];
             nodes = nodes.map(n => ({...n, enabled:false}));
             out.push(await fails(app.getByRole('button', {name:'Save', exact:true}).click(quick)));
             return [sent.length, ...out];"#,

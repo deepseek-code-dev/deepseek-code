@@ -153,6 +153,8 @@ function locator(app, query) {
       let node = await one(opts, true);
       if (node.is_password) throw Error('fill never types passwords; click the field, then use cua.fillFromVault()');
       if (!node.editable) throw Error(`${query.label} is not editable`);
+      const oneLine = 'fill cannot enter several lines here, because the field takes one line or a typed line break presses Enter; nothing was changed';
+      if (lines && node.states?.includes('singleLine')) throw TypeError(oneLine);
       const id = node.id;
       if (node.interfaces?.includes('EditableText')) await app.setValue(node.index, value, at);
       else {
@@ -166,7 +168,7 @@ function locator(app, query) {
         // Rich-text editors keep blocks inside the field and can miss typed keys.
         const rich = nodes.some(n => n.parent === node.index && n.role !== 'static');
         const drop = Boolean(value) && (lines || rich || value.length >= LONG_TEXT) && droppable(nodes, node);
-        if (lines && (!drop || node.states?.includes('singleLine'))) throw TypeError('fill cannot enter several lines here, because a typed line break presses Enter; nothing was changed');
+        if (lines && !drop) throw TypeError(oneLine);
         if (plain(node.text)) {
           await app.pressKey('Ctrl+A', at);
           if (!value || drop) await app.pressKey('Delete', at);

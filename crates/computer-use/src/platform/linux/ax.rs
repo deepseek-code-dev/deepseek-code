@@ -391,9 +391,11 @@ fn nested_text<'a>(
         let children: Vec<Object> = acc.call("GetChildren", &()).await.map_err(axerr)?;
         let mut blocks = Vec::new();
         for child in children {
-            if left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+            // Children are read one after another, so this needs no single step.
+            if left.load(Relaxed) == 0 {
                 return Err(CuaError::Unsupported("the field has too many blocks".into()));
             }
+            left.fetch_sub(1, Relaxed);
             let role: u32 = proxy(conn, &child, ACCESSIBLE)
                 .await?
                 .call("GetRole", &())
