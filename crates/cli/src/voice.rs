@@ -177,7 +177,7 @@ pub async fn configure(
             .or_else(|| previous.as_ref().map(|c| c.model.as_str()))
             .unwrap_or(TINYASR);
         let config = VoiceConfig::local(model, language)?;
-        let size = if config.model == TINYASR { 75 } else { 190 };
+        let size = deepseek_code_core::services::voice::download_mb(&config.model);
         eprintln!("Checking {} (downloads ~{size} MB if missing)…", config.model);
         tokio::select! {
             biased;

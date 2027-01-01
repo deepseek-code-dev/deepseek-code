@@ -9,7 +9,7 @@ use crate::router::RouteOutcome;
 use crate::ImError;
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::time::{interval, timeout, Duration, Instant};
 
@@ -35,7 +35,11 @@ struct Active {
 struct Registry {
     active: HashMap<String, Active>,
     stopped: HashSet<String>,
+    /// Notes of finished calls that the model has not been given yet.
+    ended: VecDeque<(ChatTarget, String, Quotes)>,
 }
+
+const MAX_ENDED: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct Calls {
@@ -79,11 +83,17 @@ impl Calls {
 
     pub fn quote(&self, target: &ChatTarget, session: &str) -> Option<String> {
         let registry = self.registry.lock().unwrap();
-        let call = registry.active.get(&parent(target).conversation_key())?;
-        if call.target != *target || call.session != session || call.stop.is_cancelled() {
-            return None;
-        }
-        call.quotes.snapshot()
+        let active = registry
+            .active
+            .get(&parent(target).conversation_key())
+            .map(|c| (&c.target, &c.session, &c.quotes));
+        let ended = registry.ended.iter().map(|(t, s, q)| (t, s, q));
+        let texts: Vec<_> = ended
+            .chain(active)
+            .filter(|(t, s, _)| *t == target && *s == session)
+            .filter_map(|(_, _, quotes)| quotes.take())
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n"))
     }
 
     pub async fn command(
@@ -215,7 +225,7 @@ impl Calls {
             caps,
             limits,
             stop,
-            quotes,
+            quotes: quotes.clone(),
             engine: self.engine.lock().unwrap().clone(),
         };
         let mut announced = false;
@@ -237,7 +247,14 @@ impl Calls {
             (target.clone(), crate::tf!("Did not join the call: {reason}", "没有加入通话：{reason}"))
         };
         let _ = timeout(DRAIN, ch.send(&place, OutboundMessage::text(text))).await;
-        self.registry.lock().unwrap().active.remove(&key);
+        {
+            let mut registry = self.registry.lock().unwrap();
+            registry.active.remove(&key);
+            registry.ended.push_back((target.clone(), session_id, quotes));
+            if registry.ended.len() > MAX_ENDED {
+                registry.ended.pop_front();
+            }
+        }
         closed.cancel();
         Ok(())
     }

@@ -234,7 +234,8 @@ impl Engine {
         tokio::fs::create_dir_all(dir).await?;
         let files: &[Asset] = match self {
             Self::Whisper => &[WHISPER],
-            Self::Qwen => &[QWEN],
+            // Calls also need the small models, for turns and live drafts.
+            Self::Qwen => &[VAD, LID, ZH, EN, QWEN],
             Self::TinyAsr => &[VAD, LID, ZH, EN],
         };
         for file in files {

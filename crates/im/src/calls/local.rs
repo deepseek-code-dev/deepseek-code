@@ -7,19 +7,24 @@ use deepseek_code_asr::{StreamEvent, TinyAsr};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, OnceCell};
 
+/// 30 s of 20 ms packets, so a slow final does not end the transcript.
+const QUEUE: usize = 1500;
+
 fn install() -> &'static str {
     t("The TinyASR model is missing or damaged on this computer; run dcl voice-config local --model tinyasr and try again.", "本机 TinyASR 模型未安装或校验失败，请运行 dcl voice-config local --model tinyasr 后重试。")
 }
 
 pub struct LocalTranscriber {
     directory: PathBuf,
+    language: Option<String>,
     models: OnceCell<Arc<TinyAsr>>,
 }
 
 impl LocalTranscriber {
-    pub fn new(directory: PathBuf) -> Self {
+    pub fn new(directory: PathBuf, language: Option<String>) -> Self {
         Self {
             directory,
+            language,
             models: OnceCell::new(),
         }
     }
@@ -43,12 +48,13 @@ impl Transcriber for LocalTranscriber {
 
     fn open(&self) -> ImResult<Box<dyn Transcription>> {
         let models = self.models.get().ok_or(ImError::Unsupported)?.clone();
-        let (input, mut audio) = mpsc::channel::<(u64, Vec<i16>)>(256);
+        let (input, mut audio) = mpsc::channel::<(u64, Vec<i16>)>(QUEUE);
+        let language = self.language.clone();
         let (output, results) = mpsc::channel(64);
         // Keep the non-Send session on one blocking worker. The runtime tracks
         // it through shutdown even if a timed-out stream is dropped mid-decode.
         let task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut session = models.session(Some("auto"))?;
+            let mut session = models.session(language.as_deref())?;
             let mut text = Utterance::default();
             while let Some((at, samples)) = audio.blocking_recv() {
                 if output.is_closed() {

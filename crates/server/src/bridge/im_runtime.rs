@@ -564,11 +564,13 @@ impl ImRuntime {
             }),
         );
 
+        let voice_language = deepseek_code_core::services::voice::local_language(&*db);
         let agent: Arc<dyn AgentPort> = Arc::new(NativeAgentPort::new(db, engine, config));
         deepseek_code_im::i18n::set_language_source(deepseek_code_core::config::ui_language::is_chinese);
         let hub = ImHub::new(agent, state_store.clone(), layout.im_data());
         hub.set_call_transcriber(Arc::new(deepseek_code_im::calls::LocalTranscriber::new(
             layout.resources_dir("voice"),
+            voice_language,
         )));
 
         let program = std::env::current_exe().ok()

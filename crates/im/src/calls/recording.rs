@@ -72,9 +72,13 @@ fn create(path: &Path) -> io::Result<File> {
     opts.write(true).create_new(true).open(path)
 }
 
+/// Ten seconds of audio: the most a power cut can take from a recording.
+const SAVE_EVERY: u32 = 320_000;
+
 struct Wave {
     file: File,
     bytes: u32,
+    saved: u32,
 }
 
 impl Wave {
@@ -84,7 +88,9 @@ impl Wave {
         h[4..8].copy_from_slice(&(self.bytes + 36).to_le_bytes());
         h[40..].copy_from_slice(&self.bytes.to_le_bytes());
         self.file.rewind()?;
-        self.file.write_all(&h)
+        self.file.write_all(&h)?;
+        self.saved = self.bytes;
+        self.file.seek(io::SeekFrom::End(0)).map(|_| ())
     }
 }
 
@@ -139,6 +145,7 @@ impl Recording {
             let mut wave = Wave {
                 file: create(&self.dir.join(&name))?,
                 bytes: 0,
+                saved: 0,
             };
             wave.header()?;
             self.line(json!({"track": name, "participant":key, "start_ms":at_ms}))?;
@@ -152,6 +159,11 @@ impl Recording {
         }
         wave.file.write_all(&data)?;
         wave.bytes += data.len() as u32;
+        if wave.bytes - wave.saved >= SAVE_EVERY {
+            wave.header()?;
+            wave.file.sync_data()?;
+            self.log.sync_data()?;
+        }
         Ok(())
     }
 
@@ -165,5 +177,27 @@ impl Recording {
     pub fn close(mut self, reason: &str) -> ImResult<()> {
         self.remaining += 256;
         self.line(json!({"ended_utc":chrono::Utc::now(),"reason":reason}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_cut_off_by_a_crash_is_still_playable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut rec = Recording::open(&root.path().join("calls"), 10_000_000).unwrap();
+        let pcm = vec![7i16; 16_000];
+        for second in 0..25 {
+            rec.audio("a", second * 1000, &pcm).unwrap();
+        }
+        let bytes = fs::read(rec.dir.join("track-1.wav")).unwrap();
+        // No destructor runs in a crash.
+        std::mem::forget(rec);
+        let size = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        assert_eq!(size, 640_000);
+        assert_eq!(bytes.len(), 44 + 25 * 32_000);
+        assert!(bytes[44..].chunks(2).all(|s| s == [7, 0]));
     }
 }

@@ -57,6 +57,9 @@ fn working_ack() -> &'static str {
 }
 
 /// How often finished background tasks are looked for.
+/// Waits between restarts of a channel monitor that failed.
+const RESTART_MIN: Duration = Duration::from_secs(5);
+const RESTART_MAX: Duration = Duration::from_secs(300);
 const BACKGROUND_POLL: Duration = Duration::from_secs(2);
 /// A session without a turn for this long is looked at every 30 seconds.
 const BACKGROUND_RECENT: Duration = Duration::from_secs(10 * 60);
@@ -283,8 +286,31 @@ impl ImHub {
         let tx = self.inbound_tx.clone();
         let cid = channel_id.to_string();
         tokio::spawn(async move {
-            if let Err(err) = ch.start(tx, cancel).await {
+            let mut wait = RESTART_MIN;
+            loop {
+                let began = tokio::time::Instant::now();
+                let Err(err) = ch.start(tx.clone(), cancel.clone()).await else {
+                    return;
+                };
                 tracing::error!(module = "IM_Hub", channel = %cid, "Channel monitor exited with error: {err}");
+                // A missing or refused login needs a person, not another try.
+                if matches!(
+                    err,
+                    ImError::AuthRequired(_)
+                        | ImError::AccountNotFound(_)
+                        | ImError::Unsupported
+                        | ImError::HttpStatus(401 | 403)
+                ) {
+                    return;
+                }
+                if began.elapsed() > RESTART_MAX {
+                    wait = RESTART_MIN;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                wait = (wait * 2).min(RESTART_MAX);
             }
         });
         Ok(())
@@ -636,7 +662,10 @@ impl ImHub {
                 let quote_text = if msg.mentioned_bot && msg.is_group && self.state.read(|s| {
                     s.settings.allowed_senders.get(&msg.target.channel_id).is_some_and(|ids| ids.contains(&msg.sender_id))
                 }).await {
-                    self.calls.quote(&msg.target, &session_id).or(quote_text)
+                    match (self.calls.quote(&msg.target, &session_id), quote_text) {
+                        (Some(call), Some(quoted)) => Some(format!("{quoted}\n\n{call}")),
+                        (call, quoted) => call.or(quoted),
+                    }
                 } else {
                     quote_text
                 };

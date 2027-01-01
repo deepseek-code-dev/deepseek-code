@@ -1034,6 +1034,7 @@ async fn run_daemon(
     let default_ws = daemon_workspace(&state, workspace).await?;
 
     let db = paths.open_database()?;
+    let voice_language = deepseek_code_core::services::voice::local_language(&*db);
     let app_config = paths.read_config().unwrap_or_default();
     let provider_list: Vec<_> = app_config
         .providers
@@ -1083,6 +1084,7 @@ async fn run_daemon(
     let hub = Arc::new(ImHub::new(agent, state.clone(), paths.layout().im_data()));
     hub.set_call_transcriber(Arc::new(deepseek_code_im::calls::LocalTranscriber::new(
         paths.layout().resources_dir("voice"),
+        voice_language,
     )));
     hub.register_channel(Arc::new(WeChatChannel::new(state.clone(), media_dir.clone())?)).await;
     hub.register_channel(Arc::new(FeishuChannel::feishu(state.clone())?.with_long_connection())).await;

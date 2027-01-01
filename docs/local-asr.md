@@ -1,5 +1,9 @@
 # 本地中英文转写
 
+三个本地引擎：TinyASR（约 75 MB，最快，默认）、Whisper Small（约 190 MB）、Qwen3-ASR 0.6B Q8_0（连同通话所需的 TinyASR 共约 925 MB，运行时约 1.5 GB 内存，最准确）。Whisper 与 Qwen3-ASR 都经 [transcribe-cpp](https://crates.io/crates/transcribe-cpp) 在 CPU 上运行。`deepseek-code-asr` 可在终端单独转写 WAV，`--live` 模拟通话逐句输出。
+
+Ryzen 7 8745H 实测（`--live`，每句停顿后到定稿的耗时；中英文各 10 条 FLEURS，另 20 条中国人说的英文）：英文 11/195 = 5.6%，中文 6/344 = 1.7%，带口音英文 19/111 = 17.1%；定稿中位 0.58 秒，最长 1.44 秒。短句语言不明时，只有本句起音和同一说话人的前文都判为英文才提示英文。以下各节的旧数据只涉及 TinyASR 和 Whisper Small。
+
 `dcl voice-config local --model tinyasr --language auto` 或 Desktop「设置 → 服务与团队 → 本地 → TinyASR → 下载并保存」。再用 `dcl voice --file recording.wav`。`--model whisper` 选择 Whisper Small。省略模型时沿用已保存的本地模型；新本地配置选择 TinyASR。两者使用原有 `voice` 机器偏好，`endpoint` 仍为 `local`，`model` 分别为 `tinyasr` 和 `ggml-small-q5_1.bin`。远程 URL 的 `model` 仍是服务端模型名，默认 `whisper-1`，不会因重名而切换成本地识别。
 
 ## 安装与边界

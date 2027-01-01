@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use deepseek_code_asr::{Engine, Transcript};
-pub use deepseek_code_asr::{MODEL, TINYASR};
+pub use deepseek_code_asr::{download_mb, MODEL, QWEN, TINYASR};
 
 pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -65,6 +65,15 @@ impl VoiceConfig {
         );
         Ok(())
     }
+}
+
+/// The language chosen for local recognition, which calls follow too.
+pub fn local_language(db: &impl crate::db::session_store::GlobalPreferences) -> Option<String> {
+    let config: Option<VoiceConfig> = db
+        .global_preference(GlobalSetting::MachinePreference("voice"))
+        .ok()
+        .flatten();
+    config.filter(VoiceConfig::is_local)?.language
 }
 
 pub async fn transcribe(

@@ -40,6 +40,15 @@ describe('shared service controls', () => {
     fireEvent.click(screen.getByText(/Download .*190 MB/));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('voice_setup_local', {model:old.model,language:'en'}));
   });
+  it('offers Qwen3-ASR with its download size', async () => {
+    render(<ServicesSettings />);
+    const toggle = screen.getByRole('checkbox', {name: /Qwen3-ASR/});
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    fireEvent.change(screen.getByRole('combobox', {name: 'Transcription model'}), {target:{value:'qwen3-asr'}});
+    fireEvent.click(screen.getByText(/Download .*925 MB/));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('voice_setup_local', {model:'qwen3-asr',language:'auto'}));
+  });
   it('labels team memory storage as saving an entry in Japanese', async () => {
     const { language } = useUIStore.getState();
     useUIStore.setState({language:'ja-JP'});

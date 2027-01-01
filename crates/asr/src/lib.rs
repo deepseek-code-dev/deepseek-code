@@ -17,6 +17,15 @@ pub const TINYASR: &str = "tinyasr";
 pub const QWEN: &str = "qwen3-asr";
 const RATE: usize = 16_000;
 
+/// Download size in MB of a local model, for prompts.
+pub fn download_mb(model: &str) -> u32 {
+    match model {
+        TINYASR => 75,
+        QWEN => 925,
+        _ => 190,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     Whisper,

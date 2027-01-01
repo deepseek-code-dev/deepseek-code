@@ -1,7 +1,7 @@
 # TinyASR — Rust inference library
 
-Source: [dkaraush/tinyasr at c2e03f26442ab2e4b9e14c3919a85eede2f86d84](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84).
-The upstream [manifest](https://github.com/dkaraush/tinyasr/blob/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/Cargo.toml) and [LICENSE](LICENSE) specify Apache-2.0. The license file is unchanged. This revision has no NOTICE file and its Rust sources carry no separate license declarations. The version number is upstream's; this is a local path dependency, not the similarly numbered crates.io release.
+Source: [dkaraush/tinyasr at 82df8aaa266baacd80f54f80459028dd24e55b31](https://github.com/dkaraush/tinyasr/tree/82df8aaa266baacd80f54f80459028dd24e55b31).
+The upstream [manifest](https://github.com/dkaraush/tinyasr/blob/82df8aaa266baacd80f54f80459028dd24e55b31/Cargo.toml) and [LICENSE](LICENSE) specify Apache-2.0. The license file is unchanged. This revision has no NOTICE file and its Rust sources carry no separate license declarations. The version number is upstream's; this is a local path dependency, not the similarly numbered crates.io release.
 
 DeepSeek Code changes:
 

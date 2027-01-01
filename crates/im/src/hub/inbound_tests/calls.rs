@@ -381,11 +381,6 @@ impl Setup {
     fn closed(&self) {
         assert!(self.fake.left.load(Ordering::SeqCst));
         assert!(self.tx.is_closed());
-        assert!(self
-            .hub
-            .calls
-            .quote(&message("", "").target, "test")
-            .is_none());
     }
 }
 
@@ -688,7 +683,7 @@ async fn missing_model_never_joins_or_downloads() {
     let s = Setup::new(Speakers::Separate, false, false, Default::default()).await;
     let dir = s.dir.path().join("weights");
     s.hub
-        .set_call_transcriber(Arc::new(LocalTranscriber::new(dir.clone())));
+        .set_call_transcriber(Arc::new(LocalTranscriber::new(dir.clone(), None)));
     s.hub
         .clone()
         .handle_event(InboundEvent::Message(message("1", "join")))
@@ -711,7 +706,7 @@ async fn tinyasr_simultaneous_tracks_match_saved_words_and_call_times() {
     let root = PathBuf::from(std::env::var_os("ASR_FIXTURES").unwrap());
     let s = Setup::new(Speakers::Separate, false, false, Default::default()).await;
     s.hub
-        .set_call_transcriber(Arc::new(LocalTranscriber::new(root.join("weights"))));
+        .set_call_transcriber(Arc::new(LocalTranscriber::new(root.join("weights"), None)));
     let task = tokio::time::timeout(Duration::from_secs(30), s.begin())
         .await
         .unwrap();
@@ -830,7 +825,7 @@ async fn mixed_audio_with_and_without_labels() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn native_text_deduplicates_and_quotes_only_in_bound_thread_until_leave() {
+async fn native_text_deduplicates_and_quotes_each_line_once_in_its_thread() {
     let s = Setup::new(Speakers::Unknown, true, false, Default::default()).await;
     let task = s.begin().await;
     s.send(1, Event::Joined(user("a")));
@@ -866,12 +861,35 @@ async fn native_text_deduplicates_and_quotes_only_in_bound_thread_until_leave() 
         1
     );
     drop(inputs);
+    s.send(
+        5,
+        Event::Transcript {
+            participant: Some("a".into()),
+            segment: Segment {
+                id: "late".into(),
+                ..segment(Phase::Final, 20, "明天")
+            },
+        },
+    );
+    tokio::task::yield_now().await;
     s.hub
         .clone()
         .handle_event(InboundEvent::Message(message("4", "leave")))
         .await;
     task.await.unwrap();
     s.closed();
+    // What was said after the last question is still there after the call,
+    // next to the message the user replied to, and only once.
+    for (id, quote) in [("5", Some("引用")), ("6", None)] {
+        let mut msg = message(id, "总结");
+        msg.quote_text = quote.map(Into::into);
+        s.hub.clone().handle_event(InboundEvent::Message(msg)).await;
+    }
+    let inputs = s.agent.0.lock().await;
+    let quoted = inputs[2].quote_text.as_ref().unwrap();
+    assert!(quoted.contains("引用") && quoted.contains("明天") && !quoted.contains("今天"));
+    assert!(inputs[3].quote_text.is_none());
+    drop(inputs);
     assert_eq!(s.fake.opened.load(Ordering::SeqCst), 0);
     assert_eq!(fs::read_dir(s.folder()).unwrap().count(), 1);
     assert_eq!(s.log().matches("今天").count(), 1);

@@ -24,6 +24,7 @@ interface Snapshot {
 }
 const button = 'btn btn-secondary';
 const whisper = 'ggml-small-q5_1.bin';
+const localModels = [['tinyasr', 'TinyASR', 75], [whisper, 'Whisper Small', 190], ['qwen3-asr', 'Qwen3-ASR', 925]] as const;
 const command = (request: Record<string, unknown>) => invoke('peripheral_command', {request});
 // Keep the active credential intact when endpoint validation or authentication fails.
 async function configure(action: string, config: Record<string, unknown>, value: string) {
@@ -124,12 +125,12 @@ export default function ServicesSettings() {
       <div className={card}>
         {desktop && <label className="flex items-center gap-2 text-[13px]">
           <input type="checkbox" checked={localVoice} disabled={busy || !snapshot} onChange={e => {setLocalVoice(e.target.checked); setVoiceKey('');}} />
-          {t('chatChrome.local')} · TinyASR / Whisper Small
+          {t('chatChrome.local')} · TinyASR / Whisper Small / Qwen3-ASR
         </label>}
         {localVoice ? <>
           <label className="grid gap-1 text-[13px] text-deepseek-textSecondary">{t('services.voice.model')}
             <select className="field-control" value={localModel} disabled={busy || !snapshot || (!desktop && !phone)} onChange={e => setLocalModel(e.target.value)}>
-              <option value="tinyasr">TinyASR · 75 MB</option><option value={whisper}>Whisper Small · 190 MB</option>
+              {localModels.map(([id, name, size]) => <option key={id} value={id}>{`${name} · ${size} MB`}</option>)}
             </select>
           </label>
           <label className="grid gap-1 text-[13px] text-deepseek-textSecondary">{t('settings.language')}
@@ -138,7 +139,7 @@ export default function ServicesSettings() {
             </select>
           </label>
           {(desktop || phone) && <button disabled={busy || !snapshot} className="btn btn-primary" onClick={() => run(() => invoke('voice_setup_local', {model: localModel, language: voiceLanguage}), t('codeWorkspace.saved'))}>
-            {`${t('codePanel.download')} (${localModel === whisper ? 190 : 75} MB) · `}{t('services.voice.save')}{busy && '…'}
+            {`${t('codePanel.download')} (${localModels.find(([id]) => id === localModel)?.[2] ?? 75} MB) · `}{t('services.voice.save')}{busy && '…'}
           </button>}
         </> : <>
         {field(t('services.voice.endpoint'), voiceUrl, setVoiceUrl)}{field(t('services.voice.model'), voiceModel, setVoiceModel)}

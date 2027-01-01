@@ -125,6 +125,7 @@ dcl voice-config local --model tinyasr --language auto
 dcl voice --file recording.wav
 dcl voice-config local --language zh
 dcl voice-config local --model whisper --language en
+dcl voice-config local --model qwen3-asr
 ```
 
 `--language` 可选 `auto`（默认）、`zh`、`en`。TinyASR 在明显的语音停顿处分段，自动模式每段只选一种语言，不保证句内英文专名正确。Whisper Small（约 190 MB）在本次小样本的英文词错误率更低。见[模型、实时接口和对比实测](local-asr.md)。
