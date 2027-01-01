@@ -407,7 +407,10 @@ async fn inbound_routes_busy_barge_in_dtmf_and_recovery() {
     }
     a.send(&a.request("INVITE", "unknown", "5550199", &a.dest()))
         .await;
-    a.expect("SIP/2.0 403").await;
+    let refused = a.expect("SIP/2.0 403").await;
+    a.send(&a.request("INVITE", "unknown", "5550199", &a.dest()))
+        .await;
+    assert_eq!(a.expect("SIP/2.0 403").await, refused);
     let to = a.answer("a").await;
     b.send(&b.request("INVITE", "busy", "5550102", &b.dest()))
         .await;
@@ -444,7 +447,11 @@ async fn inbound_routes_busy_barge_in_dtmf_and_recovery() {
     assert!(f.model_cancelled.is_cancelled());
     assert!(!f.has("Stale draft"));
     assert!(!f.has("Unheard"));
-    a.send(&a.request("BYE", "a", "5550102", &to)).await;
+    a.send(
+        &a.request("BYE", "a", "5550102", &to)
+            .replace("From: <", "From: \"Caller\" <"),
+    )
+    .await;
     a.expect("SIP/2.0 200").await;
     a.shutdown().await;
     sw.drain().await;
@@ -540,9 +547,18 @@ async fn cancel_while_models_load_and_hang_up_while_ringing() {
     a.expect("SIP/2.0 487").await;
     sw.drain().await;
     a.dial().await;
-    a.expect("INVITE ").await;
+    let invitation = a.expect("INVITE ").await;
     assert!(sw.hangup());
     a.expect("CANCEL ").await;
+    a.send(&response(
+        &invitation,
+        "200 OK",
+        "Content-Type: application/sdp\r\n",
+        &a.sdp(),
+    ))
+    .await;
+    a.expect("ACK ").await;
+    a.expect("BYE ").await;
     a.shutdown().await;
     sw.drain().await;
     assert_eq!(f.ends.lock().unwrap().len(), 2);

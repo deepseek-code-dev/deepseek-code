@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Result};
 use rsipstack::sip::Method;
-use std::{net::UdpSocket, sync::Arc};
+use std::{collections::VecDeque, net::UdpSocket, sync::Arc};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{interval, sleep, timeout, Duration, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -53,6 +53,20 @@ struct Endpoint {
     domain: String,
     contact: String,
     via: String,
+    recent: VecDeque<(Instant, Retired)>,
+}
+
+// UDP retransmissions must not start a second session. Keep only transaction
+// keys and wire responses; never retain media or the call's admission slot.
+enum Retired {
+    Incoming {
+        id: String,
+        branch: String,
+        seq: u32,
+        response: String,
+    },
+    Cancelled(Transaction),
+    Rejected(Transaction, String),
 }
 
 impl Endpoint {
@@ -73,7 +87,67 @@ impl Endpoint {
             domain,
             contact,
             via,
+            recent: VecDeque::new(),
         })
+    }
+
+    fn remember(&mut self, entry: Retired) {
+        if self.recent.len() == 32 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((Instant::now(), entry));
+    }
+
+    async fn reject(&mut self, p: &Packet, status: &str, tag: &str) -> Result<()> {
+        let response = p.reply(status, tag, "", "");
+        self.wire.send(&response).await?;
+        self.remember(Retired::Incoming {
+            id: p.get("Call-ID").into(),
+            branch: p.branch().into(),
+            seq: p.seq,
+            response,
+        });
+        Ok(())
+    }
+
+    async fn retransmission(&mut self, p: &Packet) -> Result<bool> {
+        if p.method != Method::Invite {
+            return Ok(false);
+        }
+        self.recent
+            .retain(|(at, _)| at.elapsed() < Duration::from_secs(32));
+        for (_, entry) in &self.recent {
+            match entry {
+                Retired::Incoming {
+                    id,
+                    branch,
+                    seq,
+                    response,
+                } if p.code == 0
+                    && *id == p.get("Call-ID")
+                    && *branch == p.branch()
+                    && *seq == p.seq =>
+                {
+                    self.wire.send(response).await?;
+                }
+                Retired::Rejected(tx, ack) if p.code >= 300 && tx.matches(p) => {
+                    self.wire.send(ack).await?;
+                }
+                Retired::Cancelled(tx) if p.code >= 200 && tx.matches(p) => {
+                    // A successful answer can cross CANCEL. ACK it and end
+                    // the dialog without connecting audio or dialling again.
+                    let mut ack = tx.ack(p);
+                    self.wire.send(&self.request(&ack, "ACK", "", "")).await?;
+                    if p.code < 300 {
+                        ack.advance();
+                        self.wire.send(&self.request(&ack, "BYE", "", "")).await?;
+                    }
+                }
+                _ => continue,
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn rtp(&self) -> Result<UdpSocket> {
@@ -120,6 +194,18 @@ impl Transaction {
     }
     fn matches(&self, p: &Packet) -> bool {
         p.get("Call-ID") == self.id && p.seq == self.seq && p.branch() == self.branch
+    }
+    fn ack(&self, p: &Packet) -> Self {
+        let mut ack = self.clone();
+        ack.to = p.get("To").to_owned();
+        if p.code < 300 {
+            ack.branch = branch();
+            ack.routes = p.routes(true);
+            if let Some(uri) = p.contact() {
+                ack.uri = uri;
+            }
+        }
+        ack
     }
 }
 
@@ -261,8 +347,7 @@ impl Dialog {
         };
         let leg = handler.inbound(line, caller.clone(), reject);
         let Some(leg) = leg.filter(|_| reject.is_none()) else {
-            ep.wire
-                .send(&p.reply(reject.unwrap_or("486 Busy Here"), &tag, "", ""))
+            ep.reject(&p, reject.unwrap_or("486 Busy Here"), &tag)
                 .await?;
             return Ok(None);
         };
@@ -335,9 +420,12 @@ impl Dialog {
         self.stop(reason);
         let data = match &self.state {
             State::Ringing { invite, tag, .. } => {
-                invite.reply("480 Temporarily Unavailable", tag, "", "")
+                return ep.reject(invite, "480 Temporarily Unavailable", tag).await;
             }
-            State::Calling { .. } => ep.request(&self.tx, "CANCEL", "", ""),
+            State::Calling { .. } => {
+                ep.remember(Retired::Cancelled(self.tx.clone()));
+                ep.request(&self.tx, "CANCEL", "", "")
+            }
             _ => {
                 self.tx.advance();
                 ep.request(&self.tx, "BYE", "", "")
@@ -377,7 +465,7 @@ impl Dialog {
             return Ok(true);
         }
         if p.code == 0 {
-            let belongs = p.get("From") == self.tx.to && p.get("To") == self.tx.from;
+            let belongs = p.in_dialog(&self.tx.to, &self.tx.from);
             match p.method {
                 Method::Invite
                     if p.seq == self.tx.seq
@@ -397,9 +485,7 @@ impl Dialog {
                 Method::Cancel if self.tx.matches(p) => {
                     if let State::Ringing { invite, tag, .. } = &self.state {
                         ep.wire.send(&p.reply("200 OK", tag, "", "")).await?;
-                        ep.wire
-                            .send(&invite.reply("487 Request Terminated", tag, "", ""))
-                            .await?;
+                        ep.reject(invite, "487 Request Terminated", tag).await?;
                         self.stop("cancelled by caller");
                         return Ok(false);
                     }
@@ -427,17 +513,12 @@ impl Dialog {
             if p.code < 200 {
                 return Ok(true);
             }
-            let mut ack = self.tx.clone();
-            ack.to = p.get("To").to_owned();
-            if p.code < 300 {
-                ack.branch = branch();
-                ack.routes = p.routes(true);
-                if let Some(uri) = p.contact() {
-                    ack.uri = uri;
-                }
-            }
+            let ack = self.tx.ack(p);
             self.last = ep.request(&ack, "ACK", "", "");
             ep.wire.send(&self.last).await?;
+            if p.code >= 300 {
+                ep.remember(Retired::Rejected(self.tx.clone(), self.last.clone()));
+            }
             if matches!(p.code, 401 | 407) && !*challenged {
                 let Ok(auth) = p.authorization(&ep.line, &self.tx.uri) else {
                     self.stop("unsupported challenge");
@@ -508,7 +589,7 @@ async fn run(
                 if p.code!=0 && p.method==Method::Register {
                     reg.response(ep,&p).await?;
                     status.send_replace(reg.registered);
-                } else if !reg.registered {continue}
+                } else if !reg.registered || ep.retransmission(&p).await? {continue}
                 else if p.code==0 && p.method==Method::Options {
                     ep.wire.send(&p.reply("200 OK",&id(),"Allow: INVITE, ACK, BYE, CANCEL, OPTIONS\r\n","")).await?;
                 } else if p.code==0 && p.method==Method::Invite && !active.as_ref().is_some_and(|d|d.tx.id==p.get("Call-ID")) {

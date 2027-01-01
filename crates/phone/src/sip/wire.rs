@@ -204,6 +204,13 @@ impl Packet {
         party.uri.user().map(str::to_owned)
     }
 
+    // Match dialog tags, not display names or angle-bracket formatting.
+    pub fn in_dialog(&self, remote: &str, local: &str) -> bool {
+        let tag = |value: &str| typed::From::parse(value).ok()?.tag().cloned();
+        tag(remote).is_some_and(|t| Some(t) == tag(self.get("From")))
+            && tag(local).is_some_and(|t| Some(t) == tag(self.get("To")))
+    }
+
     pub fn contact(&self) -> Option<String> {
         let uri = typed::Contact::parse(self.get("Contact"))
             .ok()?
