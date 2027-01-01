@@ -818,6 +818,35 @@ fn snapshot(directory: &Path, id: &str, input: &Value, block: bool) -> Result<Va
 
 /// TaskGet for a ToolScript job: bounded wait, `timeout:0` immediate, paging,
 /// and a timeout that never cancels the script.
+/// Name of the file that says a job has left the foreground. It holds the name
+/// its completion notice uses.
+const NOTIFY_FILE: &str = "notify";
+
+/// The call has returned while the job goes on, so its end must wake the
+/// session. A job that finished inside its own call needs no notice.
+pub(crate) fn notify_when_finished(directory: &Path, subject: &str) {
+    if let Err(error) = fs::write(directory.join(NOTIFY_FILE), subject) {
+        tracing::warn!(%error, "ToolScript completion notice could not be requested");
+    }
+}
+
+/// Whether a job that left the foreground can still finish. One whose owner has
+/// died is recorded as ended first.
+pub(crate) fn in_background(root: &Path, id: &str) -> bool {
+    notice(root, id).is_some()
+        && directory(root, id).is_ok_and(|directory| {
+            let _ = recover_job(&directory);
+            load_state(&directory).is_ok_and(|state| !state.is_terminal())
+        })
+}
+
+/// The notice name and output file of a job that asked for a notice.
+pub(crate) fn notice(root: &Path, id: &str) -> Option<(String, PathBuf)> {
+    let directory = directory(root, id).ok()?;
+    let subject = fs::read_to_string(directory.join(NOTIFY_FILE)).ok()?;
+    Some((subject, directory.join("output.log")))
+}
+
 pub async fn read_job(root: &Path, session: &str, id: &str, input: &Value) -> Result<Value> {
     let directory = directory(root, id)?;
     let state = load_state(&directory).context("ToolScript job not found")?;
@@ -850,7 +879,12 @@ pub async fn read_job(root: &Path, session: &str, id: &str, input: &Value) -> Re
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let mut last = snapshot(&directory, id, input, block)?;
     loop {
-        if !wait || last["status"].as_str().is_some_and(is_terminal) {
+        if last["status"].as_str().is_some_and(is_terminal) {
+            // This answer is the completion report; no notice has to follow.
+            let _ = crate::tools::background_shell::claim_completion(root, session, id);
+            return Ok(last);
+        }
+        if !wait {
             return Ok(last);
         }
         if Instant::now() >= deadline {
@@ -863,6 +897,7 @@ pub async fn read_job(root: &Path, session: &str, id: &str, input: &Value) -> Re
             .unwrap_or(false)
         {
             last = snapshot(&directory, id, input, block)?;
+            let _ = crate::tools::background_shell::claim_completion(root, session, id);
             return Ok(last);
         }
     }

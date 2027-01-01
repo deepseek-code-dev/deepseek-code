@@ -30,7 +30,7 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 - Each call runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
 One call's arguments are limited to 256 KiB. The script itself is limited to 64 KiB: load a larger workspace file with `fs.readFileSync`.\n\
-- On desktop, set `run_in_background: true` to return a durable task id immediately (use TaskGet / TaskStop). \
+- On desktop, set `run_in_background: true` to return a durable task id immediately; its end notifies you, so do not poll (TaskGet reads output, TaskStop stops it). \
 The script cannot call ToolScript, ToolLoad, Workflow, interactive lifecycle tools, or a managed background Bash, Python, Node or SSH."
             .into(),
         input_schema: serde_json::json!({

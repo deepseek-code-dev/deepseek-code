@@ -1,8 +1,8 @@
 //! Managed background work of a session, shared by the print/SDK wait loops
 //! and the foreground `sleep` guard.
 //!
-//! Managed work is a running managed shell, a running monitor or an owned
-//! background agent job. A `Bash(detach: true)` service is unmanaged: it never
+//! Managed work is a running managed shell, a background script, a running
+//! monitor or an owned background agent job. A `Bash(detach: true)` service is unmanaged: it never
 //! keeps a one-shot frontend alive and never blocks a foreground wait.
 
 use serde_json::json;
@@ -13,7 +13,7 @@ use std::path::Path;
 pub struct RunningTask {
     pub id: String,
     pub subject: String,
-    /// shell, monitor or agent.
+    /// shell, script, monitor or agent.
     pub kind: &'static str,
 }
 
@@ -39,14 +39,23 @@ pub fn running(root: &Path, session: &str) -> Vec<RunningTask> {
             // A monitor row is `running` from just after its heartbeat appears
             // until it finishes; a `pending` row without a fresh heartbeat can
             // no longer finish.
-            let active = (monitor || task["metadata"]["managed_shell"] == true)
-                && super::background_shell::task_status(root, session, task)
-                    .is_ok_and(|status| status == "running");
+            let script = task["metadata"]["toolscript_job"] == true;
+            let active = if script {
+                crate::native_engine::toolscript_job::in_background(root, id)
+            } else {
+                (monitor || task["metadata"]["managed_shell"] == true)
+                    && super::background_shell::task_status(root, session, task)
+                        .is_ok_and(|status| status == "running")
+            };
             if active {
                 tasks.push(RunningTask {
                     id: id.to_owned(),
                     subject,
-                    kind: if monitor { "monitor" } else { "shell" },
+                    kind: match (monitor, script) {
+                        (true, _) => "monitor",
+                        (_, true) => "script",
+                        _ => "shell",
+                    },
                 });
             }
         }

@@ -452,13 +452,15 @@ impl ToolLoopExecutor {
         if let Some(lease) = start.approval_host.take() {
             self.start_toolscript_approval_host(&start.directory, id, lease);
         }
+        let subject = input["description"].as_str().unwrap_or("ToolScript");
         if background {
+            crate::native_engine::toolscript_job::notify_when_finished(&start.directory, subject);
             return (
                 input.clone(),
                 json!({
                     "task_id": start.id,
                     "status": "running",
-                    "message": "ToolScript is running in the background. TaskGet reads paged output; TaskStop stops it.",
+                    "message": "ToolScript is running in the background. Continue other work or end your turn; completion will notify you. TaskGet reads paged output; TaskStop stops it.",
                 })
                 .to_string(),
                 false,
@@ -487,12 +489,16 @@ impl ToolLoopExecutor {
             if tokio::time::Instant::now() >= deadline
                 && !toolscript_approval::has_pending_request(&start.directory)
             {
+                crate::native_engine::toolscript_job::notify_when_finished(
+                    &start.directory,
+                    subject,
+                );
                 return (
                     input.clone(),
                     json!({
                         "task_id": start.id,
                         "status": state.status,
-                        "message": "ToolScript is still running. TaskGet reads paged output; TaskStop stops it.",
+                        "message": "ToolScript is still running; completion will notify you. TaskGet reads paged output; TaskStop stops it.",
                     })
                     .to_string(),
                     false,

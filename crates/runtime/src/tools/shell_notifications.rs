@@ -198,8 +198,8 @@ fn log_files(directory: &Path) -> (std::path::PathBuf, Option<std::path::PathBuf
     }
 }
 
-/// Claims every managed shell of the session that finished since the last
-/// call; each is returned exactly once, across processes.
+/// Claims every managed shell and background script of the session that
+/// finished since the last call; each is returned exactly once, across processes.
 pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
     let session = uuid::Uuid::parse_str(session)?.to_string();
     let path = root
@@ -230,7 +230,7 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
         crate::db::peripheral_schemas::SHELL_NOTIFICATION_CLAIMS_SCHEMA_SQL,
     )?;
     let tasks = {
-        let mut statement = tx.prepare("SELECT deepseek_code_tasks.id, json_extract(body,'$.subject'), json_extract(body,'$.status'), json_extract(body,'$.output'), json_extract(body,'$.metadata.log_dir'), json_extract(body,'$.metadata.command') FROM deepseek_code_tasks WHERE NOT EXISTS (SELECT 1 FROM deepseek_code_shell_notification_claims c WHERE c.task_id=deepseek_code_tasks.id) AND json_extract(body,'$.metadata.managed_shell')=1 AND json_extract(body,'$.status') IN ('completed','failed','cancelled') ORDER BY deepseek_code_tasks.rowid")?;
+        let mut statement = tx.prepare("SELECT deepseek_code_tasks.id, json_extract(body,'$.subject'), json_extract(body,'$.status'), json_extract(body,'$.output'), json_extract(body,'$.metadata.log_dir'), json_extract(body,'$.metadata.command'), json_extract(body,'$.metadata.toolscript_job') FROM deepseek_code_tasks WHERE NOT EXISTS (SELECT 1 FROM deepseek_code_shell_notification_claims c WHERE c.task_id=deepseek_code_tasks.id) AND (json_extract(body,'$.metadata.managed_shell')=1 OR json_extract(body,'$.metadata.toolscript_job')=1) AND json_extract(body,'$.status') IN ('completed','failed','cancelled') ORDER BY deepseek_code_tasks.rowid")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -239,17 +239,26 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<bool>>(6)?.unwrap_or(false),
             ))
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
     let mut finished = Vec::new();
-    for (id, subject, status, output, log_dir, command) in tasks {
+    for (id, subject, status, output, log_dir, command, script) in tasks {
         let id = uuid::Uuid::parse_str(&id)?.to_string();
         let base = root.join("tasks/shell").join(&session);
-        if !base.join(&id).is_dir() {
+        let script = if script {
+            // One that ended inside its own call was reported there.
+            let Some(notice) = crate::native_engine::toolscript_job::notice(root, &id) else {
+                continue;
+            };
+            Some(notice)
+        } else if base.join(&id).is_dir() {
+            None
+        } else {
             continue;
-        }
+        };
         if tx.execute(
             "INSERT OR IGNORE INTO deepseek_code_shell_notification_claims(task_id) VALUES(?1)",
             [&id],
@@ -257,8 +266,10 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
         {
             continue;
         }
-        let subject: String = subject
-            .as_deref()
+        let subject: String = script
+            .as_ref()
+            .map(|(subject, _)| subject.as_str())
+            .or(subject.as_deref())
             .unwrap_or("Background shell")
             .chars()
             .filter(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | '"'))
@@ -288,7 +299,10 @@ pub fn collect_finished(root: &Path, session: &str) -> Result<Vec<Finished>> {
             Some(name) => base.join(name),
             None => base.join(&id),
         };
-        let (output_file, stderr_file) = log_files(&directory);
+        let (output_file, stderr_file) = match script {
+            Some((_, output)) => (output, None),
+            None => log_files(&directory),
+        };
         finished.push(Finished {
             id,
             subject,
@@ -621,6 +635,48 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_background_script_reports_its_end_once_and_a_foreground_one_never() {
+        let root = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let finished_script = |subject: Option<&str>| {
+            let task = crate::tools::tasks::execute_for_session(
+                "TaskCreate",
+                serde_json::json!({"subject":"ToolScript","description":"A ToolScript run","metadata":{"toolscript_job":true}}),
+                root.path(),
+                &session,
+            )
+            .unwrap();
+            let id = task["id"].as_str().unwrap().to_owned();
+            let directory = root.path().join("tasks/toolscript-jobs").join(&id);
+            std::fs::create_dir_all(&directory).unwrap();
+            if let Some(subject) = subject {
+                crate::native_engine::toolscript_job::notify_when_finished(&directory, subject);
+            }
+            crate::tools::tasks::execute_for_session(
+                "TaskUpdate",
+                serde_json::json!({"id":id,"status":"failed","output":"script exceeded the 600s execution time limit"}),
+                root.path(),
+                &session,
+            )
+            .unwrap();
+            id
+        };
+        finished_script(None);
+        let id = finished_script(Some("Upload parts"));
+        let read = finished_script(Some("Already read"));
+        claim(root.path(), &session, &read).unwrap();
+        let finished = collect_finished(root.path(), &session).unwrap();
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0].id, id);
+        assert_eq!(
+            finished[0].summary(),
+            "Background command \"Upload parts\" failed"
+        );
+        assert!(finished[0].output_file.ends_with(format!("{id}/output.log")));
+        assert!(collect_finished(root.path(), &session).unwrap().is_empty());
     }
 
     #[test]
