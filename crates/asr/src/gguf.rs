@@ -23,10 +23,12 @@ pub(crate) fn open(asset: Asset, dir: &Path, cancel: &AtomicBool) -> Result<Sess
         backend: Backend::Cpu,
         ..Default::default()
     };
-    Ok(Model::load_with(path, &options)?.session_with(&SessionOptions {
-        n_threads: threads(),
-        ..Default::default()
-    })?)
+    Ok(
+        Model::load_with(path, &options)?.session_with(&SessionOptions {
+            n_threads: threads(),
+            ..Default::default()
+        })?,
+    )
 }
 
 pub(crate) fn run(session: &mut Session, audio: &[f32], lang: &str) -> Result<Transcript> {
@@ -77,26 +79,61 @@ pub(crate) fn transcribe(
 }
 
 /// The better model of a call, which writes the final text of each turn.
-pub(crate) struct Finisher(Mutex<Session>);
+pub(crate) struct Finisher {
+    session: Mutex<Session>,
+    qwen: bool,
+}
+
+// VAD leaves little before the first consonant. Give English turns a quiet
+// lead-in without waiting for more audio or shifting the speaker's timestamps.
+fn turn_audio(audio: &[f32], lead: usize) -> Vec<f32> {
+    let mut padded = vec![0.; (lead + audio.len()).max(RATE)];
+    padded[lead..lead + audio.len()].copy_from_slice(audio);
+    padded
+}
 
 impl Finisher {
     /// The most accurate installed model, if any.
     pub fn load(dir: &Path) -> Result<Option<Self>> {
-        let Some(asset) = [QWEN, WHISPER].into_iter().find(|a| a.exists(dir)) else {
+        let qwen = QWEN.exists(dir);
+        let asset = if qwen { QWEN } else { WHISPER };
+        if !qwen && !asset.exists(dir) {
             return Ok(None);
-        };
+        }
         let session = open(asset, dir, &AtomicBool::new(false))?;
-        let this = Self(Mutex::new(session));
+        let this = Self {
+            session: Mutex::new(session),
+            qwen,
+        };
         // The first run sets up buffers; do it before anyone waits for it.
-        let _ = this.text(&[0.; RATE], "en");
+        let _ = this.text(&[0.; RATE], "en", None);
         Ok(Some(this))
     }
 
     /// The words of one turn, empty when there are none.
-    pub fn text(&self, audio: &[f32], lang: &str) -> Result<String> {
-        let mut padded = audio.to_vec();
-        padded.resize(audio.len().max(RATE), 0.);
-        let mut session = self.0.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn text(&self, audio: &[f32], lang: &str, draft_lang: Option<&str>) -> Result<String> {
+        // Padding all turns also changes Chinese homophones after a switch.
+        let english = lang == "en" || (lang == "auto" && draft_lang == Some("en"));
+        let lead = if self.qwen && english { RATE / 2 } else { 0 };
+        let padded = turn_audio(audio, lead);
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         Ok(run(&mut session, &padded, lang)?.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_lead_keeps_the_whole_turn_and_minimum_duration() {
+        let short = turn_audio(&[0.25, -0.5], RATE / 2);
+        assert_eq!(short.len(), RATE);
+        assert_eq!(&short[RATE / 2..RATE / 2 + 2], &[0.25, -0.5]);
+        assert!(short[..RATE / 2].iter().all(|&s| s == 0.));
+        assert!(short[RATE / 2 + 2..].iter().all(|&s| s == 0.));
+        let long = vec![0.25; RATE * 2];
+        assert_eq!(&turn_audio(&long, RATE / 2)[RATE / 2..], &long);
+        assert_eq!(turn_audio(&long, 0), long);
     }
 }

@@ -310,7 +310,13 @@ impl TinySession<'_> {
         // TinyASR's finish re-decodes the open sentence. Only pay for that
         // when we actually need its words. A short turn may have no draft yet.
         let text = match &self.models.finisher {
-            Some(finisher) => finisher.text(&self.speech, self.lang).unwrap_or_default(),
+            Some(finisher) => finisher
+                .text(
+                    &self.speech,
+                    self.lang,
+                    self.decoder.as_ref().map(Session::lang),
+                )
+                .unwrap_or_default(),
             None => String::new(),
         };
         if text.is_empty() {
