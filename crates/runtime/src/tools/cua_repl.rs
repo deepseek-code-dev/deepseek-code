@@ -1900,6 +1900,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_page_keeps_list_content_and_long_text_and_says_labels_once() {
+        let result = locate(
+            r#"
+            const long = 'word '.repeat(60).trim();
+            nodes = [...nodes.slice(0, 3), node(3, 2, 'list item', ''), node(4, 3, 'static', 'Saved jobs'), node(5, 3, 'link', 'Open'),
+                node(6, 2, 'list item', 'Card'), node(7, 6, 'push button', 'Pay'),
+                node(8, 2, 'list item', 'Plain'), node(9, 8, 'static', 'Plain'),
+                node(10, 2, 'radio button', 'Ask first'), node(11, 2, 'static', 'Ask first'),
+                node(12, 2, 'section', ''), node(13, 12, 'static', 'City'), node(14, 2, 'entry', 'City'),
+                node(15, 2, 'paragraph', ''), node(16, 15, 'static', long)];
+            return [await app.readPage(), long];"#,
+        )
+        .await;
+        let out = &result["value"];
+        let long = out[1].as_str().unwrap();
+        assert_eq!(
+            out[0],
+            format!("Page \"Shop\" http://a.test/\nSaved jobs\n[5] link \"Open\"\n[6] list item \"Card\"\n[7] push button \"Pay\"\n[8] list item \"Plain\"\n[10] radio button \"Ask first\" (not checked)\n[14] entry \"City\"\n{long}"),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_never_finishes_loading_is_used_once_it_stands_still() {
+        let result = locate(
+            r#"
+            const busy = ['visible', 'showing', 'busy'];
+            app.pressKey = async key => {
+                if (key === 'Enter') nodes = nodes.map(n => n.url ? {...n, id:'new', url:'http://a.test/x', states:busy} : n);
+            };
+            app.typeText = async () => {};
+            const start = Date.now(), opened = await app.goto('http://a.test/x', {timeoutMs:9000}), took = Date.now() - start;
+            const text = await app.readPage(), read = Date.now() - start - took;
+            // Nothing to use yet: keep waiting.
+            app.pressKey = async key => { if (key === 'Enter') nodes = nodes.slice(0, 3).map(n => n.url ? {...n, id:'empty', url:'http://a.test/y'} : n); };
+            return [opened, took >= 2000 && took < 5000, text.includes('Save'), read < 4000, await fails(app.goto('http://a.test/y', {timeoutMs:3000}))];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0]["url"], "http://a.test/x", "{result}");
+        assert_eq!(out[0]["loading"], true, "{result}");
+        assert_eq!((&out[1], &out[2], &out[3]), (&json!(true), &json!(true), &json!(true)), "{result}");
+        assert!(out[4].as_str().unwrap().contains("still loading"), "{result}");
+    }
+
+    #[tokio::test]
     async fn fill_drops_long_and_several_line_text_and_types_only_after_a_refusal() {
         let result = locate(
             r#"

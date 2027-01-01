@@ -286,6 +286,10 @@ async function openUnread(app, url, opts, at) {
   return { title: shot.window_title, verified: false };
 }
 
+// A page counts as loading until its last image and frame has arrived, which on
+// some sites never happens. What has stood still this long can be used.
+const LOADING_STILL = 2000;
+
 async function openPage(app, url, opts = {}) {
   checkUrl(url);
   const wait = { timeoutMs: 30000, ...opts };
@@ -320,15 +324,21 @@ async function openPage(app, url, opts = {}) {
   }
   if (!direct) await app.pressKey('Enter', at);
   const sent = Date.now();
+  let seen, since;
   return await poll(app, wait, `${url} to load`, tree => {
     const page = shownPage(tree);
     if (!page) return { reason: 'no page yet' };
-    if (page.states?.includes('busy')) return { reason: 'still loading' };
     const moved = page.id !== before.page || page.url !== before.url;
+    const loading = page.states?.includes('busy');
+    if (loading) {
+      const now = outline(tree, 8000);
+      if (now !== seen) { seen = now; since = Date.now(); }
+      if (!moved || !now.includes('\n') || Date.now() - since < LOADING_STILL) return { reason: 'still loading' };
+    }
     // Opening the same address again: give the reload time to start.
     if (!moved && Date.now() - sent < 1000) return { reason: 'the page has not changed yet' };
     if (!sameRoute(page.url, url) && !(moved && page.url)) return { reason: `still at ${page.url || 'the previous page'}` };
-    return { value: { url: page.url, title: tree.window_title } };
+    return { value: { url: page.url, title: tree.window_title, ...(loading && { loading }) } };
   });
 }
 
@@ -344,13 +354,20 @@ function outline(tree, maxChars) {
   const visible = nodes.filter(shown);
   const dialog = visible.filter(n => ['dialog', 'alert'].includes(n.role) && n.states?.includes('modal')).pop();
   const scope = dialog && new Set([dialog.index]);
-  const told = new Set(), lines = [];
-  let last;
+  const told = new Set(), lines = [], holders = new Set();
+  for (const node of visible)
+    if (CONTROLS.has(node.role))
+      for (let at = node.parent; at !== undefined && at !== null && !holders.has(at); at = tree.nodes[at]?.parent) holders.add(at);
+  const cut = (value, most) => value.length > most ? `${value.slice(0, most)}…` : value;
+  // `said` is the name of the control just listed; its visible label often follows.
+  let last, said;
   for (const node of visible) {
     if (scope && !inside(tree.nodes, node, scope)) continue;
     // The text of a control or heading is its name; do not say it twice.
     if (inside(tree.nodes, node, told)) continue;
-    const name = plain(node.name).slice(0, 200);
+    const full = plain(node.name), name = full.slice(0, 200);
+    // And a label in front of its field.
+    if (full && LABELLED.has(node.role) && last !== undefined && lines[lines.length - 1] === full) lines.pop();
     if (node.role === 'combo box') {
       // Its options are in the tree, though hidden while the list is closed.
       const options = tree.nodes.filter(n => ARIA_ROLES.option.includes(n.role) && inside(tree.nodes, n, new Set([node.index])));
@@ -360,6 +377,10 @@ function outline(tree, maxChars) {
         + (names.length ? `; options: ${names.slice(0, 20).join(' | ')}${names.length > 20 ? ` | … ${names.length - 20} more` : ''}` : ''));
       told.add(node.index);
       last = undefined;
+      said = full;
+    } else if (node.role === 'list item' && !name) {
+      // An item of an ordinary list only holds its content.
+      last = undefined;
     } else if (CONTROLS.has(node.role)) {
       const value = node.role === 'password text' ? '' : plain(node.text).slice(0, 200);
       const notes = SHOWN_STATES.filter(s => node.states?.includes(s));
@@ -367,15 +388,19 @@ function outline(tree, maxChars) {
       if (node.focused) notes.push('focused');
       if (!node.enabled) notes.push('disabled');
       lines.push(`[${node.index}] ${node.role}${name && ' ' + JSON.stringify(name)}${value && value !== name ? ` = ${JSON.stringify(value)}` : ''}${notes.length ? ` (${notes.join(', ')})` : ''}`);
-      if (node.role !== 'list box') told.add(node.index);
+      if (node.role !== 'list box' && !(node.role === 'list item' && holders.has(node.index))) told.add(node.index);
       last = undefined;
+      said = full;
     } else if (node.role === 'heading' && name) {
       lines.push(`# ${name}`);
       // A heading may hold a link or a button.
-      if (!tree.nodes.some(n => CONTROLS.has(n.role) && inside(tree.nodes, n, new Set([node.index])))) told.add(node.index);
-      last = undefined;
+      if (!holders.has(node.index)) told.add(node.index);
+      last = said = undefined;
     } else if (node.role === 'static' && (name || plain(node.text))) {
-      const text = name || plain(node.text).slice(0, 200);
+      const text = cut(full || plain(node.text), 2000);
+      const label = text === said;
+      said = undefined;
+      if (label) continue;
       // Pieces of one sentence, such as "ready in " + "3 days".
       if (last === node.parent && lines.length) lines[lines.length - 1] += ` ${text}`;
       else if (lines[lines.length - 1] !== text) lines.push(text);
@@ -404,7 +429,7 @@ async function readPage(app, opts = {}) {
     const now = outline(tree, maxChars), at = Date.now();
     if (now !== previous) { previous = now; since = at; }
     if (at - start > 5000) return { value: now };
-    if (shownPage(tree)?.states?.includes('busy')) return { reason: 'still loading' };
+    if (shownPage(tree)?.states?.includes('busy') && at - since < LOADING_STILL) return { reason: 'still loading' };
     if (reacting && now === before.text && at - start < 1500) return { reason: 'no reaction yet' };
     return at - since >= (reacting ? 1200 : 300) ? { value: now } : { reason: 'still changing' };
   });

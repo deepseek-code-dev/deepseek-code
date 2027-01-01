@@ -134,7 +134,7 @@ interface Locator extends Finders {
 
 interface AppHandle extends Finders {
   // Linux X11 browsers: types the address, waits until the page has loaded (default 30 s).
-  goto(url: string, opts?: LocatorOptions): Promise<{ url: string; title: string }>;
+  goto(url: string, opts?: LocatorOptions): Promise<{ url: string; title: string; loading?: true }>; // loading: still fetching something, but the page has stood still and can be used
   // Linux X11: the whole page or its open dialog as text, once it has reacted and settled.
   // [12] in a line works with click(12) until the next read. Password values are left out.
   readPage(opts?: LocatorOptions & { maxChars?: number }): Promise<string>;

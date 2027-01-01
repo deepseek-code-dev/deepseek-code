@@ -14,7 +14,9 @@ pub(super) fn save(directory: &Path, encoded: &str) -> Result<(String, &'static 
         anyhow::bail!("Screenshot is not JPEG or PNG");
     };
     std::fs::create_dir_all(directory).context("Cannot create screenshot directory")?;
-    let path = directory.join(format!("screenshot-{}.{}", uuid::Uuid::new_v4(), extension));
+    // Short, because the model copies this name to read the file.
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let path = directory.join(format!("screenshot-{}.{extension}", &id[..12]));
     ensure!(path.is_absolute(), "Screenshot directory must be absolute");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
