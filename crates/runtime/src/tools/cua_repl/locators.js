@@ -72,6 +72,34 @@ function searched(nodes, query) {
   return nodes.filter(node => inside(nodes, node, root));
 }
 
+// A page takes long text at once as a drop. Dropped line breaks press no Enter.
+// The address bar would open dropped text, so only fields of the page count.
+const LONG_TEXT = 200;
+function droppable(nodes, node) {
+  const page = shownPage({ nodes });
+  return Boolean(page && node.editable && !node.is_password && !node.interfaces?.includes('EditableText')
+    && inside(nodes, node, new Set([page.index])));
+}
+
+// Empty when the text is in the field, otherwise why nothing was inserted.
+async function dropped(app, node, value, at) {
+  try {
+    await app.insertText(node.index, value, at);
+    return '';
+  } catch (error) {
+    if (/^(Error: )?(unsupported on this platform|safety denial|stale element reference|invalid argument): /.test(String(error))) return String(error);
+    throw error;
+  }
+}
+
+// Long text for the empty field that has the focus. False means type it.
+async function dropIntoFocus(app, value, at) {
+  let nodes;
+  try { ({ nodes } = await app.getAXTree({ textLimit: 'max', maxTreeNodes: 2500, ...at }, true)); } catch { return false; }
+  const node = nodes.find(n => n.focused && n.editable);
+  return Boolean(node) && !plain(node.text) && droppable(nodes, node) && !await dropped(app, node, value, at);
+}
+
 function locator(app, query) {
   const find = nodes => {
     let hits = searched(nodes, query).filter(node => usable(node) && shown(node) && query.test(node));
@@ -120,7 +148,7 @@ function locator(app, query) {
     async click(opts) { return await press(await one(opts, true), opts); },
     async fill(value, opts) {
       if (typeof value !== 'string') throw TypeError('fill requires a string');
-      if (/[\r\n]/.test(value)) throw TypeError('fill types one line, because a typed line break presses Enter; use insertText or pasteText');
+      const lines = /[\r\n]/.test(value);
       const at = { windowId: opts?.windowId };
       let node = await one(opts, true);
       if (node.is_password) throw Error('fill never types passwords; click the field, then use cua.fillFromVault()');
@@ -128,18 +156,29 @@ function locator(app, query) {
       const id = node.id;
       if (node.interfaces?.includes('EditableText')) await app.setValue(node.index, value, at);
       else {
-        if (!node.focused) {
-          await press(node, opts);
-          node = await poll(app, opts, `focus in ${query.label}`, tree => {
-            const live = tree.nodes.find(n => n.id === id);
-            return live?.focused ? { value: live } : { reason: live ? 'not focused' : 'the field was replaced' };
-          });
-        }
+        let nodes;
+        const until = (what, state, reason) => poll(app, opts, `${what} ${query.label}`, tree => {
+          const live = (nodes = tree.nodes).find(n => n.id === id);
+          return live && state(live) ? { value: live } : { reason: live ? reason : 'the field was replaced' };
+        });
+        if (!node.focused) await press(node, opts);
+        node = await until('focus in', live => live.focused, 'not focused');
+        // Rich-text editors keep blocks inside the field and can miss typed keys.
+        const rich = nodes.some(n => n.parent === node.index && n.role !== 'static');
+        const drop = Boolean(value) && (lines || rich || value.length >= LONG_TEXT) && droppable(nodes, node);
+        if (lines && (!drop || node.states?.includes('singleLine'))) throw TypeError('fill cannot enter several lines here, because a typed line break presses Enter; nothing was changed');
         if (plain(node.text)) {
           await app.pressKey('Ctrl+A', at);
-          if (!value) await app.pressKey('Delete', at);
+          if (!value || drop) await app.pressKey('Delete', at);
+          if (drop) node = await until('an empty', live => !plain(live.text), 'the old text is still there');
         }
-        if (value) await app.typeText(value, at);
+        const refused = drop ? await dropped(app, node, value, at) : 'short';
+        if (refused && lines) throw Error(`${query.label} took no dropped text, and a typed line break presses Enter; the field is empty: ${refused}`);
+        if (refused && value) {
+          // These editors take keys only once they hold a selection.
+          if (rich) await app.pressKey('Ctrl+A', at);
+          await app.typeText(value, { ...at, keys: true });
+        }
       }
       await poll(app, { ...opts, timeoutMs: Math.min(opts?.timeoutMs ?? 3000, 3000) }, `${query.label} to show the value; it was typed once, check it before typing again`,
         tree => plain(tree.nodes.find(n => n.id === id)?.text) === plain(value) ? { value: true } : { reason: 'the field shows something else' });

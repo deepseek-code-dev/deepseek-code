@@ -123,7 +123,7 @@ interface Finders {
 interface Locator extends Finders {
   first(): Locator; last(): Locator; nth(index: number): Locator;
   click(opts?: LocatorOptions): Promise<ActionOutcome>;
-  fill(value: string, opts?: LocatorOptions): Promise<void>; // one line; checks the result; never passwords
+  fill(value: string, opts?: LocatorOptions): Promise<void>; // several lines only in Chrome pages on Linux X11; checks the result; never passwords
   press(key: string, opts?: LocatorOptions): Promise<ActionOutcome>; // the control must have the focus
   waitFor(opts?: LocatorOptions & { state?: 'visible' | 'hidden' }): Promise<void>;
   textContent(opts?: LocatorOptions): Promise<string>; inputValue(opts?: LocatorOptions): Promise<string>;

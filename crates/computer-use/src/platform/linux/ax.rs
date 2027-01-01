@@ -368,6 +368,84 @@ async fn text_content(conn: &Connection, obj: &Object) -> Option<String> {
         .ok()?
 }
 
+/// How many blocks of one field are read.
+const MAX_BLOCKS: usize = 300;
+/// The object character: a child block, link or image stands here.
+const CHILD: char = '\u{FFFC}';
+
+/// The text of a field with that of its child blocks, as rich-text editors keep
+/// each line in a block of its own. Never includes protected children.
+fn nested_text<'a>(
+    conn: &'a Connection,
+    obj: &'a Object,
+    left: &'a std::sync::atomic::AtomicUsize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CuaResult<String>> + Send + 'a>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    Box::pin(async move {
+        let text = proxy(conn, obj, "org.a11y.atspi.Text").await?;
+        let own: String = text.call("GetText", &(0i32, -1i32)).await.map_err(axerr)?;
+        if !own.contains(CHILD) {
+            return Ok(own);
+        }
+        let acc = proxy(conn, obj, ACCESSIBLE).await?;
+        let children: Vec<Object> = acc.call("GetChildren", &()).await.map_err(axerr)?;
+        let mut blocks = Vec::new();
+        for child in children {
+            if left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+                return Err(CuaError::Unsupported("the field has too many blocks".into()));
+            }
+            let role: u32 = proxy(conn, &child, ACCESSIBLE)
+                .await?
+                .call("GetRole", &())
+                .await
+                .map_err(axerr)?;
+            match role_name(role) {
+                // Already part of the text around it.
+                "static" => {}
+                "password text" => blocks.push((false, String::new())),
+                role => {
+                    let inner = nested_text(conn, &child, left).await.unwrap_or_default();
+                    blocks.push((role != "link", inner));
+                }
+            }
+        }
+        Ok(join_blocks(&own, blocks))
+    })
+}
+
+/// Puts each child's text where its object character is, a block on its own line.
+fn join_blocks(own: &str, blocks: Vec<(bool, String)>) -> String {
+    let (mut out, mut blocks) = (String::new(), blocks.into_iter());
+    let mut ended = false;
+    for c in own.chars() {
+        let (block, text) = match c {
+            CHILD => blocks.next().unwrap_or_default(),
+            c => (false, c.to_string()),
+        };
+        if (block || ended) && !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&text);
+        ended = block;
+    }
+    out
+}
+
+/// The words, without the line breaks and marks that editors add on their own.
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '\u{200B}' | '\u{FEFF}' | CHILD))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+pub(super) fn is_blank(text: &str) -> bool {
+    words(text).is_empty()
+}
+
+pub(super) fn same_words(a: &str, b: &str) -> bool {
+    words(a) == words(b)
+}
+
 struct Walk {
     nodes: Vec<ElementNode>,
     truncated: bool,
@@ -768,7 +846,9 @@ impl Target {
         let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
         let state: Vec<u32> = acc.call("GetState", &()).await.map_err(axerr)?;
         let role: u32 = acc.call("GetRole", &()).await.map_err(axerr)?;
-        if !root.first().is_some_and(|flags| flags & (1 << 1) != 0) {
+        // Chrome never marks its frame active. Its callers check the window's
+        // focus through X11, and the entry itself must have the focus below.
+        if !root.first().is_some_and(|flags| flags & (1 << 1) != 0) && !self.in_chromium().await? {
             return Err(CuaError::SafetyDenied(
                 "text input requires focus on the active AT-SPI2 frame".into(),
             ));
@@ -780,6 +860,18 @@ impl Target {
         }
         let interfaces: Vec<String> = acc.call("GetInterfaces", &()).await.map_err(axerr)?;
         Ok(interfaces.iter().any(|s| s == EDITABLE_TEXT))
+    }
+
+    async fn in_chromium(&self) -> CuaResult<bool> {
+        let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
+        let (app,): (Object,) = acc.call("GetApplication", &()).await.map_err(axerr)?;
+        Ok(app.0 == self.obj.0
+            && proxy(&self.conn, &app, "org.a11y.atspi.Application")
+                .await?
+                .get_property::<String>("ToolkitName")
+                .await
+                .map_err(axerr)?
+                == "Chromium")
     }
 
     pub(super) async fn paste_value(&self) -> CuaResult<String> {
@@ -805,7 +897,7 @@ impl Target {
                 "drop point does not hit the focused entry".into(),
             ));
         }
-        if extents(&self.conn, &self.obj).await? != bounds || !self.paste_value().await?.is_empty()
+        if extents(&self.conn, &self.obj).await? != bounds || !is_blank(&self.paste_value().await?)
         {
             return Err(CuaError::SafetyDenied(
                 "entry moved or changed before drop".into(),
@@ -821,22 +913,13 @@ impl Target {
         check_window: impl FnOnce() -> CuaResult<()>,
     ) -> CuaResult<bool> {
         let direct = self.focused_entry().await?;
-        if !self.read().await?.is_empty() {
+        if !is_blank(&self.read().await?) {
             return Err(CuaError::SafetyDenied(
                 "insert requires an empty entry".into(),
             ));
         }
         if !direct {
-            let acc = proxy(&self.conn, &self.obj, ACCESSIBLE).await?;
-            let (app,): (Object,) = acc.call("GetApplication", &()).await.map_err(axerr)?;
-            if app.0 != self.obj.0
-                || proxy(&self.conn, &app, "org.a11y.atspi.Application")
-                    .await?
-                    .get_property::<String>("ToolkitName")
-                    .await
-                    .map_err(axerr)?
-                    != "Chromium"
-            {
+            if !self.in_chromium().await? {
                 return Err(CuaError::Unsupported("text drop requires Chromium".into()));
             }
             return Ok(false);
@@ -922,8 +1005,7 @@ impl Target {
     }
 
     pub async fn read(&self) -> CuaResult<String> {
-        let text = proxy(&self.conn, &self.obj, "org.a11y.atspi.Text").await?;
-        text.call("GetText", &(0i32, -1i32)).await.map_err(axerr)
+        nested_text(&self.conn, &self.obj, &MAX_BLOCKS.into()).await
     }
 }
 
@@ -948,6 +1030,19 @@ mod tests {
             assert!(!super::annotated(other, shown), "{other}");
         }
         assert!(!super::annotated("Untitled - x - y", "Untitled"));
+    }
+
+    #[test]
+    fn rich_editors_read_as_lines_and_compare_by_words() {
+        use super::{is_blank, join_blocks, same_words};
+        let block = |text: &str| (true, text.to_string());
+        assert_eq!(join_blocks("one\u{FFFC}", vec![block("two")]), "one\ntwo");
+        let link = vec![(false, "here".to_string())];
+        assert_eq!(join_blocks("see \u{FFFC}!", link), "see here!");
+        let lines = join_blocks("\u{FFFC}\u{FFFC}", vec![block("a b"), block("c")]);
+        assert_eq!(lines, "a b\nc");
+        assert!(same_words(&lines, "a\u{a0}b\n\nc") && !same_words(&lines, "a bc"));
+        assert!(is_blank("\n") && is_blank("\u{FEFF}\u{FFFC}") && !is_blank("\u{FFFC}x"));
     }
 
     #[test]

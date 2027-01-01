@@ -331,10 +331,15 @@ const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locato
         }));
       },
       async typeText(text, opts = {}) {
+        text = String(text);
+        // Line breaks must press Enter here. `keys` comes from fill, which tried the drop.
+        if (!opts.keys && text.length >= LONG_TEXT && !/[\r\n]/.test(text)
+          && await dropIntoFocus(this, text, compact({ windowId: resolveWid(opts) })))
+          return { delivered: true, summary: `inserted ${text.length} characters at once and verified the field` };
         return await call('type_text', compact({
           app: appName,
           window_id: resolveWid(opts),
-          text: String(text),
+          text,
         }));
       },
       async pressKey(key, opts = {}) {
@@ -1265,7 +1270,7 @@ On Linux X11 and macOS, for browser pages and other windows with controls, write
 Check `await app.diagnostics()` for target AX availability. `await app.findElements(query)` returns an array; check enabled and actions. Prefer `await app.findMany(['name','save'])` (one tree, `results:[{query,matches}]`) or `await app.findElementsDetailed(query)` (`matches`); both report `complete,status,scanned,tree_truncated` without screenshots. Incomplete is not absent. On Linux X11 use `await app.clickAndWait({target:{name,role},expect:{name,role}})` for a unique exact button and a newly appearing result; check `verified`, never replay an unverified click.\n\
 If AX cannot target a control, take `await app.getScreenshot()` then `await app.clickScreenshot([x,y])` with pixels of the attached image (`screenshot_size`; pass `{width,height}` only if you read the point at another size). One screenshot serves several clicks while the window keeps its size and position. `click([x,y])` uses window units, not Retina pixels. On Linux X11, for an off-screen point call `await app.fitWindow()` on a bound non-menu window, then take a fresh screenshot.\n\
 For authorized native passwords on macOS and Linux X11 only, use exactly `cua.fillFromVault()` with top-level vault and target (see dc-vault). This is a fixed host action, not JavaScript. Batch pre-fill checks in one cua_js call. On Linux X11 prefer submit:true for a requested sign-in with the password field focused; visible:true fills a focused, empty ordinary text field such as the account name the same way. Never type or paste a secret.\n\
-On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. Chrome windows are different: locators, goto, click(index), typeText and pressKey work in a bound window behind others and leave the focus where it is, so do not activate it. `typeText` types into the focused control (`\\n` presses Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
+On Linux, pass top-level display (trusted local X11 only, e.g. ':77'). Omit to reuse the selection (initially DISPLAY); changing it clears JS and AX state. Check diagnostics, listWindows(String(pid)), then getApp(String(pid), {windowId: chosen.window_id}). Pointer and keyboard input bring the window to the front first and stop if it loses the focus; a target point must not be covered. Chrome windows are different: locators, goto, click(index), typeText and pressKey work in a bound window behind others and leave the focus where it is, so do not activate it. `typeText` types into the focused control (`\\n` presses Enter; write text with several lines or paragraphs with `getBy*().fill(text)`, which enters it at once without Enter) and `pressKey` takes combinations such as 'Ctrl+C', so `xdotool` is not needed.\n\
 On Linux X11 only, `await app.insertText(elementIndex, text)` inserts non-secret UTF-8 once into a focused empty editable non-password entry via AT-SPI EditableText or a directed plain-text drop on supported Chromium. Only for trusted editors where a drop is authorized; the page may act on it. No clipboard or Enter. Verifies exact readback. Observe on failure, never replay.\n\
 On Linux X11 and macOS, `await app.activateWindow()` requests focus for an explicitly bound windowId without clicking; verify the same target again before input. On macOS typeText and pressKey reach a browser window only while it is in front; fill, click and goto work behind other windows. On Linux X11 only, `await app.pasteText(elementIndex, text)` pastes non-secret UTF-8 once into a focused empty text entry without EditableText. Requires an unowned clipboard; verifies exact readback. Observe on failure, never replay. `await app.getAXTree({textLimit:'max'})` returns structured nodes with stable id, parent index, states and safe web routes. `await app.waitForAX(tree => condition, {timeoutMs,intervalMs})` observes until true (timeout 1..120000 ms, interval 50..5000 ms). For a trusted installed user skill specifying its own digest, use exactly `cua.runSkill()` with top-level skill, sha256 and JSON args; no secrets.\n\
 On Windows, you can isolate GUI work off-screen without disturbing the user's primary desktop via `await cua.createDesktop()`, `await cua.launchInDesktop('mspaint.exe')`, and `await cua.closeDesktop()`.\n\
@@ -1851,6 +1856,50 @@ mod tests {
         );
         assert_eq!(out[2], "Page \"Shop\" http://a.test/", "{result}");
         assert!(out[3].as_str().unwrap().contains("maxChars"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn fill_drops_long_and_several_line_text_and_types_only_after_a_refusal() {
+        let result = locate(
+            r#"
+            const long = 'text '.repeat(40).trim() + ' end', lines = 'one\ntwo';
+            const attempt = async (value, {error, extra = {}, rich} = {}) => {
+                const keys = [], put = text => { nodes = nodes.map(n => n.index === 6 ? {...n, text} : n); };
+                nodes = nodes.slice(0, 10).map(n => n.index === 6 ? {...n, interfaces:['Text'], focused:true, text:'', states:['visible','showing'], ...extra} : n);
+                if (rich) nodes.push(node(10, 6, 'paragraph', ''));
+                app.pressKey = async key => { keys.push(key); if (key === 'Delete') put(''); };
+                app.typeText = async text => { keys.push('type'); put(text); };
+                app.insertText = async (at, text) => { keys.push('drop' + at); if (error) throw Error(error); put(text); };
+                return [await fails(app.getByLabel('Email').fill(value, {timeoutMs:400, intervalMs:50})), keys.join()];
+            };
+            const refused = 'unsupported on this platform: entry did not accept it; nothing was inserted';
+            return [await attempt('a@b.c'), await attempt(long), await attempt(lines), await attempt(long, {extra:{text:'old'}}),
+                await attempt(long, {error:refused}), await attempt(lines, {error:refused}),
+                await attempt(long, {error:'action delivery uncertain: timed out'}),
+                await attempt('a@b.c', {rich:true}), await attempt('a@b.c', {rich:true, error:refused}),
+                await attempt(lines, {extra:{states:['visible','showing','singleLine'], text:'old'}})];"#,
+        )
+        .await;
+        let out = &result["value"];
+        for (at, keys) in [
+            (0, "type"),
+            (1, "drop6"),
+            (2, "drop6"),
+            (3, "Ctrl+A,Delete,drop6"),
+            (4, "drop6,type"),
+            (7, "drop6"),
+            (8, "drop6,Ctrl+A,type"),
+        ] {
+            assert_eq!(out[at], json!(["ok", keys]), "{at}: {result}");
+        }
+        for (at, keys, why) in [
+            (5, "drop6", "the field is empty"),
+            (6, "drop6", "uncertain"),
+            (9, "", "nothing was changed"),
+        ] {
+            assert_eq!(out[at][1], keys, "{at}: {result}");
+            assert!(out[at][0].as_str().unwrap().contains(why), "{at}: {result}");
+        }
     }
 
     #[tokio::test]

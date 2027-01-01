@@ -78,6 +78,7 @@ impl Details {
             (20, "pressed"),
             (23, "selected"),
             (25, "showing"),
+            (26, "singleLine"),
             (27, "stale"),
             (30, "visible"),
             (33, "required"),
@@ -129,6 +130,9 @@ impl Details {
             if (editable || matches!(role, "terminal" | "static" | "entry" | "text"))
                 && self.interfaces.contains(&"Text")
             {
+                if editable {
+                    return super::nested_text(conn, obj, &super::MAX_BLOCKS.into()).await.ok();
+                }
                 let p = proxy(conn, obj, TEXT).await.ok()?;
                 return p.call::<_, _, String>("GetText", &(0i32, -1i32)).await.ok();
             }

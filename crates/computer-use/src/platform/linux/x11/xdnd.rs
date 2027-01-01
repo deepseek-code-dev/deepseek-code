@@ -2,7 +2,7 @@
 //! XdndSelection is independent of CLIPBOARD and PRIMARY. Never replace another
 //! drag, move the pointer, generate keys or offer files, URLs or rich text.
 use super::{xerr, CuaError, CuaResult, Duration, Rect, X11WindowInfo, X11};
-use crate::platform::linux::ax::Target;
+use crate::platform::linux::ax::{is_blank, same_words, Target};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
@@ -229,22 +229,29 @@ impl X11 {
                     _ => return Err(xerr("unexpected drag event")),
                 }
             }
+            // Editors may show the text in steps or split its lines into blocks.
+            let shown = tokio::time::Instant::now() + Duration::from_millis(800);
             loop {
                 let actual = field.paste_value().await?;
-                if actual == value {
+                if same_words(&actual, value) {
                     self.grab_paste_target(win)?;
                     if owner()? != holder {
                         return Err(xerr("drag selection changed"));
                     }
                     return release();
                 }
-                if !actual.is_empty() {
+                if !is_blank(&actual) && tokio::time::Instant::now() > shown {
                     return Err(xerr("insert readback mismatch"));
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         };
-        deliver.await.map_err(|err| {
+        let delivered = deliver.await;
+        delivered.map_err(|err| {
+            if offer.pending {
+                // The page sees the text only with the drop, which was not sent.
+                return CuaError::Unsupported(format!("{err}; nothing was inserted"));
+            }
             CuaError::UncertainDelivery(format!(
                 "{err}; inspect the entry, do not repeat insertion"
             ))
