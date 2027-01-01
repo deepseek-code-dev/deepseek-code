@@ -33,6 +33,9 @@ pub enum Action {
         number: String,
         #[arg(long)]
         project: PathBuf,
+        /// Share a snapshot of the project's public PHONE.md with this line's callers.
+        #[arg(long)]
+        use_phone_md: bool,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -82,6 +85,33 @@ pub enum Action {
     Hangup,
 }
 
+// Take an explicit snapshot at configuration time. No caller-controlled paths,
+// runtime project discovery, symlinks, hard links, devices or FIFOs.
+#[cfg(unix)]
+fn public_brief(project: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(project.join("PHONE.md"))
+        .context("cannot open project PHONE.md")?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "expected an unlinked regular PHONE.md file"
+    );
+    let mut text = String::new();
+    file.take(8193).read_to_string(&mut text)?;
+    ensure!(text.len() <= 8192, "PHONE.md exceeds 8 KiB");
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn public_brief(_: &std::path::Path) -> Result<String> {
+    bail!("public phone briefing requires a Unix project directory")
+}
+
 pub async fn run(paths: &RuntimePaths, action: &Action) -> Result<()> {
     let dir = crate::im_commands::resolve_im_dir(paths);
     std::fs::create_dir_all(&dir)?;
@@ -94,6 +124,7 @@ pub async fn run(paths: &RuntimePaths, action: &Action) -> Result<()> {
         Action::Add {
             number,
             project,
+            use_phone_md,
             server,
             port,
             transport,
@@ -133,6 +164,11 @@ pub async fn run(paths: &RuntimePaths, action: &Action) -> Result<()> {
             };
             let line = Line {
                 number: number.clone(),
+                brief: if *use_phone_md {
+                    public_brief(&project)?
+                } else {
+                    String::new()
+                },
                 project,
                 server: server.clone(),
                 port: port.unwrap_or(if protocol == Protocol::Tls {
@@ -334,4 +370,30 @@ pub async fn turn(
 
 fn role(assistant: bool) -> String {
     if assistant { "assistant" } else { "user" }.into()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn phone_brief_rejects_other_files_and_large_content() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        std::fs::create_dir(&project)?;
+        let private = root.path().join(".env");
+        std::fs::write(&private, "private")?;
+        let brief = project.join("PHONE.md");
+        assert!(public_brief(&project).is_err());
+        std::os::unix::fs::symlink(&private, &brief)?;
+        assert!(public_brief(&project).is_err());
+        std::fs::remove_file(&brief)?;
+        std::fs::hard_link(&private, &brief)?;
+        assert!(public_brief(&project).is_err());
+        std::fs::remove_file(&brief)?;
+        std::fs::write(&brief, [b'a'; 8193])?;
+        assert!(public_brief(&project).is_err());
+        std::fs::write(&brief, "Open at nine.")?;
+        assert_eq!(public_brief(&project)?, "Open at nine.");
+        Ok(())
+    }
 }

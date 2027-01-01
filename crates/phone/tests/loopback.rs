@@ -266,6 +266,7 @@ impl Peer {
         let line = Line {
             number: no.into(),
             project,
+            brief: String::new(),
             server: "127.0.0.1".into(),
             port: sip.local_addr().unwrap().port(),
             protocol: Protocol::Udp,

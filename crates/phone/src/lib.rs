@@ -36,6 +36,8 @@ impl Protocol {
 pub struct Line {
     pub number: String,
     pub project: PathBuf,
+    #[serde(default)]
+    pub brief: String,
     pub server: String,
     pub port: u16,
     pub protocol: Protocol,
@@ -84,6 +86,7 @@ impl Line {
         );
         ensure!(
             matches!(self.language.as_str(), "zh" | "en")
+                && self.brief.len() <= 8192
                 && self.notice.len() <= 512
                 && !self.notice.chars().any(char::is_control),
             "invalid speech settings"

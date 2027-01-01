@@ -53,6 +53,7 @@ pub trait Factory: Send + Sync {
     async fn prepare(&self) -> Result<Arc<dyn Speech>>;
 }
 
+#[derive(Clone)]
 pub struct Local {
     dir: PathBuf,
     cache: Arc<Mutex<Option<(Instant, Arc<Models>)>>>,
@@ -64,11 +65,8 @@ impl Local {
             cache: Arc::default(),
         }
     }
-}
 
-#[async_trait]
-impl Factory for Local {
-    async fn prepare(&self) -> Result<Arc<dyn Speech>> {
+    async fn load(&self) -> Result<Arc<dyn Speech>> {
         let mut cache = self.cache.lock().await;
         if let Some((last, models)) = &mut *cache {
             *last = Instant::now();
@@ -76,10 +74,10 @@ impl Factory for Local {
         }
         let dir = self.dir.clone();
         let load = tokio::task::spawn_blocking(move || PhoneAsr::load(&dir));
-        let worker = Worker::open(self.dir.clone()).await?;
+        let (asr, worker) = tokio::join!(load, Worker::open(self.dir.clone()));
         let models = Arc::new(Models {
-            asr: Arc::new(load.await??),
-            worker: Mutex::new(Some(worker)),
+            asr: Arc::new(asr??),
+            worker: Mutex::new(Some(worker?)),
             dir: self.dir.clone(),
         });
         *cache = Some((Instant::now(), models.clone()));
@@ -99,6 +97,16 @@ impl Factory for Local {
             }
         });
         Ok(models)
+    }
+}
+
+#[async_trait]
+impl Factory for Local {
+    async fn prepare(&self) -> Result<Arc<dyn Speech>> {
+        // Cancelling the ringing call cannot cancel a blocking ASR load. Let
+        // it finish under the cache lock instead of starting another copy.
+        let local = self.clone();
+        tokio::spawn(async move { local.load().await }).await?
     }
 }
 

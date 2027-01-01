@@ -29,9 +29,7 @@ pub fn goodbye(text: &str) -> bool {
         "再见", "拜拜", "挂了", "goodbye", "bye", "bye bye", "hang up",
     ]
     .iter()
-    .any(|s| {
-        text == *s || text.ends_with(&format!(" {s}")) || (s.starts_with('再') && text.ends_with(s))
-    })
+    .any(|s| text == *s || text.ends_with(&format!(" {s}")) || (!s.is_ascii() && text.ends_with(s)))
 }
 
 pub fn farewell(zh: bool) -> String {
@@ -41,6 +39,40 @@ pub fn farewell(zh: bool) -> String {
         "Thank you. Goodbye."
     }
     .into()
+}
+
+fn chinese_number(word: &str, year: bool) -> String {
+    const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    let digit = |b: u8| DIGITS[(b - b'0') as usize];
+    let (whole, fraction) = word.split_once('.').unwrap_or((word, ""));
+    let mut result = String::new();
+    if year || whole.len() > 4 || whole.starts_with('0') {
+        result.extend(whole.bytes().map(digit));
+    } else {
+        let mut zero = false;
+        for (i, b) in whole.bytes().enumerate() {
+            let power = whole.len() - i - 1;
+            if b == b'0' {
+                zero = true;
+                continue;
+            }
+            if zero {
+                result.push('零');
+                zero = false;
+            }
+            if !(power == 1 && b == b'1' && i == 0) {
+                result.push(digit(b));
+            }
+            if power > 0 {
+                result.push(['十', '百', '千'][power - 1]);
+            }
+        }
+    }
+    if !fraction.is_empty() {
+        result.push('点');
+        result.extend(fraction.bytes().map(digit));
+    }
+    result
 }
 
 fn spoken(text: &str, zh: bool) -> String {
@@ -57,16 +89,10 @@ fn spoken(text: &str, zh: bool) -> String {
             .replace_all(&text, |caps: &regex::Captures| {
                 let word = &caps[0];
                 if word.as_bytes()[0].is_ascii_digit() {
-                    let mut digits = String::new();
-                    for b in word.bytes() {
-                        digits.push(if b == b'.' {
-                            '点'
-                        } else {
-                            ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
-                                [(b - b'0') as usize]
-                        });
-                    }
-                    digits
+                    let year = caps
+                        .get(0)
+                        .is_some_and(|m| text[m.end()..].starts_with('年'));
+                    chinese_number(word, year)
                 } else {
                     format!(" {word} ")
                 }
@@ -100,6 +126,17 @@ impl Clauses {
             if self.pending.len() > 2048 {
                 self.pending.clear();
             }
+            // Do not split the query or fragment away from a URL: both must
+            // be removed together, even when they span multiple deltas.
+            if matches!(c, '?' | '!' | ',' | ';')
+                && self
+                    .pending
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|w| w.contains("://") || w.contains('.'))
+            {
+                continue;
+            }
             if period
                 || matches!(c, '。' | '！' | '？' | '!' | '?' | '\n' | '；' | ';')
                 || (!self.first && matches!(c, ',' | '，') && self.pending.chars().count() >= 5)
@@ -113,6 +150,12 @@ impl Clauses {
         }
         out
     }
+}
+
+pub fn greeting(text: &str, zh: bool) -> String {
+    Clauses::default()
+        .push(&format!("{text}\n"), zh)
+        .join(if zh { "" } else { " " })
 }
 
 pub struct Reply {
@@ -245,6 +288,14 @@ mod tests {
         assert!(c.push("`echo ", true).is_empty());
         let result = c.push("123` **请用Rust** 1.2。 https://example.test/ok\n", true);
         assert_eq!(result, ["请用 Rust 一点二。"]);
+        assert_eq!(
+            greeting("2027年订12个USB，105.5元，电话5550100。", true),
+            "二零二七年订十二个 USB ，一百零五点五元，电话五五五零一零零。"
+        );
+        assert_eq!(
+            greeting("See https://example.test/p?q=test now.", false),
+            "See now."
+        );
         assert!(goodbye("Goodbye!"));
         assert!(!goodbye("standby"));
     }
