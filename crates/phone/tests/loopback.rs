@@ -259,6 +259,15 @@ struct Peer {
 }
 impl Peer {
     async fn start(sw: &Arc<Switch>, path: &Path, no: &str, recover: bool) -> Self {
+        Self::start_with_limit(sw, path, no, recover, 60).await
+    }
+    async fn start_with_limit(
+        sw: &Arc<Switch>,
+        path: &Path,
+        no: &str,
+        recover: bool,
+        max_seconds: u32,
+    ) -> Self {
         let sip = udp().await;
         let rtp = udp().await;
         let project = path.join(no);
@@ -278,7 +287,7 @@ impl Peer {
             record: recover,
             language: "en".into(),
             notice: String::new(),
-            max_seconds: 60,
+            max_seconds,
             silence_seconds: 15,
         };
         let (cmd, rx) = mpsc::channel(1);
@@ -583,4 +592,44 @@ async fn goodbye_finishes_before_bye_without_a_model_request() {
     assert!(f.has("Thank you. Goodbye."));
     assert_eq!(f.turns.load(Ordering::SeqCst), 0);
     assert_eq!(f.ends.lock().unwrap()[0], "goodbye");
+}
+
+#[tokio::test]
+async fn maximum_duration_ends_with_farewell() {
+    let (root, f, sw) = setup();
+    let a = Peer::start_with_limit(&sw, root.path(), "5550100", false, 1).await;
+    a.answer("duration").await;
+    a.expect("BYE ").await;
+    a.shutdown().await;
+    sw.drain().await;
+    assert!(f.has("AI assistant") && f.has("Goodbye."));
+    assert_eq!(f.ends.lock().unwrap()[0], "duration limit");
+}
+
+#[tokio::test]
+async fn local_rejection_and_remote_bye_during_warmup() {
+    let (root, f, sw) = setup();
+    f.blocked.store(true, Ordering::SeqCst);
+    let a = Peer::start(&sw, root.path(), "5550100", false).await;
+    a.invite("reject").await;
+    assert!(sw.hangup());
+    a.expect("SIP/2.0 480").await;
+    sw.drain().await;
+    a.dial().await;
+    let invitation = a.expect("INVITE ").await;
+    a.send(&response(
+        &invitation,
+        "200 OK",
+        "Content-Type: application/sdp\r\n",
+        &a.sdp(),
+    ))
+    .await;
+    let ack = a.expect("ACK ").await;
+    let bye = format!("BYE sip:5550100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKdone\r\nTo: {}\r\nFrom: {}\r\nCall-ID: {}\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n",header(&ack,"From"),header(&ack,"To"),header(&ack,"Call-ID"));
+    a.send(&bye).await;
+    a.expect("SIP/2.0 200").await;
+    a.shutdown().await;
+    sw.drain().await;
+    assert_eq!(*f.ends.lock().unwrap(), ["local hangup", "remote hangup"]);
+    assert!(f.history.lock().unwrap().is_empty());
 }

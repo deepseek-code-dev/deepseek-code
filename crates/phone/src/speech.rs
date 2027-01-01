@@ -251,3 +251,62 @@ impl Worker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires DCL_PHONE_TEST_VOICE containing verified phone setup assets"]
+    async fn worker_survives_barge_in_and_expires_only_while_idle() -> Result<()> {
+        let local = Local::new(
+            std::env::var_os("DCL_PHONE_TEST_VOICE")
+                .context("missing assets")?
+                .into(),
+        );
+        let voice = local.prepare().await?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let voice = voice.clone();
+            let cancel = cancel.clone();
+            async move {
+                voice
+                    .speak(
+                        "Thank you for calling. We open every day at nine.",
+                        "en",
+                        &tx,
+                        &cancel,
+                    )
+                    .await
+            }
+        });
+        assert!(matches!(rx.recv().await, Some(Playback::Samples(_))));
+        cancel.cancel();
+        drop(rx);
+        timeout(Duration::from_secs(5), task).await???;
+        let next = local.prepare().await?;
+        assert!(Arc::ptr_eq(&voice, &next));
+        let (tx, mut rx) = mpsc::channel(512);
+        next.speak("再见。", "zh", &tx, &CancellationToken::new())
+            .await?;
+        assert!(matches!(rx.try_recv(), Ok(Playback::Samples(_))));
+
+        tokio::time::pause();
+        let minute = Duration::from_secs(60);
+        for _ in 0..4 {
+            tokio::time::advance(minute).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(local.cache.lock().await.is_some());
+        let weak = Arc::downgrade(&voice);
+        drop(voice);
+        drop(next);
+        for _ in 0..4 {
+            tokio::time::advance(minute).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+}
