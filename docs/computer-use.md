@@ -123,7 +123,7 @@ Linux 按 PID、标题和位置在 AT-SPI 中找窗口。用 AccessKit 的程序
 
 `ready` 表示可连接并枚举 X11，`atspi_bus` 表示能否读取 AX 注册表，不保证某窗口暴露控件。先用 `cua.listApps()` 找 PID，再用 `cua.listWindows(String(pid))` 核对标题与边界。多个候选不会自动选择。将返回的 `window_id` 原样传给 `cua.getApp(String(pid), {windowId: chosen.window_id})`；它包含显示、PID 与 XID，切换后重新枚举。
 
-Linux 上 `cua.openBrowser({profile,url})` 打开没有调试端口的普通 Chrome，与 Browser 工具共用 profile；`app.getByRole/getByLabel/getByText`、`goto`、`waitForURL` 是控件树上的 Playwright 式定位（实现见 `crates/runtime/src/tools/cua_repl/locators.js`）。实机测试：`crates/runtime/tests/fixtures/cua_browser.py`，文件开头有运行命令。
+Linux 上 `cua.openBrowser({profile,url})` 打开没有调试端口的普通 Chrome，与 Browser 工具共用 profile；`app.getByRole/getByLabel/getByText`、`goto`、`waitForURL` 是控件树上的 Playwright 式定位（实现见 `crates/runtime/src/tools/cua_repl/locators.js`）。Chrome 窗口不需要焦点：控件点击走 AX，按键用 `XSendEvent` 直接发给该窗口，所以同一 profile 的多个窗口可以各自操作；窗口本来就有焦点时仍用 XTEST。坐标点击、滚动、拖动和 Vault 填写会激活窗口。实机测试：`crates/runtime/tests/fixtures/cua_browser.py`，文件开头有运行命令。
 
 `await app.diagnostics()` 不截图。`status` 可区分总线不可用（`bus_unavailable`）、进程未注册（`target_not_registered`）、窗口无法唯一匹配（`window_not_matched`）、无控件（`no_controls`）及读取不完整（`truncated`）。`ax_ready` 只表示读到了节点；`complete:false` 时空结果不代表控件不存在。检查 `notes` 和目标应用与 CUA 是否共用 AT-SPI 总线。`getAXState()` 默认在空树时附截图，可接着用 `clickScreenshot()`。同一窗口连续截图会短暂复用 X11 重定向，首次或重映射后仍等待重绘。坐标相对客户区；XTEST 会移动鼠标。指针操作先请窗口管理器激活目标窗口（`_NET_ACTIVE_WINDOW`），最多等 1.5 秒；未获焦或操作点仍被遮挡时拒绝。元素动作失败不会自动补点。
 

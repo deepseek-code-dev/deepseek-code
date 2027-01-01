@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GetPropertyReply, GrabMode,
-    GrabStatus, KeyButMask, MapState, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, FocusInEvent, GetPropertyReply,
+    GrabMode, GrabStatus, KeyButMask, KeyPressEvent, MapState, NotifyDetail, NotifyMode, Window,
+    FOCUS_IN_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -40,6 +41,25 @@ pub(super) struct X11WindowInfo {
     pub ambiguous_geometry: bool,
     /// Another window of this process has the same position, whatever its title.
     pub shared_position: bool,
+}
+
+/// Chrome and Chromium, whose windows take keys sent to them by other programs.
+fn is_chromium(instance: &str) -> bool {
+    let instance = instance.to_ascii_lowercase();
+    // A window of a named profile adds its folder in parentheses.
+    let name = instance.split(" (").next().unwrap_or_default();
+    [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "chromium-browser",
+    ]
+    .contains(&name)
+}
+
+fn takes_keys(win: &X11WindowInfo) -> bool {
+    !win.menu && !win.summary.minimized && is_chromium(&win.instance)
 }
 
 fn wm_class(raw: &str) -> (&str, &str) {
@@ -957,6 +977,75 @@ impl X11 {
         }
     }
 
+    /// Whether keys go straight to this window instead of to the keyboard focus.
+    /// Chrome takes them there, so a window behind others can be used while the
+    /// user, or another task in a window of the same profile, types elsewhere.
+    fn typed_directly(&self, win: &X11WindowInfo) -> CuaResult<bool> {
+        Ok(takes_keys(win) && !self.foreground(win)?)
+    }
+
+    /// Chrome ignores keys until it believes its window has the focus.
+    fn announce_focus(&self, win: &X11WindowInfo) -> CuaResult<()> {
+        let event = FocusInEvent {
+            response_type: FOCUS_IN_EVENT,
+            detail: NotifyDetail::NONLINEAR,
+            sequence: 0,
+            event: win.window,
+            mode: NotifyMode::NORMAL,
+        };
+        self.conn
+            .send_event(false, win.window, EventMask::NO_EVENT, event)
+            .map_err(xerr)?
+            .check()
+            .map_err(xerr)?;
+        std::thread::sleep(Duration::from_millis(60));
+        Ok(())
+    }
+
+    /// One key for one window. The event says which modifiers are down, so keys
+    /// that someone holds on the real keyboard do not change it.
+    fn tap_window(
+        &self,
+        win: &X11WindowInfo,
+        code: u8,
+        modifiers: &[(u8, KeyButMask)],
+    ) -> CuaResult<()> {
+        let mut state = 0u16;
+        let send = |kind: u8, code: u8, state: u16| {
+            let event = KeyPressEvent {
+                response_type: kind,
+                detail: code,
+                sequence: 0,
+                time: 0,
+                root: self.root,
+                event: win.window,
+                child: 0,
+                root_x: 0,
+                root_y: 0,
+                event_x: 0,
+                event_y: 0,
+                state: state.into(),
+                same_screen: true,
+            };
+            self.conn
+                .send_event(false, win.window, EventMask::NO_EVENT, event)
+                .map_err(uncertain)?
+                .check()
+                .map_err(uncertain)
+        };
+        for &(modifier, mask) in modifiers {
+            send(KEY_PRESS, modifier, state)?;
+            state |= u16::from(mask);
+        }
+        send(KEY_PRESS, code, state)?;
+        send(KEY_RELEASE, code, state)?;
+        for &(modifier, mask) in modifiers.iter().rev() {
+            send(KEY_RELEASE, modifier, state)?;
+            state &= !u16::from(mask);
+        }
+        Ok(())
+    }
+
     /// Press and release one key. Every modifier that went down comes up again.
     fn tap(&self, code: u8, modifiers: &[u8]) -> CuaResult<()> {
         let key = |kind, code| {
@@ -982,8 +1071,9 @@ impl X11 {
         sent
     }
 
-    /// Focus the window and type text. The focus is checked again before every
-    /// key, so nothing lands elsewhere when the user switches windows.
+    /// Type text into the window, which gets the focus first unless it takes keys
+    /// directly. The focus is checked again before every key, so nothing lands
+    /// elsewhere when the user switches windows.
     pub fn type_text(&self, app: &str, id: Option<&str>, text: &str) -> CuaResult<()> {
         let total = text.chars().count();
         if total == 0 || total > MAX_TYPED {
@@ -1003,8 +1093,12 @@ impl X11 {
         let map = self.keymap()?;
         let shift = map.modifier(SHIFT)?;
         let found = self.resolve_x11_window(app, id)?;
-        self.activate(&found)?;
+        if !takes_keys(&found) {
+            self.activate(&found)?;
+        }
         let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
+        // A window that gets the real focus and loses it again has to be told anew.
+        let mut told = false;
         let mut typed = 0;
         while typed < total {
             // Characters outside the layout, such as Chinese, borrow unused keys.
@@ -1025,10 +1119,24 @@ impl X11 {
                 let (code, shifted) = stroke.ok_or_else(|| xerr("no key for a character"))?;
                 let modifiers: &[u8] = if shifted { &[shift] } else { &[] };
                 // A title may change while typing, for example in a terminal.
-                let sent = self
-                    .wait_for_release()
-                    .and_then(|()| self.refreshed(&win))
-                    .and_then(|live| self.guarded_keys(&live, false, || self.tap(code, modifiers)));
+                let sent = self.refreshed(&win).and_then(|live| {
+                    if self.typed_directly(&live)? {
+                        if !told {
+                            self.announce_focus(&live)?;
+                            told = true;
+                        }
+                        let shift: &[_] = if shifted {
+                            &[(shift, KeyButMask::SHIFT)]
+                        } else {
+                            &[]
+                        };
+                        return self.tap_window(&live, code, shift);
+                    }
+                    told = false;
+                    self.wait_for_release()?;
+                    let live = self.refreshed(&live)?;
+                    self.guarded_keys(&live, false, || self.tap(code, modifiers))
+                });
                 if let Err(err) = sent {
                     let _ = self.conn.ungrab_server().map(|cookie| cookie.check());
                     return Err(if typed == 0 {
@@ -1053,7 +1161,7 @@ impl X11 {
             .ok_or_else(|| CuaError::StaleElement("the X11 window is gone".into()))
     }
 
-    /// Focus the window and press one key or combination.
+    /// Press one key or combination in the window, focused first as for typing.
     pub fn press_key(&self, app: &str, id: Option<&str>, spec: &str) -> CuaResult<()> {
         let chord = parse_key_chord(spec)?;
         refuse_desktop_shortcut(&chord)?;
@@ -1064,13 +1172,13 @@ impl X11 {
             CuaError::Unsupported(format!("the keyboard layout has no key for '{}'", chord.key))
         })?;
         let mut modifiers = Vec::new();
-        for (wanted, which) in [
-            (chord.ctrl, CONTROL),
-            (chord.alt, ALT),
-            (chord.shift || shifted, SHIFT),
+        for (wanted, which, mask) in [
+            (chord.ctrl, CONTROL, KeyButMask::CONTROL),
+            (chord.alt, ALT, KeyButMask::MOD1),
+            (chord.shift || shifted, SHIFT, KeyButMask::SHIFT),
         ] {
             if wanted {
-                modifiers.push(map.modifier(which)?);
+                modifiers.push((map.modifier(which)?, mask));
             }
         }
         let found = self.resolve_x11_window(app, id)?;
@@ -1084,9 +1192,14 @@ impl X11 {
             }
             return self.guarded_keys(&found, true, || self.tap(code, &[]));
         }
+        if self.typed_directly(&found)? {
+            self.announce_focus(&found)?;
+            return self.tap_window(&found, code, &modifiers);
+        }
         self.activate(&found)?;
         self.wait_for_release()?;
         let win = self.resolve_x11_window(app, Some(&found.summary.window_id))?;
+        let modifiers: Vec<u8> = modifiers.iter().map(|(code, _)| *code).collect();
         self.guarded_keys(&win, false, || self.tap(code, &modifiers))
     }
 }
@@ -1507,6 +1620,27 @@ mod tests {
         assert_eq!((end, borrowed), (4, vec![(11, syms[1]), (12, syms[2])]));
         let (end, borrowed) = map.next_run(&syms, end);
         assert_eq!((end, borrowed), (5, vec![(11, syms[4])]));
+    }
+
+    #[test]
+    fn only_chromium_windows_take_keys_directly() {
+        for name in [
+            "google-chrome",
+            "Google-chrome",
+            "google-chrome (/tmp/p)",
+            "chromium",
+        ] {
+            assert!(is_chromium(name), "{name}");
+        }
+        for name in [
+            "",
+            "xterm",
+            "xfce4-terminal",
+            "code",
+            "google-chrome-helper",
+        ] {
+            assert!(!is_chromium(name), "{name}");
+        }
     }
 
     #[test]

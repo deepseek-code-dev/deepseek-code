@@ -674,6 +674,27 @@ async fn chrome_locators() {
     assert!(page.contains("# Sign in") && page.contains("entry \"Email\" = \"old text\""), "{page}");
     assert!(!page.contains("HiddenFixture") && page.contains("\"Next step\" (disabled)"), "{page}");
     assert!(next.contains("Working") || next.contains("All finished"), "{next}");
+    // Two windows of one profile: the covered one is filled, sent and navigated
+    // while the other keeps the focus.
+    let side = run(&format!(
+        "await app.goto('{base}/login'); await app.pressKey('Ctrl+N');
+         let list; for (let i = 0; i < 60; i++) {{ list = (await app.listWindows()).windows; if (list.length > 1 && list.some(w => w.focused && w.window_id !== app.windowId)) break; await cua.sleep(50); }}
+         const top = list.find(w => w.window_id !== app.windowId);
+         var other = await cua.getApp(app.app, {{windowId: top.window_id}}); await other.goto('{base}/front');
+         const active = async () => (await app.listWindows()).windows.find(w => w.focused)?.window_id === top.window_id;
+         const before = await active();
+         await app.getByLabel('Email').fill('Side@b.example 中文');
+         const typed = [await app.getByLabel('Email').inputValue(), await active()];
+         await app.goto('{base}/done?side'); await app.goto('{base}/login');
+         const after = [await app.getByLabel('Email').inputValue(), await active(), (await other.url()).endsWith('/front')];
+         await other.pressKey('Ctrl+W');
+         return [before, ...typed, ...after]"
+    ))
+    .await;
+    assert_eq!(
+        side,
+        json!([true, "Side@b.example 中文", true, "old text", true, true])
+    );
     // A two-step sign-in from the Vault; the page moves each field as it is filled.
     let win = run(&format!("await app.goto('{base}/vault'); await app.getByLabel('Account').click(); return app.windowId")).await;
     use deepseek_code_computer_use::platform::linux::{fill_secure_field_with_submit, SecureFill, SecureTarget};
@@ -707,9 +728,15 @@ async fn chrome_locators() {
     ))
     .await;
     assert_eq!(own, json!([true, true, true]));
-    // A window that opens while the address is typed takes the focus.
+    // A window that opens while text is typed takes the focus, not the text.
     let path = "x".repeat(600);
-    rejected(&format!("await app.goto('{base}/steal'); await app.pressKey('Ctrl+L'); await app.typeText('{path}')"), "window to be focused").await;
+    let kept = run(&format!(
+        "await app.goto('{base}/steal'); await app.goto('{base}/login'); await app.getByLabel('Email').fill('{path}');
+         const over = (await cua.listApps()).apps.find(a => /xterm/i.test(a.name));
+         return [(await app.getByLabel('Email').inputValue()).length, (await cua.listWindows(String(over.pid))).windows[0].focused]"
+    ))
+    .await;
+    assert_eq!(kept, json!([600, true]));
     let moved = run(&format!(
         "await app.goto('{base}/steal'); await app.goto('{base}/done?{path}');
          return [await app.url(), (await cua.listApps()).apps.some(a => /xterm/i.test(a.name))]"

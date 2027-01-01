@@ -858,23 +858,39 @@ impl Target {
         Ok(true)
     }
 
+    /// Whether the control becomes the focused one within a moment.
+    async fn takes_focus(&self) -> bool {
+        let Ok(acc) = proxy(&self.conn, &self.obj, ACCESSIBLE).await else {
+            return false;
+        };
+        for _ in 0..8 {
+            let state: Result<Vec<u32>, _> = acc.call("GetState", &()).await;
+            if state.is_ok_and(|s| s.first().is_some_and(|low| low & (1 << 12) != 0)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+
     pub async fn invoke(&self, action: Option<&str>) -> CuaResult<ActionOutcome> {
         let act = proxy(&self.conn, &self.obj, ACTION).await?;
         let available = actions(&act).await?;
         let (index, name) = select_action(&available, action)?;
-        // A pointer click puts the keyboard into a text field; the action alone
-        // does not in every toolkit (egui ignores it). Optional interface.
-        if self.editable && action.is_none() {
-            if let Ok(component) = proxy(&self.conn, &self.obj, "org.a11y.atspi.Component").await {
-                let _: Result<bool, _> = component.call("GrabFocus", &()).await;
-            }
-        }
         let ok: bool = act
             .call("DoAction", &(*index,))
             .await
             .map_err(|e| CuaError::UncertainDelivery(e.to_string()))?;
         if !ok {
             return Err(axerr("DoAction returned false"));
+        }
+        // A pointer click puts the keyboard into a text field; the action alone
+        // does not in every toolkit (egui ignores it). Optional interface. In
+        // Chrome it also raises the window, and the action is enough there.
+        if self.editable && action.is_none() && !self.takes_focus().await {
+            if let Ok(component) = proxy(&self.conn, &self.obj, "org.a11y.atspi.Component").await {
+                let _: Result<bool, _> = component.call("GrabFocus", &()).await;
+            }
         }
         Ok(delivered(&format!("invoked AT-SPI2 action {name}")))
     }
