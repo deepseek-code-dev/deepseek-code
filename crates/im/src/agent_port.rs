@@ -243,6 +243,15 @@ impl AgentTurnEvent {
     }
 }
 
+/// Only completed caller speech and played assistant speech are persisted.
+/// This is deliberately not a PromptInput: no IM commands, approval fallback,
+/// injected workspace context or globally enabled tools are safe on a phone.
+#[derive(Clone)]
+pub struct CallMessage {
+    pub assistant: bool,
+    pub text: String,
+}
+
 /// Abstract agent backend interface consumed by [`crate::hub::ImHub`].
 #[async_trait]
 pub trait AgentPort: Send + Sync {
@@ -260,6 +269,24 @@ pub trait AgentPort: Send + Sync {
 
     /// Resolve the host's storage key, never a path supplied by an IM sender.
     async fn call_directory(&self, _session_id: &str) -> ImResult<PathBuf> {
+        Err(crate::ImError::Unsupported)
+    }
+
+    /// Dropping the stream cancels generation. Never persist generated text here.
+    async fn call_turn(
+        &self,
+        _session_id: &str,
+        _system: String,
+        _history: Vec<CallMessage>,
+    ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
+        Err(crate::ImError::Unsupported)
+    }
+
+    async fn append_call_message(&self, _session_id: &str, _message: CallMessage) -> ImResult<()> {
+        Err(crate::ImError::Unsupported)
+    }
+
+    async fn call_ended(&self, _session_id: &str, _reason: &str, _seconds: u64) -> ImResult<()> {
         Err(crate::ImError::Unsupported)
     }
 

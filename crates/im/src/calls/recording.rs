@@ -100,7 +100,7 @@ impl Drop for Wave {
     }
 }
 
-pub(super) struct Recording {
+pub struct Recording {
     dir: PathBuf,
     waves: HashMap<String, Wave>,
     log: File,
@@ -136,6 +136,16 @@ impl Recording {
         self.reserve(line.len() as u64)?;
         self.log.write_all(line.as_bytes())?;
         Ok(())
+    }
+
+    pub fn segment(
+        &mut self,
+        track: &str,
+        epoch: u64,
+        speaker: &str,
+        segment: &super::Segment,
+    ) -> ImResult<()> {
+        self.line(json!({"track":track,"speaker":speaker,"epoch":epoch,"segment":segment}))
     }
 
     pub fn audio(&mut self, key: &str, at_ms: u64, pcm: &[i16]) -> ImResult<()> {

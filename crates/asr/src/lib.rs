@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 pub use tiny::{StreamEvent, TinyAsr, TinySession};
+pub use tiny::phone::{PhoneAsr, PhoneEvent, PhoneSession};
 use transcribe_cpp::CancelToken;
 
 pub const MODEL: &str = "ggml-small-q5_1.bin";

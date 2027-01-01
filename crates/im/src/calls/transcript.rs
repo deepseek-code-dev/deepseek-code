@@ -121,8 +121,7 @@ impl Transcript {
             segment.text.trim()
         );
         if segment.phase == Phase::Final {
-            recording
-                .line(json!({"track":track,"speaker":speaker,"epoch":epoch,"segment":segment}))?;
+            recording.segment(track, epoch, speaker, &segment)?;
             self.finalized.insert(key);
             self.quotes.push(text.clone());
         }

@@ -176,7 +176,7 @@ impl Asset {
         Ok(())
     }
 
-    async fn install(self, dir: &Path) -> Result<()> {
+    pub(super) async fn install(self, dir: &Path) -> Result<()> {
         let path = dir.join(self.name);
         let check = path.clone();
         if tokio::task::spawn_blocking(move || {

@@ -6,6 +6,7 @@ mod local;
 #[cfg(feature = "local-asr")]
 pub use local::LocalTranscriber;
 mod recording;
+pub use recording::Recording;
 mod session;
 mod transcript;
 

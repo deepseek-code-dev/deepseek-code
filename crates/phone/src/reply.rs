@@ -1,0 +1,251 @@
+use crate::speech::{Playback, Speech};
+use crate::Line;
+use anyhow::{bail, Result};
+use deepseek_code_im::agent_port::{AgentPort, AgentTurnEvent, CallMessage};
+use futures::StreamExt;
+use regex::Regex;
+use std::sync::{Arc, LazyLock};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout, Duration},
+};
+use tokio_util::sync::CancellationToken;
+
+pub fn disclosure(line: &Line) -> String {
+    match (line.language.as_str(), line.record) {
+        ("zh", true) => "您好，我是人工智能助手。本次通话将录音并转写。",
+        ("zh", false) => "您好，我是人工智能助手。本次通话将转写，不录音。",
+        (_, true) => "Hello, I'm an AI assistant. This call is recorded and transcribed.",
+        (_, false) => "Hello, I'm an AI assistant. This call is transcribed, but not recorded.",
+    }
+    .to_owned()
+}
+
+pub fn goodbye(text: &str) -> bool {
+    let text = text
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    [
+        "再见", "拜拜", "挂了", "goodbye", "bye", "bye bye", "hang up",
+    ]
+    .iter()
+    .any(|s| {
+        text == *s || text.ends_with(&format!(" {s}")) || (s.starts_with('再') && text.ends_with(s))
+    })
+}
+
+pub fn farewell(zh: bool) -> String {
+    if zh {
+        "谢谢您的来电，再见。"
+    } else {
+        "Thank you. Goodbye."
+    }
+    .into()
+}
+
+fn spoken(text: &str, zh: bool) -> String {
+    static LINKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:[a-z]+://|www\.|[a-z0-9-]+\.[a-z]{2,})[^\s，。！？]*").unwrap()
+    });
+    static WORDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z]+|[0-9]+(?:\.[0-9]+)?").unwrap());
+    let text = LINKS
+        .replace_all(text, "")
+        .replace(['*', '_', '#', '~', '[', ']', '(', ')', '>', '|'], " ");
+    let text = if zh {
+        WORDS
+            .replace_all(&text, |caps: &regex::Captures| {
+                let word = &caps[0];
+                if word.as_bytes()[0].is_ascii_digit() {
+                    let mut digits = String::new();
+                    for b in word.bytes() {
+                        digits.push(if b == b'.' {
+                            '点'
+                        } else {
+                            ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+                                [(b - b'0') as usize]
+                        });
+                    }
+                    digits
+                } else {
+                    format!(" {word} ")
+                }
+            })
+            .into_owned()
+    } else {
+        text
+    };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Default)]
+struct Clauses {
+    pending: String,
+    code: bool,
+    first: bool,
+}
+impl Clauses {
+    fn push(&mut self, delta: &str, zh: bool) -> Vec<String> {
+        let mut out = vec![];
+        for c in delta.chars() {
+            if c == '`' {
+                self.code = !self.code;
+                continue;
+            }
+            if self.code {
+                continue;
+            }
+            let period = self.pending.ends_with('.') && c.is_whitespace();
+            self.pending.push(c);
+            if self.pending.len() > 2048 {
+                self.pending.clear();
+            }
+            if period
+                || matches!(c, '。' | '！' | '？' | '!' | '?' | '\n' | '；' | ';')
+                || (!self.first && matches!(c, ',' | '，') && self.pending.chars().count() >= 5)
+            {
+                let s = spoken(&std::mem::take(&mut self.pending), zh);
+                if !s.is_empty() {
+                    out.push(s);
+                    self.first = true;
+                }
+            }
+        }
+        out
+    }
+}
+
+pub struct Reply {
+    pub rx: mpsc::Receiver<Playback>,
+    tts: CancellationToken,
+    model: CancellationToken,
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        // The entire audio queue belongs to this reply, not the next one.
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+        self.tts.cancel();
+        self.model.cancel();
+    }
+}
+
+impl Reply {
+    fn start(
+        speech: Arc<dyn Speech>,
+        lang: String,
+    ) -> (Self, mpsc::Sender<String>, mpsc::Sender<Playback>) {
+        let (send, rx) = mpsc::channel(24);
+        let (text, mut clauses) = mpsc::channel::<String>(6);
+        let reply = Self {
+            rx,
+            tts: CancellationToken::new(),
+            model: CancellationToken::new(),
+        };
+        let cancel = reply.tts.clone();
+        let tx = send.clone();
+        tokio::spawn(async move {
+            while let Some(s) = clauses.recv().await {
+                if cancel.is_cancelled() || speech.speak(&s, &lang, &tx, &cancel).await.is_err() {
+                    return;
+                }
+                if tx.send(Playback::Played(s)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Playback::Done).await;
+        });
+        (reply, text, send)
+    }
+    pub fn say(speech: Arc<dyn Speech>, lang: &str, lines: Vec<String>) -> Self {
+        let (reply, text, _) = Self::start(speech, lang.to_owned());
+        for s in lines {
+            if !s.is_empty() {
+                let _ = text.try_send(s);
+            }
+        }
+        reply
+    }
+    pub fn answer(
+        speech: Arc<dyn Speech>,
+        lang: &str,
+        host: Arc<dyn AgentPort>,
+        session: String,
+        system: String,
+        history: Vec<CallMessage>,
+    ) -> Self {
+        let zh = lang == "zh";
+        let (reply, text, tx) = Self::start(speech, lang.to_owned());
+        let cancel = reply.model.clone();
+        tokio::spawn(async move {
+            let generate = async {
+                let mut stream = host.call_turn(&session, system, history).await?;
+                let mut clauses = Clauses::default();
+                let mut first = true;
+                let mut tool = false;
+                let mut size = 0;
+                loop {
+                    let event = tokio::select! {
+                        e = stream.next()=>e,
+                        _ = sleep(Duration::from_secs(2)), if tool=>{
+                            text.send(if zh {"请稍等。"} else {"One moment, please."}.into()).await?;
+                            tool=false;continue
+                        }
+                    };
+                    match event {
+                        Some(AgentTurnEvent::TextDelta(s)) if !s.is_empty() => {
+                            if first {
+                                tx.send(Playback::Token).await?;
+                                first = false;
+                            }
+                            size += s.len();
+                            if size > 4096 {
+                                break;
+                            }
+                            for clause in clauses.push(&s, zh) {
+                                text.send(clause).await?;
+                            }
+                        }
+                        Some(AgentTurnEvent::ToolStarted { .. }) => tool = true,
+                        Some(AgentTurnEvent::ToolFinished { .. }) => tool = false,
+                        Some(
+                            AgentTurnEvent::ApprovalRequested { .. }
+                            | AgentTurnEvent::QuestionRequested { .. }
+                            | AgentTurnEvent::RestartRequested { .. }
+                            | AgentTurnEvent::TurnFailed { .. },
+                        ) => bail!("turn refused"),
+                        Some(AgentTurnEvent::TurnCompleted { .. }) | None => break,
+                        _ => (),
+                    }
+                }
+                for clause in clauses.push("\n", zh) {
+                    text.send(clause).await?;
+                }
+                anyhow::ensure!(clauses.first, "empty response");
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::select! {
+                _=cancel.cancelled()=>(),
+                r=timeout(Duration::from_secs(30),generate)=>if !matches!(r,Ok(Ok(()))) {
+                    let _=text.send(if zh {"抱歉，我暂时无法回答。"}else{"Sorry, I can't answer that right now."}.into()).await;
+                }
+            }
+        });
+        reply
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn never_speak_code_or_urls_across_deltas() {
+        let mut c = Clauses::default();
+        assert!(c.push("`echo ", true).is_empty());
+        let result = c.push("123` **请用Rust** 1.2。 https://example.test/ok\n", true);
+        assert_eq!(result, ["请用 Rust 一点二。"]);
+        assert!(goodbye("Goodbye!"));
+        assert!(!goodbye("standby"));
+    }
+}

@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use tinyasr::{lid, Event, Files, Models, Session, Transcription, Vad, VadState, Word};
 
+pub(super) mod phone;
+
 // Silero processes 32 ms at a time. Keep the consonants just before onset,
 // and don't change languages on short pauses within a phrase.
 const FRAME: usize = 512;

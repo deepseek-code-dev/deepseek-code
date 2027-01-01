@@ -1,7 +1,12 @@
 //! Phone lines are independent endpoints. A call owns a media connection and
 //! a fresh host session; no protocol credentials cross that boundary.
+mod call;
+mod reply;
 mod rtp;
+pub use call::Switch;
+pub mod setup;
 pub mod sip;
+pub mod speech;
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
