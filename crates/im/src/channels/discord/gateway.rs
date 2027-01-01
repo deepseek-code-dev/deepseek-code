@@ -1,7 +1,7 @@
-use super::{incoming::Threads, DiscordChannel, GATEWAY};
-use crate::channel::{AuthState, InboundEvent};
+use super::{guide, incoming::Threads, DiscordChannel, GATEWAY};
+use crate::channel::{AuthState, ChatTarget, ImChannel, InboundEvent, OutboundMessage};
 use crate::state::AccountRecord;
-use futures::{stream::FuturesUnordered, SinkExt, StreamExt};
+use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, SinkExt, StreamExt};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -173,7 +173,7 @@ impl DiscordChannel {
         .map_err(|_| ())?
         .map_err(|_| ())?;
         let ready_deadline = Instant::now() + Duration::from_secs(30);
-        let mut callbacks = FuturesUnordered::new();
+        let mut callbacks: FuturesUnordered<BoxFuture<()>> = FuturesUnordered::new();
         loop {
             let frame = tokio::select! {
                 _ = tokio::time::sleep_until(ready_deadline), if !session.ready => return Err(()),
@@ -299,11 +299,31 @@ impl DiscordChannel {
                                         ) {
                                             let _ = tx.send(InboundEvent::CardAction(action)).await;
                                         }
-                                    });
+                                    }.boxed());
                                 }
                             }
                         }
-                        _ => session.threads.update(kind, data),
+                        _ => {
+                            session.threads.update(kind, data);
+                            if let Some(channel) = (kind == "GUILD_CREATE")
+                                .then(|| guide::newly_added(data, chrono::Utc::now()))
+                                .flatten()
+                            {
+                                let target = ChatTarget {
+                                    channel_id: "discord".into(),
+                                    account_id: bot.clone(),
+                                    chat_id: channel,
+                                    thread_id: None,
+                                };
+                                let text = guide::welcome(bot, cfg!(feature = "discord-voice"));
+                                callbacks.push(
+                                    async move {
+                                        let _ = self.send(&target, OutboundMessage::text(text)).await;
+                                    }
+                                    .boxed(),
+                                );
+                            }
+                        }
                     }
                     session.seq = Some(seq);
                 }

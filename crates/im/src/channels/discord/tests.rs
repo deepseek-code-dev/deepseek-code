@@ -469,3 +469,40 @@ fn default_channel_has_no_call_access() {
     let dir = tempfile::tempdir().unwrap();
     assert!(channel(&dir, "http://127.0.0.1").calls().is_none());
 }
+
+#[tokio::test]
+async fn opens_a_thread_under_the_message_and_reports_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = identity()
+        .route(
+            "/channels/22/messages/71/threads",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bot fixture");
+                assert_eq!(body, json!({"name":"notes","auto_archive_duration":1440}));
+                Json(json!({"id":"71","type":11,"parent_id":"22"}))
+            }),
+        )
+        .route(
+            "/channels/22/messages/72/threads",
+            post(|| async { (StatusCode::FORBIDDEN, Json(json!({"code":50013}))) }),
+        );
+    let ch = channel(&dir, &mock(app).await);
+    ch.login("fixture", None).await.unwrap();
+    let data = |id: &str, text: &str| {
+        json!({"id":id,"type":0,"channel_id":"22","guild_id":"12","author":{"id":"88"},
+            "content":format!("<@11> {text}"),"mentions":[{"id":"11"}]})
+    };
+    let message = |id: &str, text: &str| match DiscordChannel::message("11", &data(id, text)) {
+        Some(InboundEvent::Message(msg)) => msg,
+        other => panic!("{other:?}"),
+    };
+    let thread = ch.open_thread(&message("71", "join"), "notes").await.unwrap();
+    assert_eq!((thread.chat_id.as_str(), thread.thread_id.as_deref()), ("22", Some("71")));
+    assert!(matches!(
+        ch.open_thread(&message("72", "join"), "notes").await,
+        Err(ImError::HttpStatus(403))
+    ));
+    let answer = ch.guide(&message("73", "https://discord.gg/abc")).unwrap();
+    assert!(answer.contains("client_id=11&"));
+    assert!(ch.guide(&message("74", "hello")).is_none());
+}

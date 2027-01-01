@@ -487,6 +487,9 @@ impl ImHub {
 
         // A failed attachment must not turn its caption into a command or approval.
         let has_media = !files.is_empty() || !msg.attachments.is_empty();
+        if let Some(text) = (!has_media).then(|| ch.guide(&msg)).flatten() {
+            return self.send_and_cache(&ch, &msg.target, OutboundMessage::text(text)).await.map(|_| ());
+        }
         if !has_media && matches!(msg.text.trim(), "join" | "leave")
             && (ch.calls().is_some() || (msg.is_group && msg.mentioned_bot))
         {

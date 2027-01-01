@@ -87,6 +87,17 @@ impl Voice {
         Gateway { account, commands }
     }
 
+    /// Lets a call start in a thread before the Gateway has mentioned it.
+    pub(super) fn add_thread(&self, thread: &ChatTarget) {
+        let (Some(account), Some(leaf)) = (self.account(thread), &thread.thread_id) else {
+            return;
+        };
+        let mut state = account.state.lock().unwrap();
+        if let Some(guild) = state.sources.get(&thread.chat_id).cloned() {
+            state.sources.insert(leaf.clone(), guild);
+        }
+    }
+
     fn account(&self, target: &ChatTarget) -> Option<Arc<Account>> {
         self.0.lock().unwrap().get(&target.account_id)?.upgrade()
     }
@@ -104,7 +115,8 @@ impl State {
         if !self.online || source.channel_id != "discord" {
             return None;
         }
-        let guild = self.sources.get(source.thread_id.as_ref()?)?;
+        let leaf = source.thread_id.as_ref().unwrap_or(&source.chat_id);
+        let guild = self.sources.get(leaf)?;
         let (room, person) = self.guilds.get(guild)?.members.get(sender)?;
         (!person.bot).then_some((guild, room))
     }

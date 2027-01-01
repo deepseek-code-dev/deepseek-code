@@ -1,5 +1,6 @@
 //! Discord Bot API v10. One outbound Gateway connection per configured bot.
 mod gateway;
+mod guide;
 mod incoming;
 mod outbound;
 mod rest;
@@ -10,7 +11,7 @@ mod voice;
 
 use crate::channel::{
     AuthState, ButtonMode, ChannelCapabilities, ChannelStatus, ChatTarget, DeliveryReceipt,
-    ImChannel, InboundEvent, OutboundMessage, StreamMode,
+    ImChannel, InboundEvent, InboundMessage, OutboundMessage, StreamMode,
 };
 use crate::state::{AccountRecord, ImStateStore};
 use crate::{ImError, ImResult};
@@ -117,6 +118,36 @@ impl ImChannel for DiscordChannel {
     #[cfg(feature = "discord-voice")]
     fn calls(&self) -> Option<Arc<dyn crate::calls::CallAccess>> {
         Some(self.voice.clone())
+    }
+
+    fn guide(&self, msg: &InboundMessage) -> Option<String> {
+        guide::asks_to_be_added(&msg.text).then(|| guide::how_to_add(&msg.target.account_id))
+    }
+
+    async fn open_thread(&self, msg: &InboundMessage, name: &str) -> ImResult<ChatTarget> {
+        let channel = &msg.target.chat_id;
+        if msg.target.thread_id.is_some() || !snowflake(channel) || !snowflake(&msg.message_id) {
+            return Err(ImError::Unsupported);
+        }
+        let token = self.token(&msg.target).await?;
+        let path = format!("/channels/{channel}/messages/{}/threads", msg.message_id);
+        let body = json!({"name":name,"auto_archive_duration":1440});
+        let thread = self
+            .api
+            .request(Method::POST, &path, Some(&token), |r| r.json(&body))
+            .await?;
+        let id = thread["id"]
+            .as_str()
+            .filter(|s| snowflake(s))
+            .ok_or_else(|| ImError::Protocol("Discord did not return a thread".into()))?;
+        let target = ChatTarget {
+            thread_id: Some(id.into()),
+            ..msg.target.clone()
+        };
+        // The Gateway may name the new thread only after the call needs it.
+        #[cfg(feature = "discord-voice")]
+        self.voice.add_thread(&target);
+        Ok(target)
     }
 
     fn capabilities(&self) -> ChannelCapabilities {

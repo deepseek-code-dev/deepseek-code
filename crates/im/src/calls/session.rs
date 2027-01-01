@@ -90,7 +90,7 @@ impl Calls {
         msg: &InboundMessage,
     ) -> ImResult<()> {
         let target = &msg.target;
-        let reply = |s: &str| ch.send(target, OutboundMessage::text(s.to_owned()));
+        let reply = |s: &str| ch.send(&msg.target, OutboundMessage::text(s.to_owned()));
         let (permitted, limits) = hub
             .state()
             .read(|s| {
@@ -138,14 +138,41 @@ impl Calls {
             reply("当前渠道不支持按所在频道加入通话。").await?;
             return Ok(());
         }
-        if target.thread_id.is_none() {
-            reply("请先打开已有文字线程，在里面发送 @机器人 join。").await?;
-            return Ok(());
-        }
         if limits.seconds == 0 || limits.bytes < 1024 {
             reply("通话已禁用或本机录音限额不足。").await?;
             return Ok(());
         }
+        let opened;
+        let target = if target.thread_id.is_some() {
+            target
+        } else {
+            // Don't leave an empty thread behind for a call that cannot start.
+            if self.registry.lock().unwrap().active.contains_key(&key) {
+                reply("此文字频道已有通话或正在加入。").await?;
+                return Ok(());
+            }
+            if access.find_current(target, &msg.sender_id).await?.is_none() {
+                reply("请先进入本服务器的语音频道，再发送 @机器人 join。").await?;
+                return Ok(());
+            }
+            let name = chrono::Local::now().format("通话记录 %m-%d %H:%M").to_string();
+            let Ok(thread) = ch.open_thread(msg, &name).await else {
+                reply("我没能自动新建线程，可能缺少 Create Public Threads（创建公共线程）权限。请手动创建线程：把鼠标移到你刚发的消息上，点 … → Create Thread，再到线程里发送 @机器人 join。").await?;
+                return Ok(());
+            };
+            // The call continues the session people chose in this channel.
+            if let Some(binding) = hub.state().get_binding(&target.conversation_key()).await {
+                hub.state()
+                    .set_binding(crate::state::SessionBinding {
+                        conversation_key: thread.conversation_key(),
+                        updated_at: chrono::Utc::now(),
+                        ..binding
+                    })
+                    .await?;
+            }
+            opened = thread;
+            &opened
+        };
         let RouteOutcome::Prompt { session_id, .. } = hub.call_route(target).await? else {
             return Ok(());
         };

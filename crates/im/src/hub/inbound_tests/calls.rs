@@ -50,6 +50,16 @@ impl ImChannel for Channel {
             Some(self.0.clone())
         }
     }
+    async fn open_thread(&self, msg: &InboundMessage, name: &str) -> ImResult<ChatTarget> {
+        if self.0.fail {
+            return Err(ImError::HttpStatus(403));
+        }
+        assert!(name.starts_with("通话记录 "));
+        Ok(ChatTarget {
+            thread_id: Some("thread".into()),
+            ..msg.target.clone()
+        })
+    }
     fn new_delivery_nonce(&self) -> Option<String> {
         Some(uuid::Uuid::new_v4().to_string())
     }
@@ -1065,4 +1075,39 @@ async fn time_disk_cancel_reconnect_and_decode_diagnostic() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn joining_from_a_channel_opens_a_thread_with_the_same_session() {
+    let mut join = message("2", "join");
+    join.target.thread_id = None;
+
+    let s = Setup::new(Speakers::Unknown, true, false, Default::default()).await;
+    s.hub
+        .state()
+        .set_binding(crate::state::SessionBinding {
+            conversation_key: join.target.conversation_key(),
+            session_id: "chosen".into(),
+            workspace_path: None,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let (hub, sent) = (s.hub.clone(), join.clone());
+    let task = tokio::spawn(async move { hub.handle_event(InboundEvent::Message(sent)).await });
+    s.fake.started.notified().await;
+    let thread = message("", "").target;
+    let bound = s.hub.state().get_binding(&thread.conversation_key()).await.unwrap();
+    assert_eq!(bound.session_id, "chosen");
+    assert!(s.fake.messages.lock().unwrap().iter().any(|(t, m)| *t == thread && m.starts_with("准备加入通话")));
+    s.hub.clone().handle_event(InboundEvent::Message(message("3", "leave"))).await;
+    task.await.unwrap();
+    s.closed();
+
+    // Without the permission the person is told what to do, and nothing is joined.
+    let s = Setup::new(Speakers::Unknown, true, true, Default::default()).await;
+    s.hub.clone().handle_event(InboundEvent::Message(join.clone())).await;
+    assert_eq!(s.fake.joins.load(Ordering::SeqCst), 0);
+    let messages = s.fake.messages.lock().unwrap();
+    assert!(matches!(&messages[..], [(t, m)] if *t == join.target && m.contains("创建线程")), "{messages:?}");
 }

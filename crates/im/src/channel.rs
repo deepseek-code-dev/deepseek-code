@@ -291,6 +291,17 @@ pub trait ImChannel: Send + Sync {
         None
     }
 
+    /// An answer about the platform itself that needs no model, such as how to
+    /// add this bot to another server.
+    fn guide(&self, _msg: &InboundMessage) -> Option<String> {
+        None
+    }
+
+    /// Open a thread under a received message and return it as a target.
+    async fn open_thread(&self, _msg: &InboundMessage, _name: &str) -> ImResult<ChatTarget> {
+        Err(ImError::Unsupported)
+    }
+
     /// Optionally render a completed, non-streaming model reply instead of generic text delivery.
     fn format_final_reply(&self, _text: &str, _limit: usize) -> Option<Vec<OutboundMessage>> {
         None
