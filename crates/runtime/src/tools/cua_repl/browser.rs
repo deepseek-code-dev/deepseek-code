@@ -77,16 +77,41 @@ fn run_open(mut command: std::process::Command) -> Result<()> {
 /// running takes the request over and this process ends at once.
 #[cfg(target_os = "linux")]
 pub(super) fn open_system_window(executable: &Path, display: &str) -> Result<()> {
+    start_system(executable, display, &["--new-window", "about:blank"])
+}
+
+#[cfg(target_os = "linux")]
+const ACCESSIBLE: &str = "--force-renderer-accessibility";
+
+/// Ends the user's Chrome and starts it again with readable pages and its tabs.
+/// Chrome is asked to quit, never killed, and only when this can help.
+#[cfg(target_os = "linux")]
+pub(super) fn restart_system(executable: &Path, dir: &Path, pid: u32, display: &str) -> Result<()> {
+    ensure!(
+        !chrome::has_switch(pid, ACCESSIBLE),
+        "This Chrome already runs with accessibility on, so a restart would not help; nothing was closed"
+    );
+    // SAFETY: `pid` holds the lock of the user's own Chrome folder.
+    ensure!(unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0, "Chrome could not be asked to quit");
+    let start = std::time::Instant::now();
+    while chrome::profile_owner(dir).is_some() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "Chrome was asked to quit but is still running; ask the user to close it"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    start_system(executable, display, &["--restore-last-session"])
+}
+
+#[cfg(target_os = "linux")]
+fn start_system(executable: &Path, display: &str, args: &[&str]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(executable);
     chrome::name_session_bus(&mut command);
     let mut child = command
-        .args([
-            "--force-renderer-accessibility",
-            "--disable-backgrounding-occluded-windows",
-            "--new-window",
-            "about:blank",
-        ])
+        .args([ACCESSIBLE, "--disable-backgrounding-occluded-windows"])
+        .args(args)
         .env("DISPLAY", display)
         .env("ACCESSIBILITY_ENABLED", "1")
         .env_remove("NO_AT_BRIDGE")

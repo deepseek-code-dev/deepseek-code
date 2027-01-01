@@ -205,7 +205,7 @@ declare const cua: {
   // Linux X11. An ordinary Chrome (no debugging port, controls exposed) on a persistent
   // profile shared with the Browser tool. Reuses the profile's open window.
   // profile 'system': the user's everyday Chrome, in a new window.
-  openBrowser(opts?: { profile?: string; url?: string; timeoutMs?: number }): Promise<AppHandle>;
+  openBrowser(opts?: { profile?: string; url?: string; timeoutMs?: number; restart?: boolean /* Linux, profile 'system': restart with accessibility */ }): Promise<AppHandle>;
   getApp(
     app: string | { name?: string; app?: string; windowId?: string },
     opts?: { windowId?: string; initialState?: boolean },

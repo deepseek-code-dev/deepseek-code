@@ -416,10 +416,11 @@ const CUA_PRELUDE_JS: &str = concat!("(() => {\n", include_str!("cua_repl/locato
     },
     // Chrome with a persistent profile shared with the Browser tool.
     async openBrowser(opts = {}) {
-      const { profile, url, timeoutMs } = opts;
+      const { profile, url, timeoutMs, restart } = opts;
+      if (restart !== undefined && typeof restart !== 'boolean') throw new TypeError('restart must be a boolean');
       if (profile !== undefined && typeof profile !== 'string') throw new TypeError('profile must be a string');
       if (url !== undefined) checkUrl(url);
-      const found = await call('__open_browser', compact({ profile }));
+      const found = await call('__open_browser', compact({ profile, restart }));
       const app = await globalThis.cua.getApp(String(found.pid), { windowId: found.window_id });
       if (url !== undefined) await app.goto(url, compact({ timeoutMs }));
       return app;
@@ -572,7 +573,15 @@ impl CuaToolHandler {
         // macOS has one desktop, which Chrome joins by itself.
         #[cfg(target_os = "macos")]
         let display = String::new();
+        let restart = args["restart"] == true;
+        if restart && (profile != browser::SYSTEM || cfg!(not(target_os = "linux"))) {
+            return Err(anyhow!("restart is only for profile 'system', the user's everyday Chrome, on Linux X11"));
+        }
         if profile == browser::SYSTEM {
+            #[cfg(target_os = "linux")]
+            if restart {
+                self.restart_system_browser(&display).await?;
+            }
             return self.open_system_browser(&display).await;
         }
         let name = profile.clone();
@@ -588,6 +597,38 @@ impl CuaToolHandler {
                 return Err(anyhow!("Chrome (process {pid}) with the profile {profile} shows no window on this display"));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Starts the user's Chrome again with readable pages and waits for its tabs.
+    #[cfg(target_os = "linux")]
+    async fn restart_system_browser(&self, display: &str) -> Result<()> {
+        let (executable, dir) = browser::system_profile()?;
+        let windows = async |pid: u32| self.session.list_windows(&pid.to_string()).await.unwrap_or_default().len();
+        let Some(pid) = browser_use_rs::chrome::profile_owner(&dir) else {
+            return Ok(()); // It is not running, so it starts with readable pages.
+        };
+        let count = windows(pid).await;
+        if count == 0 {
+            return Err(anyhow!("The user's Chrome shows no window on {display}; nothing was closed"));
+        }
+        let (shown, at) = (display.to_owned(), dir.clone());
+        tokio::task::spawn_blocking(move || browser::restart_system(&executable, &at, pid, &shown)).await??;
+        let start = tokio::time::Instant::now();
+        loop {
+            let open = match browser_use_rs::chrome::profile_owner(&dir) {
+                Some(pid) => windows(pid).await,
+                None => 0,
+            };
+            let waited = start.elapsed();
+            // A window without tabs to restore may not come back.
+            if open >= count || open > 0 && waited > Duration::from_secs(6) {
+                return Ok(());
+            }
+            if waited > Duration::from_secs(20) {
+                return Err(anyhow!("Chrome was closed for the restart but shows no window yet; tell the user"));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 

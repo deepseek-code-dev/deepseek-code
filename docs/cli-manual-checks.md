@@ -830,6 +830,7 @@ Windows ConPTY 使用独立数据目录重跑第 1、2、3、5、8 条。当前�
 ### N3. 原生 Rust Computer Use（`cua_js` / `dcl cua mcp`）与 `computer_control`
 
 - Linux X11：下方 `--chrome` 用例核对 `getAXTree` 的焦点、空文本、父索引、feed 位置、URL 去查询与片段、密码隐藏；一次粘贴后用 `waitForAX` 比较稳定节点身份并回读中文和换行。超时、树被裁剪必须拒绝。`tools::cua_repl::skill` 检查用户脚本的路径、摘要和 JSON 数据边界。
+- Linux 重启日常 Chrome：在临时 `XDG_CONFIG_HOME` 中启动不带无障碍参数的 Chrome，开两个标签页。`openBrowser({profile:'system',restart:true})` 应正常退出并重新启动它、恢复标签页、返回单独的新窗口，控件可读。再调用一次须拒绝且不关闭任何窗口。
 - Linux Chrome 长文本：在 textarea、单行输入框、contenteditable、Quill、ProseMirror、Lexical、CodeMirror 中用 `fill` 填 1000 字中文和多行文本，核对一次 drop、无键盘输入、剪贴板不变、文字一致。拒绝拖放的页面改为逐键输入单行文本，多行文本须报错且不按 Enter。窗口在后面时不抢焦点。地址栏从不使用拖放。
 - Linux `insertText`：下方 `--chrome` 用例在 GTK 持有 `KeepMe` 时，先拒绝失焦编辑器，再向蓝窗空白 contenteditable 投递一次中文、emoji 和换行。核对一次 drop、一次 input、无键盘和 paste 事件、独立回读一致、红窗未改动、原剪贴板仍为 `KeepMe`，且不能覆盖已有草稿。焦点不变但同页按钮遮挡时须拒绝；页面改写文字时须报告回读不符，计数仍为一次。GTK 输入框走 `EditableText`，不触发拖放。
 - Linux `pasteText`：下方 `--chrome` 隔离夹具需要 GI Atspi 2.0 订阅窗口激活和焦点事件。先验证未聚焦时拒绝、GTK 占用剪贴板时拒绝且原内容不变。没有 `EditableText` 的蓝窗空文本框显式粘贴一次中文和换行，页面计数 `PasteEvents:1:1`，独立 AT-SPI 回读逐字相同，红窗仍为空。再次写入已有草稿必须拒绝。`setValue` 不自动转为粘贴；超时或读回异常时不要重放。
