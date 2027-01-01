@@ -211,10 +211,13 @@ mod tests {
     }
 
     #[test]
-    fn dropping_request_signals_whisper_to_abort() {
-        let guard = CancelOnDrop(Arc::default());
+    fn dropping_request_cancels_preparation_and_running_decode() {
+        let guard = CancelOnDrop::default();
         let flag = guard.0.clone();
+        let token = guard.1.clone();
+        assert!(!token.is_cancelled());
         drop(guard);
         assert!(flag.load(Ordering::Relaxed));
+        assert!(token.is_cancelled());
     }
 }
