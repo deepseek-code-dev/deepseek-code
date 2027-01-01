@@ -1,5 +1,4 @@
-use crate::{Frame, Media, SAMPLES};
-use anyhow::{ensure, Context, Result};
+use crate::{Frame, Media, MediaNetwork, SAMPLES};
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -62,27 +61,38 @@ pub(crate) struct Format {
 }
 
 impl Format {
-    pub fn parse(sdp: &str, server: Ipv4Addr) -> Result<Self> {
+    pub fn parse(
+        sdp: &str,
+        server: Ipv4Addr,
+        networks: &[MediaNetwork],
+    ) -> Result<Self, &'static str> {
         let mut ip = None;
         let mut port = None;
         let mut types = Vec::new();
         let mut event = None;
         for line in sdp.lines() {
             if let Some(media) = line.strip_prefix("m=") {
-                ensure!(port.is_none(), "multiple media streams");
+                if port.is_some() {
+                    return Err("multiple media streams");
+                }
                 let mut parts = media.split_ascii_whitespace();
-                ensure!(parts.next() == Some("audio"), "expected audio");
+                if parts.next() != Some("audio") {
+                    return Err("expected audio");
+                }
                 port = parts
                     .next()
                     .and_then(|p| p.parse::<u16>().ok())
                     .filter(|p| *p >= 1024);
-                ensure!(
-                    port.is_some() && parts.next() == Some("RTP/AVP"),
-                    "unsupported RTP"
-                );
+                if port.is_none() || parts.next() != Some("RTP/AVP") {
+                    return Err("unsupported RTP");
+                }
                 types = parts.filter_map(|p| p.parse::<u8>().ok()).collect();
             } else if let Some(c) = line.strip_prefix("c=IN IP4 ") {
-                ip = Some(c.trim().parse::<Ipv4Addr>()?);
+                ip = Some(
+                    c.trim()
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| "invalid SDP address")?,
+                );
             } else if let Some(map) = line.strip_prefix("a=rtpmap:") {
                 if let Some((id, encoding)) = map.split_once(' ') {
                     if encoding.eq_ignore_ascii_case("telephone-event/8000") {
@@ -91,9 +101,12 @@ impl Format {
                 }
             }
         }
-        let ip = ip.context("missing SDP address")?;
-        // Do not let a caller redirect RTP to LAN services or third parties.
-        ensure!(ip == server, "SIP provider must anchor RTP");
+        let ip = ip.ok_or("missing SDP IPv4 address")?;
+        // Networks authorize SDP destinations, not packet sources. Rtp::receive
+        // still requires this exact IP, even before learning the symmetric port.
+        if ip != server && !networks.iter().any(|net| net.contains(&ip)) {
+            return Err("media address not allowed; see --media-network");
+        }
         let law = types
             .iter()
             .find_map(|n| match n {
@@ -101,11 +114,11 @@ impl Format {
                 8 => Some(Law::A),
                 _ => None,
             })
-            .context("no G.711 codec")?;
+            .ok_or("no G.711 codec")?;
         Ok(Self {
             law,
             event: event.filter(|id| (96..=127).contains(id) && types.contains(id)),
-            addr: (ip, port.context("missing audio")?).into(),
+            addr: (ip, port.ok_or("missing audio")?).into(),
         })
     }
 
@@ -269,6 +282,49 @@ impl Media for Rtp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdp_requires_peer_or_explicit_network_and_rtp_pins_one_sender() {
+        let server = Ipv4Addr::new(192, 0, 2, 1);
+        let parse = |ip: &str, networks: &[MediaNetwork]| {
+            Format::parse(
+                &format!("c=IN IP4 {ip}\r\nm=audio 8000 RTP/AVP 0\r\n"),
+                server,
+                networks,
+            )
+        };
+        let nets = [
+            "198.51.100.0/25".parse().unwrap(),
+            "10.1.2.3/32".parse().unwrap(),
+        ];
+        assert!(parse("192.0.2.1", &[]).is_ok());
+        assert!(parse("192.0.2.1", &nets).is_ok());
+        for ip in ["198.51.100.1", "10.1.2.3"] {
+            assert!(parse(ip, &[]).is_err());
+            assert!(parse(ip, &nets).is_ok());
+        }
+        for ip in ["198.51.100.128", "10.1.2.4", "127.0.0.1"] {
+            assert_eq!(
+                parse(ip, &nets).err(),
+                Some("media address not allowed; see --media-network")
+            );
+        }
+        let format = parse("198.51.100.1", &nets).unwrap();
+        let mut media = Rtp::new(UdpSocket::bind("127.0.0.1:0").unwrap(), format);
+        let mut packet = [128, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 255];
+        media.receive("198.51.100.2:9000".parse().unwrap(), &packet);
+        media.receive((server, 9000).into(), &packet);
+        assert_eq!(media.remote, None);
+        let source = "198.51.100.1:9000".parse().unwrap();
+        media.receive(source, &packet);
+        assert_eq!(media.format.addr, source);
+        packet[12] = 0;
+        media.receive("198.51.100.1:9001".parse().unwrap(), &packet);
+        packet[11] = 2;
+        media.receive(source, &packet);
+        assert_eq!(media.jitter.pending[&0], 0);
+    }
+
     #[test]
     fn g711_and_jitter_wrap() {
         assert_eq!(Law::Mu.encode(0), 255);

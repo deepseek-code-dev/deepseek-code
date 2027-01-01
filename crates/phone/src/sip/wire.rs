@@ -151,7 +151,7 @@ pub struct Packet {
 }
 
 impl Packet {
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
         let message = SipMessage::try_from(bytes).ok()?;
         let header = |name: &str| {
             message
@@ -219,12 +219,11 @@ impl Packet {
         (uri.starts_with("sip:") && !uri.chars().any(char::is_whitespace)).then_some(uri)
     }
 
-    pub fn expiry(&self) -> u32 {
+    pub fn expiry(&self) -> Option<u32> {
         typed::Contact::parse(self.get("Contact"))
             .ok()
             .and_then(|c| c.expires())
             .or_else(|| self.get("Expires").parse().ok())
-            .unwrap_or(180)
     }
 
     pub fn routes(&self, reverse: bool) -> String {

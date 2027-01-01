@@ -6,7 +6,7 @@ use deepseek_code_im::{
 };
 use deepseek_code_phone::{
     daemon::{self, Command},
-    number, Line, Protocol,
+    number, validate_media_networks, Line, MediaNetwork, Protocol,
 };
 mod model;
 mod project;
@@ -38,6 +38,9 @@ pub enum Action {
         port: Option<u16>,
         #[arg(long,default_value="tls",value_parser=["udp","tcp","tls"])]
         transport: String,
+        /// Allow RTP at these IPv4 networks in addition to the SIP peer. Repeat up to 64 times.
+        #[arg(long = "media-network", value_name = "CIDR")]
+        media_networks: Vec<MediaNetwork>,
         /// Environment variable NAME, not the password. Otherwise prompt without echo.
         #[arg(long)]
         password_env: Option<String>,
@@ -128,6 +131,7 @@ pub async fn run(
             server,
             port,
             transport,
+            media_networks,
             username,
             password_env,
             callers,
@@ -140,6 +144,7 @@ pub async fn run(
             silence_seconds,
         } => {
             deepseek_code_phone::setup::supported()?;
+            validate_media_networks(media_networks)?;
             let protocol = match transport.as_str() {
                 "udp" => Protocol::Udp,
                 "tcp" => Protocol::Tcp,
@@ -189,6 +194,7 @@ pub async fn run(
                     5060
                 }),
                 protocol,
+                media_networks: media_networks.clone(),
                 username: username.clone(),
                 password,
                 callers: callers.clone(),
@@ -239,8 +245,12 @@ pub async fn run(
                     Some(ids) if ids.contains(&line.number) => "registered",
                     _ => "not registered",
                 };
+                let mut media = "SIP peer".to_owned();
+                for net in &line.media_networks {
+                    media.push_str(&format!(", {net}"));
+                }
                 println!(
-                    "{} → {} · {} · {} · outbound {}",
+                    "{} → {} · {} · {} · outbound {} · media: {media}",
                     line.number,
                     line.project.display(),
                     line.protocol.name(),
@@ -325,6 +335,40 @@ pub async fn append(db: Arc<Stores>, id: &str, role: &'static str, text: String)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_media_networks_parse_as_ipv4_cidrs() {
+        use crate::args::{Cli, Commands};
+        use clap::Parser;
+        let parse = |net| {
+            Cli::try_parse_from([
+                "dcl",
+                "phone",
+                "add",
+                "5550100",
+                "--project",
+                ".",
+                "--server",
+                "pbx.invalid",
+                "--username",
+                "desk",
+                "--media-network",
+                "192.0.2.0/24",
+                "--media-network",
+                net,
+            ])
+        };
+        assert!(parse("::1/128").is_err());
+        let Some(Commands::Phone {
+            action: Action::Add { media_networks, .. },
+        }) = parse("10.1.2.3/32").unwrap().command
+        else {
+            panic!("expected phone add");
+        };
+        assert_eq!(media_networks.len(), 2);
+        assert_eq!(media_networks[1].to_string(), "10.1.2.3/32");
+    }
+
     #[test]
     fn phone_brief_rejects_other_files_and_large_content() -> Result<()> {
         let root = tempfile::tempdir()?;

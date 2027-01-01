@@ -316,7 +316,8 @@ impl Peer {
             server: "127.0.0.1".into(),
             port: sip.local_addr().unwrap().port(),
             protocol: Protocol::Udp,
-            username: no.into(),
+            media_networks: vec![],
+            username: format!("desk-{no}"),
             password: uuid::Uuid::new_v4().to_string(),
             callers: vec!["5550102".into()],
             anyone: false,
@@ -635,6 +636,68 @@ async fn inbound_routes_busy_barge_in_dtmf_and_recovery() {
     }
     assert_eq!(dtmf, 1);
     assert!(f.ends.lock().unwrap().iter().any(|r| r == "daemon stopped"));
+}
+
+#[tokio::test]
+async fn registered_login_must_match_both_fields_if_no_line_number() {
+    let (root, _, sw) = setup();
+    let peer = Peer::start(&sw, root.path(), "5550100", false).await;
+    let invite = |to: &str| {
+        peer.request("INVITE", "login", "5550102", to).replacen(
+            "sip:5550100@",
+            "sip:desk-5550100@",
+            1,
+        )
+    };
+    peer.send(&invite("<sip:5550101@127.0.0.1>")).await;
+    peer.expect("SIP/2.0 404").await;
+    peer.send(&invite("<sip:desk-5550100@127.0.0.1>")).await;
+    peer.expect("SIP/2.0 180").await;
+    peer.shutdown().await;
+    sw.drain().await;
+}
+
+#[tokio::test]
+async fn blocked_media_saves_the_reason_in_both_directions() {
+    let (root, f, sw) = setup();
+    let peer = Peer::start(&sw, root.path(), "5550100", false).await;
+    let blocked = peer.sdp().replace("127.0.0.1", "127.0.0.2");
+    let request = peer.request("INVITE", "blocked", "5550102", &peer.dest());
+    peer.send(&request.replace(&peer.sdp(), &blocked)).await;
+    peer.expect("SIP/2.0 488").await;
+    sw.drain().await;
+
+    peer.dial().await;
+    let invite = peer.expect("INVITE ").await;
+    peer.send(&response(
+        &invite,
+        "200 OK",
+        "Content-Type: application/sdp\r\n",
+        &blocked,
+    ))
+    .await;
+    peer.expect("ACK ").await;
+    peer.expect("BYE ").await;
+    peer.shutdown().await;
+    sw.drain().await;
+    let reason = "media address not allowed; see --media-network";
+    assert_eq!(f.ends.lock().unwrap().as_slice(), [reason, reason]);
+    for session in f.sessions.lock().unwrap().iter() {
+        let calls = session
+            .workspace_path
+            .as_ref()
+            .unwrap()
+            .join(&session.session_id)
+            .join("calls");
+        let dir = std::fs::read_dir(calls)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let log = std::fs::read_to_string(dir.join("transcript.jsonl")).unwrap();
+        assert!(log.contains(reason));
+    }
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
 //! One REGISTER and at most one dialog per line. Use rsipstack's codec,
 //! address and digest implementations, with a pinned, bounded transport.
+#[cfg(test)]
+mod tests;
 mod wire;
 
 use crate::{
@@ -77,7 +79,7 @@ impl Endpoint {
         let domain = format!("{}:{}", line.server, line.port);
         let contact = format!(
             "Contact: <sip:{}@{local};transport={}>\r\n",
-            line.number,
+            line.username,
             transport.to_lowercase()
         );
         let via = format!("SIP/2.0/{transport} {local};rport");
@@ -156,8 +158,20 @@ impl Endpoint {
         Ok(socket)
     }
 
+    fn media(&self, sdp: &str) -> Result<Format, &'static str> {
+        Format::parse(sdp, self.wire.peer, &self.line.media_networks)
+            .inspect_err(|reason| eprintln!("[phone] {reason}"))
+    }
+
     fn address(&self, user: &str) -> String {
         format!("sip:{user}@{}", self.domain)
+    }
+
+    fn request_uri(&self, mut address: String) -> String {
+        if self.line.protocol == Protocol::Tls {
+            address.push_str(";transport=tls");
+        }
+        address
     }
 
     fn request(&self, tx: &Transaction, method: &str, extra: &str, body: &str) -> String {
@@ -239,6 +253,7 @@ struct Registration {
     tx: Transaction,
     retry: Option<Retry>,
     challenged: bool,
+    expires: u32,
     deadline: Instant,
     registered: bool,
 }
@@ -247,9 +262,14 @@ impl Registration {
     fn new(ep: &Endpoint) -> Self {
         let aor = ep.address(&ep.line.username);
         Self {
-            tx: Transaction::new(format!("sip:{}", ep.domain), aor.clone(), aor),
+            tx: Transaction::new(
+                ep.request_uri(format!("sip:{}", ep.domain)),
+                aor.clone(),
+                aor,
+            ),
             retry: None,
             challenged: false,
+            expires: 180,
             deadline: Instant::now(),
             registered: false,
         }
@@ -269,11 +289,27 @@ impl Registration {
         if matches!(p.code, 401 | 407) && !self.challenged {
             self.challenged = true;
             let auth = p.authorization(&ep.line, &self.tx.uri)?;
-            return self.send(ep, &auth, 180).await;
+            return self.send(ep, &auth, self.expires).await;
         }
-        ensure!(p.code == 200 && p.expiry() > 0, "registration failed");
-        self.deadline =
-            Instant::now() + Duration::from_millis(u64::from(p.expiry().min(180)) * 750);
+        // One bounded retry, including registrars that omit Min-Expires. Keep
+        // the negotiated interval across digest challenges and renewals.
+        if p.code == 423 && self.expires == 180 {
+            let minimum = match p.get("Min-Expires") {
+                "" => 600,
+                value => value.parse()?,
+            };
+            ensure!(
+                minimum > self.expires && minimum <= 3600,
+                "unsupported registration interval"
+            );
+            self.expires = minimum;
+            self.challenged = false;
+            return self.send(ep, "", self.expires).await;
+        }
+        let expires = p.expiry().unwrap_or(self.expires).min(self.expires);
+        ensure!(p.code == 200 && expires > 0, "registration failed");
+        let refresh_ms = if expires >= 600 { 500 } else { 750 };
+        self.deadline = Instant::now() + Duration::from_millis(u64::from(expires) * refresh_ms);
         self.retry = None;
         self.registered = true;
         Ok(())
@@ -284,7 +320,7 @@ impl Registration {
             retry.tick(ep).await?;
         } else if Instant::now() >= self.deadline {
             self.challenged = false;
-            self.send(ep, "", 180).await?;
+            self.send(ep, "", self.expires).await?;
         }
         Ok(())
     }
@@ -325,8 +361,13 @@ impl Dialog {
         let caller = p.party("From").filter(|s| number(s).is_ok());
         let line = &ep.line;
         let tag = id();
+        // A registered SIP URI can be addressed by login in both fields.
+        // Never treat a different dialled number as an alias for this line.
         let for_line = p.target == line.number
-            || (p.target == line.username && p.party("To").as_deref() == Some(&line.number));
+            || (p.target == line.username
+                && p.party("To").is_some_and(|to| {
+                    to == line.number || (to == line.username && number(&to).is_err())
+                }));
         if !for_line || p.get("To").contains(";tag=") {
             ep.wire
                 .send(&p.reply("404 Not Found", &tag, "", ""))
@@ -335,24 +376,30 @@ impl Dialog {
         }
         let allowed = line.anyone || caller.as_ref().is_some_and(|n| line.callers.contains(n));
         let caller = caller.unwrap_or_else(|| "unknown".into());
-        let format = Format::parse(&p.body, ep.wire.peer).ok();
-        let reject = if !allowed {
-            Some("403 Forbidden")
-        } else if busy {
-            Some("486 Busy Here")
-        } else if format.is_none() {
-            Some("488 Not Acceptable Here")
-        } else {
-            None
+        if !allowed || busy {
+            let status = if !allowed {
+                "403 Forbidden"
+            } else {
+                "486 Busy Here"
+            };
+            handler.inbound(line, caller, Some(status));
+            ep.reject(&p, status, &tag).await?;
+            return Ok(None);
+        }
+        let format = match ep.media(&p.body) {
+            Ok(format) => format,
+            Err(reason) => {
+                handler.inbound(line, caller, Some(reason));
+                ep.reject(&p, "488 Not Acceptable Here", &tag).await?;
+                return Ok(None);
+            }
         };
-        let leg = handler.inbound(line, caller.clone(), reject);
-        let Some(leg) = leg.filter(|_| reject.is_none()) else {
-            ep.reject(&p, reject.unwrap_or("486 Busy Here"), &tag)
-                .await?;
+        let Some(leg) = handler.inbound(line, caller.clone(), None) else {
+            ep.reject(&p, "486 Busy Here", &tag).await?;
             return Ok(None);
         };
         let socket = ep.rtp()?;
-        let answer = Format::sdp(socket.local_addr()?, format.as_ref());
+        let answer = Format::sdp(socket.local_addr()?, Some(&format));
         let tx = Transaction {
             id: p.get("Call-ID").to_owned(),
             seq: p.seq,
@@ -368,7 +415,7 @@ impl Dialog {
             tx,
             leg,
             media: Some(socket),
-            format,
+            format: Some(format),
             state: State::Ringing {
                 invite: p,
                 tag,
@@ -383,7 +430,11 @@ impl Dialog {
         let socket = ep.rtp()?;
         let offer = Format::sdp(socket.local_addr()?, None);
         let addr = ep.address(&to);
-        let tx = Transaction::new(addr.clone(), ep.address(&ep.line.number), addr);
+        let tx = Transaction::new(
+            ep.request_uri(addr.clone()),
+            ep.address(&ep.line.number),
+            addr,
+        );
         let data = ep.request(&tx, "INVITE", &ep.contact, &offer);
         let retry = Some(Retry::send(ep, data).await?);
         Ok(Self {
@@ -539,7 +590,15 @@ impl Dialog {
                 self.tx.to = ack.to;
                 self.tx.uri = ack.uri;
                 self.tx.routes = ack.routes;
-                self.format = Format::parse(&p.body, ep.wire.peer).ok();
+                self.format = match ep.media(&p.body) {
+                    Ok(format) => Some(format),
+                    Err(reason) => {
+                        // The 2xx was ACKed. End the established dialog with BYE, not CANCEL.
+                        self.state = State::Answered;
+                        self.hangup(ep, reason).await?;
+                        return Ok(false);
+                    }
+                };
                 if !self.connect() {
                     self.hangup(ep, "media unavailable").await?;
                     return Ok(false);
