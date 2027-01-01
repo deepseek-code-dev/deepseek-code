@@ -496,7 +496,9 @@ impl ImHub {
             return self.calls.command(self, ch, &msg).await;
         }
         if !files.is_empty() {
-            if let Some(notice) = crate::inbound::slow_notice(&files) {
+            let notice = crate::inbound::slow_notice(&files);
+            let slow = notice.is_some();
+            if let Some(notice) = notice {
                 let _ = self.send_and_cache(&ch, &msg.target, OutboundMessage::text(notice)).await;
             }
             if let Some(warning) = self.inbox.receive(&self.state, &mut msg, files).await {
@@ -506,6 +508,9 @@ impl ImHub {
                 if msg.text.trim().is_empty() && msg.attachments.is_empty() {
                     return Ok(());
                 }
+            } else if slow {
+                let done = t("✅ Received. Working on it…", "✅ 已收到，开始处理…");
+                let _ = self.send_and_cache(&ch, &msg.target, OutboundMessage::text(done)).await;
             }
         }
 

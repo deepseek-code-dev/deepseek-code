@@ -331,5 +331,8 @@ fn only_large_files_that_will_be_fetched_are_announced() {
     for quiet in [vec![], vec![sized(None)], vec![sized(Some(SLOW_SIZE))]] {
         assert!(slow_notice(&quiet).is_none());
     }
-    assert!(slow_notice(&[sized(Some(SLOW_SIZE)), sized(Some(1))]).unwrap().contains("21 MiB"));
+    let mut named = sized(Some(SLOW_SIZE));
+    named.name = "lesson.mp3".into();
+    let notice = slow_notice(&[named, sized(Some(1))]).unwrap();
+    assert!(notice.contains("lesson.mp3") && notice.contains("21 MiB"), "{notice}");
 }

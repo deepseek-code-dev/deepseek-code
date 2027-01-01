@@ -79,14 +79,26 @@ impl RemoteFile {
 /// A note to send before files that take a while to fetch.
 pub(crate) fn slow_notice(files: &[RemoteFile]) -> Option<String> {
     // Telegram refuses larger files at once.
-    let size: u64 = files
+    let sized: Vec<_> = files
         .iter()
+        .take(MAX_FILES)
         .filter(|file| !matches!(file.source, Source::Telegram(_)))
-        .filter_map(|file| file.size)
-        .fold(0, u64::saturating_add);
+        .filter_map(|file| Some((file, file.size?)))
+        .collect();
+    let size = sized.iter().fold(0u64, |sum, (_, size)| sum.saturating_add(*size));
     (size > SLOW_SIZE).then(|| {
         let mib = size.div_ceil(1024 * 1024);
-        crate::tf!("📥 Receiving {mib} MiB…", "📥 正在接收附件（{mib} MiB）…")
+        let names: Vec<_> = sized
+            .iter()
+            .filter(|(file, _)| !file.name.is_empty())
+            .map(|(file, _)| sanitize_filename(&file.name))
+            .collect();
+        let names = names.join(", ");
+        let gap = if names.is_empty() { "" } else { " " };
+        crate::tf!(
+            "📥 Downloading{gap}{names} ({mib} MiB). This can take a few minutes; I'll tell you when it has arrived.",
+            "📥 正在下载{gap}{names}（{mib} MiB），可能需要几分钟，收完后会告诉你。"
+        )
     })
 }
 
