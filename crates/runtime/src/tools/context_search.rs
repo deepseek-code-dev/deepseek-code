@@ -37,8 +37,8 @@ pub(crate) fn definition() -> ToolDefinition {
                 "query": {"type":"string","minLength":1,"maxLength":QUERY_BYTES,"description":"Case-sensitive literal substring, up to 512 UTF-8 bytes. Set regex to true for a Rust regular expression, including (?i) for case-insensitive matching. To look for any of several terms in one call, set regex to true and join them with |, for example \"timeout|refused\"."},
                 "scope": {"type":"string","enum":["session","project","global"],"default":"session","description":"Search scope: \"session\" (default, current session only), \"project\" (all sessions in the current project/workspace), or \"global\" (all saved sessions)."},
                 "regex": {"type":"boolean","default":false,"description":"Compiled regex limit: 1 MiB. Large bounded repetitions can exceed it; use a simpler pattern or omit regex for a literal search."},
-                "role": {"type":"string","enum":["user","assistant","tool"],"description":"With tool_name, omit role or set it to \"tool\"."},
-                "tool_name": {"type":"string","maxLength":128,"description":"Exact tool name, case insensitive. Selects tool arguments and results. Omit role or set role to \"tool\"."},
+                "role": {"type":"string","enum":["user","assistant","tool"],"description":"Ignored with tool_name, which searches that tool's calls."},
+                "tool_name": {"type":"string","maxLength":128,"description":"Exact tool name, case insensitive. Selects tool arguments and results."},
                 "range": {"type":"string","enum":["all","before","after"],"default":"all","description":"Search all history or just before or after the selected compaction boundary. Only supported when scope is \"session\"."},
                 "boundary_id": {"type":"string","maxLength":128,"description":"Compaction message ID in this session. Defaults to the latest boundary. Only supported when scope is \"session\"."},
                 "cursor": {"type":"string","maxLength":CURSOR_BYTES,"description":"Pass next_cursor from a previous result with the same query and filters to continue. Follow it even when the current page has no hits."},
@@ -306,10 +306,6 @@ pub(crate) fn search_multi(
             "Invalid ContextSearch {name}"
         );
     }
-    ensure!(
-        input.tool_name.is_none() || matches!(input.role, None | Some(Role::Tool)),
-        "A tool_name filter requires role tool or an omitted role"
-    );
     if input.scope != SearchScope::Session {
         ensure!(
             input.boundary_id.is_none() && input.range == Range::All,
@@ -332,7 +328,13 @@ pub(crate) fn search_multi(
     } else {
         Matcher::Literal(&input.query)
     };
-    let role = input.role.map(|role| match role {
+    // A tool name already says what to search. Models add the role of whoever
+    // made the call, which would only exclude every match.
+    let asked = input.role.map(|role| match role {
+        _ if input.tool_name.is_some() => Role::Tool,
+        role => role,
+    });
+    let role = asked.map(|role| match role {
         Role::User => "user",
         Role::Assistant => "assistant",
         Role::Tool => "tool",
@@ -890,6 +892,13 @@ mod tests {
         let boundary = f.compact();
         let output = f.search(json!({"query":"done","tool_name":"Browser","range":"before"}));
         assert_eq!(output["matches"][0]["part"], "output");
+        // The model made the call, so it may ask for role assistant.
+        for role in ["assistant", "user", "tool"] {
+            let same = f.search(
+                json!({"query":"done","tool_name":"Browser","range":"before","role":role}),
+            );
+            assert_eq!(same["matches"], output["matches"], "{role}");
+        }
         for query in ["window.bug014", "{\n  return \"/tmp/quoted path\";", code] {
             let page = f.search(
                 json!({"query":query,"range":"before","tool_name":"browser","role":"tool"}),
@@ -1823,10 +1832,8 @@ mod tests {
         let fields = &definition().input_schema["properties"];
         let regex = fields["regex"]["description"].as_str().unwrap();
         assert!(regex.contains("Compiled regex limit: 1 MiB") && regex.contains("literal search"));
-        for field in ["role", "tool_name"] {
-            let text = fields[field]["description"].as_str().unwrap();
-            assert!(text.to_lowercase().contains("omit role") && text.contains("\"tool\""));
-        }
+        let role = fields["role"]["description"].as_str().unwrap();
+        assert!(role.contains("Ignored with tool_name"));
     }
 
     #[test]
@@ -1839,8 +1846,6 @@ mod tests {
             json!({"query":"[" ,"regex":true}),
             json!({"query":"x","limit":0}),
             json!({"query":"x","limit":11}),
-            json!({"query":"x","role":"user","tool_name":"Bash"}),
-            json!({"query":"x","role":"assistant","tool_name":"Bash"}),
         ] {
             assert!(
                 f.db.open_session(&f.session).unwrap().context_search(input.clone()).is_err(),

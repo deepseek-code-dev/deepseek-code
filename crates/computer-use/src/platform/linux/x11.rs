@@ -1146,8 +1146,7 @@ impl X11 {
                     });
                 }
                 typed += 1;
-                // Terminal programs take faster input for a paste.
-                std::thread::sleep(KEY_INTERVAL);
+                std::thread::sleep(key_interval(&win.instance, !borrowed.is_empty()));
             }
             drop(extra);
         }
@@ -1226,7 +1225,19 @@ fn held_reason(mask: u16) -> Option<&'static str> {
 /// Longest text typed in one call; at one key per `KEY_INTERVAL` this takes
 /// about half a minute.
 const MAX_TYPED: usize = 2000;
+/// Terminal programs take faster input for a paste.
 const KEY_INTERVAL: Duration = Duration::from_millis(12);
+const BROWSER_KEY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// The pause after a key. Chrome queues keys and never takes them for a paste.
+/// A borrowed key must be read before it changes back, so those stay slow.
+fn key_interval(instance: &str, borrowed: bool) -> Duration {
+    if is_chromium(instance) && !borrowed {
+        BROWSER_KEY_INTERVAL
+    } else {
+        KEY_INTERVAL
+    }
+}
 /// How long applications get to pick up, and to finish with, borrowed keys.
 const KEYMAP_SETTLE: Duration = Duration::from_millis(120);
 const KEY_PRESS: u8 = 2;
@@ -1433,6 +1444,13 @@ fn refuse_desktop_shortcut(chord: &KeyChord) -> CuaResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_browser_takes_quick_keys_and_never_borrowed_ones() {
+        assert_eq!(key_interval("google-chrome (/p/a)", false), BROWSER_KEY_INTERVAL);
+        assert_eq!(key_interval("google-chrome", true), KEY_INTERVAL);
+        assert_eq!(key_interval("xfce4-terminal", false), KEY_INTERVAL);
+    }
 
     #[test]
     fn atspi_root_property_requires_one_complete_string() {
