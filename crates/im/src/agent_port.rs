@@ -256,6 +256,8 @@ pub struct CallRequest {
     pub system: String,
     pub history: Vec<CallMessage>,
     pub effort: Option<String>,
+    /// Only present on explicitly shared lines. Never infer from the daemon cwd.
+    pub shared_project: Option<PathBuf>,
 }
 
 /// Abstract agent backend interface consumed by [`crate::hub::ImHub`].

@@ -39,6 +39,8 @@ pub struct Line {
     #[serde(default)]
     pub brief: String,
     #[serde(default)]
+    pub share_project: bool,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -69,6 +71,10 @@ pub fn number(s: &str) -> Result<()> {
 impl Line {
     pub fn validate(&self) -> Result<()> {
         number(&self.number)?;
+        ensure!(
+            !self.share_project || (!self.anyone && (!self.callers.is_empty() || self.outbound)),
+            "project sharing requires allowed callers or outbound only; incompatible with --accept-anyone"
+        );
         if let Some(model) = &self.model {
             ensure!(
                 model.len() <= 512

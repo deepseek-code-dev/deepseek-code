@@ -1441,9 +1441,16 @@ impl AgentPort for CliAgentPort {
         session_id: &str,
         request: deepseek_code_im::agent_port::CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
-        let selection = self.resolve_session_selection(session_id).await;
+        // Calls can include project data. Never reroute to the current global
+        // provider when a stored line selection is missing or unreadable.
+        let db = self.db.clone();
+        let id = session_id.to_owned();
+        let row = tokio::task::spawn_blocking(move || db.conversation_metadata(&id))
+            .await.map_err(|e| ImError::Other(e.into()))?
+            .map_err(ImError::Other)?.ok_or(ImError::Unsupported)?;
+        let model = row.model.ok_or(ImError::Unsupported)?;
         let provider = self.engine.resolved_provider(
-            selection.provider_id.as_deref().unwrap_or_default(), &selection.model_id,
+            row.provider.as_deref().unwrap_or_default(), &model,
         ).await.map_err(|e| {
             eprintln!("[phone] selected provider or model unavailable");
             ImError::Other(e)

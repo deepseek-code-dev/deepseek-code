@@ -264,6 +264,7 @@ impl Call {
                 system,
                 history: self.history.iter().cloned().collect(),
                 effort: self.line.effort.clone(),
+                shared_project: self.line.share_project.then(|| self.line.project.clone()),
             },
         )
     }

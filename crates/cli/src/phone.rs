@@ -9,6 +9,7 @@ use deepseek_code_phone::{
     number, Line, Protocol,
 };
 mod model;
+mod project;
 pub use model::turn;
 use std::{
     io::{self, IsTerminal, Write},
@@ -26,6 +27,9 @@ pub enum Action {
         /// Share a snapshot of the project's public PHONE.md with this line's callers.
         #[arg(long)]
         use_phone_md: bool,
+        /// Let allowed callers or outbound recipients hear project files. Caller ID can be forged.
+        #[arg(long, conflicts_with = "accept_anyone")]
+        share_project: bool,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -120,6 +124,7 @@ pub async fn run(
             number,
             project,
             use_phone_md,
+            share_project,
             server,
             port,
             transport,
@@ -142,6 +147,14 @@ pub async fn run(
             let project = project
                 .canonicalize()
                 .context("cannot resolve project directory")?;
+            if *share_project {
+                ensure!(
+                    !callers.is_empty() || *allow_outbound,
+                    "--share-project requires --allow-caller or --allow-outbound"
+                );
+                project::check(&project)?;
+                eprintln!("Warning: caller ID can be forged. Allowed callers and outbound recipients can hear project content.");
+            }
             let password = if let Some(var) = password_env {
                 ensure!(
                     !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
@@ -161,6 +174,7 @@ pub async fn run(
                 number: number.clone(),
                 model,
                 effort,
+                share_project: *share_project,
                 brief: if *use_phone_md {
                     public_brief(&project)?
                 } else {

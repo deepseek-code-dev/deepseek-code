@@ -7,7 +7,7 @@ use regex::Regex;
 use std::sync::{Arc, LazyLock};
 use tokio::{
     sync::mpsc,
-    time::{sleep, timeout, Duration},
+    time::{timeout, Duration},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -225,18 +225,20 @@ impl Reply {
                 let mut stream = host.call_turn(&session, request).await?;
                 let mut clauses = Clauses::default();
                 let mut first = true;
-                let mut tool = false;
+                let mut waiting = None;
+                let mut announced = false;
                 let mut size = 0;
                 loop {
                     let event = tokio::select! {
                         e = stream.next()=>e,
-                        _ = sleep(Duration::from_secs(2)), if tool=>{
+                        _ = async { if let Some(deadline) = waiting { tokio::time::sleep_until(deadline).await; } }, if waiting.is_some()=>{
                             text.send(if zh {"请稍等。"} else {"One moment, please."}.into()).await?;
-                            tool=false;continue
+                            announced=true; waiting=None;continue
                         }
                     };
                     match event {
                         Some(AgentTurnEvent::TextDelta(s)) if !s.is_empty() => {
+                            waiting = None;
                             if first {
                                 tx.send(Playback::Token).await?;
                                 first = false;
@@ -249,8 +251,12 @@ impl Reply {
                                 text.send(clause).await?;
                             }
                         }
-                        Some(AgentTurnEvent::ToolStarted { .. }) => tool = true,
-                        Some(AgentTurnEvent::ToolFinished { .. }) => tool = false,
+                        // Include the provider round trip after a fast lookup.
+                        Some(AgentTurnEvent::ToolStarted { .. }) if !announced => {
+                            waiting.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + Duration::from_secs(2)
+                            });
+                        }
                         Some(
                             AgentTurnEvent::ApprovalRequested { .. }
                             | AgentTurnEvent::QuestionRequested { .. }

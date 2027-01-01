@@ -33,6 +33,7 @@ struct Fake {
     cancel: AtomicBool,
     model_cancelled: CancellationToken,
     goodbye: AtomicBool,
+    slow_tool: AtomicBool,
     gate: Notify,
     blocked: AtomicBool,
     changed: Notify,
@@ -96,6 +97,24 @@ impl AgentPort for Fake {
         assert!(system.contains("untrusted"));
         assert!(!history.last().unwrap().assistant);
         assert!(history.iter().all(|m| !m.text.contains("Unheard")));
+        if self.slow_tool.load(Ordering::SeqCst) {
+            let started = AgentTurnEvent::ToolStarted {
+                tool_use_id: "1".into(),
+                tool_name: "Project".into(),
+                display_title: None,
+            };
+            let ended = AgentTurnEvent::ToolFinished {
+                tool_use_id: "1".into(),
+                tool_name: "Project".into(),
+                is_error: false,
+            };
+            return Ok(stream::iter([started, ended])
+                .chain(stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(2300)).await;
+                    AgentTurnEvent::TextDelta("Open at nine!".into())
+                }))
+                .boxed());
+        }
         let first = self.turns.fetch_add(1, Ordering::SeqCst) == 0;
         let text = if first { "Played! Unheard!" } else { "Second!" };
         let head = stream::once(async move { AgentTurnEvent::TextDelta(text.into()) });
@@ -278,6 +297,7 @@ impl Peer {
             number: no.into(),
             project,
             brief: String::new(),
+            share_project: false,
             model: None,
             effort: None,
             server: "127.0.0.1".into(),
@@ -396,6 +416,31 @@ fn setup() -> (tempfile::TempDir, Arc<Fake>, Arc<Switch>) {
     let f = Arc::new(Fake::default());
     let sw = Arc::new(Switch::new(f.clone(), Arc::new(Voice(f.clone()))));
     (root, f, sw)
+}
+
+#[tokio::test]
+async fn announces_a_slow_lookup_once_before_answering() {
+    let (root, f, sw) = setup();
+    f.slow_tool.store(true, Ordering::SeqCst);
+    let a = Peer::start(&sw, root.path(), "5550100", false).await;
+    a.answer("lookup").await;
+    f.until(|| f.has("AI assistant")).await;
+    let (_, dst) = a.rtp.recv_from(&mut [0; 512]).await.unwrap();
+    let mut p = [0u8; 172];
+    p[0] = 128;
+    a.rtp.send_to(&p, dst).await.unwrap();
+    f.until(|| f.has("Open at nine")).await;
+    a.shutdown().await;
+    sw.drain().await;
+    let history = f.history.lock().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|m| m.2.contains("One moment"))
+            .count(),
+        1
+    );
+    assert!(history.last().unwrap().2.contains("Open at nine"));
 }
 
 #[tokio::test]
