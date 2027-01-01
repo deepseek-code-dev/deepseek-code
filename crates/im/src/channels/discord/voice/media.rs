@@ -33,7 +33,10 @@ impl EventHandler for Listener {
         let event = match ctx {
             EventContext::DriverConnect(_) => Signal::Connected,
             EventContext::DriverReconnect(_) => Signal::Reconnected,
-            EventContext::DriverDisconnect(_) => Signal::Failed,
+            EventContext::DriverDisconnect(d) => {
+                eprintln!("[IM Discord] voice connection ended: {:?} {:?}", d.kind, d.reason);
+                Signal::Failed
+            }
             EventContext::ClientDisconnect(d) => Signal::Disconnected(d.user_id.to_string()),
             EventContext::SpeakingStateUpdate(s) => Signal::Speaking(
                 s.ssrc,
@@ -171,7 +174,10 @@ impl Stream {
 
     fn handle(&mut self, signal: Signal) -> Result<(), ()> {
         match signal {
-            Signal::Connected => self.emit(Event::Connected)?,
+            Signal::Connected => {
+                eprintln!("[IM Discord] voice connected");
+                self.emit(Event::Connected)?
+            }
             Signal::Reconnected => {
                 self.reset()?;
                 self.emit(Event::Connected)?;

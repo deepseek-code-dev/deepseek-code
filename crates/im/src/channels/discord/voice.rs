@@ -249,8 +249,9 @@ impl Gateway {
                     return;
                 };
                 // Null endpoint means the voice server is being replaced.
-                let server = data["endpoint"]
-                    .as_str()
+                let endpoint = data["endpoint"].as_str();
+                eprintln!("[IM Discord] voice server {}", endpoint.unwrap_or("not assigned yet"));
+                let server = endpoint
                     .filter(|v| valid_endpoint(v))
                     .zip(data["token"].as_str().filter(|t| !t.is_empty()))
                     .map(|(host, token)| (host.into(), token.into()));
@@ -302,7 +303,12 @@ impl Gateway {
 }
 
 fn valid_endpoint(endpoint: &str) -> bool {
-    let host = endpoint.strip_suffix(":443").unwrap_or(endpoint);
+    // Discord names other ports than 443 too, and the connection must use it.
+    let host = match endpoint.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|p| p > 0) => host,
+        Some(_) => return false,
+        None => endpoint,
+    };
     host.ends_with(".discord.media")
         && host
             .bytes()
@@ -459,6 +465,9 @@ impl CallAccess for Voice {
                 result = rx.changed() => result.map_err(|_| ImError::Unsupported)?,
             }
             let snapshot = rx.borrow_and_update();
+            if snapshot.removed {
+                eprintln!("[IM Discord] the bot was moved, unmuted or removed while joining");
+            }
             if snapshot.removed
                 || snapshot.empty
                 || !snapshot.online
@@ -503,6 +512,12 @@ mod tests {
 
     #[tokio::test]
     async fn null_endpoint_pauses_and_moves_or_last_human_leaving_end_without_rejoin() {
+        for good in ["mock.discord.media", "mock.discord.media:443", "c-lax12-ab.discord.media:2053"] {
+            assert!(valid_endpoint(good), "{good}");
+        }
+        for bad in ["mock.discord.media:", "mock.discord.media:0", "mock.discord.media:x", "mock.discord.media:443/a"] {
+            assert!(!valid_endpoint(bad), "{bad}");
+        }
         assert!(!valid_endpoint("mock.discord.media.invalid"));
         assert!(!valid_endpoint("user@mock.discord.media"));
         for moved in [true, false] {

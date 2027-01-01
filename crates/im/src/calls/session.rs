@@ -188,7 +188,8 @@ impl Calls {
             quotes,
             engine: self.engine.lock().unwrap().clone(),
         };
-        let result = request.run(hub, &session_id).await;
+        let mut announced = false;
+        let result = request.run(hub, &session_id, &mut announced).await;
         let reason = match result {
             Ok(reason) => reason,
             Err(ImError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull => {
@@ -197,14 +198,15 @@ impl Calls {
             Err(ImError::Io(_)) => "无法安全保存通话文件。",
             Err(_) => "连接、录音或转写输出失败。",
         };
-        let _ = timeout(
-            DRAIN,
-            ch.send(
-                &parent(target),
-                OutboundMessage::text(format!("通话已停止或未开始：{reason}")),
-            ),
-        )
-        .await;
+        eprintln!("[IM Call] {} ended: {reason}", target.channel_id);
+        // Everyone saw the notice of a call that began. Of one that did not,
+        // only the person who asked needs to know, in the thread they wrote in.
+        let (place, text) = if announced {
+            (parent(target), format!("通话已停止：{reason}"))
+        } else {
+            (target.clone(), format!("没有加入通话：{reason}"))
+        };
+        let _ = timeout(DRAIN, ch.send(&place, OutboundMessage::text(text))).await;
         self.registry.lock().unwrap().active.remove(&key);
         closed.cancel();
         Ok(())
@@ -224,7 +226,7 @@ struct Request {
 }
 
 impl Request {
-    async fn run(&self, hub: &ImHub, session: &str) -> ImResult<&'static str> {
+    async fn run(&self, hub: &ImHub, session: &str, announced: &mut bool) -> ImResult<&'static str> {
         let root = tokio::select! {
             _ = self.stop.cancelled() => return Ok("已取消。"),
             root = hub.call_directory(session) => root?,
@@ -273,7 +275,11 @@ impl Request {
             result = timeout(JOIN_WAIT,prepare) => match result {
                 Ok(Ok(Some(pair))) => pair,
                 Ok(Ok(None)) => return Ok("请先进入本服务器的语音频道。"),
-                _ => return Ok("入会失败，请检查所在频道和权限。"),
+                Ok(Err(error)) => {
+                    eprintln!("[IM Call] join failed: {error}");
+                    return Ok("入会失败，请检查所在频道和权限。");
+                }
+                Err(_) => return Ok("等待语音服务器超时，请稍后重试。"),
             }
         };
         let mode = if !self.caps.audio {
@@ -284,12 +290,12 @@ impl Request {
         let announcement =
             format!("{mode}。文件仅保存在本机，转写文字在发起线程显示。发送 @机器人 leave 停止。");
         let channel = parent(&self.target);
-        let announced = tokio::select! {
+        *announced = tokio::select! {
             biased;
             _ = self.stop.cancelled() => false,
             sent = timeout(DRAIN,self.ch.send(&channel,OutboundMessage::text(announcement))) => matches!(sent,Ok(Ok(_))),
         };
-        if !announced || self.stop.is_cancelled() {
+        if !*announced || self.stop.is_cancelled() {
             self.leave(&mut conn).await;
             return Ok("未完成公开公告，不录音。");
         }
