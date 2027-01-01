@@ -1,13 +1,15 @@
 //! The model is shared, but a TinySession is neither shared nor Send.
 use super::{Phase, Segment, Transcriber, Transcription};
+use crate::i18n::t;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
 use deepseek_code_asr::{StreamEvent, TinyAsr};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, OnceCell};
 
-const INSTALL: &str =
-    "本机 TinyASR 模型未安装或校验失败，请运行 dcl voice-config local --model tinyasr 后重试。";
+fn install() -> &'static str {
+    t("The TinyASR model is missing or damaged on this computer; run dcl voice-config local --model tinyasr and try again.", "本机 TinyASR 模型未安装或校验失败，请运行 dcl voice-config local --model tinyasr 后重试。")
+}
 
 pub struct LocalTranscriber {
     directory: PathBuf,
@@ -31,9 +33,9 @@ impl Transcriber for LocalTranscriber {
                 let dir = self.directory.clone();
                 tokio::task::spawn_blocking(move || TinyAsr::load(&dir))
                     .await
-                    .map_err(|_| INSTALL)?
+                    .map_err(|_| install())?
                     .map(Arc::new)
-                    .map_err(|_| INSTALL)
+                    .map_err(|_| install())
             })
             .await
             .map(|_| ())

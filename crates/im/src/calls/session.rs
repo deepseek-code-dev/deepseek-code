@@ -2,6 +2,7 @@ use super::audio::Track;
 use super::recording::Recording;
 use super::transcript::{publish, Quotes, Transcript, Update};
 use super::*;
+use crate::i18n::t;
 use crate::channel::{ImChannel, InboundMessage, OutboundMessage};
 use crate::hub::ImHub;
 use crate::router::RouteOutcome;
@@ -18,7 +19,9 @@ const DRAIN: Duration = Duration::from_secs(5);
 // Leave, final thread delivery, stop notice and a scheduling margin.
 pub const CHANNEL_STOP_WAIT: Duration =
     Duration::from_secs(ASR_DRAIN.as_secs() + 4 * DRAIN.as_secs());
-const DECODE_WARNING: &str = "收到语音包但无法解码，请检查加密会话和解码器。";
+fn decode_warning() -> &'static str {
+    t("Voice packets arrive but cannot be decoded; check the encrypted session and the decoder.", "收到语音包但无法解码，请检查加密会话和解码器。")
+}
 
 struct Active {
     target: ChatTarget,
@@ -103,12 +106,12 @@ impl Calls {
             })
             .await;
         let Some(access) = ch.calls() else {
-            reply("此渠道或当前构建不支持加入通话。").await?;
+            reply(t("This channel or build cannot join calls.", "此渠道或当前构建不支持加入通话。")).await?;
             return Ok(());
         };
         let caps = access.capabilities();
         if !permitted || !msg.is_group || !msg.mentioned_bot {
-            reply("仅允许白名单用户在文字频道明确 @机器人 join 或 leave。").await?;
+            reply(t("Only allowed users can send \"@bot join\" or \"@bot leave\", and only in a text channel.", "仅允许白名单用户在文字频道明确 @机器人 join 或 leave。")).await?;
             return Ok(());
         }
         let key = parent(target).conversation_key();
@@ -127,7 +130,7 @@ impl Calls {
                     true
                 });
             if !stopped {
-                reply("这里没有进行中的通话。").await?;
+                reply(t("There is no call in progress here.", "这里没有进行中的通话。")).await?;
             }
             return Ok(());
         }
@@ -135,11 +138,11 @@ impl Calls {
             || !caps.join_via.contains(&JoinVia::Channel)
             || !(caps.audio || caps.transcript)
         {
-            reply("当前渠道不支持按所在频道加入通话。").await?;
+            reply(t("This channel cannot join the call you are in.", "当前渠道不支持按所在频道加入通话。")).await?;
             return Ok(());
         }
         if limits.seconds == 0 || limits.bytes < 1024 {
-            reply("通话已禁用或本机录音限额不足。").await?;
+            reply(t("Calls are turned off, or the recording limit on this computer is too low.", "通话已禁用或本机录音限额不足。")).await?;
             return Ok(());
         }
         let opened;
@@ -148,16 +151,16 @@ impl Calls {
         } else {
             // Don't leave an empty thread behind for a call that cannot start.
             if self.registry.lock().unwrap().active.contains_key(&key) {
-                reply("此文字频道已有通话或正在加入。").await?;
+                reply(t("This text channel already has a call, or is joining one.", "此文字频道已有通话或正在加入。")).await?;
                 return Ok(());
             }
             if access.find_current(target, &msg.sender_id).await?.is_none() {
-                reply("请先进入本服务器的语音频道，再发送 @机器人 join。").await?;
+                reply(t("Join a voice channel in this server first, then send \"@bot join\".", "请先进入本服务器的语音频道，再发送 @机器人 join。")).await?;
                 return Ok(());
             }
-            let name = chrono::Local::now().format("通话记录 %m-%d %H:%M").to_string();
+            let name = chrono::Local::now().format(t("Call notes %m-%d %H:%M", "通话记录 %m-%d %H:%M")).to_string();
             let Ok(thread) = ch.open_thread(msg, &name).await else {
-                reply("我没能自动新建线程，可能缺少 Create Public Threads（创建公共线程）权限。请手动创建线程：把鼠标移到你刚发的消息上，点 … → Create Thread，再到线程里发送 @机器人 join。").await?;
+                reply(t("I could not create a thread; I may lack the Create Public Threads permission. Create one yourself: hover over the message you just sent, choose … → Create Thread, then send \"@bot join\" in that thread.", "我没能自动新建线程，可能缺少 Create Public Threads（创建公共线程）权限。请手动创建线程：把鼠标移到你刚发的消息上，点 … → Create Thread，再到线程里发送 @机器人 join。")).await?;
                 return Ok(());
             };
             // The call continues the session people chose in this channel.
@@ -201,7 +204,7 @@ impl Calls {
             }
         };
         if occupied {
-            reply("此文字频道已有通话或正在加入。").await?;
+            reply(t("This text channel already has a call, or is joining one.", "此文字频道已有通话或正在加入。")).await?;
             return Ok(());
         }
         let request = Request {
@@ -220,18 +223,18 @@ impl Calls {
         let reason = match result {
             Ok(reason) => reason,
             Err(ImError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull => {
-                "已达到录音和记录的磁盘上限。"
+                t("the disk limit for recordings and notes was reached.", "已达到录音和记录的磁盘上限。")
             }
-            Err(ImError::Io(_)) => "无法安全保存通话文件。",
-            Err(_) => "连接、录音或转写输出失败。",
+            Err(ImError::Io(_)) => t("the call files could not be saved safely.", "无法安全保存通话文件。"),
+            Err(_) => t("the connection, recording or transcript failed.", "连接、录音或转写输出失败。"),
         };
         eprintln!("[IM Call] {} ended: {reason}", target.channel_id);
         // Everyone saw the notice of a call that began. Of one that did not,
         // only the person who asked needs to know, in the thread they wrote in.
         let (place, text) = if announced {
-            (parent(target), format!("通话已停止：{reason}"))
+            (parent(target), crate::tf!("Call ended: {reason}", "通话已停止：{reason}"))
         } else {
-            (target.clone(), format!("没有加入通话：{reason}"))
+            (target.clone(), crate::tf!("Did not join the call: {reason}", "没有加入通话：{reason}"))
         };
         let _ = timeout(DRAIN, ch.send(&place, OutboundMessage::text(text))).await;
         self.registry.lock().unwrap().active.remove(&key);
@@ -255,19 +258,19 @@ struct Request {
 impl Request {
     async fn run(&self, hub: &ImHub, session: &str, announced: &mut bool) -> ImResult<&'static str> {
         let root = tokio::select! {
-            _ = self.stop.cancelled() => return Ok("已取消。"),
+            _ = self.stop.cancelled() => return Ok(t("cancelled.", "已取消。")),
             root = hub.call_directory(session) => root?,
         };
         if self.caps.audio && !self.caps.transcript {
             let Some(engine) = &self.engine else {
-                return Ok("本机没有配置通话转写引擎。");
+                return Ok(t("no call transcription engine is set up on this computer.", "本机没有配置通话转写引擎。"));
             };
             tokio::select! {
-                _ = self.stop.cancelled() => return Ok("已取消。"),
+                _ = self.stop.cancelled() => return Ok(t("cancelled.", "已取消。")),
                 result = timeout(JOIN_WAIT, engine.prepare()) => match result {
                     Ok(Ok(())) => (),
                     Ok(Err(hint)) => return Ok(hint),
-                    Err(_) => return Ok("本地转写引擎加载超时。"),
+                    Err(_) => return Ok(t("the local transcription engine took too long to load.", "本地转写引擎加载超时。")),
                 }
             }
         }
@@ -289,7 +292,7 @@ impl Request {
                 .send(
                     &self.target,
                     OutboundMessage::text(
-                        "准备加入通话。此线程用于记录，发送 @机器人 leave 停止。",
+                        t("Joining the call. This thread holds the notes; send \"@bot leave\" to stop.", "准备加入通话。此线程用于记录，发送 @机器人 leave 停止。"),
                     ),
                 )
                 .await?;
@@ -298,24 +301,27 @@ impl Request {
         };
         let (call, mut conn) = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return Ok("已取消。"),
+            _ = self.stop.cancelled() => return Ok(t("cancelled.", "已取消。")),
             result = timeout(JOIN_WAIT,prepare) => match result {
                 Ok(Ok(Some(pair))) => pair,
-                Ok(Ok(None)) => return Ok("请先进入本服务器的语音频道。"),
+                Ok(Ok(None)) => return Ok(t("join a voice channel in this server first.", "请先进入本服务器的语音频道。")),
                 Ok(Err(error)) => {
                     eprintln!("[IM Call] join failed: {error}");
-                    return Ok("入会失败，请检查所在频道和权限。");
+                    return Ok(t("could not join; check the voice channel and the bot's permissions.", "入会失败，请检查所在频道和权限。"));
                 }
-                Err(_) => return Ok("等待语音服务器超时，请稍后重试。"),
+                Err(_) => return Ok(t("the voice server did not answer in time; try again later.", "等待语音服务器超时，请稍后重试。")),
             }
         };
         let mode = if !self.caps.audio {
-            "正在记录平台转写"
+            t("Saving the platform's transcript", "正在记录平台转写")
         } else {
-            "正在录音和转写"
+            t("Recording and transcribing", "正在录音和转写")
         };
         let announcement =
-            format!("{mode}。文件仅保存在本机，转写文字在发起线程显示。发送 @机器人 leave 停止。");
+            crate::tf!(
+            "{mode}. Files stay on the computer running the bot; the text appears in the thread the call was started from. Send \"@bot leave\" to stop.",
+            "{mode}。文件仅保存在本机，转写文字在发起线程显示。发送 @机器人 leave 停止。"
+        );
         let channel = parent(&self.target);
         *announced = tokio::select! {
             biased;
@@ -324,7 +330,7 @@ impl Request {
         };
         if !*announced || self.stop.is_cancelled() {
             self.leave(&mut conn).await;
-            return Ok("未完成公开公告，不录音。");
+            return Ok(t("the public notice could not be posted, so nothing was recorded.", "未完成公开公告，不录音。"));
         }
         let recording = match Recording::open(&root, self.limits.bytes) {
             Ok(recording) => recording,
@@ -366,13 +372,13 @@ impl Request {
         let result = loop {
             let outcome = tokio::select! {
                 biased;
-                _ = self.stop.cancelled() => break Ok("已收到停止请求。"),
-                _ = &mut deadline => break Ok("已达到时长上限。"),
-                _ = &mut output => {output_failed=true;break Ok("文字线程不可用。");},
+                _ = self.stop.cancelled() => break Ok(t("asked to stop.", "已收到停止请求。")),
+                _ = &mut deadline => break Ok(t("the time limit was reached.", "已达到时长上限。")),
+                _ = &mut output => {output_failed=true;break Ok(t("the text thread is not available.", "文字线程不可用。"));},
                 result = s.closing.next(), if !s.closing.is_empty() => s.completed(result.unwrap()).map(|_| None),
                 _ = tick.tick() => s.poll(),
                 event = conn.events.recv() => match event {
-                    None => break Ok("连接已关闭。"),
+                    None => break Ok(t("the connection was closed.", "连接已关闭。")),
                     Some(e) if e.call_id == call.call_id => s.accept(e),
                     _ => continue,
                 },
@@ -400,8 +406,8 @@ impl Request {
         let result = result.and_then(|reason| finish.map(|()| reason));
         let reason = match &result {
             Ok(reason) => *reason,
-            Err(ImError::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => "磁盘上限",
-            Err(_) => "记录失败",
+            Err(ImError::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => t("disk limit", "磁盘上限"),
+            Err(_) => t("recording failed", "记录失败"),
         };
         let closed = s.recording.close(reason);
         drop(s.notes);
@@ -471,7 +477,7 @@ impl CallSession {
             .reconnect
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
         {
-            return Ok(Some("重连超时。"));
+            return Ok(Some(t("reconnecting took too long.", "重连超时。")));
         }
         let signalled = self
             .activity
@@ -485,9 +491,9 @@ impl CallSession {
                 .notes
                 .updates
                 .try_send(Update::Warning(if self.undecoded > 0 {
-                    DECODE_WARNING
+                    decode_warning()
                 } else {
-                    "检测到发言信号但没有可解码音频，请检查加密会话和语音连接。"
+                    t("Someone is speaking but no audio can be decoded; check the encrypted session and the voice connection.", "检测到发言信号但没有可解码音频，请检查加密会话和语音连接。")
                 }));
             self.warned = Some(Instant::now());
             self.activity = None;
@@ -512,7 +518,7 @@ impl CallSession {
             let id = if key == "mixed" {
                 self.notes
                     .label(segment.start_ms, segment.end_ms)
-                    .unwrap_or("未知或多人")
+                    .unwrap_or(t("Unknown or several people", "未知或多人"))
             } else {
                 key
             };
@@ -671,7 +677,7 @@ impl CallSession {
             }
             Event::Participants(list) => {
                 if !list.iter().any(|p| !p.bot) {
-                    return Ok(Some("已无真人参与。"));
+                    return Ok(Some(t("nobody is left in the call.", "已无真人参与。")));
                 }
                 self.people = list.into_iter().map(|p| (p.id.clone(), p)).collect();
             }
@@ -683,7 +689,7 @@ impl CallSession {
                 self.bindings.retain(|_, p| p != &id);
                 self.people.remove(&id);
                 if !self.people.values().any(|p| !p.bot) {
-                    return Ok(Some("已无真人参与。"));
+                    return Ok(Some(t("nobody is left in the call.", "已无真人参与。")));
                 }
             }
             Event::Bind { track, participant } => {
@@ -761,10 +767,10 @@ impl CallSession {
             )?,
             Event::Ended(reason) => {
                 return Ok(Some(match reason {
-                    EndReason::Disconnected => "连接已断开。",
-                    EndReason::Removed => "已被移出通话。",
-                    EndReason::Empty => "已无真人参与。",
-                    EndReason::Failed => "语音连接失败。",
+                    EndReason::Disconnected => t("the connection was lost.", "连接已断开。"),
+                    EndReason::Removed => t("removed from the call.", "已被移出通话。"),
+                    EndReason::Empty => t("nobody is left in the call.", "已无真人参与。"),
+                    EndReason::Failed => t("the voice connection failed.", "语音连接失败。"),
                 }))
             }
             _ => (),
