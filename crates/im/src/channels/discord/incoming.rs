@@ -12,12 +12,17 @@ fn id(v: &Value) -> Option<&str> {
 // MESSAGE_CREATE includes the leaf channel ID, not its parent. Keep the
 // Gateway's thread index across RESUME, not across a fresh READY.
 #[derive(Default)]
-pub(super) struct Threads(HashMap<String, String>);
+pub(super) struct Threads {
+    parents: HashMap<String, String>,
+    /// The role Discord makes for each bot, by role ID. It has the bot's name
+    /// and is offered next to it, so mentioning it means the bot.
+    bot_roles: HashMap<String, String>,
+}
 
 impl Threads {
     fn add(&mut self, thread: &Value) {
         if let (Some(leaf), Some(parent)) = (id(&thread["id"]), id(&thread["parent_id"])) {
-            self.0.insert(leaf.into(), parent.into());
+            self.parents.insert(leaf.into(), parent.into());
         }
     }
 
@@ -27,11 +32,16 @@ impl Threads {
                 for thread in data["threads"].as_array().into_iter().flatten() {
                     self.add(thread);
                 }
+                for role in data["roles"].as_array().into_iter().flatten() {
+                    if let (Some(role), Some(bot)) = (id(&role["id"]), id(&role["tags"]["bot_id"])) {
+                        self.bot_roles.insert(role.into(), bot.into());
+                    }
+                }
             }
             "THREAD_CREATE" | "THREAD_UPDATE" => self.add(data),
             "THREAD_DELETE" => {
                 if let Some(leaf) = id(&data["id"]) {
-                    self.0.remove(leaf);
+                    self.parents.remove(leaf);
                 }
             }
             _ => {}
@@ -40,7 +50,7 @@ impl Threads {
 
     fn target(&self, bot: &str, data: &Value) -> Option<ChatTarget> {
         let leaf = id(&data["channel_id"])?;
-        let parent = self.0.get(leaf).map(String::as_str).or_else(|| {
+        let parent = self.parents.get(leaf).map(String::as_str).or_else(|| {
             let channel = &data["channel"];
             if matches!(channel["type"].as_u64(), Some(10..=12)) {
                 id(&channel["parent_id"])
@@ -69,31 +79,40 @@ impl Threads {
         }
         let group = !data["guild_id"].is_null();
         let content = data["content"].as_str().unwrap_or_default();
-        let mention = format!("<@{bot}>");
-        let nick = format!("<@!{bot}>");
+        let ids = |key: &str| data[key].as_array().into_iter().flatten();
+        let mut mentions = Vec::new();
+        if ids("mentions").any(|user| user["id"] == bot) {
+            mentions.extend([format!("<@{bot}>"), format!("<@!{bot}>")]);
+        }
+        mentions.extend(
+            ids("mention_roles")
+                .filter_map(id)
+                .filter(|role| self.bot_roles.get(*role).is_some_and(|owner| owner == bot))
+                .map(|role| format!("<@&{role}>")),
+        );
         // A reply ping or a look-alike in a code block is not an explicit mention.
-        let mentioned = (content.contains(&mention) || content.contains(&nick))
-            && data["mentions"]
-                .as_array()?
-                .iter()
-                .any(|user| user["id"] == bot);
+        let mentioned = mentions.iter().any(|mention| content.contains(mention));
         if group && !mentioned {
             return None;
         }
-        let text = content
-            .replace(&mention, "")
-            .replace(&nick, "")
-            .trim()
-            .to_string();
+        let mut text = content.to_owned();
+        for mention in &mentions {
+            text = text.replace(mention, "");
+        }
+        let mut text = text.trim().to_owned();
         // Removing an inline mention must not manufacture a call command
-        // (e.g. `jo<@id>in`). Require a standalone leading mention.
-        if group && matches!(text.as_str(), "join" | "leave") {
-            let mut words = content.split_whitespace();
-            if !words.next().is_some_and(|s| s == mention || s == nick)
-                || words.next() != Some(text.as_str())
-                || words.next().is_some()
-            {
-                return None;
+        // (e.g. `jo<@id>in`). Require one leading mention. Phones write `Join`.
+        if group {
+            if let Some(command) = ["join", "leave"].into_iter().find(|c| text.eq_ignore_ascii_case(c)) {
+                let content = content.trim();
+                if !mentions
+                    .iter()
+                    .filter_map(|mention| content.strip_prefix(mention.as_str()))
+                    .any(|rest| rest.trim().eq_ignore_ascii_case(command))
+                {
+                    return None;
+                }
+                text = command.into();
             }
         }
         let files: Vec<_> = data["attachments"]

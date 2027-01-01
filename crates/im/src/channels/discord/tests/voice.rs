@@ -8,16 +8,33 @@ fn only_explicit_leading_mentions_can_request_capture() {
         "join",
         "jo<@11>in",
         "join <@11>",
-        "<@11>join",
+        "<@&44> join",
         "<@11> <@11> leave",
     ] {
         data["content"] = json!(content);
         assert!(DiscordChannel::message("11", &data).is_none());
     }
-    data["content"] = json!("<@!11> join");
-    assert!(
-        matches!(DiscordChannel::message("11",&data), Some(InboundEvent::Message(m)) if m.mentioned_bot && m.text == "join")
+    for content in ["<@!11> join", "<@11>join", " <@11>  Join "] {
+        data["content"] = json!(content);
+        assert!(
+            matches!(DiscordChannel::message("11",&data), Some(InboundEvent::Message(m)) if m.mentioned_bot && m.text == "join"),
+            "{content}"
+        );
+    }
+    // Discord offers the role it made for the bot under the same name.
+    let mut threads = incoming::Threads::default();
+    threads.update(
+        "GUILD_CREATE",
+        &json!({"id":"12","roles":[{"id":"44","tags":{"bot_id":"11"}},{"id":"45","tags":{"bot_id":"99"}},{"id":"46"}]}),
     );
+    data["mentions"] = json!([]);
+    for (role, heard) in [("44", true), ("45", false), ("46", false)] {
+        data["mention_roles"] = json!([role]);
+        data["content"] = json!(format!("<@&{role}> leave"));
+        let event = threads.message("11", &data);
+        assert_eq!(matches!(&event, Some(InboundEvent::Message(m)) if m.mentioned_bot && m.text == "leave"), heard, "{role}");
+        assert_eq!(event.is_some(), heard, "{role}");
+    }
 }
 
 async fn command(ws: &mut Socket, room: Value) {
