@@ -31,6 +31,8 @@ struct Fake {
     ends: Mutex<Vec<String>>,
     turns: AtomicUsize,
     cancel: AtomicBool,
+    model_cancelled: CancellationToken,
+    goodbye: AtomicBool,
     gate: Notify,
     blocked: AtomicBool,
     changed: Notify,
@@ -94,11 +96,17 @@ impl AgentPort for Fake {
         assert!(history.iter().all(|m| !m.text.contains("Unheard")));
         let first = self.turns.fetch_add(1, Ordering::SeqCst) == 0;
         let text = if first { "Played! Unheard!" } else { "Second!" };
-        Ok(
-            stream::once(async move { AgentTurnEvent::TextDelta(text.into()) })
-                .chain(stream::iter([]))
-                .boxed(),
-        )
+        let head = stream::once(async move { AgentTurnEvent::TextDelta(text.into()) });
+        if !first {
+            return Ok(head.boxed());
+        }
+        let guard = self.model_cancelled.clone().drop_guard();
+        Ok(head
+            .chain(stream::poll_fn(move |_| {
+                let _keep_alive = &guard;
+                std::task::Poll::Pending
+            }))
+            .boxed())
     }
     async fn append_call_message(&self, id: &str, m: CallMessage) -> ImResult<()> {
         self.history
@@ -149,16 +157,25 @@ impl AgentPort for Fake {
     }
 }
 
-struct Detect(bool);
+#[derive(Default)]
+struct Detect(u8);
 impl Listener for Detect {
     fn push(&mut self, pcm: &[i16]) -> Result<Option<PhoneEvent>> {
         let active = pcm.iter().any(|s| s.unsigned_abs() > 1000);
-        let prev = std::mem::replace(&mut self.0, active);
-        Ok(match (prev, active) {
-            (false, true) => Some(PhoneEvent::Start),
-            (true, false) => Some(PhoneEvent::End(vec![1.])),
-            _ => None,
-        })
+        if self.0 == 0 && !active {
+            return Ok(None);
+        }
+        self.0 += 1;
+        // Even a completed guess must not leak into history if speech resumes.
+        Ok(Some(match self.0 {
+            1 => PhoneEvent::Start,
+            2 => PhoneEvent::Draft(vec![0.]),
+            3 => PhoneEvent::Resumed,
+            _ => {
+                self.0 = 0;
+                PhoneEvent::End(vec![1.])
+            }
+        }))
     }
 }
 struct Voice(Arc<Fake>);
@@ -174,10 +191,18 @@ impl Factory for Voice {
 #[async_trait]
 impl Speech for Voice {
     fn listener(&self) -> Box<dyn Listener> {
-        Box::new(Detect(false))
+        Box::new(Detect::default())
     }
-    async fn recognize(&self, _: Vec<f32>, _: &str) -> Result<String> {
-        Ok("Question".into())
+    async fn recognize(&self, audio: Vec<f32>, _: &str) -> Result<String> {
+        if audio == [0.] {
+            return Ok("Stale draft".into());
+        }
+        Ok(if self.0.goodbye.load(Ordering::SeqCst) {
+            "Goodbye!"
+        } else {
+            "Question"
+        }
+        .into())
     }
     async fn speak(
         &self,
@@ -416,6 +441,8 @@ async fn inbound_routes_busy_barge_in_dtmf_and_recovery() {
         .unwrap();
     f.until(|| f.has("Second!")).await;
     assert!(f.cancel.load(Ordering::SeqCst));
+    assert!(f.model_cancelled.is_cancelled());
+    assert!(!f.has("Stale draft"));
     assert!(!f.has("Unheard"));
     a.send(&a.request("BYE", "a", "5550102", &to)).await;
     a.expect("SIP/2.0 200").await;
@@ -519,4 +546,24 @@ async fn cancel_while_models_load_and_hang_up_while_ringing() {
     a.shutdown().await;
     sw.drain().await;
     assert_eq!(f.ends.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn goodbye_finishes_before_bye_without_a_model_request() {
+    let (root, f, sw) = setup();
+    f.goodbye.store(true, Ordering::SeqCst);
+    let a = Peer::start(&sw, root.path(), "5550100", false).await;
+    a.answer("goodbye").await;
+    f.until(|| f.has("AI assistant")).await;
+    let mut buf = [0; 512];
+    let (_, dst) = a.rtp.recv_from(&mut buf).await.unwrap();
+    let mut audio = [0u8; 172];
+    audio[0] = 128;
+    a.rtp.send_to(&audio, dst).await.unwrap();
+    a.expect("BYE ").await;
+    a.shutdown().await;
+    sw.drain().await;
+    assert!(f.has("Thank you. Goodbye."));
+    assert_eq!(f.turns.load(Ordering::SeqCst), 0);
+    assert_eq!(f.ends.lock().unwrap()[0], "goodbye");
 }

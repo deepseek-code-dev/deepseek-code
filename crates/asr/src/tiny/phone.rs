@@ -1,12 +1,18 @@
 //! Telephone endpoints need onset immediately (before the first draft), and
 //! must keep advancing VAD while Qwen finishes the previous utterance.
-use super::{Activity, CallLanguage, Finisher, Vad, FRAME, PAUSE, PRE_ROLL, RATE, VAD};
+use super::{Activity, CallLanguage, Finisher, Vad, FRAME, RATE, VAD};
 use crate::{language, Engine};
 use anyhow::{ensure, Context, Result};
 use std::{
     path::Path,
     sync::{atomic::AtomicBool, Arc},
 };
+
+// Overlap the local decoder with the last 256 ms of a 416 ms pause. No
+// speculative text goes to the caller, the session or a remote provider.
+const DRAFT: usize = 5 * FRAME;
+const PAUSE: usize = 13 * FRAME;
+const PRE_ROLL: usize = 10 * FRAME;
 
 pub struct PhoneAsr {
     vad: Vad,
@@ -48,6 +54,8 @@ impl PhoneAsr {
 
 pub enum PhoneEvent {
     Start,
+    Draft(Vec<f32>),
+    Resumed,
     End(Vec<f32>),
 }
 
@@ -68,12 +76,16 @@ impl PhoneSession {
             return Ok(None);
         }
         let speaking = self.activity.speaking;
+        let drafted = self.activity.quiet >= DRAFT;
         let end = self
             .activity
             .ended(&self.models.vad, &self.frame[..FRAME], PAUSE);
         self.audio.extend(self.frame.drain(..FRAME));
-        if end || self.audio.len() >= 30 * RATE {
+        // Never terminate mid-pause at the length cap: first invalidate a
+        // stale draft on resumed speech, or let the normal endpoint fire.
+        if end || (self.audio.len() >= 30 * RATE && !drafted) {
             self.activity.speaking = false;
+            self.activity.quiet = 0;
             return Ok(Some(PhoneEvent::End(std::mem::take(&mut self.audio))));
         }
         if !self.activity.speaking {
@@ -81,6 +93,10 @@ impl PhoneSession {
                 .drain(..self.audio.len().saturating_sub(PRE_ROLL));
         } else if !speaking {
             return Ok(Some(PhoneEvent::Start));
+        } else if self.activity.quiet == DRAFT {
+            return Ok(Some(PhoneEvent::Draft(self.audio.clone())));
+        } else if drafted && self.activity.quiet == 0 {
+            return Ok(Some(PhoneEvent::Resumed));
         }
         Ok(None)
     }

@@ -204,6 +204,12 @@ struct Decode {
     job: JoinHandle<Result<String>>,
 }
 
+fn recognize(model: &Arc<dyn Speech>, lang: &str, audio: Vec<f32>) -> JoinHandle<Result<String>> {
+    let model = model.clone();
+    let lang = lang.to_owned();
+    tokio::spawn(async move { model.recognize(audio, &lang).await })
+}
+
 impl Call {
     fn ms(&self) -> u64 {
         self.started.map_or(0, |t| t.elapsed().as_millis() as u64)
@@ -289,6 +295,8 @@ impl Call {
         let mut playing = None;
         let mut last = 0;
         let mut jobs = VecDeque::<Decode>::new();
+        let mut draft: Option<JoinHandle<Result<String>>> = None;
+        let mut valid_draft = false;
         let mut clock = interval(Duration::from_millis(20));
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let reason = loop {
@@ -363,6 +371,15 @@ impl Call {
                     speaking = true;
                     onset = now;
                 }
+                Some(PhoneEvent::Draft(audio)) => {
+                    // At most one speculative job, even if a caller keeps
+                    // pausing and resuming faster than ASR can process.
+                    if draft.as_ref().is_none_or(JoinHandle::is_finished) && jobs.is_empty() {
+                        draft = Some(recognize(&speech, &lang, audio));
+                        valid_draft = true;
+                    }
+                }
+                Some(PhoneEvent::Resumed) => valid_draft = false,
                 Some(PhoneEvent::End(audio)) => {
                     speaking = false;
                     last = now;
@@ -370,12 +387,15 @@ impl Call {
                     if jobs.len() >= 3 {
                         break "recognition overloaded";
                     }
-                    let model = speech.clone();
-                    let language = lang.clone();
+                    let job = draft
+                        .take()
+                        .filter(|_| valid_draft)
+                        .unwrap_or_else(|| recognize(&speech, &lang, audio));
+                    valid_draft = false;
                     jobs.push_back(Decode {
                         start: onset,
                         end: now,
-                        job: tokio::spawn(async move { model.recognize(audio, &language).await }),
+                        job,
                     });
                 }
                 None => (),
@@ -396,6 +416,7 @@ impl Call {
                         closing = Some("goodbye");
                         reply = Some(Reply::say(speech.clone(), &lang, vec![reply::farewell(zh)]));
                     } else {
+                        self.mark("model_start")?;
                         reply = Some(self.answer(speech.clone()));
                     }
                 }
