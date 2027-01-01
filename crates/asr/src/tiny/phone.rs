@@ -13,6 +13,41 @@ use std::{
 const DRAFT: usize = 5 * FRAME;
 const PAUSE: usize = 13 * FRAME;
 const PRE_ROLL: usize = 10 * FRAME;
+const INTERRUPT: usize = 8 * FRAME;
+
+// A 240 ms sound can intersect nine 32 ms frames, and Silero can stay
+// positive into silence. Count only audible parts of positive frames.
+#[derive(Default)]
+struct Interruption {
+    voiced: usize,
+    quiet: usize,
+}
+
+impl Interruption {
+    fn push(&mut self, frame: &[f32], speech: bool) -> bool {
+        if self.voiced >= INTERRUPT {
+            return false;
+        }
+        for part in frame.chunks_exact(FRAME / 4) {
+            // 8 ms at -54 dBFS (64 RMS in i16), after packet echo suppression.
+            if speech
+                && part.iter().map(|s| s * s).sum::<f32>() >= part.len() as f32 / 512_f32.powi(2)
+            {
+                self.quiet = 0;
+                self.voiced += part.len();
+                if self.voiced >= INTERRUPT {
+                    return true;
+                }
+            } else {
+                self.quiet += part.len();
+                if self.quiet >= 3 * FRAME {
+                    self.voiced = 0;
+                }
+            }
+        }
+        false
+    }
+}
 
 pub struct PhoneAsr {
     vad: Vad,
@@ -37,7 +72,7 @@ impl PhoneAsr {
         PhoneSession {
             models: self.clone(),
             activity: Activity::default(),
-            voiced: 0,
+            interruption: Interruption::default(),
             frame: Vec::with_capacity(FRAME),
             audio: Vec::new(),
         }
@@ -55,7 +90,7 @@ impl PhoneAsr {
 
 pub enum PhoneEvent {
     Start,
-    /// Eight voiced 32 ms frames. The pause before End is not speech.
+    /// 256 ms of audible speech. The pause before End is not speech.
     Sustained,
     Draft(Vec<f32>),
     Resumed,
@@ -65,7 +100,7 @@ pub enum PhoneEvent {
 pub struct PhoneSession {
     models: Arc<PhoneAsr>,
     activity: Activity,
-    voiced: usize,
+    interruption: Interruption,
     frame: Vec<f32>,
     audio: Vec<f32>,
 }
@@ -84,6 +119,13 @@ impl PhoneSession {
         let end = self
             .activity
             .ended(&self.models.vad, &self.frame[..FRAME], PAUSE);
+        if !speaking {
+            self.interruption = Interruption::default();
+        }
+        let sustained = self.activity.speaking
+            && self
+                .interruption
+                .push(&self.frame[..FRAME], self.activity.quiet == 0);
         self.audio.extend(self.frame.drain(..FRAME));
         // Never terminate mid-pause at the length cap: first invalidate a
         // stale draft on resumed speech, or let the normal endpoint fire.
@@ -96,18 +138,13 @@ impl PhoneSession {
             self.audio
                 .drain(..self.audio.len().saturating_sub(PRE_ROLL));
         } else if !speaking {
-            self.voiced = 1;
             return Ok(Some(PhoneEvent::Start));
         } else if self.activity.quiet == DRAFT {
             return Ok(Some(PhoneEvent::Draft(self.audio.clone())));
-        } else if self.activity.quiet == 0 {
-            self.voiced += 1;
-            if self.voiced == 8 {
-                return Ok(Some(PhoneEvent::Sustained));
-            }
-            if drafted {
-                return Ok(Some(PhoneEvent::Resumed));
-            }
+        } else if sustained {
+            return Ok(Some(PhoneEvent::Sustained));
+        } else if self.activity.quiet == 0 && drafted {
+            return Ok(Some(PhoneEvent::Resumed));
         }
         Ok(None)
     }
@@ -119,5 +156,37 @@ impl PhoneSession {
         self.audio.append(&mut self.frame);
         self.activity.speaking = false;
         Some(std::mem::take(&mut self.audio))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_ack_does_not_round_up_to_a_phone_interruption() {
+        for offset in 0..8 {
+            let mut gate = Interruption::default();
+            let mut input = [0.; 12 * FRAME];
+            let start = offset * RATE / 250;
+            input[start..start + 240 * RATE / 1000].fill(0.1);
+            // Even if VAD labels every frame as speech, don't count padding.
+            assert!(!input.chunks_exact(FRAME).any(|f| gate.push(f, true)));
+        }
+    }
+
+    #[test]
+    fn separate_blips_do_not_accumulate_and_long_speech_fires_once() {
+        let mut gate = Interruption::default();
+        let voice = [0.1; FRAME];
+        for _ in 0..5 {
+            assert!(!gate.push(&voice, true));
+        }
+        for _ in 0..3 {
+            assert!(!gate.push(&voice, false));
+        }
+        for n in 1..=16 {
+            assert_eq!(gate.push(&voice, true), n == 8);
+        }
     }
 }
