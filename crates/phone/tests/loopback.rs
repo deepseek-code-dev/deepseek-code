@@ -34,6 +34,7 @@ struct Fake {
     model_cancelled: CancellationToken,
     goodbye: AtomicBool,
     slow_tool: AtomicBool,
+    empty_asr: AtomicBool,
     gate: Notify,
     blocked: AtomicBool,
     changed: Notify,
@@ -192,6 +193,7 @@ impl Listener for Detect {
             1 => PhoneEvent::Start,
             2 => PhoneEvent::Draft(vec![0.]),
             3 => PhoneEvent::Resumed,
+            4 => PhoneEvent::Sustained,
             _ => {
                 self.0 = 0;
                 PhoneEvent::End(vec![1.])
@@ -217,6 +219,9 @@ impl Speech for Voice {
     async fn recognize(&self, audio: Vec<f32>, _: &str) -> Result<String> {
         if audio == [0.] {
             return Ok("Stale draft".into());
+        }
+        if self.0.empty_asr.load(Ordering::SeqCst) {
+            return Ok(String::new());
         }
         Ok(if self.0.goodbye.load(Ordering::SeqCst) {
             "Goodbye!"
@@ -416,6 +421,29 @@ fn setup() -> (tempfile::TempDir, Arc<Fake>, Arc<Switch>) {
     let f = Arc::new(Fake::default());
     let sw = Arc::new(Switch::new(f.clone(), Arc::new(Voice(f.clone()))));
     (root, f, sw)
+}
+
+#[tokio::test]
+async fn empty_interruption_reanswers_without_inventing_a_user_message() {
+    let (root, f, sw) = setup();
+    let a = Peer::start(&sw, root.path(), "5550100", false).await;
+    a.answer("empty").await;
+    f.until(|| f.has("AI assistant")).await;
+    let (_, dst) = a.rtp.recv_from(&mut [0; 512]).await.unwrap();
+    let mut p = [0u8; 172];
+    p[0] = 128;
+    a.rtp.send_to(&p, dst).await.unwrap();
+    f.until(|| f.has("Played!")).await;
+    f.empty_asr.store(true, Ordering::SeqCst);
+    p[4..8].copy_from_slice(&40000u32.to_be_bytes());
+    a.rtp.send_to(&p, dst).await.unwrap();
+    f.until(|| f.has("Second!")).await;
+    a.shutdown().await;
+    sw.drain().await;
+    assert!(f.cancel.load(Ordering::SeqCst));
+    assert!(f.model_cancelled.is_cancelled());
+    assert_eq!(f.history.lock().unwrap().iter().filter(|m| !m.1).count(), 1);
+    assert!(!f.has("Unheard"));
 }
 
 #[tokio::test]

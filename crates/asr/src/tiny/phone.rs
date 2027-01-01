@@ -37,6 +37,7 @@ impl PhoneAsr {
         PhoneSession {
             models: self.clone(),
             activity: Activity::default(),
+            voiced: 0,
             frame: Vec::with_capacity(FRAME),
             audio: Vec::new(),
         }
@@ -54,6 +55,8 @@ impl PhoneAsr {
 
 pub enum PhoneEvent {
     Start,
+    /// Eight voiced 32 ms frames. The pause before End is not speech.
+    Sustained,
     Draft(Vec<f32>),
     Resumed,
     End(Vec<f32>),
@@ -62,6 +65,7 @@ pub enum PhoneEvent {
 pub struct PhoneSession {
     models: Arc<PhoneAsr>,
     activity: Activity,
+    voiced: usize,
     frame: Vec<f32>,
     audio: Vec<f32>,
 }
@@ -92,11 +96,18 @@ impl PhoneSession {
             self.audio
                 .drain(..self.audio.len().saturating_sub(PRE_ROLL));
         } else if !speaking {
+            self.voiced = 1;
             return Ok(Some(PhoneEvent::Start));
         } else if self.activity.quiet == DRAFT {
             return Ok(Some(PhoneEvent::Draft(self.audio.clone())));
-        } else if drafted && self.activity.quiet == 0 {
-            return Ok(Some(PhoneEvent::Resumed));
+        } else if self.activity.quiet == 0 {
+            self.voiced += 1;
+            if self.voiced == 8 {
+                return Ok(Some(PhoneEvent::Sustained));
+            }
+            if drafted {
+                return Ok(Some(PhoneEvent::Resumed));
+            }
         }
         Ok(None)
     }
