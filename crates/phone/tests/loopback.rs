@@ -35,6 +35,9 @@ struct Fake {
     goodbye: AtomicBool,
     slow_tool: AtomicBool,
     empty_asr: AtomicBool,
+    delay_write: AtomicBool,
+    writing: Notify,
+    saved: AtomicBool,
     gate: Notify,
     blocked: AtomicBool,
     changed: Notify,
@@ -131,6 +134,11 @@ impl AgentPort for Fake {
             .boxed())
     }
     async fn append_call_message(&self, id: &str, m: CallMessage) -> ImResult<()> {
+        if self.delay_write.swap(false, Ordering::SeqCst) {
+            self.writing.notify_one();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            self.saved.store(true, Ordering::SeqCst);
+        }
         self.history
             .lock()
             .unwrap()
@@ -421,6 +429,52 @@ fn setup() -> (tempfile::TempDir, Arc<Fake>, Arc<Switch>) {
     let f = Arc::new(Fake::default());
     let sw = Arc::new(Switch::new(f.clone(), Arc::new(Voice(f.clone()))));
     (root, f, sw)
+}
+
+#[tokio::test]
+async fn rtp_continues_while_the_recording_writer_is_stalled() {
+    let (root, f, sw) = setup();
+    f.delay_write.store(true, Ordering::SeqCst);
+    let a = Peer::start(&sw, root.path(), "5550100", true).await;
+    a.answer("stall").await;
+    timeout(Duration::from_secs(3), f.writing.notified())
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    let mut prev = None;
+    let mut worst = Duration::ZERO;
+    for _ in 0..26 {
+        let mut frame = [0; 512];
+        let (len, _) = timeout(Duration::from_secs(1), a.rtp.recv_from(&mut frame))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 172);
+        let stamp = u32::from_be_bytes(frame[4..8].try_into().unwrap());
+        if let Some((old, at)) = prev {
+            assert_eq!(stamp.wrapping_sub(old), 160);
+            worst = worst.max(tokio::time::Instant::now().duration_since(at));
+        }
+        prev = Some((stamp, tokio::time::Instant::now()));
+    }
+    eprintln!(
+        "26 RTP packets in {:?}; worst gap {:?} during 700 ms write stall",
+        start.elapsed(),
+        worst
+    );
+    assert!(!f.saved.load(Ordering::SeqCst));
+    assert!(worst < Duration::from_millis(150));
+    a.shutdown().await;
+    sw.drain().await;
+    assert!(f.saved.load(Ordering::SeqCst) && f.has("AI assistant"));
+    let dir = std::fs::read_dir(root.path().join("5550100/0/calls"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let wav = hound::WavReader::open(dir.join("track-1.wav")).unwrap();
+    assert!(wav.duration() >= 26 * 320);
 }
 
 #[tokio::test]

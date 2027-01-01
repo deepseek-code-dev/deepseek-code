@@ -177,6 +177,16 @@ impl Recording {
         Ok(())
     }
 
+    /// A queued recorder can checkpoint earlier to leave room for in-flight audio.
+    pub fn checkpoint(&mut self) -> ImResult<()> {
+        for wave in self.waves.values_mut() {
+            wave.header()?;
+            wave.file.sync_data()?;
+        }
+        self.log.sync_data()?;
+        Ok(())
+    }
+
     pub fn close_audio(&mut self) -> ImResult<()> {
         for (_, mut wave) in self.waves.drain() {
             wave.header()?;

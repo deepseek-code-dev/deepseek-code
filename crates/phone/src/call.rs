@@ -1,5 +1,6 @@
 use crate::{
     reply::{self, Reply},
+    save::{upsample, Writer},
     sip::{Dial, Handler, Leg},
     speech::{Factory, Playback, Speech},
     Frame, Line, Media, SAMPLES,
@@ -7,10 +8,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use deepseek_code_asr::PhoneEvent;
-use deepseek_code_im::{
-    agent_port::{AgentPort, CallMessage, CallRequest},
-    calls::{Phase, Recording, Segment},
-};
+use deepseek_code_im::agent_port::{AgentPort, CallMessage, CallRequest};
 use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::{
@@ -103,7 +101,7 @@ impl Switch {
                     let _ = dial.session.send(session.clone());
                 }
                 let dir = host.call_directory(&session).await?;
-                let recording = Recording::open(&dir, 512 * 1024 * 1024)?;
+                let recording = Writer::open(dir, host.clone(), session.clone()).await?;
                 let mut call = Call {
                     line,
                     host,
@@ -112,7 +110,6 @@ impl Switch {
                     history: VecDeque::new(),
                     about,
                     started: None,
-                    serial: 0,
                 };
                 let reason = if failed {
                     missed.unwrap_or("busy")
@@ -120,17 +117,25 @@ impl Switch {
                     let control = Control { local, ended };
                     match call.run(factory, ready_tx, connection, control).await {
                         Ok(reason) => reason,
+                        Err(_) if call.recording.stalled() => "recording failed or overloaded",
                         Err(_) => "media or speech unavailable; check dcl phone setup",
                     }
                 };
                 let duration = call.ms();
+                drop(_finished);
+                let saved = call.recording.finish(reason, duration).await;
                 call.host
-                    .call_ended(&call.session, reason, duration / 1000)
+                    .call_ended(
+                        &call.session,
+                        if saved.is_err() {
+                            "recording failed"
+                        } else {
+                            reason
+                        },
+                        duration / 1000,
+                    )
                     .await?;
-                call.recording.line(json!({"duration_ms":duration}))?;
-                call.recording.close_audio()?;
-                call.recording.close(reason)?;
-                Ok::<(), anyhow::Error>(())
+                saved
             };
             if run.await.is_err() {
                 eprintln!("[phone] could not save call");
@@ -180,22 +185,10 @@ struct Call {
     line: Arc<Line>,
     host: Arc<dyn AgentPort>,
     session: String,
-    recording: Recording,
+    recording: Writer,
     history: VecDeque<CallMessage>,
     about: String,
     started: Option<Instant>,
-    serial: u64,
-}
-
-fn upsample(frame: &Frame) -> [i16; 2 * SAMPLES] {
-    std::array::from_fn(|i| {
-        let s = frame[i / 2];
-        if i % 2 == 0 || i / 2 + 1 == SAMPLES {
-            s
-        } else {
-            ((i32::from(s) + i32::from(frame[i / 2 + 1])) / 2) as i16
-        }
-    })
 }
 
 struct Decode {
@@ -251,28 +244,12 @@ impl Call {
             .line(json!({"event":event,"at_ms":self.ms()}))?;
         Ok(())
     }
-    async fn message(&mut self, assistant: bool, text: String, start: u64, end: u64) -> Result<()> {
+    fn message(&mut self, assistant: bool, text: String, start: u64, end: u64) -> Result<()> {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let who = if assistant { "assistant" } else { "caller" };
-        self.serial += 1;
-        self.recording.segment(
-            who,
-            0,
-            who,
-            &Segment {
-                id: self.serial.to_string(),
-                start_ms: start,
-                end_ms: end,
-                phase: Phase::Final,
-                text: text.clone(),
-            },
-        )?;
         let message = CallMessage { assistant, text };
-        self.host
-            .append_call_message(&self.session, message.clone())
-            .await?;
+        self.recording.message(message.clone(), start, end)?;
         if self.history.len() == 32 {
             self.history.pop_front();
         }
@@ -390,8 +367,7 @@ impl Call {
                         break;
                     }
                     Ok(Playback::Played(text)) => {
-                        self.message(true, text, playing.take().unwrap_or(now), now)
-                            .await?;
+                        self.message(true, text, playing.take().unwrap_or(now), now)?;
                         notice = false;
                     }
                     Ok(Playback::Token) => self.mark("first_token")?,
@@ -412,10 +388,8 @@ impl Call {
             }
             let pcm = upsample(&input);
             if self.line.record {
-                self.recording.audio("assistant", now, &upsample(&output))?;
-                if !notice {
-                    self.recording.audio("caller", now, &pcm)?;
-                }
+                self.recording
+                    .audio(now, output, (!notice).then_some(input))?;
             }
             if notice || closing.is_some() {
                 continue;
@@ -481,7 +455,7 @@ impl Call {
                 let mut goodbye = false;
                 if !words.is_empty() && !(decode.overlap && acknowledgment) {
                     goodbye = reply::goodbye(&text);
-                    self.message(false, text, decode.start, decode.end).await?;
+                    self.message(false, text, decode.start, decode.end)?;
                     // Never replace ongoing playout for a short VAD blip.
                     pending_answer = !decode.overlap || interrupted || reply.is_none();
                 }
@@ -509,11 +483,11 @@ impl Call {
         let _ = timeout(Duration::from_secs(4), async {
             for decode in jobs {
                 let text = decode.job.await??;
-                self.message(false, text, decode.start, decode.end).await?;
+                self.message(false, text, decode.start, decode.end)?;
             }
             if let Some(audio) = listener.finish() {
                 let text = speech.recognize(audio, &lang).await?;
-                self.message(false, text, onset, self.ms()).await?;
+                self.message(false, text, onset, self.ms())?;
             }
             Ok::<(), anyhow::Error>(())
         })
