@@ -347,9 +347,15 @@ async function readPage(app, opts = {}) {
 }
 
 async function pageUrl(app, opts) {
+  // A new tab is a page without a web address. Say so once it has settled,
+  // since a page that is just opening has none for a moment either.
+  let bare;
   return await poll(app, opts, 'the page address', tree => {
-    const url = shownPage(tree)?.url;
-    return url ? { value: url } : { reason: 'no page yet' };
+    const page = shownPage(tree);
+    if (page?.url) return { value: page.url };
+    if (!page || page.states?.includes('busy')) { bare = undefined; return { reason: 'no page yet' }; }
+    bare ??= Date.now();
+    return Date.now() - bare >= 600 ? { value: '' } : { reason: 'the page has no web address' };
   });
 }
 

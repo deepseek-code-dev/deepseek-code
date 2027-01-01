@@ -127,6 +127,13 @@ pub struct JobSpec {
     /// lease bounds this capability; detached jobs cannot invent a responder.
     #[serde(default)]
     pub interactive: bool,
+    /// How long the script may run. Jobs of earlier versions have none.
+    #[serde(default = "default_time_limit_ms")]
+    pub time_limit_ms: u64,
+}
+
+fn default_time_limit_ms() -> u64 {
+    crate::tools::toolscript::DEFAULT_TIMEOUT_MS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1242,7 +1249,8 @@ async fn run_script(directory: &Path, spec: &JobSpec, state: &mut JobState) -> R
     directories.extend(roots.session_directories(&spec.session));
     let outcome = crate::tools::path_scope::scope(
         directories,
-        executor.run_toolscript(
+        executor.run_toolscript_within(
+            Duration::from_millis(spec.time_limit_ms),
             &spec.source,
             &spec.args,
             &spec.parent_tool_use_id,
@@ -1823,6 +1831,7 @@ mod j1_tests {
             exposed_tools: None,
             source_sha256: String::new(),
             interactive: false,
+            time_limit_ms: default_time_limit_ms(),
         }
     }
 

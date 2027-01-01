@@ -9,6 +9,20 @@ pub fn is_toolscript(name: &str) -> bool {
     name == NAME
 }
 
+pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 600_000;
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+/// The running time a call asks for.
+pub(crate) fn time_limit_ms(input: &serde_json::Value) -> anyhow::Result<u64> {
+    match input.get("timeout_ms") {
+        None | Some(serde_json::Value::Null) => Ok(DEFAULT_TIMEOUT_MS),
+        Some(value) => value
+            .as_u64()
+            .filter(|ms| (1_000..=MAX_TIMEOUT_MS).contains(ms))
+            .ok_or_else(|| anyhow::anyhow!("timeout_ms must be 1000 to {MAX_TIMEOUT_MS}")),
+    }
+}
+
 pub(super) fn definition() -> super::ToolDefinition {
     super::ToolDefinition {
         summary: Some("Run a bounded JavaScript / lightweight Node-style program (with optional tool calls)".into()),
@@ -30,6 +44,7 @@ that can perform pure JS / data-processing tasks or orchestrate real tools with 
 - Each call runs with the same permissions, hooks, and history records as a direct tool call, and supports \
 sequential, conditional, or `Promise.all` fan-out (mutations still run one at a time). \
 One call's arguments are limited to 256 KiB. The script itself is limited to 64 KiB: load a larger workspace file with `fs.readFileSync`.\n\
+- The whole script, with every call and wait in it, may run for 10 minutes; what it was doing then is cut off. For longer work raise `timeout_ms`, or split it.\n\
 - On desktop, set `run_in_background: true` to return a durable task id immediately; its end notifies you, so do not poll (TaskGet reads output, TaskStop stops it). \
 The script cannot call ToolScript, ToolLoad, Workflow, interactive lifecycle tools, or a managed background Bash, Python, Node or SSH."
             .into(),
@@ -47,6 +62,13 @@ The script cannot call ToolScript, ToolLoad, Workflow, interactive lifecycle too
                 "args": {
                     "type": "object",
                     "description": "JSON value exposed to the script as `args`."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": MAX_TIMEOUT_MS,
+                    "default": DEFAULT_TIMEOUT_MS,
+                    "description": "Time limit for the whole script."
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -73,6 +95,18 @@ mod tests {
         assert!(!description.contains("tools.write"));
         assert!(description.contains("workspace-only"));
         assert!(!description.contains("tools.read_output"));
+    }
+
+    #[test]
+    fn a_script_may_ask_for_up_to_an_hour() {
+        let limit = |input| time_limit_ms(&input);
+        assert_eq!(limit(serde_json::json!({})).unwrap(), DEFAULT_TIMEOUT_MS);
+        let hour = serde_json::json!({"timeout_ms": MAX_TIMEOUT_MS});
+        assert_eq!(limit(hour).unwrap(), MAX_TIMEOUT_MS);
+        for bad in [serde_json::json!(0), (MAX_TIMEOUT_MS + 1).into(), "600000".into()] {
+            assert!(limit(serde_json::json!({"timeout_ms": bad})).is_err());
+        }
+        assert!(definition().description.contains("10 minutes"));
     }
 
     #[test]

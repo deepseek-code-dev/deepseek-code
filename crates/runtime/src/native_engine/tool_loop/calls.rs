@@ -384,6 +384,10 @@ impl ToolLoopExecutor {
         if source.len() > 64 * 1024 {
             return failed("ToolScript source exceeds the 64 KiB limit.".into());
         }
+        let time_limit_ms = match crate::tools::toolscript::time_limit_ms(input) {
+            Ok(limit) => limit,
+            Err(error) => return failed(error.to_string()),
+        };
         let background = input["run_in_background"] == true;
         let mode = self
             .permission_manager
@@ -437,6 +441,7 @@ impl ToolLoopExecutor {
                 .collect(),
             // Foreground and background jobs share this owning frontend.
             interactive: self.permission_host_available,
+            time_limit_ms,
         };
         let mut start = match crate::native_engine::toolscript_job::start_bound_job(
             &root,

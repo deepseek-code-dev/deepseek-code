@@ -862,6 +862,25 @@ async fn live_policy_changes_apply_between_script_calls() {
 }
 
 #[tokio::test]
+async fn a_script_stops_at_the_time_limit_of_its_call() {
+    crate::config::OrchestrationConfig::init_global().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut h = harness(temp.path(), PermissionMode::BypassPermissions);
+    let error = h
+        .executor
+        .run_toolscript_within(
+            Duration::from_millis(1_500),
+            "await new Promise(done => setTimeout(done, 30000)); return 1;",
+            &json!(null),
+            "parent-limit",
+            &Cancellation::new(),
+        )
+        .await
+        .expect_err("the limit must end the script");
+    assert!(error.to_string().contains("1.5s execution time limit"), "{error}");
+}
+
+#[tokio::test]
 async fn script_error_propagates_and_history_keeps_the_terminal_outcome() {
     crate::config::OrchestrationConfig::init_global().unwrap();
     let temp = tempfile::tempdir().unwrap();

@@ -721,6 +721,13 @@ async fn chrome_locators() {
     ))
     .await;
     assert_eq!(left, json!(format!("{base}/done")));
+    // A new tab has no web address, which is an answer and not a wait.
+    let tab = run(&format!(
+        "await app.pressKey('Ctrl+T'); await cua.sleep(500); const at = Date.now(), bare = await app.url(), took = Date.now() - at;
+         await app.goto('{base}/done'); const there = await app.url(); await app.pressKey('Ctrl+W'); return [bare, took < 5000, there]"
+    ))
+    .await;
+    assert_eq!(tab, json!(["", true, format!("{base}/done")]));
     // The user's own Chrome, twice: one window, which is not theirs.
     let own = run(&format!(
         "const a = await cua.openBrowser({{profile:'system', url:'{base}/login'}}); const b = await cua.openBrowser({{profile:'system'}});

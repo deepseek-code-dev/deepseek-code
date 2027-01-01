@@ -81,7 +81,7 @@ impl ToolCallHandler for BridgeHandler {
     }
 }
 
-fn bridge_limits() -> ToolScriptLimits {
+fn bridge_limits(execution_timeout: Duration) -> ToolScriptLimits {
     let concurrency = max_tool_concurrency().clamp(1, 16);
     ToolScriptLimits {
         max_source_bytes: 64 * 1024,
@@ -96,7 +96,7 @@ fn bridge_limits() -> ToolScriptLimits {
         max_call_name_bytes: 128,
         max_boundary_depth: 64,
         max_diagnostic_bytes: 4096,
-        execution_timeout: Duration::from_secs(600),
+        execution_timeout,
         call_timeout: Duration::from_secs(600),
         memory_limit_bytes: 64 * 1024 * 1024,
         max_stack_size_bytes: 1024 * 1024,
@@ -378,9 +378,7 @@ fn failure_code(output: &str) -> &'static str {
 }
 
 impl ToolLoopExecutor {
-    /// Runs one script through the real executor. Internal entry point for the
-    /// engine integration tests and the future model-visible tool; it is not
-    /// registered as a tool by itself.
+    /// Runs one script with the default time limit.
     pub(in crate::native_engine) async fn run_toolscript(
         &mut self,
         source: &str,
@@ -388,7 +386,23 @@ impl ToolLoopExecutor {
         parent_tool_use_id: &str,
         cancellation: &Cancellation,
     ) -> Result<ToolScriptOutcome> {
-        let limits = bridge_limits();
+        let limit = Duration::from_millis(crate::tools::toolscript::DEFAULT_TIMEOUT_MS);
+        self.run_toolscript_within(limit, source, args, parent_tool_use_id, cancellation)
+            .await
+    }
+
+    /// Runs one script through the real executor. Internal entry point for the
+    /// engine integration tests and the future model-visible tool; it is not
+    /// registered as a tool by itself.
+    pub(in crate::native_engine) async fn run_toolscript_within(
+        &mut self,
+        time_limit: Duration,
+        source: &str,
+        args: &Value,
+        parent_tool_use_id: &str,
+        cancellation: &Cancellation,
+    ) -> Result<ToolScriptOutcome> {
+        let limits = bridge_limits(time_limit);
         limits
             .validate()
             .map_err(|error| anyhow!("invalid ToolScript bridge limits: {error}"))?;

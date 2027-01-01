@@ -155,7 +155,7 @@ pub(crate) fn fs_read_op(workspace_root: Option<&Path>, op: &str, raw_path: &str
                 }),
                 Ok(meta) if meta.len() > MAX_READ_FILE_BYTES => json!({
                     "ok": false,
-                    "error": format!("file '{raw_path}' ({} bytes) exceeds the {MAX_READ_FILE_BYTES}-byte fs.readFileSync limit", meta.len())
+                    "error": format!("file '{raw_path}' ({} bytes) exceeds the {MAX_READ_FILE_BYTES}-byte fs.readFileSync limit; use a command for larger files, e.g. tools.bash with sha256sum or head", meta.len())
                 }),
                 Ok(_) => match std::fs::read(&p) {
                     Ok(bytes) => json!({ "ok": true, "value": BASE64_STD.encode(bytes) }),
