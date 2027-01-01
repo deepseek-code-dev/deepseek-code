@@ -9,7 +9,8 @@
 //! - `/effort [level]`    Show or set the reasoning effort for the bound session
 //! - `/permissions [mode]` Show or set the permission mode of the bound session
 //! - `/mode`, `/skills`, `/mcp`, `/tools` Show or change the agent's settings
-//! - `/workspace [path]`  Show or switch the workspace for this chat (`realpath` validated)
+//! - `/projects [number|name]`  List projects or switch this chat to one
+//! - `/workspace [path]`  The same command, also taking any folder (`realpath` validated)
 //! - `/current`           Show current bound session & workspace
 //! - `/cancel` / `/stop`  Cancel the active turn
 //! - `/compact`           Compact context of the bound session
@@ -44,6 +45,7 @@ pub enum RouteOutcome {
 struct NumberedCache {
     sessions: HashMap<String, Vec<SessionSummary>>,
     models: HashMap<String, Vec<(String, String)>>, // (provider_id, model_id)
+    projects: HashMap<String, Vec<PathBuf>>,
 }
 
 pub struct SessionRouter {
@@ -136,7 +138,7 @@ impl SessionRouter {
                     let reply = self.agent.settings_command(workspace, &cmd[1..], arg).await;
                     return Ok(RouteOutcome::Reply(reply.unwrap_or_else(|e| format!("❌ {e}"))));
                 }
-                "/workspace" | "/ws" => {
+                "/projects" | "/project" | "/workspace" | "/ws" => {
                     return Ok(RouteOutcome::Reply(
                         self.cmd_workspace(&conv_key, &owner_scope, arg).await?,
                     ));
@@ -821,21 +823,6 @@ impl SessionRouter {
         owner_scope: &str,
         arg: &str,
     ) -> ImResult<String> {
-        if arg.is_empty() {
-            let current = self
-                .state
-                .get_binding(conv_key)
-                .await
-                .and_then(|b| b.workspace_path)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| t("(not set)", "(未设置)").to_string());
-            return Ok(crate::tf!(
-                "Current workspace: {current}\nUsage: /workspace <absolute path>",
-                "当前工作区：{current}\n用法：/workspace <绝对路径>"
-            ));
-        }
-
-        let canonical = validate_workspace_path(Path::new(arg))?;
         let allowed_roots: Vec<PathBuf> = self
             .state
             .read(|s| {
@@ -846,13 +833,70 @@ impl SessionRouter {
                     .unwrap_or_default()
             })
             .await;
+        let allowed = |path: &Path| {
+            allowed_roots.is_empty()
+                || allowed_roots.iter().any(|root| {
+                    std::fs::canonicalize(root).is_ok_and(|root| path.starts_with(root))
+                })
+        };
+        let (query, page) = split_page(arg);
+        let typed = Path::new(arg);
+        let canonical = if page.is_none() && typed.is_absolute() {
+            validate_workspace_path(typed)?
+        } else {
+            let mut projects = self.projects().await?;
+            projects.retain(|(path, _)| allowed(path));
+            let chosen = if let (Ok(number), None) = (query.parse::<usize>(), page) {
+                // The number belongs to the list this chat saw last.
+                let shown = self.cache.lock().await.projects.get(conv_key).cloned();
+                let paths =
+                    shown.unwrap_or_else(|| projects.iter().map(|(path, _)| path.clone()).collect());
+                let Some(path) = number.checked_sub(1).and_then(|i| paths.get(i)) else {
+                    return Ok(crate::tf!(
+                        "Project number `{query}` is invalid; send /projects to see the list.",
+                        "工程编号 `{query}` 无效，请先发送 /projects 查看列表。"
+                    ));
+                };
+                Some(path.clone())
+            } else {
+                let wanted = query.to_lowercase();
+                let named = |exact: bool| -> Vec<(PathBuf, String)> {
+                    let fits = |name: &str| {
+                        let name = name.to_lowercase();
+                        if exact { name == wanted } else { name.contains(&wanted) }
+                    };
+                    projects
+                        .iter()
+                        .filter(|(path, title)| fits(title) || fits(&folder_name(path)))
+                        .cloned()
+                        .collect()
+                };
+                if !wanted.is_empty() {
+                    let exact = named(true);
+                    projects = if exact.is_empty() { named(false) } else { exact };
+                }
+                match projects.as_slice() {
+                    [(path, _)] if !wanted.is_empty() && page.is_none() => Some(path.clone()),
+                    [] if !wanted.is_empty() => {
+                        return Ok(crate::tf!(
+                            "No project matches `{query}`. Send /projects to see all of them, or /workspace with an absolute path.",
+                            "没有名称包含 `{query}` 的工程。发送 /projects 查看全部，或用 /workspace 加绝对路径。"
+                        ));
+                    }
+                    _ => None,
+                }
+            };
+            let Some(path) = chosen else {
+                let current = self.state.get_binding(conv_key).await.and_then(|b| b.workspace_path);
+                let text = project_list(&projects, current.as_deref(), query, page.unwrap_or(1));
+                let paths = projects.into_iter().map(|(path, _)| path).collect();
+                self.cache.lock().await.projects.insert(conv_key.to_string(), paths);
+                return Ok(text);
+            };
+            validate_workspace_path(&path)?
+        };
         if !allowed_roots.is_empty() {
-            let permitted = allowed_roots.iter().any(|root| {
-                std::fs::canonicalize(root)
-                    .map(|r| canonical.starts_with(r))
-                    .unwrap_or(false)
-            });
-            if !permitted {
+            if !allowed(&canonical) {
                 return Err(ImError::InvalidWorkspace(format!(
                     "path {} is outside this account's allowed workspace roots",
                     canonical.display()
@@ -872,11 +916,44 @@ impl SessionRouter {
         };
         self.state.set_binding(binding).await?;
         Ok(crate::tf!(
-            "✅ Switched workspace to `{}` and created session {}",
-            "✅ 已切换工作区至 `{}` 并新建会话 {}",
+            "✅ Switched to `{}` with new session {}. Send /resume to continue an earlier session there.",
+            "✅ 已切换到 `{}`，并新建会话 {}。发送 /resume 可继续这里以前的会话。",
             canonical.display(),
             short_id(&created.session_id)
         ))
+    }
+
+    /// Every project folder that still exists, the one used last first. Folders
+    /// made for one task, in the temporary or a hidden directory, are left out.
+    async fn projects(&self) -> ImResult<Vec<(PathBuf, String)>> {
+        let mut found: HashMap<PathBuf, (String, Option<chrono::DateTime<Utc>>)> = HashMap::new();
+        let temporary = std::env::temp_dir();
+        let temporary = temporary.canonicalize().unwrap_or(temporary);
+        let mut add = |path: &Path, title: Option<String>, used: Option<chrono::DateTime<Utc>>| {
+            let hidden = path
+                .components()
+                .any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
+            let Ok(path) = path.canonicalize() else { return };
+            if hidden || !path.is_dir() || path.starts_with(&temporary) || path.parent().is_none() {
+                return;
+            }
+            let entry = found.entry(path.clone()).or_insert_with(|| (folder_name(&path), None));
+            if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                entry.0 = title;
+            }
+            entry.1 = entry.1.max(used);
+        };
+        for project in self.agent.list_workspaces().await? {
+            add(&project.path, Some(project.title), None);
+        }
+        for session in self.agent.list_sessions(None).await? {
+            if let Some(path) = &session.workspace_path {
+                add(path, None, Some(session.updated_at));
+            }
+        }
+        let mut list: Vec<_> = found.into_iter().collect();
+        list.sort_by(|(a, (_, used_a)), (b, (_, used_b))| used_b.cmp(used_a).then_with(|| a.cmp(b)));
+        Ok(list.into_iter().map(|(path, (title, _))| (path, title)).collect())
     }
 
     async fn cmd_cancel(&self, conv_key: &str) -> ImResult<String> {
@@ -901,40 +978,21 @@ impl SessionRouter {
         conv_key: &str,
         arg: &str,
     ) -> ImResult<String> {
-        let trimmed = arg.trim();
-        let auto_continue = match trimmed {
-            "" => false,
-            "--continue" | "continue" => true,
-            _ => {
-                return Ok(t(
-                    "Usage: /restart [--continue]",
-                    "用法：/restart [--continue]",
-                )
-                .to_string());
-            }
-        };
+        if !arg.trim().is_empty() {
+            return Ok(t("Usage: /restart", "用法：/restart").to_string());
+        }
         let binding = self.state.get_binding(conv_key).await;
         let req = ImRestartRequest {
             target: target.clone(),
             session_id: binding.as_ref().map(|b| b.session_id.clone()),
             workspace_path: binding.and_then(|b| b.workspace_path),
-            auto_continue,
+            auto_continue: false,
             reason: None,
         };
         match self.agent.request_restart(req).await? {
-            RestartSupport::Scheduled => Ok(if auto_continue {
-                t(
-                    "🔄 Restarting `dcl im run`… will automatically continue this session once back online.",
-                    "🔄 正在重启 `dcl im run`，重启完成后将自动继续当前会话…",
-                )
-                .to_string()
-            } else {
-                t(
-                    "🔄 Restarting `dcl im run`…",
-                    "🔄 正在重启 `dcl im run`…",
-                )
-                .to_string()
-            }),
+            RestartSupport::Scheduled => {
+                Ok(t("🔄 Restarting `dcl im run`…", "🔄 正在重启 `dcl im run`…").to_string())
+            }
             RestartSupport::Unsupported(msg) => Ok(msg),
         }
     }
@@ -951,10 +1009,10 @@ const PERMISSION_MODES: [(&str, &str, &str); 6] = [
 ];
 
 /// Commands a mistyped one is compared with.
-const COMMANDS: [&str; 20] = [
+const COMMANDS: [&str; 21] = [
     "/help", "/current", "/status", "/new", "/list", "/switch", "/resume", "/model", "/effort",
-    "/permissions", "/mode", "/skills", "/mcp", "/tools", "/workspace", "/compact", "/restart",
-    "/cancel", "/stop", "/start",
+    "/permissions", "/mode", "/skills", "/mcp", "/tools", "/projects", "/workspace", "/compact",
+    "/restart", "/cancel", "/stop", "/start",
 ];
 
 /// Whether one letter was added, left out, changed, or swapped with the next.
@@ -1002,6 +1060,47 @@ pub fn validate_workspace_path(path: &Path) -> ImResult<PathBuf> {
 
 /// Models per `/model` message; more than this is hard to read on a phone.
 const MODELS_PER_PAGE: usize = 20;
+const PROJECTS_PER_PAGE: usize = 20;
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn project_list(
+    projects: &[(PathBuf, String)],
+    current: Option<&Path>,
+    query: &str,
+    page: usize,
+) -> String {
+    if projects.is_empty() {
+        return t(
+            "No projects yet. Send /workspace with the absolute path of a folder.",
+            "还没有工程。发送 /workspace 加目录的绝对路径即可开始。",
+        )
+        .to_string();
+    }
+    let pages = projects.len().div_ceil(PROJECTS_PER_PAGE);
+    let page = page.clamp(1, pages);
+    let mut out = crate::tf!("Projects ({}):", "工程（{} 个）：", projects.len());
+    for (i, (path, title)) in
+        projects.iter().enumerate().skip((page - 1) * PROJECTS_PER_PAGE).take(PROJECTS_PER_PAGE)
+    {
+        let mark = if current == Some(path) { " *" } else { "" };
+        out.push_str(&format!("\n{}. {title}{mark}\n    {}", i + 1, path.display()));
+    }
+    if let Some(current) = current.filter(|c| !projects.iter().any(|(path, _)| path == c)) {
+        out.push_str(&crate::tf!("\nNow in: {}", "\n当前目录：{}", current.display()));
+    }
+    out.push_str(t(
+        "\n\nSwitch: /projects <number or name>, or /workspace <absolute path>",
+        "\n\n切换：/projects <编号或名称>，或 /workspace <绝对路径>",
+    ));
+    if page < pages {
+        let more = format!("/projects {query} page {}", page + 1).replace("  ", " ");
+        out.push_str(&crate::tf!("\nMore: {more}", "\n下一页：{more}"));
+    }
+    out
+}
 
 /// Split a trailing `page N` (or `第N页`) off a `/model` argument.
 fn split_page(arg: &str) -> (&str, Option<usize>) {
@@ -1135,10 +1234,11 @@ fn help_text_in(chinese: bool) -> String {
             "/skills [name] [state] Show or set skills",
             "/mcp [name] [state] Show or set MCP servers",
             "/tools [name] [state] Show or set built-in tools",
-            "/workspace <path>  Switch workspace",
+            "/projects [number|name] List or switch projects",
+            "/workspace <path>  Work in another folder",
             "/current           Show current session",
             "/compact           Compact context",
-            "/restart [--continue] Restart (optional auto-continue)",
+            "/restart           Restart the IM service",
             "/cancel            Stop the current reply",
             "/help              Show this help",
         ]
@@ -1156,10 +1256,11 @@ fn help_text_in(chinese: bool) -> String {
         "/skills [名称] [状态] 查看或设置技能",
         "/mcp [名称] [状态] 查看或设置 MCP 服务器",
         "/tools [名称] [状态] 查看或设置内置工具",
-        "/workspace <路径> 切换工作区",
+        "/projects [编号|名称] 查看或切换工程",
+        "/workspace <路径> 切换到其他目录",
         "/current         查看当前会话",
         "/compact         压缩上下文",
-        "/restart [--continue] 重启（可自动继续当前会话）",
+        "/restart         重启 IM 服务",
         "/cancel          停止当前生成",
         "/help            显示帮助",
     ]
@@ -1625,7 +1726,7 @@ mod tests {
         let RouteOutcome::Reply(usage) = router.route(&user, "/restart --bogus", false).await.unwrap() else {
             panic!("expected reply");
         };
-        assert!(usage.contains("/restart [--continue]"), "{usage}");
+        assert!(usage.ends_with("/restart"), "{usage}");
 
         // Default AgentPort implementation (Desktop/server/non-`dcl im run`) returns Unsupported.
         let RouteOutcome::Reply(unsupported) = router.route(&user, "/restart", false).await.unwrap() else {
@@ -1633,9 +1734,78 @@ mod tests {
         };
         assert!(unsupported.contains("dcl im run"), "{unsupported}");
 
-        let RouteOutcome::Reply(unsupported_cont) = router.route(&user, "/restart --continue", false).await.unwrap() else {
+        let RouteOutcome::Reply(removed) = router.route(&user, "/restart --continue", false).await.unwrap() else {
             panic!("expected reply");
         };
-        assert!(unsupported_cont.contains("dcl im run"), "{unsupported_cont}");
+        assert_eq!(removed, usage);
+    }
+
+    #[tokio::test]
+    async fn projects_are_listed_by_last_use_and_switched_by_number_or_name() {
+        // Not in the temporary directory: projects there are left out.
+        let root = tempfile::Builder::new().prefix("projects").tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let base = root.path().canonicalize().unwrap();
+        for name in ["shop", "shop-app", "web", ".hidden"] {
+            std::fs::create_dir(base.join(name)).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(ImStateStore::open(dir.path().join("state.json")).unwrap());
+        let agent = Arc::new(MockAgent::default());
+        for (id, path, age) in [
+            ("a", base.join("web"), 3),
+            ("b", base.join("shop"), 2),
+            ("c", base.join("shop-app"), 1),
+            ("d", base.join("shop"), 9),
+            ("e", base.join("deleted"), 0),
+            ("f", base.join(".hidden"), 0),
+            ("g", dir.path().to_path_buf(), 0),
+        ] {
+            agent.sessions.lock().await.push(SessionSummary {
+                session_id: id.into(),
+                title: id.into(),
+                workspace_path: Some(path),
+                updated_at: Utc::now() - chrono::Duration::hours(age),
+                archived: false,
+            });
+        }
+        let router = SessionRouter::new(agent, state.clone());
+        let user = ChatTarget {
+            channel_id: "qq".into(),
+            account_id: "bot-a".into(),
+            chat_id: "user-a".into(),
+            thread_id: None,
+        };
+        let ask = |text: &'static str| {
+            let (router, user) = (&router, &user);
+            async move {
+                match router.route(user, text, false).await.unwrap() {
+                    RouteOutcome::Reply(text) => text,
+                    _ => panic!("expected reply"),
+                }
+            }
+        };
+        let bound = || async {
+            let binding = state.get_binding(&user.conversation_key()).await.unwrap();
+            folder_name(&binding.workspace_path.unwrap())
+        };
+        let list = ask("/projects").await;
+        let names: Vec<_> = list.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).collect();
+        assert_eq!(names, ["1. shop-app", "2. shop", "3. web"], "{list}");
+        ask("/projects 3").await;
+        assert_eq!(bound().await, "web");
+        assert!(ask("/workspace").await.contains("web *"));
+        // An exact name wins over one that only contains it.
+        ask("/projects SHOP").await;
+        assert_eq!(bound().await, "shop");
+        // Several matches are listed, and their numbers then count.
+        let some = ask("/projects sho").await;
+        assert!(some.contains("2.") && !some.contains("3."), "{some}");
+        ask("/projects 2").await;
+        assert!(bound().await.starts_with("shop"));
+        for wrong in ["/projects 9", "/projects nothing"] {
+            let before = bound().await;
+            ask(wrong).await;
+            assert_eq!(bound().await, before, "{wrong}");
+        }
     }
 }

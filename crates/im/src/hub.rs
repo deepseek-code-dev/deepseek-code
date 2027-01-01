@@ -496,6 +496,9 @@ impl ImHub {
             return self.calls.command(self, ch, &msg).await;
         }
         if !files.is_empty() {
+            if let Some(notice) = crate::inbound::slow_notice(&files) {
+                let _ = self.send_and_cache(&ch, &msg.target, OutboundMessage::text(notice)).await;
+            }
             if let Some(warning) = self.inbox.receive(&self.state, &mut msg, files).await {
                 if self.send_and_cache(&ch, &msg.target, OutboundMessage::text(warning)).await.is_err() {
                     tracing::warn!(module = "IM_Hub", "Could not send attachment failure notice");

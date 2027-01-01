@@ -295,7 +295,7 @@ async fn download_timeout_is_reported_without_remote_details() {
             .unwrap()
             .unwrap();
         tokio::time::pause();
-        tokio::time::advance(FILE_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
     });
     let notice = notice.unwrap();
     assert!(notice.contains("超时") && !notice.contains("SECRET"));
@@ -319,4 +319,17 @@ async fn a_link_cannot_redirect_the_download_directory() {
     assert!(notice.contains("无法保存"));
     assert!(msg.attachments.is_empty());
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn only_large_files_that_will_be_fetched_are_announced() {
+    let sized = |size| {
+        let mut file = remote(Source::Qq(String::new()));
+        file.size = size;
+        file
+    };
+    for quiet in [vec![], vec![sized(None)], vec![sized(Some(SLOW_SIZE))], vec![sized(Some(FILE_LIMIT + 1))]] {
+        assert!(slow_notice(&quiet).is_none());
+    }
+    assert!(slow_notice(&[sized(Some(SLOW_SIZE)), sized(Some(1))]).unwrap().contains("21 MiB"));
 }

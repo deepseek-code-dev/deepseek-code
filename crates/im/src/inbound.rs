@@ -9,16 +9,20 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) const MAX_FILES: usize = 10;
-const FILE_LIMIT: u64 = 20 * 1024 * 1024;
-const BATCH_LIMIT: u64 = 50 * 1024 * 1024;
-const FILE_TIMEOUT: Duration = Duration::from_secs(30);
-const BATCH_TIMEOUT: Duration = Duration::from_secs(90);
+const FILE_LIMIT: u64 = 200 * 1024 * 1024;
+const BATCH_LIMIT: u64 = 500 * 1024 * 1024;
+/// A download may take long, but not stand still.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const BATCH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// Files worth telling the sender about, as nothing else happens meanwhile.
+const SLOW_SIZE: u64 = 20 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) enum Source {
@@ -73,6 +77,16 @@ impl RemoteFile {
     }
 }
 
+/// A note to send before files that take a while to fetch.
+pub(crate) fn slow_notice(files: &[RemoteFile]) -> Option<String> {
+    let fits = |size: &u64| *size <= FILE_LIMIT;
+    let size: u64 = files.iter().filter_map(|file| file.size).filter(fits).sum();
+    (size > SLOW_SIZE).then(|| {
+        let mib = size.div_ceil(1024 * 1024);
+        crate::tf!("📥 Receiving {mib} MiB…", "📥 正在接收附件（{mib} MiB）…")
+    })
+}
+
 /// Also used by WeChat. Treat both path separators as separators on every OS.
 pub(crate) fn sanitize_filename(name: &str) -> String {
     let base = name
@@ -102,6 +116,7 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
 #[derive(Debug, PartialEq)]
 enum Failure {
     TooLarge,
+    TelegramLimit,
     Expired,
     Refused,
     SlackAccess,
@@ -115,8 +130,12 @@ impl Failure {
     fn reason(&self) -> &'static str {
         match self {
             Self::TooLarge => t(
-                "too large (20 MiB/file, 50 MiB total)",
-                "过大（单个 20 MiB，合计 50 MiB）",
+                "too large (200 MiB/file, 500 MiB total); send a download link or split it",
+                "过大（单个 200 MiB，合计 500 MiB），请发送下载链接或分卷",
+            ),
+            Self::TelegramLimit => t(
+                "Telegram lets bots download at most 20 MB; send a download link or split it",
+                "过大，Telegram 只允许机器人下载 20 MB 以内的文件，请发送下载链接或分卷",
             ),
             Self::Expired => t(
                 "missing or expired; resend it",
@@ -279,7 +298,7 @@ impl Inbox {
                         .as_str()
                         .is_some_and(|s| s.contains("too big")) =>
                 {
-                    Failure::TooLarge
+                    Failure::TelegramLimit
                 }
                 Some(400 | 404) => Failure::Expired,
                 _ => Failure::Refused,
@@ -428,7 +447,11 @@ impl Inbox {
             .into_parts();
         let mut out = tokio::fs::File::from_std(handle);
         let mut received = 0;
-        while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Interrupted)? {
+        while let Some(chunk) = timeout(IDLE_TIMEOUT, response.chunk())
+            .await
+            .map_err(|_| Failure::TimedOut)?
+            .map_err(|_| Failure::Interrupted)?
+        {
             received += chunk.len() as u64;
             *remaining = remaining.saturating_sub(chunk.len() as u64);
             if received > limit {
@@ -508,7 +531,11 @@ fn qq_url(raw: &str) -> Result<Url> {
 }
 
 async fn send(request: RequestBuilder) -> Result<Response> {
-    check_status(request.send().await.map_err(|_| Failure::Interrupted)?)
+    let response = timeout(IDLE_TIMEOUT, request.send())
+        .await
+        .map_err(|_| Failure::TimedOut)?
+        .map_err(|_| Failure::Interrupted)?;
+    check_status(response)
 }
 
 fn check_status(response: Response) -> Result<Response> {
