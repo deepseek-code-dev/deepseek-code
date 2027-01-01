@@ -676,5 +676,27 @@ impl FileOperations {
     }
 }
 
+/// Bytes this user can still write on the disk that holds `path`.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let stats = rustix::fs::statvfs(path).ok()?;
+        Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+    }
+    #[cfg(windows)]
+    {
+        use windows::{core::HSTRING, Win32::Storage::FileSystem::GetDiskFreeSpaceExW};
+        let mut free = 0;
+        // SAFETY: the path is NUL-terminated and `free` is writable.
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(path), Some(&mut free), None, None) }.ok()?;
+        Some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests;

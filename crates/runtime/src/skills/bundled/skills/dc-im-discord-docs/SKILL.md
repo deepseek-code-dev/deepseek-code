@@ -19,4 +19,4 @@ description: 配置 dcl im 内置 Discord 机器人、Gateway 与最小权限，
 
 `ImNotify({"action":"send","channel":"discord","account_id":"11","chat_id":"22","thread_id":"33","text":"报告","file_path":"./report.zip"})`
 
-纯文字去掉 `file_path`。一次上传一张图片或一个文件，最多 10 MiB。接收每条最多 10 件、每件 20 MiB、总计 50 MiB；先准入再下载。不要分享签名下载链接。
+纯文字去掉 `file_path`。一次上传一张图片或一个文件，最多 10 MiB。接收每条最多 10 件、大小不限，磁盘空间不足时拒收；先准入再下载。不要分享签名下载链接。

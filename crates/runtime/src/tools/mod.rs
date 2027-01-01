@@ -1772,7 +1772,7 @@ fn search_results_follow_domain_filters() {
     assert_eq!(urls(serde_json::json!({})).len(), 4);
 }
 
-/// Saved results and installed skills can be read without making their
+/// Saved results, files sent in chats and installed skills can be read without making their
 /// folders writable roots.
 fn saved_tool_output_path(path: &Path) -> Option<PathBuf> {
     if crate::runtime::confined_workspace().is_some() {
@@ -1785,6 +1785,7 @@ fn saved_tool_output_path(path: &Path) -> Option<PathBuf> {
     let target = path.canonicalize().ok()?;
     // Anchor at the real data directory so a symlink cannot redirect the grant.
     (target.starts_with(data.join("cache/tool-outputs"))
+        || target.starts_with(data.join("data/im-attachments"))
         || crate::large_paste::is_attachment(&data, &target)
         || in_installed_skill(&data, path, &target))
         .then_some(target)

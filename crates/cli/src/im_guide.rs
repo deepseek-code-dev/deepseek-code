@@ -199,16 +199,16 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
     let mut text = steps.to_string();
     if matches!(channel, "telegram" | "slack" | "discord" | "qq") {
         text.push_str(t(
-            "\n  Incoming attachments: optional text, first 10 files, 200 MiB each, 500 MiB total
-  (Telegram: 20 MB each).
+            "\n  Incoming attachments: optional text, first 10 files, any size that fits
+  on the disk (Telegram: 20 MB each).
   Downloads start after allowed_senders and mention checks. Redirects are refused.
   Limits and failures are reported. Text is kept, not run as a slash command.
-  Saved under <data-dir>/cache/tool-outputs/im-inbound. Images depend on vision/OCR
+  Saved under <data-dir>/data/im-attachments. Images depend on vision/OCR
   and input budget. Audio uses native model support or configured dcl voice-config
   transcription, otherwise just a path. Videos and other files get paths only.",
-            "\n  接收附件：可带或不带文字，每批取前 10 个，单件最多 200 MiB，合计最多 500 MiB（Telegram 单件 20 MB）。
+            "\n  接收附件：可带或不带文字，每批取前 10 个，大小不限，磁盘空间不足时拒收（Telegram 单件 20 MB）。
   先检查 allowed_senders 和群聊提及，再下载，不跟随跳转。超限或失败会提示，文字保留且不执行斜线指令。
-  保存到 <数据目录>/cache/tool-outputs/im-inbound。图片按视觉/OCR 能力和输入预算处理。
+  保存到 <数据目录>/data/im-attachments。图片按视觉/OCR 能力和输入预算处理。
   音频用模型原生能力或已配置的 dcl voice-config 转写服务，否则只提供路径。视频和其他文件只提供路径。",
         ));
     }

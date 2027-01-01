@@ -57,8 +57,7 @@ pub async fn admit_input(
         let mut budget = crate::runtime::MAX_IMAGE_BYTES;
         let inbox = db.data_dir().canonicalize().ok().map(|root| {
             crate::data_layout::DataLayout::from_root(&root)
-                .tool_outputs()
-                .join("im-inbound")
+                .im_attachments()
         });
         for file in &input.attachments {
             display.push_str(&format!(

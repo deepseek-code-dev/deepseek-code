@@ -9,12 +9,13 @@
 //! - `/effort [level]`    Show or set the reasoning effort for the bound session
 //! - `/permissions [mode]` Show or set the permission mode of the bound session
 //! - `/mode`, `/skills`, `/mcp`, `/tools` Show or change the agent's settings
-//! - `/projects [number|name]`  List projects or switch this chat to one
-//! - `/workspace [path]`  The same command, also taking any folder (`realpath` validated)
+//! - `/projects [number|name|path]`  List projects or switch this chat to one
+//!   (`/workspace` is its old name)
 //! - `/current`           Show current bound session & workspace
 //! - `/cancel` / `/stop`  Cancel the active turn
 //! - `/compact`           Compact context of the bound session
 
+use crate::projects::{self, Project};
 use crate::i18n::t;
 use crate::agent_port::{
     AgentPort, ImRestartRequest, ModelCatalog, ModelInfo, ModelSelection, PromptMode, RestartSupport, SessionSummary,
@@ -845,12 +846,12 @@ impl SessionRouter {
             validate_workspace_path(typed)?
         } else {
             let mut projects = self.projects().await?;
-            projects.retain(|(path, _)| allowed(path));
+            projects.retain(|project| allowed(&project.path));
             let chosen = if let (Ok(number), None) = (query.parse::<usize>(), page) {
                 // The number belongs to the list this chat saw last.
                 let shown = self.cache.lock().await.projects.get(conv_key).cloned();
                 let paths =
-                    shown.unwrap_or_else(|| projects.iter().map(|(path, _)| path.clone()).collect());
+                    shown.unwrap_or_else(|| projects.iter().map(|p| p.path.clone()).collect());
                 let Some(path) = number.checked_sub(1).and_then(|i| paths.get(i)) else {
                     return Ok(crate::tf!(
                         "Project number `{query}` is invalid; send /projects to see the list.",
@@ -859,28 +860,15 @@ impl SessionRouter {
                 };
                 Some(path.clone())
             } else {
-                let wanted = query.to_lowercase();
-                let named = |exact: bool| -> Vec<(PathBuf, String)> {
-                    let fits = |name: &str| {
-                        let name = name.to_lowercase();
-                        if exact { name == wanted } else { name.contains(&wanted) }
-                    };
-                    projects
-                        .iter()
-                        .filter(|(path, title)| fits(title) || fits(&folder_name(path)))
-                        .cloned()
-                        .collect()
-                };
-                if !wanted.is_empty() {
-                    let exact = named(true);
-                    projects = if exact.is_empty() { named(false) } else { exact };
+                if !query.is_empty() {
+                    projects = projects::matching(&projects, query);
                 }
                 match projects.as_slice() {
-                    [(path, _)] if !wanted.is_empty() && page.is_none() => Some(path.clone()),
-                    [] if !wanted.is_empty() => {
+                    [project] if !query.is_empty() && page.is_none() => Some(project.path.clone()),
+                    [] if !query.is_empty() => {
                         return Ok(crate::tf!(
-                            "No project matches `{query}`. Send /projects to see all of them, or /workspace with an absolute path.",
-                            "没有名称包含 `{query}` 的工程。发送 /projects 查看全部，或用 /workspace 加绝对路径。"
+                            "No project matches `{query}`. Send /projects to see all of them, or add the absolute path of a folder.",
+                            "没有名称包含 `{query}` 的工程。发送 /projects 查看全部，或在后面写目录的绝对路径。"
                         ));
                     }
                     _ => None,
@@ -889,7 +877,7 @@ impl SessionRouter {
             let Some(path) = chosen else {
                 let current = self.state.get_binding(conv_key).await.and_then(|b| b.workspace_path);
                 let text = project_list(&projects, current.as_deref(), query, page.unwrap_or(1));
-                let paths = projects.into_iter().map(|(path, _)| path).collect();
+                let paths = projects.into_iter().map(|p| p.path).collect();
                 self.cache.lock().await.projects.insert(conv_key.to_string(), paths);
                 return Ok(text);
             };
@@ -923,37 +911,14 @@ impl SessionRouter {
         ))
     }
 
-    /// Every project folder that still exists, the one used last first. Folders
-    /// made for one task, in the temporary or a hidden directory, are left out.
-    async fn projects(&self) -> ImResult<Vec<(PathBuf, String)>> {
-        let mut found: HashMap<PathBuf, (String, Option<chrono::DateTime<Utc>>)> = HashMap::new();
-        let temporary = std::env::temp_dir();
-        let temporary = temporary.canonicalize().unwrap_or(temporary);
-        let mut add = |path: &Path, title: Option<String>, used: Option<chrono::DateTime<Utc>>| {
-            let hidden = path
-                .components()
-                .any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
-            let Ok(path) = path.canonicalize() else { return };
-            if hidden || !path.is_dir() || path.starts_with(&temporary) || path.parent().is_none() {
-                return;
-            }
-            let entry = found.entry(path.clone()).or_insert_with(|| (folder_name(&path), None));
-            if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
-                entry.0 = title;
-            }
-            entry.1 = entry.1.max(used);
-        };
-        for project in self.agent.list_workspaces().await? {
-            add(&project.path, Some(project.title), None);
-        }
-        for session in self.agent.list_sessions(None).await? {
-            if let Some(path) = &session.workspace_path {
-                add(path, None, Some(session.updated_at));
-            }
-        }
-        let mut list: Vec<_> = found.into_iter().collect();
-        list.sort_by(|(a, (_, used_a)), (b, (_, used_b))| used_b.cmp(used_a).then_with(|| a.cmp(b)));
-        Ok(list.into_iter().map(|(path, (title, _))| (path, title)).collect())
+    async fn projects(&self) -> ImResult<Vec<Project>> {
+        let saved = self.agent.list_workspaces().await?;
+        let sessions = self.agent.list_sessions(None).await?;
+        let saved = saved.into_iter().map(|p| (p.path, Some(p.title), None));
+        let used = sessions
+            .into_iter()
+            .filter_map(|s| Some((s.workspace_path?, None, Some(s.updated_at))));
+        Ok(projects::collect(saved.chain(used)))
     }
 
     async fn cmd_cancel(&self, conv_key: &str) -> ImResult<String> {
@@ -1062,38 +1027,34 @@ pub fn validate_workspace_path(path: &Path) -> ImResult<PathBuf> {
 const MODELS_PER_PAGE: usize = 20;
 const PROJECTS_PER_PAGE: usize = 20;
 
-fn folder_name(path: &Path) -> String {
-    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 fn project_list(
-    projects: &[(PathBuf, String)],
+    projects: &[Project],
     current: Option<&Path>,
     query: &str,
     page: usize,
 ) -> String {
     if projects.is_empty() {
         return t(
-            "No projects yet. Send /workspace with the absolute path of a folder.",
-            "还没有工程。发送 /workspace 加目录的绝对路径即可开始。",
+            "No projects yet. Send /projects with the absolute path of a folder.",
+            "还没有工程。发送 /projects 加目录的绝对路径即可开始。",
         )
         .to_string();
     }
     let pages = projects.len().div_ceil(PROJECTS_PER_PAGE);
     let page = page.clamp(1, pages);
     let mut out = crate::tf!("Projects ({}):", "工程（{} 个）：", projects.len());
-    for (i, (path, title)) in
+    for (i, Project { path, title, .. }) in
         projects.iter().enumerate().skip((page - 1) * PROJECTS_PER_PAGE).take(PROJECTS_PER_PAGE)
     {
         let mark = if current == Some(path) { " *" } else { "" };
         out.push_str(&format!("\n{}. {title}{mark}\n    {}", i + 1, path.display()));
     }
-    if let Some(current) = current.filter(|c| !projects.iter().any(|(path, _)| path == c)) {
+    if let Some(current) = current.filter(|c| !projects.iter().any(|p| p.path == *c)) {
         out.push_str(&crate::tf!("\nNow in: {}", "\n当前目录：{}", current.display()));
     }
     out.push_str(t(
-        "\n\nSwitch: /projects <number or name>, or /workspace <absolute path>",
-        "\n\n切换：/projects <编号或名称>，或 /workspace <绝对路径>",
+        "\n\nSwitch: /projects <number, name or absolute path>",
+        "\n\n切换：/projects <编号、名称或绝对路径>",
     ));
     if page < pages {
         let more = format!("/projects {query} page {}", page + 1).replace("  ", " ");
@@ -1234,8 +1195,7 @@ fn help_text_in(chinese: bool) -> String {
             "/skills [name] [state] Show or set skills",
             "/mcp [name] [state] Show or set MCP servers",
             "/tools [name] [state] Show or set built-in tools",
-            "/projects [number|name] List or switch projects",
-            "/workspace <path>  Work in another folder",
+            "/projects [number|name|path] List or switch projects",
             "/current           Show current session",
             "/compact           Compact context",
             "/restart           Restart the IM service",
@@ -1256,8 +1216,7 @@ fn help_text_in(chinese: bool) -> String {
         "/skills [名称] [状态] 查看或设置技能",
         "/mcp [名称] [状态] 查看或设置 MCP 服务器",
         "/tools [名称] [状态] 查看或设置内置工具",
-        "/projects [编号|名称] 查看或切换工程",
-        "/workspace <路径> 切换到其他目录",
+        "/projects [编号|名称|路径] 查看或切换工程",
         "/current         查看当前会话",
         "/compact         压缩上下文",
         "/restart         重启 IM 服务",
@@ -1786,7 +1745,7 @@ mod tests {
         };
         let bound = || async {
             let binding = state.get_binding(&user.conversation_key()).await.unwrap();
-            folder_name(&binding.workspace_path.unwrap())
+            projects::folder_name(&binding.workspace_path.unwrap())
         };
         let list = ask("/projects").await;
         let names: Vec<_> = list.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).collect();

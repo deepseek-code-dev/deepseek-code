@@ -524,6 +524,7 @@ pub async fn handle(
             session.ensure_writable_workspace("/project")?;
             crate::project_panel::run(&session.selected_session()?, &session.workspace)?;
         }
+        "/projects" => crate::projects::run(argument, paths, session).await?,
         "/list-dir" => {
             ensure!(argument.is_empty(), "Usage: /list-dir");
             let workspace = session

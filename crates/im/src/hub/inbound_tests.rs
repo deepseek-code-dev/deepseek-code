@@ -121,7 +121,7 @@ async fn discord_gates_files_and_buttons_by_sender_and_conversation() {
         })
         .await
         .unwrap();
-    let mut inbox = Inbox::new(dir.path().into());
+    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
     inbox.mock_origin = Some(base.parse().unwrap());
     let agent = Arc::new(Capture::default());
     let hub = ImHub::with_inbox(agent.clone(), state.clone(), inbox);
@@ -250,7 +250,7 @@ async fn gate_precedes_metadata_and_download_and_failed_captions_are_not_command
         })
         .await
         .unwrap();
-    let mut inbox = Inbox::new(dir.path().into());
+    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
     inbox.mock_origin = Some(base.parse().unwrap());
     let agent = Arc::new(Capture::default());
     let hub = ImHub::with_inbox(agent.clone(), state.clone(), inbox);
@@ -278,7 +278,7 @@ async fn gate_precedes_metadata_and_download_and_failed_captions_are_not_command
         .await;
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     assert!(replies.lock().await.is_empty());
-    assert!(!dir.path().join("im-inbound").exists());
+    assert!(!dir.path().join("im-attachments").exists());
     hub.clone()
         .handle_event(event("3", "U", "", true, false))
         .await;

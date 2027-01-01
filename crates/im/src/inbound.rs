@@ -9,18 +9,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::timeout;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) const MAX_FILES: usize = 10;
-const FILE_LIMIT: u64 = 200 * 1024 * 1024;
-const BATCH_LIMIT: u64 = 500 * 1024 * 1024;
+/// Files may have any size that leaves this much free on the disk.
+const DISK_RESERVE: u64 = 1024 * 1024 * 1024;
+const DISK_CHECK: u64 = 16 * 1024 * 1024;
 /// A download may take long, but not stand still.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const BATCH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// Files worth telling the sender about, as nothing else happens meanwhile.
 const SLOW_SIZE: u64 = 20 * 1024 * 1024;
 
@@ -79,8 +78,12 @@ impl RemoteFile {
 
 /// A note to send before files that take a while to fetch.
 pub(crate) fn slow_notice(files: &[RemoteFile]) -> Option<String> {
-    let fits = |size: &u64| *size <= FILE_LIMIT;
-    let size: u64 = files.iter().filter_map(|file| file.size).filter(fits).sum();
+    // Telegram refuses larger files at once.
+    let size: u64 = files
+        .iter()
+        .filter(|file| !matches!(file.source, Source::Telegram(_)))
+        .filter_map(|file| file.size)
+        .fold(0, u64::saturating_add);
     (size > SLOW_SIZE).then(|| {
         let mib = size.div_ceil(1024 * 1024);
         crate::tf!("📥 Receiving {mib} MiB…", "📥 正在接收附件（{mib} MiB）…")
@@ -115,7 +118,7 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
 // No raw response bodies, signed links or reqwest errors may reach a caller.
 #[derive(Debug, PartialEq)]
 enum Failure {
-    TooLarge,
+    NoSpace,
     TelegramLimit,
     Expired,
     Refused,
@@ -129,9 +132,9 @@ enum Failure {
 impl Failure {
     fn reason(&self) -> &'static str {
         match self {
-            Self::TooLarge => t(
-                "too large (200 MiB/file, 500 MiB total); send a download link or split it",
-                "过大（单个 200 MiB，合计 500 MiB），请发送下载链接或分卷",
+            Self::NoSpace => t(
+                "not enough disk space on the computer running dcl",
+                "运行 dcl 的电脑磁盘空间不足",
             ),
             Self::TelegramLimit => t(
                 "Telegram lets bots download at most 20 MB; send a download link or split it",
@@ -166,14 +169,18 @@ pub(crate) struct Inbox {
     directory: PathBuf,
     slots: Semaphore,
     #[cfg(test)]
+    room: Option<u64>,
+    #[cfg(test)]
     pub(crate) mock_origin: Option<Url>,
 }
 
 impl Inbox {
     pub(crate) fn new(directory: PathBuf) -> Self {
         Self {
-            directory: directory.join("im-inbound"),
+            directory,
             slots: Semaphore::new(4),
+            #[cfg(test)]
+            room: None,
             #[cfg(test)]
             mock_origin: None,
         }
@@ -186,16 +193,8 @@ impl Inbox {
         msg: &mut InboundMessage,
         files: Vec<RemoteFile>,
     ) -> Option<String> {
-        let end = Instant::now() + BATCH_TIMEOUT;
-        let Ok(Ok(_permit)) = timeout_at(end, self.slots.acquire()).await else {
-            return Some(
-                t(
-                    "Attachment queue timed out; resend the files.",
-                    "附件排队超时，请重新发送。",
-                )
-                .into(),
-            );
-        };
+        // Never closed, and every download ends once its data stops coming.
+        let _permit = self.slots.acquire().await;
         let Ok(client) = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8))
@@ -212,7 +211,6 @@ impl Inbox {
                     .map(str::to_owned)
             })
             .await;
-        let mut remaining = BATCH_LIMIT;
         let mut failures = Vec::new();
         if files.len() > MAX_FILES {
             failures.push(
@@ -224,22 +222,13 @@ impl Inbox {
             );
         }
         for (i, file) in files.into_iter().take(MAX_FILES).enumerate() {
-            let deadline = end.min(Instant::now() + FILE_TIMEOUT);
-            if Instant::now() >= end {
-                failures.push(t("remaining downloads timed out", "剩余附件下载超时").to_owned());
-                break;
-            }
             let download = self.download(
                 &client,
                 &target.channel_id,
                 token.as_deref(),
                 file,
-                &mut remaining,
             );
-            match timeout_at(deadline, download)
-                .await
-                .unwrap_or(Err(Failure::TimedOut))
-            {
+            match download.await {
                 Ok(attachment) => msg.attachments.push(attachment),
                 Err(reason) => failures.push(format!("#{}: {}", i + 1, reason.reason())),
             }
@@ -251,6 +240,17 @@ impl Inbox {
                 failures.join("; ")
             )
         })
+    }
+
+    fn check_room(&self, size: u64) -> Result<()> {
+        // The folder itself may not exist yet.
+        let free = self.directory.ancestors().find_map(deepseek_code_foundation::fs::free_space);
+        #[cfg(test)]
+        let free = self.room.or(free);
+        match free {
+            Some(free) if free < size.saturating_add(DISK_RESERVE) => Err(Failure::NoSpace),
+            _ => Ok(()),
+        }
     }
 
     // Only tests replace the origin, after the same production URL validation.
@@ -356,10 +356,7 @@ impl Inbox {
         channel: &str,
         token: Option<&str>,
         mut file: RemoteFile,
-        remaining: &mut u64,
     ) -> Result<Attachment> {
-        let limit = FILE_LIMIT.min(*remaining);
-        check_size(file.size, limit)?;
         let token = token.filter(|v| !v.is_empty());
         let request = match (channel, &file.source) {
             ("telegram", Source::Telegram(id)) => {
@@ -402,22 +399,20 @@ impl Inbox {
             ("qq", Source::Qq(url)) => client.get(self.endpoint(qq_url(url)?)),
             _ => return Err(Failure::Invalid),
         };
-        check_size(file.size, limit)?;
+        self.check_room(file.size.unwrap_or(0))?;
         let response = send(request).await.map_err(|err| match (channel, err) {
             ("slack", Failure::Refused) => Failure::SlackAccess,
             (_, other) => other,
         })?;
-        self.save(response, file, remaining, limit).await
+        self.save(response, file).await
     }
 
     async fn save(
         &self,
         mut response: Response,
         file: RemoteFile,
-        remaining: &mut u64,
-        limit: u64,
     ) -> Result<Attachment> {
-        check_size(response.content_length(), limit)?;
+        self.check_room(response.content_length().unwrap_or(0))?;
         let content_type = response
             .headers()
             .get("content-type")
@@ -429,9 +424,9 @@ impl Inbox {
             return Err(Failure::Refused);
         }
 
-        // Don't write through a link in cache/tool-outputs/im-inbound. The
+        // Don't write through a link in data/im-attachments. The
         // runtime's read grant is anchored below the real data root too.
-        if self.directory.ancestors().take(3).any(|p| p.is_symlink()) {
+        if self.directory.ancestors().take(2).any(|p| p.is_symlink()) {
             return Err(Failure::Storage);
         }
         tokio::fs::create_dir_all(&self.directory)
@@ -446,16 +441,17 @@ impl Inbox {
             .map_err(|_| Failure::Storage)?
             .into_parts();
         let mut out = tokio::fs::File::from_std(handle);
-        let mut received = 0;
+        let (mut received, mut next_check) = (0, 0);
         while let Some(chunk) = timeout(IDLE_TIMEOUT, response.chunk())
             .await
             .map_err(|_| Failure::TimedOut)?
             .map_err(|_| Failure::Interrupted)?
         {
             received += chunk.len() as u64;
-            *remaining = remaining.saturating_sub(chunk.len() as u64);
-            if received > limit {
-                return Err(Failure::TooLarge);
+            if received > next_check {
+                // Other files arrive and fill the disk too.
+                self.check_room(chunk.len() as u64)?;
+                next_check = received + DISK_CHECK;
             }
             out.write_all(&chunk).await.map_err(|_| Failure::Storage)?;
         }
@@ -475,14 +471,6 @@ impl Inbox {
             mime_type: file.mime,
             transcript: None,
         })
-    }
-}
-
-fn check_size(size: Option<u64>, limit: u64) -> Result<()> {
-    if limit == 0 || size.is_some_and(|n| n > limit) {
-        Err(Failure::TooLarge)
-    } else {
-        Ok(())
     }
 }
 
@@ -543,7 +531,6 @@ fn check_status(response: Response) -> Result<Response> {
         200 => Ok(response),
         300..=399 => Err(Failure::Invalid),
         404 | 410 => Err(Failure::Expired),
-        413 => Err(Failure::TooLarge),
         _ => Err(Failure::Refused),
     }
 }

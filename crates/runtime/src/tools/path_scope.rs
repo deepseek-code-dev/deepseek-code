@@ -610,7 +610,8 @@ mod tests {
         manager.set_mode(crate::permissions::PermissionMode::AcceptEdits);
         with_scope_sync(scope, || {
             PERMISSIONS.sync_scope(Some(manager), || {
-                for dir in [&outputs, &outputs.join("session")] {
+                let attachments = data.path().join("data/im-attachments");
+                for dir in [&outputs, &outputs.join("session"), &attachments] {
                     let path = crate::performance::save_output_in(dir, b"cached marker\n").unwrap();
                     let read = execute_tool("Read", json!({"file_path": path}), cwd).unwrap();
                     assert_eq!(read["content"], "     1\tcached marker");

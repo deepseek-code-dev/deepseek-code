@@ -26,7 +26,7 @@ async fn im_attachments_survive_history_and_only_inbox_media_are_embedded() {
     use deepseek_code_im::channel::Attachment;
     let (_root, db, id) = session();
     let data = db.data_dir().canonicalize().unwrap();
-    let inbox = data.join("cache/tool-outputs/im-inbound");
+    let inbox = data.join("data/im-attachments");
     std::fs::create_dir_all(&inbox).unwrap();
     let media = |kind, filename: &str, bytes: &[u8]| {
         let path = inbox.join(filename);

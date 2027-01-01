@@ -96,9 +96,9 @@ impl ImHub {
     pub fn new(
         agent: Arc<dyn AgentPort>,
         state: Arc<ImStateStore>,
-        tool_outputs: PathBuf,
+        attachments: PathBuf,
     ) -> Arc<Self> {
-        Self::with_inbox(agent, state, Inbox::new(tool_outputs))
+        Self::with_inbox(agent, state, Inbox::new(attachments))
     }
 
     fn with_inbox(agent: Arc<dyn AgentPort>, state: Arc<ImStateStore>, inbox: Inbox) -> Arc<Self> {

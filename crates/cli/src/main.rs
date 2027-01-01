@@ -90,6 +90,7 @@ mod powerup;
 mod idle_compaction;
 mod prompt_suggestion;
 mod project_panel;
+mod projects;
 mod provider_panel;
 mod vault_panel;
 mod remote_client;

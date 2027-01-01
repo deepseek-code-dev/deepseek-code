@@ -194,6 +194,11 @@ impl DataLayout {
         self.data_path("pasted-images")
     }
 
+    /// Files people sent in chats. Unlike a cache, these cannot be made again.
+    pub fn im_attachments(&self) -> PathBuf {
+        self.data_path("im-attachments")
+    }
+
     pub fn screenshots(&self) -> PathBuf {
         self.cache_dir("screenshots")
     }

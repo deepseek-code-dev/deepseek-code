@@ -22,9 +22,9 @@ walkdir = "2"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
-[target.'cfg(target_os = "android")'.dependencies]
-# Android's standard-library file locks are unsupported; the file-lock helper
-# uses the kernel flock semantics through rustix on that platform.
+[target.'cfg(unix)'.dependencies]
+# Free disk space. Android's standard-library file locks are unsupported, so
+# the file-lock helper also uses the kernel flock semantics through rustix there.
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]

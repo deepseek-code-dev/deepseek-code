@@ -14,6 +14,9 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// More than any disk holds.
+const HUGE: u64 = 1 << 60;
+
 fn remote(source: Source) -> RemoteFile {
     RemoteFile::from_metadata(source, Some("../../..\\a\n.png"), Some("image/png"), None)
 }
@@ -76,7 +79,7 @@ async fn peer(app: Router) -> Url {
 #[tokio::test]
 async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
     let dir = tempfile::tempdir().unwrap();
-    let mut inbox = Inbox::new(dir.path().into());
+    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
     let app = Router::new()
         .route("/botfixture/getFile", post(|Json(input): Json<Value>| async move {
@@ -85,7 +88,7 @@ async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
             (status, Json(match id {
                 "bad" => json!({"ok":true,"result":{"file_path":"../SECRET"}}),
                 "gone" => json!({"ok":false,"error_code":400,"description":"SECRET"}),
-                "huge" => json!({"ok":true,"result":{"file_path":"photos/x.jpg","file_size":FILE_LIMIT+1}}),
+                "huge" => json!({"ok":true,"result":{"file_path":"photos/x.jpg","file_size":HUGE}}),
                 "good" => json!({"ok":true,"result":{"file_path":"photos/x.jpg","file_size":4}}),
                 _ => panic!(),
             }))
@@ -146,7 +149,7 @@ async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
         assert!(!error.contains("SECRET") && !error.contains("fixture"));
         match channel {
             "telegram" => {
-                assert!(error.contains("过期") && error.contains("过大") && error.contains("无效"))
+                assert!(error.contains("过期") && error.contains("磁盘空间不足") && error.contains("无效"))
             }
             "slack" => {
                 assert!(error.contains("files:read") && error.contains("无效"));
@@ -182,7 +185,7 @@ async fn three_platforms_resolve_metadata_and_use_only_their_own_auth() {
 #[tokio::test]
 async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
     let dir = tempfile::tempdir().unwrap();
-    let mut inbox = Inbox::new(dir.path().into());
+    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
@@ -221,7 +224,7 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
     let mut short = file("short");
     short.size = Some(10);
     let mut too_big = file("never");
-    too_big.size = Some(FILE_LIMIT + 1);
+    too_big.size = Some(HUGE);
     let mut msg = message("qq");
     let error = inbox
         .receive(
@@ -239,7 +242,7 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 4);
     assert_eq!(msg.attachments.len(), 0);
-    for part in ["跳转", "拒绝", "过期", "中断", "过大"] {
+    for part in ["跳转", "拒绝", "过期", "中断", "磁盘空间不足"] {
         assert!(error.contains(part), "{error}");
     }
     assert!(!error.contains("SECRET"));
@@ -247,18 +250,15 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let mut remaining = 3;
-    let result = inbox
-        .download(&client, "qq", None, file("chunked"), &mut remaining)
-        .await;
-    assert_eq!(result.unwrap_err(), Failure::TooLarge);
-    assert_eq!(remaining, 0);
-    let mut remaining = BATCH_LIMIT;
-    let stalled = inbox.download(&client, "qq", None, file("stall"), &mut remaining);
+    // A file of unknown size stops when the disk fills up.
+    inbox.room = Some(DISK_RESERVE + 3);
+    let result = inbox.download(&client, "qq", None, file("chunked")).await;
+    assert_eq!(result.unwrap_err(), Failure::NoSpace);
+    inbox.room = None;
+    let stalled = inbox.download(&client, "qq", None, file("stall"));
     assert!(tokio::time::timeout(Duration::from_millis(500), stalled)
         .await
         .is_err());
-    assert!(remaining < BATCH_LIMIT);
     assert_eq!(fs::read_dir(&inbox.directory).unwrap().count(), 0);
     let error = inbox
         .receive(&state, &mut msg, vec![file("ok"); MAX_FILES + 1])
@@ -273,7 +273,7 @@ async fn rejects_redirects_and_cleans_partial_streams_even_on_cancellation() {
 async fn download_timeout_is_reported_without_remote_details() {
     let dir = tempfile::tempdir().unwrap();
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
-    let mut inbox = Inbox::new(dir.path().into());
+    let mut inbox = Inbox::new(dir.path().join("im-attachments"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     inbox.mock_origin = Some(
         peer(Router::new().route(
@@ -309,9 +309,9 @@ async fn a_link_cannot_redirect_the_download_directory() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let state = ImStateStore::open(dir.path().join("state.json")).unwrap();
-    let outputs = dir.path().join("tool-outputs");
-    std::os::unix::fs::symlink(outside.path(), &outputs).unwrap();
-    let mut inbox = Inbox::new(outputs);
+    let data = dir.path().join("data");
+    std::os::unix::fs::symlink(outside.path(), &data).unwrap();
+    let mut inbox = Inbox::new(data.join("im-attachments"));
     inbox.mock_origin = Some(peer(Router::new().route("/x", get(|| async { "data" }))).await);
     let mut msg = message("qq");
     let files = vec![remote(Source::Qq("https://gchat.qpic.cn/x".into()))];
@@ -328,7 +328,7 @@ fn only_large_files_that_will_be_fetched_are_announced() {
         file.size = size;
         file
     };
-    for quiet in [vec![], vec![sized(None)], vec![sized(Some(SLOW_SIZE))], vec![sized(Some(FILE_LIMIT + 1))]] {
+    for quiet in [vec![], vec![sized(None)], vec![sized(Some(SLOW_SIZE))]] {
         assert!(slow_notice(&quiet).is_none());
     }
     assert!(slow_notice(&[sized(Some(SLOW_SIZE)), sized(Some(1))]).unwrap().contains("21 MiB"));
