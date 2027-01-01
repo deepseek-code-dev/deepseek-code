@@ -1,5 +1,5 @@
-use crate::weights::{EN, LID, VAD, ZH};
 use crate::gguf::Finisher;
+use crate::weights::{EN, LID, VAD, ZH};
 use crate::{check_cancel, language, threads, Segment, Transcript, RATE};
 use anyhow::{ensure, Result};
 use std::path::Path;
@@ -208,7 +208,6 @@ impl TinyAsr {
             activity: Activity::default(),
             decoder: None,
             frame: Vec::with_capacity(FRAME),
-            prefix: Vec::new(),
             samples: 0,
             probability: None,
             committed: false,
@@ -229,6 +228,17 @@ pub enum StreamEvent {
     Eou { at: f64, probability: Option<f32> },
 }
 
+// A finisher replaces the entire draft, including any words TinyASR already
+// froze. Without one, the words were committed as they arrived.
+fn publish_final(output: &mut Vec<StreamEvent>, text: String, draft: &mut String) {
+    let draft = std::mem::take(draft);
+    let text = if text.is_empty() { draft } else { text };
+    output.push(StreamEvent::Partial(String::new()));
+    if !text.is_empty() {
+        output.push(StreamEvent::Commit(text));
+    }
+}
+
 /// Per-speaker state. Drop to discard unfinished speech without flushing it.
 pub struct TinySession<'a> {
     models: &'a TinyAsr,
@@ -236,11 +246,10 @@ pub struct TinySession<'a> {
     activity: Activity,
     decoder: Option<Session<'a>>,
     frame: Vec<f32>,
-    prefix: Vec<f32>,
     samples: usize,
     probability: Option<f32>,
     committed: bool,
-    /// The turn so far, for the finisher. Unused without one.
+    /// Initial audio until the draft starts; the whole turn with a finisher.
     speech: Vec<f32>,
     draft: String,
 }
@@ -281,25 +290,57 @@ impl TinySession<'_> {
     }
 
     fn feed(&mut self, end: bool, output: &mut Vec<StreamEvent>) -> Result<()> {
-        if let Some(session) = &mut self.decoder {
-            if self.models.finisher.is_some() {
-                self.speech.extend_from_slice(&self.frame);
+        if self.decoder.is_none() {
+            self.speech.append(&mut self.frame);
+            if !end && !self.activity.speaking {
+                self.speech
+                    .drain(..self.speech.len().saturating_sub(PRE_ROLL));
+                return Ok(());
             }
+            if !end && self.lang == "auto" && self.speech.len() < LIVE_PREFIX {
+                return Ok(());
+            }
+        } else if self.models.finisher.is_some() {
+            self.speech.extend_from_slice(&self.frame);
+        }
+        if !end {
+            return self.decode_draft(output);
+        }
+
+        // TinyASR's finish re-decodes the open sentence. Only pay for that
+        // when we actually need its words. A short turn may have no draft yet.
+        let text = match &self.models.finisher {
+            Some(finisher) => finisher.text(&self.speech, self.lang).unwrap_or_default(),
+            None => String::new(),
+        };
+        if text.is_empty() {
+            self.decode_draft(output)?;
+            let events = self.decoder.take().unwrap().finish();
+            self.events(events, output);
+        } else {
+            self.decoder = None;
+            self.frame.clear();
+        }
+        self.speech = Vec::new();
+        self.committed = false;
+        if self.models.finisher.is_some() {
+            publish_final(output, text, &mut self.draft);
+        }
+        output.push(StreamEvent::Eou {
+            at: seconds(self.samples),
+            probability: self.probability.take(),
+        });
+        Ok(())
+    }
+
+    fn decode_draft(&mut self, output: &mut Vec<StreamEvent>) -> Result<()> {
+        if let Some(session) = &mut self.decoder {
             let events = session.push(&self.frame);
             self.frame.clear();
             self.events(events, output);
         } else {
-            self.prefix.append(&mut self.frame);
-            if !end && !self.activity.speaking {
-                self.prefix
-                    .drain(..self.prefix.len().saturating_sub(PRE_ROLL));
-                return Ok(());
-            }
-            if !end && self.lang == "auto" && self.prefix.len() < LIVE_PREFIX {
-                return Ok(());
-            }
             let code = match self.lang {
-                "auto" => self.models.detector.choose(&self.prefix)?,
+                "auto" => self.models.detector.choose(&self.speech)?,
                 "zh" => CHINESE,
                 _ => "en",
             };
@@ -310,30 +351,11 @@ impl TinySession<'_> {
             };
             let mut session =
                 Session::new(model, code, Default::default()).map_err(anyhow::Error::msg)?;
-            self.events(session.push(&self.prefix), output);
-            let prefix = std::mem::take(&mut self.prefix);
-            if self.models.finisher.is_some() {
-                self.speech = prefix;
+            self.events(session.push(&self.speech), output);
+            if self.models.finisher.is_none() {
+                self.speech.clear();
             }
             self.decoder = Some(session);
-        }
-        if end {
-            let events = self.decoder.take().unwrap().finish();
-            self.events(events, output);
-            self.committed = false;
-            if let Some(finisher) = &self.models.finisher {
-                let speech = std::mem::take(&mut self.speech);
-                let draft = std::mem::take(&mut self.draft);
-                let text = finisher.text(&speech, self.lang).unwrap_or_default();
-                let text = if text.is_empty() { draft } else { text };
-                if !text.is_empty() {
-                    output.push(StreamEvent::Commit(text));
-                }
-            }
-            output.push(StreamEvent::Eou {
-                at: seconds(self.samples),
-                probability: self.probability.take(),
-            });
         }
         Ok(())
     }
@@ -367,6 +389,26 @@ impl TinySession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_replaces_the_draft_once_or_falls_back_on_empty_output() {
+        for (result, expected) in [("final", "final"), ("", "draft")] {
+            let mut draft = String::from("draft");
+            let mut output = Vec::new();
+            publish_final(&mut output, result.into(), &mut draft);
+            assert!(draft.is_empty());
+            assert_eq!(
+                output,
+                [
+                    StreamEvent::Partial(String::new()),
+                    StreamEvent::Commit(expected.into())
+                ]
+            );
+            output.clear();
+            publish_final(&mut output, String::new(), &mut draft);
+            assert_eq!(output, [StreamEvent::Partial(String::new())]);
+        }
+    }
 
     #[test]
     fn only_a_sustained_pause_ends_a_turn_once() {
