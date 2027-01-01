@@ -34,14 +34,14 @@ async fn pending_restart_yields_before_evaluation_and_only_host_consumes_it() ->
     let id = &session.id;
     let goal = goals::set(db, id, "verify replacement")?;
     goals::record_turn(db, id, &goal.id, 100, 2, 0)?;
-    goals::block(db, id, Some(&goal.id), 10)?;
+    assert!(goals::advance(db, id, &goal.id, 10)?);
     for auto in [false, true] {
         restart::request(db, id, None, auto)?;
         assert!(session.next_goal_turn().await?.is_none());
         let current = goals::active(db, id)?.unwrap();
         assert_eq!(current.id, goal.id);
         assert_eq!(current.state, "active");
-        assert_eq!((current.stop_blocks, current.model_requests), (1, 2));
+        assert_eq!((current.auto_continues, current.model_requests), (1, 2));
         let request = restart::take(db, id)?.unwrap();
         assert_eq!(matches!(request, restart::Request::Continue { .. }), auto);
         assert!(restart::take(db, id)?.is_none());
@@ -90,13 +90,24 @@ async fn wait_yields_without_stop_charge_and_independent_work_still_runs() -> Re
     assert!(apply_goal_verdict(&session, &goal, wait()?, &running)?.is_none());
     let current = goals::active(&session.store.db, &session.id)?.unwrap();
     assert_eq!(current.state, "active");
-    assert_eq!(current.stop_blocks, 0);
+    assert_eq!(current.auto_continues, 0);
     let work = parse_goal_verdict(
         r#"{"status":"continue","reason":"independent work","next_step":"prepare tests"}"#,
     )?;
     assert!(apply_goal_verdict(&session, &goal, work, &running)?
         .unwrap()
         .contains("prepare tests"));
+    // Far past the Stop-hook cap of 8, then paused at the goal's own limit.
+    let next = || {
+        parse_goal_verdict(r#"{"status":"continue","reason":"more work","next_step":"go on"}"#)
+    };
+    for _ in 1..50 {
+        assert!(apply_goal_verdict(&session, &goal, next()?, &running)?.is_some());
+    }
+    assert!(apply_goal_verdict(&session, &goal, next()?, &running)?.is_none());
+    let paused = goals::active(&session.store.db, &session.id)?.unwrap();
+    assert_eq!(paused.state, "paused");
+    assert!(paused.reason.unwrap().contains("50 times"));
     goals::clear(&session.store.db, &session.id)?;
     assert!(apply_goal_verdict(&session, &goal, wait()?, &running)?.is_none());
     assert!(goals::active(&session.store.db, &session.id)?.is_none());

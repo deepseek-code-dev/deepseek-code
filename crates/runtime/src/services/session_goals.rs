@@ -24,7 +24,11 @@ pub struct Goal {
     pub run_start_requests: u64,
     #[serde(default)]
     pub run_start_turns: u64,
+    /// Consecutive Stop-hook blocks since the last input or continuation.
     pub stop_blocks: u64,
+    /// Turns the goal started by itself since the last user input.
+    #[serde(default)]
+    pub auto_continues: u64,
     #[serde(default)]
     pub retry_attempts: u8,
     #[serde(default)]
@@ -153,6 +157,7 @@ fn new_goal(condition: &str) -> Result<Goal> {
         run_start_requests: 0,
         run_start_turns: 0,
         stop_blocks: 0,
+        auto_continues: 0,
         retry_attempts: 0,
         retry_after_ms: None,
     })
@@ -183,13 +188,14 @@ pub fn clear_from_user(db: &impl SessionAccess, session: &str, raw_input: &str) 
         })
 }
 
-/// Only a real user input resets the shared Stop-hook continuation budget.
+/// Only a real user input resets the goal's automatic continuation budget.
 pub fn begin_input(db: &impl SessionAccess, session: &str) -> Result<()> {
     modify(db, session, |s| {
         if let Some(g) = &mut s.active {
             g.id = uuid::Uuid::new_v4().to_string();
             g.state = "active".into();
             g.stop_blocks = 0;
+            g.auto_continues = 0;
             g.retry_attempts = 0;
             g.retry_after_ms = None;
             g.run_start_requests = g.model_requests;
@@ -254,6 +260,15 @@ pub fn stop_cap() -> u64 {
         .unwrap_or(8)
 }
 
+/// How many turns a goal may start by itself after a user input; 0 is no limit.
+/// Separate from the Stop-hook cap, which stops a hook that never lets go.
+pub fn continue_cap() -> u64 {
+    std::env::var("DEEPSEEK_CODE_GOAL_CONTINUE_CAP")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(50)
+}
+
 pub fn within_stop_cap(blocks: u64, cap: u64) -> bool {
     cap == 0 || blocks <= cap
 }
@@ -295,6 +310,26 @@ pub fn retry_ready(db: &impl SessionAccess, session: &str, id: &str, now_ms: i64
         }
         g.state = "active".into();
         g.retry_after_ms = None;
+        true
+    })
+}
+
+/// Count one automatic continuation, or pause the goal at the cap. False when
+/// the goal was replaced, paused or cleared meanwhile, or has just been paused.
+pub fn advance(db: &impl SessionAccess, session: &str, id: &str, cap: u64) -> Result<bool> {
+    modify(db, session, |s| {
+        let Some(g) = s.active.as_mut().filter(|g| g.id == id && g.state == "active") else {
+            return false;
+        };
+        if cap != 0 && g.auto_continues >= cap {
+            g.state = "paused".into();
+            g.reason = Some(format!(
+                "Continued {cap} times without input; send a message to continue"
+            ));
+            return false;
+        }
+        g.auto_continues = g.auto_continues.saturating_add(1);
+        g.stop_blocks = 0;
         true
     })
 }
@@ -442,6 +477,25 @@ mod tests {
         let resumed = active(&db, "s").unwrap().unwrap();
         assert!(!verdict(&db, "s", &g.id, "achieved", "late").unwrap());
         assert_eq!(block(&db, "s", Some(&resumed.id), 8).unwrap(), Some(true));
+    }
+    #[test]
+    fn automatic_continuations_have_their_own_budget() {
+        let (_t, db) = db();
+        let g = set(&db, "s", "goal").unwrap();
+        for _ in 0..20 {
+            // A hook that blocks now and then does not use up the goal's turns.
+            assert_eq!(block(&db, "s", None, 8).unwrap(), Some(true));
+            assert!(advance(&db, "s", &g.id, 20).unwrap());
+        }
+        assert!(!advance(&db, "s", "stale", 0).unwrap());
+        assert!(!advance(&db, "s", &g.id, 20).unwrap());
+        let paused = active(&db, "s").unwrap().unwrap();
+        assert_eq!(paused.state, "paused");
+        assert!(paused.reason.unwrap().contains("20 times"));
+        begin_input(&db, "s").unwrap();
+        let resumed = active(&db, "s").unwrap().unwrap();
+        assert_eq!((resumed.state.as_str(), resumed.auto_continues), ("active", 0));
+        assert!(advance(&db, "s", &resumed.id, 0).unwrap());
     }
     #[test]
     fn completion_retains_metrics_but_clears_active() {

@@ -1202,14 +1202,14 @@ fn apply_goal_verdict(
             Ok(None)
         }
         GoalStatus::Continue => {
-            if goals::block(
-                &session.store.db,
-                &session.id,
-                Some(&goal.id),
-                goals::stop_cap(),
-            )? != Some(true)
-            {
-                goal_notice("Goal paused: Stop checks capped. Send a message to continue.");
+            let cap = goals::continue_cap();
+            if !goals::advance(&session.store.db, &session.id, &goal.id, cap)? {
+                // Silent when the goal was cleared or replaced meanwhile.
+                if let Some(paused) = goals::active(&session.store.db, &session.id)?
+                    .filter(|current| current.id == goal.id && current.state == "paused")
+                {
+                    goal_notice(&format!("Goal paused: {}", paused.reason.unwrap_or_default()));
+                }
                 return Ok(None);
             }
             goal_notice("Goal not yet met... continuing");
