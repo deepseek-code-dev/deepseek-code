@@ -23,8 +23,8 @@
 //!   failure to apply a promised mode is a commit error, not a warning.
 //! - Missing parent directories are created only inside trusted roots, one
 //!   component at a time, and recorded.
-//! - Install uses an exclusive create (`hard_link` or `create_new`) rather than
-//!   an overwriting rename, so a file that appears between the last check and
+//! - Install uses a rename that refuses an existing target, or an exclusive
+//!   create (`hard_link` or `create_new`), rather than an overwriting rename, so a file that appears between the last check and
 //!   the install is not clobbered. If the target becomes occupied while an
 //!   update install fails, the original is restored with the same
 //!   non-overwriting rule; the backup is retained and the path is reported.
@@ -86,6 +86,8 @@ pub(crate) struct ApplyHooks<'a> {
     pub after_commit: Option<&'a dyn Fn(usize) -> Result<(), String>>,
     /// Force the copy fallback instead of hard links (test-only).
     pub force_copy_install: bool,
+    /// Install through a hard link, as where a rename cannot refuse a target.
+    pub force_link_install: bool,
     /// Observe or fail an install step. The callback may also create a file or
     /// swap a directory to simulate a deterministic intervening change.
     pub install_fault: Option<&'a dyn Fn(usize, InstallFault) -> bool>,
@@ -1292,6 +1294,24 @@ fn move_to_backup(
     fs::rename(source, backup)
 }
 
+/// Give a staged file its final name, unless that name is taken. A rename tells
+/// file watchers that a finished file has arrived; a new hard link only says
+/// that a name was created, so scripts that wait for complete files miss it.
+fn place(staged: &Path, target: &Path, link: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    if !link {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(CWD, staged, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(error) if error == rustix::io::Errno::EXIST => return Err(error.into()),
+            // Some filesystems cannot refuse an existing target in a rename.
+            Err(_) => {}
+        }
+    }
+    let _ = link;
+    fs::hard_link(staged, target)
+}
+
 /// Install a staged file without clobbering anything that appeared at `target`,
 /// then clean up the staging name.
 ///
@@ -1332,7 +1352,7 @@ fn install_new(
             mode: permission_bits(&staging_metadata),
             identity: Some(identity_of(&staging_metadata)),
         };
-        match fs::hard_link(staged.path(), target) {
+        match place(staged.path(), target, hooks.force_link_install) {
             Ok(()) => known,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(InstallError::plain(error));
@@ -2009,6 +2029,37 @@ mod tests {
     use crate::tools::apply_patch_fs::{preflight_patch, DiskPlan};
     use std::collections::BTreeMap;
 
+    #[test]
+    fn a_staged_file_never_replaces_an_existing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staged, target) = (dir.path().join("staged"), dir.path().join("target"));
+        fs::write(&staged, "new").unwrap();
+        fs::write(&target, "kept").unwrap();
+        for link in [false, true] {
+            let error = place(&staged, &target, link).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "new");
+    }
+
+    /// A script that waits for finished files listens for these two events.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watchers_see_an_installed_file_as_finished() {
+        use rustix::fs::inotify::{add_watch, init, CreateFlags, Reader, WatchFlags};
+        let dir = tempfile::tempdir().unwrap();
+        let (staged, target) = (dir.path().join("staged"), dir.path().join("target"));
+        fs::write(&staged, "new").unwrap();
+        let watch = init(CreateFlags::NONBLOCK).unwrap();
+        add_watch(&watch, dir.path(), WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_TO).unwrap();
+        place(&staged, &target, false).unwrap();
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 1024];
+        let mut events = Reader::new(&watch, &mut buffer);
+        let event = events.next().unwrap();
+        assert_eq!(event.file_name().unwrap().to_bytes(), b"target");
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum Node {
         Dir,
@@ -2527,6 +2578,7 @@ mod tests {
         );
         let fail_cleanup = |index: usize| index == 0;
         let hooks = ApplyHooks {
+            force_link_install: true,
             fail_stage_cleanup: Some(&fail_cleanup),
             ..Default::default()
         };
