@@ -1,6 +1,6 @@
 //! `cua.openBrowser()`: an ordinary Chrome for Computer Use, on the profiles
 //! the Browser tool and browser-use share. It has no debugging port, exposes
-//! page controls to AT-SPI, and stays open when dcl ends or restarts.
+//! page controls to accessibility, and stays open when dcl ends or restarts.
 
 use anyhow::{bail, ensure, Context, Result};
 use browser_use_rs::chrome;
@@ -32,6 +32,19 @@ pub(super) const SYSTEM: &str = "system";
 /// The installed browser and the folder it uses when started from the desktop.
 pub(super) fn system_profile() -> Result<(PathBuf, PathBuf)> {
     let executable = chrome::availability()?;
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().context("No home folder")?;
+        let chromium = executable.ends_with("Chromium");
+        let dir = home.join("Library/Application Support").join(if chromium {
+            "Chromium"
+        } else {
+            "Google/Chrome"
+        });
+        Ok((executable, dir))
+    }
+    #[cfg(target_os = "linux")]
+    {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
@@ -44,10 +57,25 @@ pub(super) fn system_profile() -> Result<(PathBuf, PathBuf)> {
         "google-chrome"
     });
     Ok((executable, dir))
+    }
+}
+
+/// Starts the user's Chrome, which must not be running, behind other windows.
+#[cfg(target_os = "macos")]
+pub(super) fn open_system_window(executable: &Path) -> Result<()> {
+    run_open(chrome::desktop_command(executable, None, true)?)
+}
+
+#[cfg(target_os = "macos")]
+fn run_open(mut command: std::process::Command) -> Result<()> {
+    let status = command.status().context("Cannot run open")?;
+    ensure!(status.success(), "macOS did not start Chrome ({status})");
+    Ok(())
 }
 
 /// Opens a window as the desktop launcher would. A Chrome that is already
 /// running takes the request over and this process ends at once.
+#[cfg(target_os = "linux")]
 pub(super) fn open_system_window(executable: &Path, display: &str) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(executable);
@@ -107,6 +135,26 @@ pub(super) fn open(root: &Path, profile: &str, display: &str) -> Result<(u32, bo
     let executable = chrome::availability()?;
     let lock = session::lock_profile(root, &name)?;
     let extensions = root.join(format!("{name}.extensions.json")).is_file();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = display;
+        run_open(chrome::desktop_command(&executable, Some(&dir), extensions)?)?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(pid) = chrome::profile_owner(&dir) {
+                open.insert(dir.clone(), lock);
+                watch(dir, None);
+                return Ok((pid, false));
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(20),
+                "Chrome did not open the profile {name}; check that someone is logged in at the Mac"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
     let mut child = chrome::desktop_command(&executable, &dir, extensions, display)
         .spawn()
         .with_context(|| format!("Cannot start {}", executable.display()))?;
@@ -118,6 +166,7 @@ pub(super) fn open(root: &Path, profile: &str, display: &str) -> Result<(u32, bo
     open.insert(dir.clone(), lock);
     watch(dir, Some(child));
     Ok((pid, false))
+    }
 }
 
 /// Frees the profile for others once its Chrome has ended.
@@ -155,6 +204,7 @@ mod tests {
         assert!(configured_profile(root.path()).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn refuses_bad_names_and_profiles_of_other_sessions() {
         let root = tempfile::tempdir().unwrap();

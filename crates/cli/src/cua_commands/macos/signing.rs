@@ -151,7 +151,8 @@ impl Paths {
                 "CFBundlePackageType":"APPL", "CFBundleShortVersionString":env!("CARGO_PKG_VERSION"),
                 "CFBundleVersion":"1", "LSUIElement":true,
                 "NSAccessibilityUsageDescription":"DeepSeek Computer Use requires Accessibility permission to observe and operate desktop applications.",
-                "NSScreenCaptureUsageDescription":"DeepSeek Computer Use requires Screen Recording permission to capture application windows."
+                "NSScreenCaptureUsageDescription":"DeepSeek Computer Use requires Screen Recording permission to capture application windows.",
+                "NSAppleEventsUsageDescription":"DeepSeek Computer Use opens addresses in browser windows without bringing them to the front."
             }),
         )?;
         plist::to_file_xml(agent, &self.agent_plist()?)?;

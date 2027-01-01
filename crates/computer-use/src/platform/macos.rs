@@ -6,7 +6,7 @@ use crate::contract::{
     AppSnapshot, AppSummary, ClickRequest, CuaError, CuaResult, DesktopCloseOutcome, DesktopInfo,
     DragRequest, ElementIdentity, ElementNode, GlobalAction, KeyChord, LaunchedProcess, MouseButton, ObserveRequest,
     PlatformBackend, PressKeyRequest, Rect, ScreenshotPayload, ScrollDirection, ScrollRequest,
-    SecondaryActionRequest, SetValueRequest, TypeTextRequest, WindowSummary,
+    SecondaryActionRequest, SetValueRequest, StructuredSnapshot, TypeTextRequest, WindowSummary,
 };
 use async_trait::async_trait;
 use core_foundation::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef};
@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 mod global;
+mod page;
 pub(crate) mod secure;
 
 type AXUIElementRef = *const c_void;
@@ -364,6 +365,32 @@ fn find_mac_window_in_list(windows: &[MacWindow], app: &str) -> Option<MacWindow
                 || w.title.to_ascii_lowercase().contains(&q)
         })
         .cloned()
+}
+
+/// The window named by its id, or the application's current one without an id.
+/// Input never moves on to another window when the named one is gone.
+fn resolve_mac_target(app: &str, window_id: Option<&str>) -> CuaResult<MacWindow> {
+    let win = resolve_mac_window(app, window_id)?;
+    match window_id {
+        Some(id) if id.trim() != win.window_id.to_string() => Err(CuaError::StaleElement(format!(
+            "window {id} is closed, minimized or on another desktop; refresh listWindows"
+        ))),
+        _ => Ok(win),
+    }
+}
+
+/// The control of the last observation, if the same one is still there.
+fn find_ax_target(pid: u32, target: &ElementIdentity) -> CuaResult<AXUIElementRef> {
+    let elem = find_ax_element_by_path(pid, &target.runtime_id)?;
+    let role = ax_copy_string(elem, "AXRole").unwrap_or_else(|| "AXUnknown".into());
+    if role == target.role && crate::contract::sha256_hex(&ax_name(elem)) == target.name_sha256 {
+        return Ok(elem);
+    }
+    unsafe { CFRelease(elem) };
+    Err(CuaError::StaleElement(format!(
+        "element_index {} is now another control; refresh the AX tree before acting",
+        target.index
+    )))
 }
 
 fn resolve_mac_window(app: &str, window_id: Option<&str>) -> CuaResult<MacWindow> {
@@ -782,12 +809,19 @@ fn find_scoped_ax_window(
     title_match
 }
 
+fn ax_name(elem: AXUIElementRef) -> String {
+    ax_copy_string(elem, "AXTitle")
+        .or_else(|| ax_copy_string(elem, "AXDescription"))
+        .unwrap_or_default()
+}
+
 fn walk_ax_tree(
     pid: u32,
     target_window_id: u32,
     target_title: &str,
     max_nodes: usize,
     max_depth: usize,
+    mut described: Option<&mut Vec<serde_json::Value>>,
 ) -> CuaResult<(Vec<ElementNode>, bool, Vec<String>)> {
     require_ax_permission()?;
     let app_elem = unsafe { AXUIElementCreateApplication(pid as i32) };
@@ -804,7 +838,12 @@ fn walk_ax_tree(
     let (root_elem, root_path, skip_menu_bar) =
         if let Some((win_elem, win_idx)) = find_scoped_ax_window(app_elem, target_window_id, target_title) {
             unsafe { CFRelease(app_elem) };
-            (win_elem, format!("w:{win_idx}"), false)
+            // The order of AXWindows changes with the window in front.
+            let root = match ax_window_id(win_elem) {
+                Some(id) => format!("wid:{id}"),
+                None => format!("w:{win_idx}"),
+            };
+            (win_elem, root, false)
         } else {
             notes.push(format!(
                 "AXWindow for window_id {target_window_id} not exposed by app; walking non-menubar app children"
@@ -813,9 +852,10 @@ fn walk_ax_tree(
         };
 
     visited.insert(root_elem);
-    let mut stack: Vec<(AXUIElementRef, String, usize)> = vec![(root_elem, root_path, 0)];
+    let mut stack: Vec<(AXUIElementRef, String, usize, Option<usize>)> =
+        vec![(root_elem, root_path, 0, None)];
 
-    while let Some((elem, path_id, depth)) = stack.pop() {
+    while let Some((elem, path_id, depth, parent)) = stack.pop() {
         if nodes.len() >= max_nodes {
             truncated = true;
             unsafe { CFRelease(elem) };
@@ -834,9 +874,7 @@ fn walk_ax_tree(
         }
         let subrole = ax_copy_string(elem, "AXSubrole").unwrap_or_default();
         let is_password = subrole == "AXSecureTextField";
-        let name = ax_copy_string(elem, "AXTitle")
-            .or_else(|| ax_copy_string(elem, "AXDescription"))
-            .unwrap_or_default();
+        let name = ax_name(elem);
         let value = if is_password {
             None
         } else {
@@ -872,6 +910,9 @@ fn walk_ax_tree(
             editable,
             is_password,
         });
+        if let Some(out) = described.as_deref_mut() {
+            out.push(page::describe(elem, &nodes[index], parent));
+        }
 
         if depth < max_depth {
             let mut children_ref: CFTypeRef = std::ptr::null();
@@ -892,7 +933,7 @@ fn walk_ax_tree(
                         }
                     }
                     for (child, cid) in children.into_iter().rev() {
-                        stack.push((child, cid, depth + 1));
+                        stack.push((child, cid, depth + 1, Some(index)));
                     }
                 }
                 unsafe { CFRelease(children_ref) };
@@ -912,7 +953,13 @@ fn find_ax_element_by_path(pid: u32, path_id: &str) -> CuaResult<AXUIElementRef>
     }
     let mut parts = path_id.split('.');
     let root_seg = parts.next().unwrap_or("0");
-    if let Some(win_str) = root_seg.strip_prefix("w:") {
+    if let Some(id) = root_seg.strip_prefix("wid:").and_then(|id| id.parse().ok()) {
+        let found = find_scoped_ax_window(current, id, "");
+        unsafe { CFRelease(current) };
+        current = found
+            .ok_or_else(|| CuaError::StaleElement("the window is gone; call get_app_state again".into()))?
+            .0;
+    } else if let Some(win_str) = root_seg.strip_prefix("w:") {
         let win_idx: isize = win_str.parse().map_err(|_| {
             unsafe { CFRelease(current) };
             CuaError::StaleElement(format!("invalid AX window path '{path_id}'"))
@@ -1126,9 +1173,11 @@ impl PlatformBackend for MacOsBackend {
             let Some(target) = find_mac_window_in_list(&visible, &app_owned) else {
                 return Ok(Vec::new());
             };
-            let windows = visible
+            let mut windows: Vec<_> =
+                visible.into_iter().filter(|w| w.pid == target.pid).collect();
+            page::browsers_first(&mut windows);
+            let windows = windows
                 .into_iter()
-                .filter(|w| w.pid == target.pid)
                 .map(|w| WindowSummary {
                     window_id: w.window_id.to_string(),
                     title: w.title,
@@ -1159,6 +1208,7 @@ impl PlatformBackend for MacOsBackend {
                     &win.title,
                     req.effective_max_nodes(),
                     req.max_tree_depth,
+                    None,
                 )?;
                 notes.extend(ax_notes);
                 let rendered = render_ax_tree(&els, req.text_limit, trunc);
@@ -1206,6 +1256,24 @@ impl PlatformBackend for MacOsBackend {
         .map_err(|e| CuaError::Platform(e.to_string()))?
     }
 
+    async fn get_ax_tree(&self, req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
+        let req = req.clone();
+        tokio::task::spawn_blocking(move || page::tree(&req))
+            .await
+            .map_err(|e| CuaError::Platform(e.to_string()))?
+    }
+
+    async fn activate_window(&self, app: &str, id: &str) -> CuaResult<ActionOutcome> {
+        let (app, id) = (app.to_owned(), id.to_owned());
+        tokio::task::spawn_blocking(move || page::activate(&app, &id))
+            .await
+            .map_err(|e| CuaError::Platform(e.to_string()))?
+    }
+
+    async fn open_url(&self, app: &str, id: Option<&str>, url: &str) -> CuaResult<String> {
+        page::open_url(app, id, url).await
+    }
+
     async fn click(
         &self,
         req: &ClickRequest,
@@ -1215,12 +1283,12 @@ impl PlatformBackend for MacOsBackend {
         let req = req.clone();
         let target = target.cloned();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
             let double = req.click_count == 2;
             let mut fallback_pt: Option<CGPoint> = None;
             let mut fallback_label: Option<String> = None;
             if let Some(ident) = target {
-                let elem = find_ax_element_by_path(win.pid, &ident.runtime_id)?;
+                let elem = find_ax_target(win.pid, &ident)?;
                 // The control may have been disabled since the last snapshot.
                 // Do not fall back to a coordinate click in that case.
                 if ax_copy_bool(elem, "AXEnabled") == Some(false) {
@@ -1301,8 +1369,8 @@ impl PlatformBackend for MacOsBackend {
         let req = req.clone();
         let target = target.clone();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
-            let elem = find_ax_element_by_path(win.pid, &target.runtime_id)?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
+            let elem = find_ax_target(win.pid, &target)?;
             let k = CFString::new(&req.action);
             let err = unsafe { AXUIElementPerformAction(elem, k.as_concrete_TypeRef()) };
             unsafe { CFRelease(elem) };
@@ -1327,9 +1395,9 @@ impl PlatformBackend for MacOsBackend {
         let req = req.clone();
         let target = target.cloned();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
             let frame = if let Some(ident) = target {
-                let elem = find_ax_element_by_path(win.pid, &ident.runtime_id)?;
+                let elem = find_ax_target(win.pid, &ident)?;
                 let frame = ax_copy_frame(elem);
                 unsafe { CFRelease(elem) };
                 Some(frame)
@@ -1365,7 +1433,7 @@ impl PlatformBackend for MacOsBackend {
     async fn drag(&self, req: &DragRequest, _window_bounds: Rect) -> CuaResult<ActionOutcome> {
         let req = req.clone();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
             let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
                 .map_err(|_| CuaError::Platform("CGEventSource::new failed".into()))?;
             let start = CGPoint::new((win.bounds.x + req.from_x) as f64, (win.bounds.y + req.from_y) as f64);
@@ -1394,7 +1462,8 @@ impl PlatformBackend for MacOsBackend {
     async fn type_text(&self, req: &TypeTextRequest) -> CuaResult<ActionOutcome> {
         let req = req.clone();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
+            page::check_keyboard(&win)?;
             let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
                 .map_err(|_| CuaError::Platform("CGEventSource::new failed".into()))?;
             let utf16: Vec<u16> = req.text.encode_utf16().collect();
@@ -1416,7 +1485,8 @@ impl PlatformBackend for MacOsBackend {
     async fn press_key(&self, req: &PressKeyRequest) -> CuaResult<ActionOutcome> {
         let req = req.clone();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
+            page::check_keyboard(&win)?;
             let chord = parse_key_chord(&req.key)?;
             let keycode = mac_keycode(&chord.key)?;
             let flags = chord_flags(&chord);
@@ -1433,6 +1503,11 @@ impl PlatformBackend for MacOsBackend {
             let _ = EventField::KEYBOARD_EVENT_AUTOREPEAT;
             down.post_to_pid(win.pid as i32);
             up.post_to_pid(win.pid as i32);
+            if chord.meta {
+                // Chrome runs shortcuts through its menu, after text that was
+                // sent right behind them: Cmd+A would select too late.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
             Ok(ActionOutcome {
                 delivered: true,
                 summary: format!("posted key '{}' to PID {}", req.key, win.pid),
@@ -1452,8 +1527,8 @@ impl PlatformBackend for MacOsBackend {
         let req = req.clone();
         let target = target.clone();
         tokio::task::spawn_blocking(move || {
-            let win = resolve_mac_window(&req.app, req.window_id.as_deref())?;
-            let elem = find_ax_element_by_path(win.pid, &target.runtime_id)?;
+            let win = resolve_mac_target(&req.app, req.window_id.as_deref())?;
+            let elem = find_ax_target(win.pid, &target)?;
             let attr = CFString::new("AXValue");
             if ax_copy_bool(elem, "AXEnabled") == Some(false) {
                 unsafe { CFRelease(elem) };
@@ -1525,7 +1600,7 @@ impl PlatformBackend for MacOsBackend {
         let target = target.clone();
         tokio::task::spawn_blocking(move || {
             let win = resolve_mac_window(&app, window_id.as_deref())?;
-            let elem = find_ax_element_by_path(win.pid, &target.runtime_id)?;
+            let elem = find_ax_target(win.pid, &target)?;
             let val = ax_copy_value_string(elem, "AXValue");
             unsafe { CFRelease(elem) };
             Ok(val)

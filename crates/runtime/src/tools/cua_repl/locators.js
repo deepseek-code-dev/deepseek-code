@@ -230,10 +230,13 @@ async function openPage(app, url, opts = {}) {
   checkUrl(url);
   const wait = { timeoutMs: 30000, ...opts };
   const at = { windowId: opts.windowId };
-  const before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url } }));
+  const before = await poll(app, wait, 'the browser window', tree => ({ value: { page: shownPage(tree)?.id, url: shownPage(tree)?.url, platform: tree.platform } }));
   // Another window can take the focus while typing. Nothing went to it, and
   // Ctrl+L replaces a half-typed address, so starting over is safe.
-  for (let left = 2; ; left--) {
+  // macOS opens the address in a window behind others, where keys do not arrive.
+  const direct = before.platform === 'macos';
+  if (direct) await call('open_url', { app: app.app, window_id: opts.windowId ?? app.windowId, url });
+  for (let left = 2; !direct; left--) {
     await app.pressKey('Ctrl+L', at);
     try {
       await app.typeText(url, at);
@@ -249,7 +252,7 @@ async function openPage(app, url, opts = {}) {
     if (typed === undefined || typed === url) break;
     if (!left) throw Error(`the address bar holds ${JSON.stringify(typed.slice(0, 200))} instead of ${url}; Enter was not pressed`);
   }
-  await app.pressKey('Enter', at);
+  if (!direct) await app.pressKey('Enter', at);
   const sent = Date.now();
   return await poll(app, wait, `${url} to load`, tree => {
     const page = shownPage(tree);

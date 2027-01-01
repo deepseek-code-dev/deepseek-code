@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(ping["socket"], json!(sock));
         assert_eq!(ping["protocol_version"], 1);
         assert_eq!(ping["helper_version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(ping["capabilities"], json!(["element_query", GLOBAL_CONTROL]));
+        assert_eq!(ping["capabilities"], json!(["element_query", GLOBAL_CONTROL, "browser_pages"]));
 
         // An old client dispatches directly without any handshake.
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

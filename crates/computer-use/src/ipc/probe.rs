@@ -63,6 +63,8 @@ pub struct HelperInfo {
     pub legacy: bool,
     pub element_query: bool,
     pub global_control: bool,
+    /// Page locators, `open_url` and `activate_window`.
+    pub browser_pages: bool,
     pub diagnostics: Option<Value>,
 }
 
@@ -146,14 +148,19 @@ impl Connection {
         Ok(Some(capabilities.iter().any(|cap| cap == "element_query")))
     }
 
+    fn offers(&self, name: &str) -> bool {
+        self.ping["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == name))
+    }
+
     pub(super) async fn negotiate(&mut self, diagnostics: bool) -> Result<HelperInfo, ProbeError> {
         let advertised = self.advertised_query()?;
         let mut info = HelperInfo {
             legacy: advertised.is_none(),
             element_query: advertised.unwrap_or(false),
-            global_control: self.ping["capabilities"]
-                .as_array()
-                .is_some_and(|caps| caps.iter().any(|cap| cap == crate::GLOBAL_CONTROL)),
+            global_control: self.offers(crate::GLOBAL_CONTROL),
+            browser_pages: self.offers("browser_pages"),
             diagnostics: None,
         };
         if diagnostics || info.legacy {

@@ -125,6 +125,8 @@ Linux 按 PID、标题和位置在 AT-SPI 中找窗口。用 AccessKit 的程序
 
 Linux 上 `cua.openBrowser({profile,url})` 打开没有调试端口的普通 Chrome，与 Browser 工具共用 profile；`app.getByRole/getByLabel/getByText`、`goto`、`waitForURL` 是控件树上的 Playwright 式定位（实现见 `crates/runtime/src/tools/cua_repl/locators.js`）。Chrome 窗口不需要焦点：控件点击走 AX，按键用 `XSendEvent` 直接发给该窗口，所以同一 profile 的多个窗口可以各自操作；窗口本来就有焦点时仍用 XTEST。坐标点击、滚动、拖动和 Vault 填写会激活窗口。实机测试：`crates/runtime/tests/fixtures/cua_browser.py`，文件开头有运行命令。
 
+macOS 同样支持 `cua.openBrowser()` 和这些定位（`crates/computer-use/src/platform/macos/page.rs`）。窗口在后台时，点击走 AXPress，`fill` 写 AXValue；`goto` 通过 ScriptingBridge 按进程号把网址交给 Chrome，不能按名称或 bundle 寻址，否则会发给另一个正在运行的 Chrome。Chrome 会抬起收到网址的窗口；若键盘原在同一 Chrome 的另一个窗口，随后立即切回。Chrome 会丢弃发给后台窗口的按键，系统却报告成功，所以 `typeText`、`pressKey` 在窗口没有键盘时直接报错。Chrome 的气泡（如 “Can't update Chrome”）也是独立窗口，以有无工具栏区分。首次打开网址需要用户在 Mac 上允许 helper 控制 Chrome（自动化权限）。实机测试：`crates/runtime/tests/fixtures/cua_macos.py`；新 helper 须在 Mac 的终端里签名，SSH 会话的钥匙串是锁定的。
+
 `await app.diagnostics()` 不截图。`status` 可区分总线不可用（`bus_unavailable`）、进程未注册（`target_not_registered`）、窗口无法唯一匹配（`window_not_matched`）、无控件（`no_controls`）及读取不完整（`truncated`）。`ax_ready` 只表示读到了节点；`complete:false` 时空结果不代表控件不存在。检查 `notes` 和目标应用与 CUA 是否共用 AT-SPI 总线。`getAXState()` 默认在空树时附截图，可接着用 `clickScreenshot()`。同一窗口连续截图会短暂复用 X11 重定向，首次或重映射后仍等待重绘。坐标相对客户区；XTEST 会移动鼠标。指针操作先请窗口管理器激活目标窗口（`_NET_ACTIVE_WINDOW`），最多等 1.5 秒；未获焦或操作点仍被遮挡时拒绝。元素动作失败不会自动补点。
 
 Linux 的 `cua.fillFromVault()` 由宿主执行，`target` 为 `{app, pid, window_id, exe}`，显示取自 `window_id`。它按 X 服务器记录的客户端 PID（XRes，不信 `_NET_WM_PID`）核对 `/proc/PID/exe`，激活窗口后向当前焦点输入一次：

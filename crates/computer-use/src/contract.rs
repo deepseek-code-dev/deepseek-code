@@ -641,7 +641,7 @@ pub trait PlatformBackend: Send + Sync {
 
     async fn activate_window(&self, _app: &str, _id: &str) -> CuaResult<ActionOutcome> {
         Err(CuaError::Unsupported(
-            "window activation requires Linux X11".into(),
+            "window activation requires Linux X11 or macOS".into(),
         ))
     }
 
@@ -655,7 +655,14 @@ pub trait PlatformBackend: Send + Sync {
 
     async fn get_ax_tree(&self, _req: &ObserveRequest) -> CuaResult<StructuredSnapshot> {
         Err(CuaError::Unsupported(
-            "structured AX requires Linux X11".into(),
+            "structured AX requires Linux X11 or macOS".into(),
+        ))
+    }
+
+    /// Opens an address in a browser window, or in a new one, without input.
+    async fn open_url(&self, _app: &str, _id: Option<&str>, _url: &str) -> CuaResult<String> {
+        Err(CuaError::Unsupported(
+            "opening an address directly requires macOS".into(),
         ))
     }
 

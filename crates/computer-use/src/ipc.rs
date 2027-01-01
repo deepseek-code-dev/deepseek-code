@@ -159,6 +159,12 @@ async fn dispatch(
             "the installed Computer Use helper is too old for full-screen capture and global input; run 'dcl cua helper install' in a terminal on the Mac to update it (add --signing-identity if it is signed with a certificate)".into(),
         ));
     }
+    let pages = args["structured"] == true || matches!(tool, "open_url" | "activate_window");
+    if pages && !info.browser_pages {
+        return Err(CuaError::Unsupported(
+            "the installed Computer Use helper is too old for page locators, goto and openBrowser; run 'dcl cua helper install' in a terminal on the Mac to update it (add --signing-identity if it is signed with a certificate)".into(),
+        ));
+    }
     let mut args = args.clone();
     if tool == "get_app_state" && !info.element_query && args["element_query"].is_string() {
         // findElements can still search a complete rendered AX tree.
@@ -442,7 +448,7 @@ async fn handle_request(
                 "socket": socket_display,
                 "protocol_version": PROTOCOL_VERSION,
                 "helper_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["element_query", crate::GLOBAL_CONTROL],
+                "capabilities": ["element_query", crate::GLOBAL_CONTROL, "browser_pages"],
             }),
             screenshot: None,
             error: None,

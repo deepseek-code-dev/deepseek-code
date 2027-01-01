@@ -732,6 +732,7 @@ impl CuaSession {
                     value.as_object_mut().unwrap().remove("rendered_tree");
                     value["nodes"] = Value::Array(tree.nodes);
                     value["window_focused"] = tree.window_focused.into();
+                    value["platform"] = self.platform_name().into();
                     return Ok(ToolDispatchResult {
                         value,
                         screenshot: None,
@@ -831,6 +832,18 @@ impl CuaSession {
                     to_y: req_i32(args, "to_y")?,
                 };
                 outcome_to_dispatch(self.drag(req).await?)
+            }
+            "open_url" => {
+                let app = req_str(args, "app")?;
+                Self::check_safety(app)?;
+                let id = opt_str(args, "window_id");
+                let url = req_str(args, "url")?;
+                self.invalidate_app(app).await;
+                let window = self.backend.open_url(app, id.as_deref(), url).await?;
+                Ok(ToolDispatchResult {
+                    value: json!({"delivered":true, "window_id":window}),
+                    screenshot: None,
+                })
             }
             "type_text" => {
                 let req = TypeTextRequest {

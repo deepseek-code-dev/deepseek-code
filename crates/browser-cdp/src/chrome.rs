@@ -177,6 +177,65 @@ const NAMES: &[&str] = &[
     "chrome",
 ];
 
+/// As [`desktop_command`], through LaunchServices, so that Chrome joins the
+/// desktop also from an SSH session, outlives the host and opens behind other
+/// windows. The command itself ends at once.
+#[cfg(target_os = "macos")]
+pub fn desktop_command(
+    executable: &Path,
+    profile: Option<&Path>,
+    allow_extensions: bool,
+) -> Result<std::process::Command> {
+    const KEEP: &[&str] = &[
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--use-mock-keychain",
+        "--disable-extensions",
+        "--disable-search-engine-choice-screen",
+        "--window-size=1280,900",
+    ];
+    let bundle = executable
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .with_context(|| format!("{} is not inside an application", executable.display()))?;
+    let mut command = std::process::Command::new("/usr/bin/open");
+    command.args(["-g", "-n", "-a"]).arg(bundle).arg("--args");
+    // The user's own Chrome keeps its settings and extensions.
+    if let Some(profile) = profile {
+        command
+            .args(launch_args(profile, allow_extensions).filter(|arg| KEEP.contains(arg)))
+            .arg(format!("--user-data-dir={}", profile.display()));
+    }
+    command
+        .args([
+            "--force-renderer-accessibility",
+            "--disable-backgrounding-occluded-windows",
+            "--new-window",
+            "about:blank",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+/// Whether process `pid` was started with `arg`.
+#[cfg(target_os = "macos")]
+pub fn has_switch(pid: u32, arg: &str) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| has_word(String::from_utf8_lossy(&out.stdout).trim_end(), arg))
+}
+
+// `ps` joins the arguments with spaces. Never match a prefix of another one.
+#[cfg(target_os = "macos")]
+fn has_word(line: &str, arg: &str) -> bool {
+    line.match_indices(arg).any(|(at, _)| {
+        line[..at].ends_with(' ') && matches!(line[at + arg.len()..].chars().next(), None | Some(' '))
+    })
+}
+
 /// Locates Chrome without starting it. Only the host's environment and fixed
 /// system locations count.
 pub fn find_executable() -> Result<PathBuf> {
