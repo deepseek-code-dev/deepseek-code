@@ -259,6 +259,52 @@ pub fn grep(input: Value, cwd: &str) -> Result<Value> {
     execute("Grep", input, cwd, None)
 }
 
+/// The `glob` filter of a Grep below `root`. Patterns are relative to `root`, but
+/// a model often repeats the searched folder in them (path `.agents/experience`
+/// with glob `**/.agents/experience/*.md`), which would match nothing and read as
+/// "no such text". When no file fits below `root`, use the nearest parent folder
+/// from which the patterns do name files there.
+fn grep_filter(glob: &str, root: &Path) -> Result<ignore::overrides::Override> {
+    let filter = |base: &Path| -> Result<ignore::overrides::Override> {
+        let mut overrides = ignore::overrides::OverrideBuilder::new(base);
+        for part in glob.split_whitespace() {
+            overrides.add(part)?;
+        }
+        Ok(overrides.build()?)
+    };
+    let files = |filter: Option<&ignore::overrides::Override>| {
+        let mut builder = walker(root);
+        if let Some(filter) = filter {
+            builder.overrides(filter.clone());
+        }
+        builder
+            .build()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+    };
+    let own = filter(root)?;
+    let names_folder = glob
+        .split_whitespace()
+        .any(|part| !part.starts_with('!') && part.contains('/'));
+    if !names_folder || root.is_file() || files(Some(&own)).next().is_some() {
+        return Ok(own);
+    }
+    let parents = root
+        .ancestors()
+        .skip(1)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(filter)
+        .collect::<Result<Vec<_>>>()?;
+    let nearest = files(None)
+        .filter_map(|entry| {
+            parents
+                .iter()
+                .position(|parent| parent.matched(entry.path(), false).is_whitelist())
+        })
+        .min();
+    Ok(nearest.map_or(own, |index| parents[index].clone()))
+}
+
 fn grep_one(input: Value, cwd: &str) -> Result<Value> {
     let pattern = input["pattern"]
         .as_str()
@@ -298,11 +344,7 @@ fn grep_one(input: Value, cwd: &str) -> Result<Value> {
 
     let mut builder = walker(root);
     if let Some(glob) = input["glob"].as_str().filter(|g| !g.is_empty()) {
-        let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-        for part in glob.split_whitespace() {
-            overrides.add(part)?;
-        }
-        builder.overrides(overrides.build()?);
+        builder.overrides(grep_filter(glob, root)?);
     }
     if let Some(kind) = input["type"].as_str().filter(|t| !t.is_empty()) {
         let mut types = ignore::types::TypesBuilder::new();
@@ -562,6 +604,33 @@ mod tests {
         .unwrap();
         assert_eq!(page["content"], "pre-1-name.rs-before\n(Showing 1 of 4 entries from offset 2; pass offset=3 to continue.)");
         assert_eq!(page["files"], json!(["pre-1-name.rs"]));
+    }
+
+    #[test]
+    fn grep_glob_may_repeat_the_searched_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let notes = root.join("docs/.agents/experience");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("a.md"), "needle\n").unwrap();
+        std::fs::write(notes.join("b.txt"), "needle\n").unwrap();
+        let found = |path: &str, glob: &str| {
+            let input = json!({"pattern":"needle","path":path,"glob":glob});
+            grep(input, root.to_str().unwrap()).unwrap()["numFiles"].clone()
+        };
+        let path = "docs/.agents/experience";
+        assert_eq!(found(path, "*.md"), 1);
+        assert_eq!(found(path, "**/.agents/experience/*.md"), 1);
+        assert_eq!(found(path, "docs/**/*.md"), 1);
+        assert_eq!(found(path, "experience/*.{md,txt}"), 2);
+        assert_eq!(found(notes.to_str().unwrap(), "**/experience/*.md"), 1);
+        // A pattern that names other files still finds nothing.
+        assert_eq!(found(path, "**/other/*.md"), 0);
+        assert_eq!(found(path, "src/*.md"), 0);
+        // A match below the path wins over one counted from a parent.
+        std::fs::create_dir_all(notes.join("experience")).unwrap();
+        std::fs::write(notes.join("experience/c.md"), "needle\n").unwrap();
+        assert_eq!(found(path, "experience/*.md"), 1);
     }
 
     #[test]
