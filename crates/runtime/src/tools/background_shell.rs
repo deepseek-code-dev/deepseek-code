@@ -2071,7 +2071,7 @@ fn read_tail(path: &Path, limit: u64) -> Result<String> {
             }
             let mut bytes = Vec::new();
             file.take(limit).read_to_end(&mut bytes)?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            Ok(super::utf8::decode_output(&bytes).into_owned())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error.into()),

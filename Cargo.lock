@@ -3139,6 +3139,7 @@ dependencies = [
  "diffy",
  "dirs 5.0.1",
  "dunce",
+ "encoding_rs",
  "ferrum-anvil-tokio-tungstenite",
  "ferrum-anvil-tungstenite",
  "findutils",

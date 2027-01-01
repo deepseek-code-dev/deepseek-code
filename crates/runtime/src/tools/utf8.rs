@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 #[cfg(test)]
 use std::{fs, io};
@@ -35,9 +36,101 @@ pub(crate) fn cmd_command(command: &str) -> String {
     format!("chcp 65001 >nul & {command}")
 }
 
+/// Text of a program's output. Everything is expected to be UTF-8; on Windows
+/// many native programs write the system code page (GBK on a Chinese system)
+/// whatever `chcp` says, and replacing those bytes would lose the message.
+pub(crate) fn decode_output(bytes: &[u8]) -> Cow<'_, str> {
+    static FALLBACK: std::sync::LazyLock<Option<&'static encoding_rs::Encoding>> =
+        std::sync::LazyLock::new(system_encoding);
+    decode_with(bytes, *FALLBACK)
+}
+
+#[cfg(windows)]
+fn system_encoding() -> Option<&'static encoding_rs::Encoding> {
+    use windows::Win32::Globalization::{GetACP, GetOEMCP};
+    // SAFETY: both calls take no arguments and only read the system locale.
+    let pages = unsafe { [GetOEMCP(), GetACP()] };
+    pages.into_iter().find_map(code_page)
+}
+
+#[cfg(not(windows))]
+fn system_encoding() -> Option<&'static encoding_rs::Encoding> {
+    None
+}
+
+/// Only code pages whose text can be told from damaged UTF-8 or that no Western
+/// system uses: a Windows-1252 fallback would turn any stray byte into a letter.
+#[cfg(any(windows, test))]
+fn code_page(page: u32) -> Option<&'static encoding_rs::Encoding> {
+    match page {
+        866 => Some(encoding_rs::IBM866),
+        874 => Some(encoding_rs::WINDOWS_874),
+        932 => Some(encoding_rs::SHIFT_JIS),
+        936 => Some(encoding_rs::GBK),
+        949 => Some(encoding_rs::EUC_KR),
+        950 => Some(encoding_rs::BIG5),
+        54936 => Some(encoding_rs::GB18030),
+        _ => None,
+    }
+}
+
+/// Decodes line by line, because one command's output can hold lines of several
+/// programs. No supported code page uses the newline byte inside a character.
+fn decode_with<'a>(
+    bytes: &'a [u8],
+    fallback: Option<&'static encoding_rs::Encoding>,
+) -> Cow<'a, str> {
+    let Some(fallback) = fallback.filter(|_| std::str::from_utf8(bytes).is_err()) else {
+        return String::from_utf8_lossy(bytes);
+    };
+    let mut text = String::with_capacity(bytes.len() * 3 / 2);
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let utf8 = match std::str::from_utf8(line) {
+            Ok(_) => true,
+            // Cut in the middle of a character, or UTF-8 text with a damaged
+            // byte: three-byte characters do not occur in front of it by chance.
+            Err(error) => {
+                error.error_len().is_none()
+                    || std::str::from_utf8(&line[..error.valid_up_to()])
+                        .is_ok_and(|valid| valid.chars().any(|c| c.len_utf8() > 2))
+            }
+        };
+        if !utf8 {
+            let (decoded, damaged) = fallback.decode_without_bom_handling(line);
+            if !damaged {
+                text.push_str(&decoded);
+                continue;
+            }
+        }
+        text.push_str(&String::from_utf8_lossy(line));
+    }
+    Cow::Owned(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_in_the_system_code_page_stays_readable() {
+        let gbk = code_page(936);
+        let (refused, _, _) = encoding_rs::GBK.encode("拒绝访问。\r\n");
+        let mut mixed = "编译 ok\n".as_bytes().to_vec();
+        mixed.extend_from_slice(&refused);
+        mixed.extend_from_slice("完成\n".as_bytes());
+        assert_eq!(decode_with(&mixed, gbk), "编译 ok\n拒绝访问。\r\n完成\n");
+        // Without a known code page the bytes are replaced as before.
+        assert_eq!(decode_with(&mixed, None), String::from_utf8_lossy(&mixed));
+        assert!(code_page(437).is_none() && code_page(65001).is_none());
+        // Damaged or cut UTF-8 is never taken for the code page.
+        for damaged in [&b"\xe4\xb8\xad\xe6\x96\xff\n"[..], b"abc \xe4\xb8"] {
+            assert_eq!(decode_with(damaged, gbk), String::from_utf8_lossy(damaged));
+        }
+        // Bytes that fit neither are replaced.
+        assert_eq!(decode_with(b"\xff\xff\n", gbk), "\u{fffd}\u{fffd}\n");
+        assert!(matches!(decode_with("中文".as_bytes(), gbk), Cow::Borrowed(_)));
+    }
+
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
 

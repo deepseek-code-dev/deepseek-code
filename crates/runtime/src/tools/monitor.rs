@@ -663,7 +663,7 @@ fn read_pipe_lines(
                 {
                     buffer.pop();
                 }
-                let line: String = String::from_utf8_lossy(&buffer)
+                let line: String = super::utf8::decode_output(&buffer)
                     .chars()
                     .take(MAX_LINE_CHARS)
                     .collect();
@@ -702,7 +702,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 {
                     buffer.pop();
                 }
-                let line: String = String::from_utf8_lossy(&buffer)
+                let line: String = super::utf8::decode_output(&buffer)
                     .chars()
                     .take(MAX_LINE_CHARS)
                     .collect();

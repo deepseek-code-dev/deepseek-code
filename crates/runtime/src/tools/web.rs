@@ -277,7 +277,102 @@ fn selector(value: &str) -> Selector {
     Selector::parse(value).expect("static selector")
 }
 
-fn render_element(element: ElementRef<'_>, base: &reqwest::Url, text: &mut String, depth: usize) {
+/// The page's text in the encoding that the server, a byte order mark or the
+/// page itself names. Older Chinese, Japanese and Russian sites are not UTF-8.
+fn decode_body<'a>(content_type: &str, bytes: &'a [u8]) -> std::borrow::Cow<'a, str> {
+    static META: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?i)<(?:meta|\?xml)[^>]*?(?:charset|encoding)\s*=\s*["']?\s*([\w.:-]+)"#)
+            .expect("static regex")
+    });
+    let named = content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim().eq_ignore_ascii_case("charset").then(|| {
+            value.trim().trim_matches(['"', '\'']).as_bytes().to_vec()
+        })
+    });
+    let encoding = encoding_rs::Encoding::for_bom(bytes)
+        .map(|(encoding, _)| encoding)
+        .or_else(|| named.and_then(|label| encoding_rs::Encoding::for_label(&label)))
+        .or_else(|| {
+            let head = &bytes[..bytes.len().min(4096)];
+            let label = META.captures(head)?.get(1)?;
+            encoding_rs::Encoding::for_label(label.as_bytes())
+        });
+    match encoding {
+        // A wrong label must not damage a page that is valid UTF-8.
+        Some(encoding)
+            if encoding.is_ascii_compatible() && std::str::from_utf8(bytes).is_ok() =>
+        {
+            encoding_rs::UTF_8.decode(bytes).0
+        }
+        Some(encoding) => encoding.decode(bytes).0,
+        None => String::from_utf8_lossy(bytes),
+    }
+}
+
+/// Stands in front of a line of preformatted text, whose spaces are kept.
+const VERBATIM: char = '\u{e000}';
+
+/// Text of a `<pre>` with its own line breaks and indentation.
+fn preformatted(element: ElementRef<'_>, text: &mut String, depth: usize) {
+    if depth > 128 {
+        return;
+    }
+    for child in element.children() {
+        if let Some(value) = child.value().as_text() {
+            text.push_str(value);
+        } else if let Some(child) = ElementRef::wrap(child) {
+            let tag = child.value().name();
+            if matches!(tag, "script" | "style" | "button" | "svg") {
+                continue;
+            }
+            // Some highlighters put each line into its own block.
+            let block = matches!(tag, "div" | "p" | "li" | "tr");
+            if tag == "br" || (block && !text.is_empty() && !text.ends_with('\n')) {
+                text.push('\n');
+            }
+            preformatted(child, text, depth + 1);
+        }
+    }
+}
+
+fn render_code_block(element: ElementRef<'_>, text: &mut String) {
+    let mut code = String::new();
+    preformatted(element, &mut code, 0);
+    let code = code.replace(VERBATIM, "");
+    let code = code.trim_matches('\n').trim_end();
+    if code.is_empty() {
+        return;
+    }
+    let language = std::iter::once(element)
+        .chain(element.select(&selector("code")))
+        .flat_map(|element| element.value().classes())
+        .find_map(|class| class.strip_prefix("language-").or(class.strip_prefix("lang-")))
+        .unwrap_or_default();
+    let mut fence = "```".to_owned();
+    while code.contains(&fence) {
+        fence.push('`');
+    }
+    for line in std::iter::once(format!("{fence}{language}").as_str())
+        .chain(code.lines())
+        .chain([fence.as_str()])
+    {
+        text.push('\n');
+        text.push(VERBATIM);
+        text.push_str(line);
+    }
+    text.push('\n');
+}
+
+/// `marker` is the Markdown sign of a heading or list item. It waits for the
+/// first text, which often is inside another block.
+fn render_element(
+    element: ElementRef<'_>,
+    base: &reqwest::Url,
+    text: &mut String,
+    marker: &mut String,
+    depth: usize,
+) {
     if depth > 128 {
         return;
     }
@@ -304,6 +399,25 @@ fn render_element(element: ElementRef<'_>, base: &reqwest::Url, text: &mut Strin
     {
         return;
     }
+    if tag == "pre" {
+        marker.clear();
+        return render_code_block(element, text);
+    }
+    let sign = match tag {
+        "h1" => "# ",
+        "h2" => "## ",
+        "h3" => "### ",
+        "h4" => "#### ",
+        "h5" => "##### ",
+        "h6" => "###### ",
+        "li" => "- ",
+        _ => "",
+    };
+    if sign == "- " {
+        // The marker of an outer item that starts with this list is not needed.
+        marker.clear();
+    }
+    marker.push_str(sign);
     let block = matches!(
         tag,
         "p" | "div"
@@ -318,7 +432,9 @@ fn render_element(element: ElementRef<'_>, base: &reqwest::Url, text: &mut Strin
             | "h6"
             | "li"
             | "tr"
-            | "pre"
+            | "dt"
+            | "dd"
+            | "figcaption"
             | "blockquote"
             | "br"
     );
@@ -327,10 +443,18 @@ fn render_element(element: ElementRef<'_>, base: &reqwest::Url, text: &mut Strin
     }
     for child in element.children() {
         if let Some(value) = child.value().as_text() {
-            text.push_str(value);
+            if !value.trim().is_empty() {
+                text.push_str(marker);
+                marker.clear();
+            }
+            // A line break in the source is only a space on the page.
+            text.extend(value.chars().map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }));
         } else if let Some(child) = ElementRef::wrap(child) {
-            render_element(child, base, text, depth + 1);
+            render_element(child, base, text, marker, depth + 1);
         }
+    }
+    if !sign.is_empty() {
+        marker.clear();
     }
     if tag == "a" {
         if let Some(href) = element
@@ -369,11 +493,16 @@ fn readable_html(html: &str, url: &reqwest::Url) -> (String, String) {
         .or_else(|| document.select(&selector("body")).next())
         .unwrap_or_else(|| document.root_element());
     let mut text = String::new();
-    render_element(main, url, &mut text, 0);
+    render_element(main, url, &mut text, &mut String::new(), 0);
     let text = text
         .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
+        .filter_map(|line| match line.strip_prefix(VERBATIM) {
+            Some(code) => Some(code.trim_end().to_owned()),
+            None => {
+                let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                (!line.is_empty()).then_some(line)
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     (title, text)
@@ -689,7 +818,7 @@ fn page_result(
     if !is_text {
         bail!("Unsupported content type {content_type}; WebFetch reads text, HTML, and PDF pages");
     }
-    let body = String::from_utf8_lossy(bytes);
+    let body = decode_body(content_type, bytes);
     // Markdown may contain literal HTML blocks; only HTML media types and
     // unlabeled markup are converted to readable text.
     let is_html = !markdown
@@ -1741,6 +1870,41 @@ mod tests {
         assert_eq!(raw["returned_chars"], MAX_CHARS);
         assert_eq!(raw["source_truncated"], true);
         assert_eq!(raw["format"], "raw");
+    }
+
+    #[test]
+    fn html_keeps_headings_lists_and_code_layout() {
+        let html = r#"<html><body><main><h2>
+              Use <a href="/api">it</a></h2><h3><svg></svg></h3>
+            <p>Wrapped
+               text</p><ul><li><p>one</p></li><li>two<ul><li>inner</li></ul></li></ul>
+            <pre><button>Copy</button><code class="hljs language-python"><span>def</span> f():
+    if x:
+
+        return "```"
+</code></pre><pre><div>a</div><div>  b<br>c</div></pre><pre> </pre><p>after</p></main></body></html>"#;
+        let url = reqwest::Url::parse("https://example.com/").unwrap();
+        assert_eq!(
+            readable_html(html, &url).1,
+            "## Use it (https://example.com/api)\nWrapped text\n- one\n- two\n- inner\n````python\ndef f():\n    if x:\n\n        return \"```\"\n````\n```\na\n  b\nc\n```\nafter"
+        );
+    }
+
+    #[test]
+    fn pages_are_read_in_the_encoding_they_name() {
+        let page = |head: &str| format!("<html><head>{head}</head><body>中文页面</body></html>");
+        let gbk = |text: &str| encoding_rs::GBK.encode(text).0.into_owned();
+        for head in [
+            r#"<meta charset="gbk">"#,
+            r#"<meta http-equiv="Content-Type" content="text/html; charset=gb2312">"#,
+        ] {
+            assert_eq!(decode_body("text/html", &gbk(&page(head))), page(head));
+        }
+        let plain = page("");
+        assert_eq!(decode_body("text/html; Charset=\"GBK\"", &gbk(&plain)), plain);
+        // Valid UTF-8 wins over a wrong label, and no label means UTF-8.
+        assert_eq!(decode_body("text/html; charset=gbk", plain.as_bytes()), plain);
+        assert_eq!(decode_body("text/html", plain.as_bytes()), plain);
     }
 
     #[test]

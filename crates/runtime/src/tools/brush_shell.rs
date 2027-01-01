@@ -1531,7 +1531,7 @@ fn read_bounded(
 }
 
 fn format_stream(bytes: &[u8], overflowed: bool) -> (String, bool) {
-    let text = String::from_utf8_lossy(bytes);
+    let text = super::utf8::decode_output(bytes);
     let (preview, kept) = crate::performance::preview_with_ranges(&text, super::max_output_bytes());
     let truncated = overflowed || text.len() > kept.kept();
     (preview, truncated)

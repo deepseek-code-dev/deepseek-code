@@ -82,7 +82,7 @@ impl Captured {
     }
 
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.bytes_and_omission().0).into_owned()
+        super::utf8::decode_output(&self.bytes_and_omission().0).into_owned()
     }
 
     fn bytes_and_omission(&self) -> (Vec<u8>, usize, Option<std::ops::Range<usize>>) {
@@ -101,9 +101,11 @@ impl Captured {
                 tail_start += 1;
             }
             retained = bytes.len() + tail.len() - tail_start;
-            let start = String::from_utf8_lossy(&bytes).len();
-            marker = Some(start..start + CAPTURE_MARKER.len());
+            let end = bytes.len();
             bytes.extend_from_slice(CAPTURE_MARKER);
+            // Measured with the marker's own newline: lines are decoded whole.
+            let start = super::utf8::decode_output(&bytes[..=end]).len() - 1;
+            marker = Some(start..start + CAPTURE_MARKER.len());
         }
         bytes.extend_from_slice(&tail[tail_start..]);
         (bytes, self.extent.bytes - retained, marker)
@@ -115,7 +117,7 @@ impl Captured {
 
     fn present_with_limit(&self, limit: usize) -> (String, bool, StreamCapture) {
         let (bytes, capture_elided_bytes, marker) = self.bytes_and_omission();
-        let text = String::from_utf8_lossy(&bytes);
+        let text = super::utf8::decode_output(&bytes);
         let sources = match marker {
             Some(marker) => {
                 let tail = ByteLines::measure(&text.as_bytes()[marker.end..]);
