@@ -31,13 +31,13 @@ pub(crate) fn open(asset: Asset, dir: &Path, cancel: &AtomicBool) -> Result<Sess
     )
 }
 
-pub(crate) fn run(session: &mut Session, audio: &[f32], lang: &str) -> Result<Transcript> {
+fn run(session: &mut Session, audio: &[f32], lang: &str) -> Result<transcribe_cpp::Transcript> {
     let options = RunOptions {
         language: (lang != "auto").then(|| lang.to_owned()),
         timestamps: TimestampKind::Auto,
         ..Default::default()
     };
-    let result = match session.run(audio, &options) {
+    match session.run(audio, &options) {
         // Keep the words before the model started to repeat itself.
         Err(
             Error::OutputRepetition {
@@ -48,9 +48,22 @@ pub(crate) fn run(session: &mut Session, audio: &[f32], lang: &str) -> Result<Tr
                 partial: Some(partial),
                 ..
             },
-        ) => *partial,
-        result => result?,
-    };
+        ) => Ok(*partial),
+        result => Ok(result?),
+    }
+}
+
+pub(crate) fn transcribe(
+    asset: Asset,
+    dir: &Path,
+    audio: &[f32],
+    lang: &str,
+    cancel: &AtomicBool,
+    token: &CancelToken,
+) -> Result<Transcript> {
+    let mut session = open(asset, dir, cancel)?;
+    session.set_cancel_token(token);
+    let result = run(&mut session, audio, lang)?;
     Ok(Transcript {
         text: result.text.trim().to_owned(),
         segments: result
@@ -65,23 +78,42 @@ pub(crate) fn run(session: &mut Session, audio: &[f32], lang: &str) -> Result<Tr
     })
 }
 
-pub(crate) fn transcribe(
-    asset: Asset,
-    dir: &Path,
-    audio: &[f32],
-    lang: &str,
-    cancel: &AtomicBool,
-    token: &CancelToken,
-) -> Result<Transcript> {
-    let mut session = open(asset, dir, cancel)?;
-    session.set_cancel_token(token);
-    run(&mut session, audio, lang)
+/// Per speaker, never shared with the model. Keep no words or audio.
+#[derive(Default)]
+pub(crate) struct CallLanguage {
+    english_turns_left: u8,
+}
+
+impl CallLanguage {
+    // On short turns, require two independent votes: TinyLID on the current
+    // onset and an unprompted Qwen decode nearby. Leave longer turns and
+    // possible switches multilingual, even when the previous turn was English.
+    fn hint(&self, onset: Option<&str>, samples: usize) -> &'static str {
+        if self.english_turns_left > 0 && onset == Some("en") && samples < 5 * RATE {
+            "en"
+        } else {
+            "auto"
+        }
+    }
+
+    fn observe(&mut self, detected: Option<&str>, draft: Option<&str>) {
+        self.english_turns_left = match (detected, draft) {
+            (Some("en"), Some(_)) => 2,
+            // Forced decodes have no detected language. Neither those nor
+            // brief interjections can renew a hint. If TinyLID and Qwen
+            // disagree about switching to Chinese, age it out the same way.
+            (None, _) | (_, None) | (Some("zh"), Some("en")) => {
+                self.english_turns_left.saturating_sub(1)
+            }
+            _ => 0,
+        };
+    }
 }
 
 /// The better model of a call, which writes the final text of each turn.
 pub(crate) struct Finisher {
     session: Mutex<Session>,
-    qwen: bool,
+    pub(super) qwen: bool,
 }
 
 // VAD leaves little before the first consonant. Give English turns a quiet
@@ -106,24 +138,69 @@ impl Finisher {
             qwen,
         };
         // The first run sets up buffers; do it before anyone waits for it.
-        let _ = this.text(&[0.; RATE], "en", None);
+        let _ = this.text(&[0.; RATE], "en", None, &mut CallLanguage::default());
         Ok(Some(this))
     }
 
     /// The words of one turn, empty when there are none.
-    pub fn text(&self, audio: &[f32], lang: &str, draft_lang: Option<&str>) -> Result<String> {
+    pub fn text(
+        &self,
+        audio: &[f32],
+        lang: &str,
+        onset: Option<&str>,
+        history: &mut CallLanguage,
+    ) -> Result<String> {
         // Padding all turns also changes Chinese homophones after a switch.
-        let english = lang == "en" || (lang == "auto" && draft_lang == Some("en"));
+        let english = lang == "en" || (lang == "auto" && onset == Some("en"));
         let lead = if self.qwen && english { RATE / 2 } else { 0 };
         let padded = turn_audio(audio, lead);
+        let auto = self.qwen && lang == "auto";
+        let hint = if auto {
+            history.hint(onset, audio.len())
+        } else {
+            lang
+        };
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(run(&mut session, &padded, lang)?.text)
+        let result = run(&mut session, &padded, hint);
+        if auto {
+            let detected = result
+                .as_ref()
+                .ok()
+                .filter(|r| !r.text.trim().is_empty())
+                .and_then(|r| r.language.as_deref());
+            let draft = onset.filter(|_| audio.len() >= crate::tiny::LIVE_PREFIX);
+            history.observe(detected, draft);
+        }
+        Ok(result?.text.trim().to_owned())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_hints_expire_and_do_not_cross_speakers_or_switches() {
+        let mut speaker = CallLanguage::default();
+        let short = 3 * RATE;
+        speaker.observe(Some("en"), None);
+        assert_eq!(speaker.hint(Some("en"), short), "auto");
+        speaker.observe(Some("en"), Some("en"));
+        assert_eq!(speaker.hint(Some("en"), short), "en");
+        assert_eq!(CallLanguage::default().hint(Some("en"), short), "auto");
+        assert_eq!(speaker.hint(Some("zh-Hans"), short), "auto");
+        assert_eq!(speaker.hint(None, RATE), "auto");
+        assert_eq!(speaker.hint(Some("en"), 5 * RATE), "auto");
+        speaker.observe(Some("zh"), None);
+        assert_eq!(speaker.hint(Some("en"), short), "en");
+        speaker.observe(None, Some("en"));
+        assert_eq!(speaker.hint(Some("en"), short), "auto");
+        speaker.observe(Some("en"), Some("en"));
+        speaker.observe(Some("zh"), Some("en"));
+        assert_eq!(speaker.hint(Some("en"), short), "en");
+        speaker.observe(Some("zh"), Some("zh-Hans"));
+        assert_eq!(speaker.hint(Some("en"), short), "auto");
+    }
 
     #[test]
     fn quiet_lead_keeps_the_whole_turn_and_minimum_duration() {

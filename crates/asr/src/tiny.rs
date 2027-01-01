@@ -1,4 +1,4 @@
-use crate::gguf::Finisher;
+use crate::gguf::{CallLanguage, Finisher};
 use crate::weights::{EN, LID, VAD, ZH};
 use crate::{check_cancel, language, threads, Segment, Transcript, RATE};
 use anyhow::{ensure, Result};
@@ -14,7 +14,7 @@ const PAUSE: usize = 19 * FRAME;
 // After this much speech without a pause, the next short one ends the turn.
 const LONG_TURN: usize = 15 * RATE;
 const SHORT_PAUSE: usize = 6 * FRAME;
-const LIVE_PREFIX: usize = 2 * RATE;
+pub(super) const LIVE_PREFIX: usize = 2 * RATE;
 const CHINESE: &str = "zh-Hans";
 
 #[derive(Default)]
@@ -205,6 +205,7 @@ impl TinyAsr {
         Ok(TinySession {
             models: self,
             lang: language(lang)?,
+            history: CallLanguage::default(),
             activity: Activity::default(),
             decoder: None,
             frame: Vec::with_capacity(FRAME),
@@ -243,6 +244,7 @@ fn publish_final(output: &mut Vec<StreamEvent>, text: String, draft: &mut String
 pub struct TinySession<'a> {
     models: &'a TinyAsr,
     lang: &'static str,
+    history: CallLanguage,
     activity: Activity,
     decoder: Option<Session<'a>>,
     frame: Vec<f32>,
@@ -310,13 +312,19 @@ impl TinySession<'_> {
         // TinyASR's finish re-decodes the open sentence. Only pay for that
         // when we actually need its words. A short turn may have no draft yet.
         let text = match &self.models.finisher {
-            Some(finisher) => finisher
-                .text(
-                    &self.speech,
-                    self.lang,
-                    self.decoder.as_ref().map(Session::lang),
-                )
-                .unwrap_or_default(),
+            Some(finisher) => {
+                let onset = match &self.decoder {
+                    Some(session) => Some(session.lang()),
+                    // The turn ended before TinyASR started. Only run TinyLID.
+                    None if finisher.qwen && self.lang == "auto" => {
+                        self.models.detector.choose(&self.speech).ok()
+                    }
+                    None => None,
+                };
+                finisher
+                    .text(&self.speech, self.lang, onset, &mut self.history)
+                    .unwrap_or_default()
+            }
             None => String::new(),
         };
         if text.is_empty() {
