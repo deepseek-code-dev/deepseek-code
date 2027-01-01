@@ -1381,7 +1381,7 @@ mod tests {
         assert!(guide.contains("dcl im login discord") && guide.contains("Message Content Intent"));
         assert!(guide.contains(r#"ImNotify({"action":"list_targets","channel":"discord"})"#));
         assert!(guide.contains(r#"ImNotify({"action":"send","channel":"discord""#));
-        assert!(guide.contains("settings.allowed_senders.discord"));
+        assert!(guide.contains("dcl im allow discord"));
         let slack = &found["dc-im-slack-docs"];
         assert!(slack.listed() && slack.model_invocable() && slack.user_invocable);
         assert!(found["dc-docs"]

@@ -1327,7 +1327,8 @@ async fn app_server_goal_without_progress_ends_paused() {
         .iter()
         .filter(|n| n["method"] == "turn/completed")
         .count();
-    assert_eq!(turns, 9);
+    // The first turn and the 50 automatic ones a goal gets by default.
+    assert_eq!(turns, 51);
     app.close().await;
 }
 
