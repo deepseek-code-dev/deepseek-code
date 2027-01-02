@@ -2,6 +2,7 @@
 use crate::weights::{Asset, QWEN, QWEN_LARGE, WHISPER};
 use crate::{Segment, Transcript, RATE};
 use anyhow::Result;
+use deepseek_code_foundation::speech_text::mostly_chinese;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, Once};
@@ -114,9 +115,9 @@ impl CallLanguage {
         }
     }
 
-    /// What a short turn of this person is in, if that is beyond doubt.
-    pub(crate) fn known(&self) -> Option<&'static str> {
-        Some(self.hint(None, 0)).filter(|&lang| lang != "auto")
+    /// What a turn of this person is in, if that is beyond doubt.
+    pub(crate) fn known(&self, samples: usize) -> Option<&'static str> {
+        Some(self.hint(None, samples)).filter(|&lang| lang != "auto")
     }
 
     /// Learns from a recognizer that cannot be told the language, unless it
@@ -131,11 +132,7 @@ impl CallLanguage {
         if text.is_empty() {
             return true;
         }
-        let heard = if crate::mostly_chinese(text) {
-            "zh"
-        } else {
-            "en"
-        };
+        let heard = if mostly_chinese(text) { "zh" } else { "en" };
         let expected = if lang == "auto" {
             self.hint(onset, samples)
         } else {
@@ -185,7 +182,7 @@ pub(crate) struct Finisher {
 }
 
 /// Without clear speech the model recites its context.
-fn recites(text: &str, context: &str) -> bool {
+pub fn recites(text: &str, context: &str) -> bool {
     const RUN: usize = 24;
     let plain = |s: &str| -> String {
         let letters = s.chars().filter(|c| c.is_alphanumeric());
@@ -341,7 +338,6 @@ mod tests {
         assert!(!person.accept("行。", "auto", Some("en"), short));
         assert!(person.accept("Yes.", "auto", Some("en"), short));
         assert!(person.accept("嗯，can you order food for me?", "auto", None, short));
-        assert!(crate::mostly_chinese("帮我搜一下 Marukame Udon 几点关门"));
         // Longer speech is no interjection.
         assert!(person.accept("我们换成中文说吧。", "auto", None, long));
         assert!(!person.accept("Hello.", "zh", None, long));

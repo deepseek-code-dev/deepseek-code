@@ -4,7 +4,7 @@ mod tiny;
 mod weights;
 
 use anyhow::{ensure, Result};
-pub use gguf::CallLanguage;
+pub use gguf::{recites, CallLanguage};
 use serde::Deserialize;
 use std::io::Cursor;
 use std::path::Path;
@@ -50,16 +50,6 @@ impl Engine {
             _ => anyhow::bail!("Unsupported local speech model"),
         }
     }
-}
-
-/// Whether the sentence is Chinese, rather than English with a "嗯" or a name
-/// in it. A character counts as much as an English word.
-pub fn mostly_chinese(text: &str) -> bool {
-    let chinese = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
-    let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'');
-    let words = words.filter(|w| !w.is_empty()).count();
-    let characters = text.chars().filter(|&c| chinese(c)).count();
-    characters > 0 && characters >= words
 }
 
 fn language(code: Option<&str>) -> Result<&'static str> {

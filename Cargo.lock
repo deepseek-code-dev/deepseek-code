@@ -2681,6 +2681,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "deepseek-code-foundation",
  "flate2",
  "hound",
  "reqwest 0.12.28",

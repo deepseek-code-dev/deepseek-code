@@ -3,9 +3,13 @@
 mod audio;
 mod command;
 mod deepseek;
+mod openai;
+mod service;
 pub use audio::Doubler;
 pub(crate) use command::Command;
-pub use deepseek::DeepSeek;
+pub use deepseek::{DeepSeek, DEEPSEEK_VOICES};
+pub use openai::{OpenAi, OPENAI_VOICES};
+pub use service::{Hints, SpeechService, SpeechStream};
 #[cfg(feature = "local-asr")]
 mod local;
 #[cfg(feature = "local-asr")]
@@ -199,9 +203,10 @@ pub struct Segment {
 #[async_trait]
 pub trait Transcriber: Send + Sync {
     /// Check availability before joining. Only return a safe public hint.
-    /// True if speech is sent to an online service, which only `wanted` allows.
-    async fn prepare(&self, _wanted: Recognition) -> Result<bool, &'static str> {
-        Ok(false)
+    /// Names the online service that speech is sent to, which only `wanted`
+    /// allows.
+    async fn prepare(&self, _wanted: Recognition) -> Result<Option<&'static str>, &'static str> {
+        Ok(None)
     }
     /// What the assistant just said aloud, which the next words may answer.
     fn said(&self, _text: &str) {}

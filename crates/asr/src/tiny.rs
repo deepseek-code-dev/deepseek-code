@@ -273,7 +273,13 @@ fn publish_final(output: &mut Vec<StreamEvent>, text: String, draft: &mut String
 
 /// Recognizes one turn somewhere else, in place of the installed finisher. None
 /// if that failed; the finisher writes that turn.
-pub type Remote = Arc<dyn Fn(&[f32]) -> Option<String> + Send + Sync>;
+#[derive(Clone)]
+pub struct Remote {
+    /// Gets the turn and its language, if that is beyond doubt.
+    pub text: Arc<dyn Fn(&[f32], Option<&'static str>) -> Option<String> + Send + Sync>,
+    /// Whether it also gets the context, and so can understand a few words.
+    pub reads_context: bool,
+}
 
 /// Per-speaker state. Drop to discard unfinished speech without flushing it.
 pub struct TinySession<'a> {
@@ -317,14 +323,18 @@ impl TinySession<'_> {
     fn few_words(&self) -> bool {
         let finisher = self.models.finisher.as_ref();
         self.voiced < FEW_WORDS
+            && !self.remote.as_ref().is_some_and(|r| r.reads_context)
             && finisher.is_some_and(|f| f.reads_context)
-            && (self.lang != "auto"
-                || self
-                    .history
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .known()
-                    .is_some())
+            && self.known(0).is_some()
+    }
+
+    /// The language of a turn of this length, if that is beyond doubt.
+    fn known(&self, samples: usize) -> Option<&'static str> {
+        if self.lang != "auto" {
+            return Some(self.lang);
+        }
+        let history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.known(samples)
     }
 
     /// Whether another model writes the final text of each turn.
@@ -438,8 +448,9 @@ impl TinySession<'_> {
         let few = self.few_words();
         let remote = self.remote.as_ref().filter(|_| !few);
         if let Some(remote) = remote.filter(|_| self.activity.quiet == ASK) {
-            let (remote, speech) = (remote.clone(), self.speech.clone());
-            self.asked = Some(std::thread::spawn(move || remote(&speech)));
+            let (ask, speech) = (remote.text.clone(), self.speech.clone());
+            let lang = self.known(speech.len());
+            self.asked = Some(std::thread::spawn(move || ask(&speech, lang)));
         }
         let early = if few { SHORT_EARLY } else { EARLY };
         if self.activity.quiet == early && self.asked.is_none() {
@@ -468,7 +479,9 @@ impl TinySession<'_> {
         drop(known);
         let remote = match (asked, &self.remote) {
             (Some(asked), _) => asked.join().ok().flatten(),
-            (None, Some(remote)) if !few => remote(&self.speech),
+            (None, Some(remote)) if !few => {
+                (remote.text)(&self.speech, self.known(self.speech.len()))
+            }
             _ => None,
         };
         let remote = remote.filter(|text| {

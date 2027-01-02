@@ -24,7 +24,7 @@ use deepseek_code_im::agent_port::{
     PermissionDecision, PermissionModeView, PromptInput, QuestionAnswer, RestartSupport,
     SessionSummary, WorkspaceInfo,
 };
-use deepseek_code_im::calls::{DeepSeek, Recognition};
+use deepseek_code_im::calls::{DeepSeek, OpenAi, Recognition, SpeechService};
 use deepseek_code_im::channel::{AuthState, ImChannel};
 use deepseek_code_im::channels::dingtalk::{DingTalkAccount, DingTalkChannel};
 use deepseek_code_im::channels::discord::DiscordChannel;
@@ -93,19 +93,26 @@ fn configured_providers(
     )
 }
 
-/// The speech services take the key of DeepSeek's own API.
-fn deepseek_speech(paths: &RuntimePaths) -> DeepSeek {
+/// The speech services take the keys of the companies' own APIs.
+fn speech_services(paths: &RuntimePaths) -> [(Recognition, Arc<dyn SpeechService>); 2] {
+    [
+        (Recognition::DeepSeek, Arc::new(DeepSeek::new(provider_key(paths, "api.deepseek.com")))),
+        (Recognition::OpenAi, Arc::new(OpenAi::new(provider_key(paths, "api.openai.com")))),
+    ]
+}
+
+fn provider_key(paths: &RuntimePaths, service: &'static str) -> impl Fn() -> Option<String> + Send + Sync + 'static {
     let paths = paths.clone();
-    DeepSeek::new(move || {
+    move || {
         let config = paths.read_config().unwrap_or_default();
         let providers = configured_providers(&paths, &config);
         let found = providers.list_providers().iter().find(|p| {
             let host = reqwest::Url::parse(&p.base_url).ok().and_then(|url| url.host_str().map(str::to_owned));
-            p.enabled && !p.api_key.trim().is_empty() && host.as_deref() == Some("api.deepseek.com")
+            p.enabled && !p.api_key.trim().is_empty() && host.as_deref() == Some(service)
         })
         .map(|p| p.api_key.trim().to_owned());
         found
-    })
+    }
 }
 
 fn known_model(paths: &RuntimePaths, model: &str) -> Result<()> {
@@ -356,10 +363,18 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             if let Some(model) = model {
                 known_model(paths, model)?;
             }
-            let online = voice.as_deref().is_some_and(|v| deepseek_code_phone::online::VOICES.contains(&v))
-                || recognition.as_deref() == Some("deepseek");
-            if online && !deepseek_speech(paths).ready() {
-                bail!("DeepSeek's speech services need an enabled provider for api.deepseek.com with an API key.");
+            let recognition = recognition.as_deref().map(|name| match name {
+                "deepseek" => Recognition::DeepSeek,
+                "openai" => Recognition::OpenAi,
+                _ => Recognition::Local,
+            });
+            for (setting, service) in speech_services(paths) {
+                let chosen = recognition == Some(setting)
+                    || voice.as_deref().is_some_and(|v| service.voices().contains(&v));
+                if chosen && !service.ready() {
+                    let name = service.name();
+                    bail!("{name}'s speech services need an enabled provider for api.{}.com with an API key.", name.to_lowercase());
+                }
             }
             let changed = recognition.is_some() || voice.is_some() || speed.is_some() || model.is_some() || *session_model;
             let voice = if changed || *off || *on || *default_name || !names.is_empty() {
@@ -373,11 +388,8 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                         if let Some(speed) = speed {
                             talk.speed = *speed;
                         }
-                        if let Some(name) = recognition {
-                            talk.recognition = match name.as_str() {
-                                "deepseek" => Recognition::DeepSeek,
-                                _ => Recognition::Local,
-                            };
+                        if let Some(recognition) = recognition {
+                            talk.recognition = recognition;
                         }
                         if model.is_some() || *session_model {
                             talk.model = model.clone();
@@ -412,6 +424,7 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                 match voice.recognition {
                     Recognition::Local => t("transcribed on this computer", "本机转写"),
                     Recognition::DeepSeek => t("transcribed by DeepSeek", "DeepSeek 转写"),
+                    Recognition::OpenAi => t("transcribed by OpenAI", "OpenAI 转写"),
                 }
             );
             Ok(())
@@ -1193,14 +1206,18 @@ async fn run_daemon(
     let agent: Arc<dyn AgentPort> = port.clone();
 
     let hub = Arc::new(ImHub::new(agent, state.clone(), paths.layout().im_data()));
-    let deepseek = Arc::new(deepseek_speech(paths));
-    hub.set_call_transcriber(Arc::new(deepseek_code_im::calls::LocalTranscriber::new(
+    let services = speech_services(paths);
+    let mut transcriber = deepseek_code_im::calls::LocalTranscriber::new(
         paths.layout().resources_dir("voice"),
         voice_language,
-    ).with_service(deepseek.clone())));
+    );
+    for (setting, service) in &services {
+        transcriber = transcriber.with_service(*setting, service.clone());
+    }
+    hub.set_call_transcriber(Arc::new(transcriber));
     // One speech worker for the telephone and for calls in chat channels.
     let speech = deepseek_code_phone::speech::Local::new(paths.layout().resources_dir("voice"));
-    hub.set_call_voice(Arc::new(deepseek_code_phone::online::Voices::new(speech.clone(), deepseek)));
+    hub.set_call_voice(Arc::new(deepseek_code_phone::online::Voices::new(speech.clone(), services.map(|(_, s)| s).into())));
     hub.register_channel(Arc::new(WeChatChannel::new(state.clone(), media_dir.clone())?)).await;
     hub.register_channel(Arc::new(FeishuChannel::feishu(state.clone())?.with_long_connection())).await;
     hub.register_channel(Arc::new(FeishuChannel::lark(state.clone())?.with_long_connection())).await;

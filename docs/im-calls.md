@@ -34,10 +34,19 @@
 
 ## 在线识别和声音
 
-两项都默认关闭，由用户用 `dcl im voice` 分别打开，使用 `api.deepseek.com` 平台的 API 密钥并按量计费。电话始终在本机处理。接口见官方的[语音识别](https://api-docs.deepseek.com/guides/asr)和[语音合成](https://api-docs.deepseek.com/guides/tts)文档，客户端在 `calls/deepseek.rs`。
+两项都默认关闭，由用户用 `dcl im voice` 分别打开，使用已配置的 `api.deepseek.com` 或 `api.openai.com` 提供商的 API 密钥并按量计费。电话始终在本机处理。接口见官方的[语音识别](https://api-docs.deepseek.com/guides/asr)和[语音合成](https://api-docs.deepseek.com/guides/tts)文档，客户端在 `calls/deepseek.rs`。
 
-- **`--recognition deepseek`**：停顿检测和草稿仍在本机，每句的音频发给 DeepSeek 写定稿，入会公告会说明。服务不能指定语言，短句容易写成另一种语言，所以结果与此人一直说的语言不符时改用本机模型；请求失败或超过 5 秒时也是。一有约 0.1 秒停顿就发出请求，继续说话则作废重发；有人开口时先建立连接。只有几个词的话（有声部分不足约 1.3 秒）在已知此人语言且装有 Qwen3-ASR 1.7B 时始终由本机识别，因为只有它能参考助手刚说的话和本机时区城市（`Transcriber::said`）；模型听不清时会背出这段参考，发现后去掉参考重识别。
-- **`--voice stella`（女声）或 `tide`（男声）**：回答文字发给 DeepSeek 合成，边收边播，不需要 `dcl phone setup`。`Voice::pieces` 让回答按整句合成，语气更自然。服务对任何句子都要约 1 秒才出声，所以入会时先合成一组开头语（“Sure”“好的”等，每个进程每种声音一次），模型从中选一个开头并立即播放，同时合成后面的句子；没准备好时不用。本机声音仍在第一个逗号处就开口。还没出声时失败会重试一次，再改用本机默认声音；播到一半中断则报告失败，不重复已说的部分。
+- **识别（`--recognition deepseek|openai`）**：停顿检测和草稿仍在本机，每句的音频发给所选服务写定稿，入会公告会说明发给谁。结果与此人一直说的语言不符时改用本机模型；请求失败或超过 5 秒时也是。一有约 0.1 秒停顿就发出请求，继续说话则作废重发；有人开口时先建立连接。
+- **声音（`--voice`）**：回答文字发给该声音所属的服务合成，边收边播，不需要 `dcl phone setup`。`Voice::pieces` 让回答按整句合成，语气更自然。服务要约 1 秒才出声，所以入会时先合成一组开头语（“Sure”“好的”等，每个进程每种声音一次），模型从中选一个开头并立即播放，同时合成后面的句子；没准备好时不用。本机声音仍在第一个逗号处就开口。还没出声时失败会重试一次，再改用本机默认声音；播到一半中断则报告失败，不重复已说的部分。
+
+两家服务都实现 `calls/service.rs` 的 `SpeechService`，再接入一家只需实现它并加入 CLI 的 `speech_services`：
+
+- **DeepSeek**（`calls/deepseek.rs`，声音 `stella`、`tide`）：识别不能指定语言或上下文，短句容易写成另一种语言。因此只有几个词的话（有声部分不足约 1.3 秒）在已知此人语言且装有 Qwen3-ASR 1.7B 时始终由本机识别，本机模型能参考助手刚说的话和本机时区城市（`Transcriber::said`）。
+- **OpenAI**（`calls/openai.rs`，声音 `marin`、`cedar` 等十种）：识别用 `gpt-transcribe`，把同样的参考作为 `prompt`，并给出可能的语言，所以长短句都交给它。合成用 `gpt-realtime-2.1-mini` 的 WebSocket：`/audio/speech` 的模型于 2027-01-06 停用。它是对话模型，按指令逐字朗读，官方说明仍可能改动措辞。用完的连接保留 50 秒供下一句使用。接口见官方的[语音识别](https://developers.openai.com/api/docs/guides/speech-to-text)和[语音合成](https://developers.openai.com/api/docs/guides/text-to-speech)文档。
+
+模型听不清时会背出参考内容，本机和 OpenAI 都会在发现后去掉参考重新识别。
+
+付费服务的实测不在自动测试内：`im` 的 `online_finals_replace_local_ones` 和 `phone` 的 `speaks_an_answer_without_gaps` 用 `DCL_TEST_DEEPSEEK_KEY`、`DCL_TEST_OPENAI_KEY` 运行。
 
 ## 统一事件和身份
 

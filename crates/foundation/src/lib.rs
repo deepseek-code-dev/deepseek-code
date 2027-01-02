@@ -10,5 +10,6 @@ pub mod executable;
 pub mod fs;
 pub mod logger;
 pub mod request_usage;
+pub mod speech_text;
 pub mod streaming;
 pub mod structured_output;

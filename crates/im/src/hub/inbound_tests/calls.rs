@@ -243,8 +243,8 @@ struct Recognizer {
 }
 #[async_trait::async_trait]
 impl Transcriber for Fake {
-    async fn prepare(&self, wanted: Recognition) -> Result<bool, &'static str> {
-        Ok(wanted == Recognition::DeepSeek)
+    async fn prepare(&self, wanted: Recognition) -> Result<Option<&'static str>, &'static str> {
+        Ok((wanted == Recognition::DeepSeek).then_some("DeepSeek"))
     }
     fn open(&self, _: &Speaker) -> ImResult<Box<dyn Transcription>> {
         self.opened.fetch_add(1, Ordering::SeqCst);

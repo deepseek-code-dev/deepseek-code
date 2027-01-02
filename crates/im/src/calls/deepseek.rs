@@ -1,20 +1,17 @@
 //! DeepSeek's speech services. Audio of the call leaves the computer here.
+use super::service::{wav, Hints, Key, Samples, SpeechService, SpeechStream, MAX_TURN, WAIT};
 use super::VOICE_HZ;
 use anyhow::{bail, ensure, Context};
-use futures::{Stream, StreamExt};
+use async_trait::async_trait;
+use futures::StreamExt;
 use reqwest::{multipart, RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::time::{timeout, Duration};
+use tokio::time::timeout;
 
 const BASE: &str = "https://api.deepseek.com/v1/tools";
-const ASR_HZ: usize = 16_000;
-/// The service takes two minutes.
-const MAX_TURN: usize = 110 * ASR_HZ;
-/// Someone is waiting, and the local models can take over.
-const WAIT: Duration = Duration::from_secs(5);
 
-type Key = Box<dyn Fn() -> Option<String> + Send + Sync>;
+pub const DEEPSEEK_VOICES: [&str; 2] = ["stella", "tide"];
 
 pub struct DeepSeek {
     http: reqwest::Client,
@@ -22,28 +19,7 @@ pub struct DeepSeek {
     key: Key,
 }
 
-fn wav(pcm: &[i16]) -> Vec<u8> {
-    let bytes = pcm.len() as u32 * 2;
-    let mut out = Vec::with_capacity(44 + bytes as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend((36 + bytes).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend(16u32.to_le_bytes());
-    out.extend([1u16, 1].into_iter().flat_map(u16::to_le_bytes));
-    out.extend(
-        [ASR_HZ as u32, 2 * ASR_HZ as u32]
-            .into_iter()
-            .flat_map(u32::to_le_bytes),
-    );
-    out.extend([2u16, 16].into_iter().flat_map(u16::to_le_bytes));
-    out.extend_from_slice(b"data");
-    out.extend(bytes.to_le_bytes());
-    out.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
-    out
-}
-
 impl DeepSeek {
-    /// `key` is asked for every request, so a new key needs no restart.
     pub fn new(key: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
         Self::at(BASE, key)
     }
@@ -56,15 +32,6 @@ impl DeepSeek {
         }
     }
 
-    pub fn ready(&self) -> bool {
-        (self.key)().is_some()
-    }
-
-    /// Connects ahead of the next request, which otherwise waits for that.
-    pub async fn connect(&self) {
-        let _ = timeout(WAIT, self.http.head(&self.base).send()).await;
-    }
-
     async fn send(&self, request: RequestBuilder) -> anyhow::Result<Response> {
         let key = (self.key)().context("no DeepSeek API key")?;
         let response = timeout(WAIT, request.bearer_auth(key).send())
@@ -74,9 +41,28 @@ impl DeepSeek {
         ensure!(status.is_success(), "DeepSeek speech: HTTP {status}");
         Ok(response)
     }
+}
 
-    /// The words of one turn of mono 16 kHz speech.
-    pub async fn recognize(&self, pcm: &[i16]) -> anyhow::Result<String> {
+#[async_trait]
+impl SpeechService for DeepSeek {
+    fn name(&self) -> &'static str {
+        "DeepSeek"
+    }
+
+    fn voices(&self) -> &'static [&'static str] {
+        &DEEPSEEK_VOICES
+    }
+
+    fn ready(&self) -> bool {
+        (self.key)().is_some()
+    }
+
+    async fn connect(&self) {
+        let _ = timeout(WAIT, self.http.head(&self.base).send()).await;
+    }
+
+    /// This service takes no hints.
+    async fn recognize(&self, pcm: &[i16], _: &Hints) -> anyhow::Result<String> {
         #[derive(Deserialize)]
         struct Reply {
             text: String,
@@ -92,33 +78,21 @@ impl DeepSeek {
         Ok(reply.text.trim().to_owned())
     }
 
-    /// Mono speech at [`VOICE_HZ`], as it is made. An error means that the
-    /// rest is missing.
-    pub async fn speak(
-        &self,
-        text: &str,
-        voice: &str,
-    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Vec<i16>>> + Send + Unpin> {
+    async fn speak(&self, text: &str, voice: &str) -> anyhow::Result<SpeechStream> {
         const { assert!(VOICE_HZ == 24_000) };
         let request = self.http.post(format!("{}/tts", self.base));
         let body = json!({"text": text, "voice_id": voice, "format": "pcm"});
         let body = self.send(request.json(&body)).await?.bytes_stream();
-        let parts = futures::stream::try_unfold((body, None), |(mut body, mut odd)| async move {
+        let start = (body, Samples::default());
+        let parts = futures::stream::try_unfold(start, |(mut body, mut samples)| async move {
             let Some(part) = timeout(WAIT, body.next()).await? else {
-                if odd.is_some() {
+                if !samples.whole() {
                     bail!("incomplete speech");
                 }
                 return Ok(None);
             };
-            let part = part.map_err(reqwest::Error::without_url)?;
-            let mut pcm = Vec::with_capacity(part.len() / 2 + 1);
-            for byte in part {
-                match odd.take() {
-                    Some(low) => pcm.push(i16::from_le_bytes([low, byte])),
-                    None => odd = Some(byte),
-                }
-            }
-            Ok(Some((pcm, (body, odd))))
+            let pcm = samples.push(&part.map_err(reqwest::Error::without_url)?);
+            Ok(Some((pcm, (body, samples))))
         });
         Ok(Box::pin(parts))
     }
@@ -172,7 +146,13 @@ mod tests {
     #[tokio::test]
     async fn sends_a_wav_and_joins_split_samples() {
         let service = service().await;
-        assert_eq!(service.recognize(&[7; 320]).await.unwrap(), "Hello.");
+        assert_eq!(
+            service
+                .recognize(&[7; 320], &Hints::default())
+                .await
+                .unwrap(),
+            "Hello."
+        );
         let parts: Vec<_> = service
             .speak("Hi.", "stella")
             .await
@@ -184,6 +164,6 @@ mod tests {
         assert!(service.speak("Hi.", "nobody").await.is_err());
         let signed_out = DeepSeek::at("http://127.0.0.1:1", || None);
         assert!(!signed_out.ready());
-        assert!(signed_out.recognize(&[0]).await.is_err());
+        assert!(signed_out.recognize(&[0], &Hints::default()).await.is_err());
     }
 }

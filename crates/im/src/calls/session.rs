@@ -443,7 +443,7 @@ impl Request {
             _ = self.stop.cancelled() => return Ok(t("cancelled.", "已取消。")),
             root = hub.call_directory(session) => root?,
         };
-        let mut online = false;
+        let mut online = None;
         if self.caps.audio && !self.caps.transcript {
             let Some(engine) = &self.engine else {
                 return Ok(t(
@@ -525,10 +525,10 @@ impl Request {
             "{mode}; files stay on the bot's computer. Stop: \"@bot leave\".",
             "{mode}，文件仅保存在本机。停止：@机器人 leave。"
         );
-        if online {
-            announcement.push_str(t(
-                " Speech is sent to DeepSeek for transcription.",
-                "语音会发送给 DeepSeek 转写。",
+        if let Some(service) = online {
+            announcement.push_str(&crate::tf!(
+                " Speech is sent to {service} for transcription.",
+                "语音会发送给 {service} 转写。"
             ));
         }
         if talker.is_some() {

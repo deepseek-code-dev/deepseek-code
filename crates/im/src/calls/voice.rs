@@ -8,6 +8,7 @@ use crate::i18n::t;
 use crate::state::ImStateStore;
 use crate::ImResult;
 use async_trait::async_trait;
+use deepseek_code_foundation::speech_text::mostly_chinese;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +32,7 @@ pub trait VoiceEngine: Send + Sync {
 
 #[async_trait]
 pub trait Voice: Send + Sync {
-    /// How it wants the text of an answer.
+    /// How it wants the text of an answer. Asked when an answer begins.
     fn pieces(&self) -> Pieces {
         Pieces::default()
     }
@@ -73,6 +74,8 @@ pub enum Recognition {
     Local,
     /// Sends the speech of everyone in the call to DeepSeek.
     DeepSeek,
+    /// The same to OpenAI.
+    OpenAi,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -516,7 +519,7 @@ impl Assistant {
         recent: &Recent,
         history: &VecDeque<CallMessage>,
     ) -> Current {
-        let zh = deepseek_code_asr::mostly_chinese(&question.text);
+        let zh = mostly_chinese(&question.text);
         let mut history: Vec<_> = history.iter().cloned().collect();
         history.push(CallMessage {
             assistant: false,
