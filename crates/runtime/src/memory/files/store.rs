@@ -458,6 +458,16 @@ impl FileMemoryStore {
     }
 
     pub fn put(&self, filename: &str, bytes: &[u8], expected: ExpectedVersion) -> Result<Entry> {
+        self.put_bounded(filename, bytes, expected, MAX_FILE_BYTES)
+    }
+
+    pub(crate) fn put_bounded(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        expected: ExpectedVersion,
+        limit: usize,
+    ) -> Result<Entry> {
         if self.read_only {
             return Err(invalid("memory is read-only"));
         }
@@ -469,6 +479,9 @@ impl FileMemoryStore {
         expected.check(filename, before.as_deref())?;
         let previous = before.as_deref().map(MemoryDocument::parse).transpose()?;
         let after = document.prepare(previous.as_ref())?;
+        if after.len() > limit {
+            return Err(invalid("memory exceeds document limit"));
+        }
         let entry = Entry::new(filename.into(), after.clone())?;
         self.commit_topic(Change {
             name: filename.into(),

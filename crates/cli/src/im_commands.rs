@@ -1458,7 +1458,7 @@ impl AgentPort for CliAgentPort {
                 eprintln!("[phone] selected provider or model unavailable");
                 ImError::Other(e)
             })?;
-        Ok(crate::phone::turn(provider, request))
+        Ok(crate::phone::turn(provider, request, call.notes.clone()))
     }
 
     async fn append_call_message(
@@ -1479,6 +1479,7 @@ impl AgentPort for CliAgentPort {
         call: &deepseek_code_im::agent_port::CallSession,
         reason: &str,
         seconds: u64,
+        history: Vec<deepseek_code_im::agent_port::CallMessage>,
     ) -> ImResult<()> {
         crate::phone::append(
             self.db.clone(),
@@ -1486,7 +1487,9 @@ impl AgentPort for CliAgentPort {
             "system",
             format!("Call ended: {reason} ({seconds}s)"),
         )
-        .await
+        .await?;
+        crate::phone::finish_notes(self.engine.clone(), call, history);
+        Ok(())
     }
 
     async fn call_directory(&self, session_id: &str) -> ImResult<PathBuf> {

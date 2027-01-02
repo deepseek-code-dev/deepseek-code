@@ -1,5 +1,6 @@
 //! Host-bound project memories. Legacy SQLite remains an explicit archive, never
 //! an implicit source for prompt context. No model argument can select a scope.
+pub mod phone;
 pub(crate) mod prompt;
 use super::{
     memory_maintenance::{Candidate, Scope, LIMIT},

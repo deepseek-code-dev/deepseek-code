@@ -269,6 +269,18 @@ pub struct CallSession {
     pub stamp: String,
     pub previous: String,
     pub model: String,
+    pub notes: Option<CallNotes>,
+}
+
+#[derive(Clone)]
+pub struct CallNotes {
+    pub initial: String,
+    pub sender: tokio::sync::mpsc::Sender<NoteRequest>,
+}
+
+pub enum NoteRequest {
+    Read(tokio::sync::oneshot::Sender<String>),
+    Write(String),
 }
 
 pub struct CallRequest {
@@ -321,7 +333,13 @@ pub trait AgentPort: Send + Sync {
         Err(crate::ImError::Unsupported)
     }
 
-    async fn call_ended(&self, _call: &CallSession, _reason: &str, _seconds: u64) -> ImResult<()> {
+    async fn call_ended(
+        &self,
+        _call: &CallSession,
+        _reason: &str,
+        _seconds: u64,
+        _history: Vec<CallMessage>,
+    ) -> ImResult<()> {
         Err(crate::ImError::Unsupported)
     }
 

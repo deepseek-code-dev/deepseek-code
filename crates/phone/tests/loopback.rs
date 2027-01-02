@@ -156,7 +156,20 @@ impl AgentPort for Fake {
         self.changed.notify_one();
         Ok(())
     }
-    async fn call_ended(&self, _: &CallSession, reason: &str, _: u64) -> ImResult<()> {
+    async fn call_ended(
+        &self,
+        call: &CallSession,
+        reason: &str,
+        _: u64,
+        history: Vec<CallMessage>,
+    ) -> ImResult<()> {
+        let saved = self.history.lock().unwrap();
+        assert!(history.len() <= 32);
+        assert!(history.iter().all(|m| saved.contains(&(
+            call.session_id.clone(),
+            m.assistant,
+            m.text.clone()
+        ))));
         self.ends.lock().unwrap().push(reason.into());
         self.changed.notify_one();
         Ok(())
