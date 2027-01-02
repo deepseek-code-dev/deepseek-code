@@ -4,6 +4,7 @@
 //! Built-in, Skills, Mcp and Plugin. Rows change state in place: skills and MCP
 //! servers cycle through their four states, plugins enable or disable, and
 //! built-in tools keep the resident/on-demand switches the Desktop page writes.
+use deepseek_code_core::modes::project::{self, Kind, ProjectOverrides};
 use crate::session::Session;
 use crate::tool_settings;
 use crate::terminal::input::editor::{Screen, TextStyle};
@@ -60,8 +61,8 @@ pub(crate) fn show_stats_page(heading: &str, rows: &[String]) -> std::io::Result
 const TABS: [&str; 3] = ["Installed", "Errors", "Stats"];
 const TOOL_TABS: [&str; 4] = ["Built-in", "Skills", "Mcp", "Plugin"];
 const HINT: &str = "\u{2190}/\u{2192} to switch tabs \u{b7} Esc to close";
-const INSTALLED_HINT: &str = "Type to search \u{b7} Space to toggle \u{b7} Enter to view \u{b7} \u{2190}/\u{2192} to switch tabs \u{b7} Esc to close";
-const TOOL_HINT: &str = "Type to search \u{b7} Space: enabled \u{b7} Tab: on demand \u{b7} \u{2190}/\u{2192} to switch tabs \u{b7} Esc to close";
+const INSTALLED_HINT: &str = "Type to search \u{b7} Space to toggle \u{b7} Enter to view \u{b7} Ctrl+P: this project only \u{b7} \u{2190}/\u{2192} to switch tabs \u{b7} Esc to close";
+const TOOL_HINT: &str = "Type to search \u{b7} Space: enabled \u{b7} Tab: on demand \u{b7} Ctrl+P: this project only \u{b7} \u{2190}/\u{2192} to switch tabs \u{b7} Esc to close";
 
 /// What a panel shows and which tabs it carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,8 @@ pub(crate) struct Model {
     pub plugins: Vec<PluginRow>,
     pub mcp: Vec<McpRow>,
     pub tools: Vec<ToolRow>,
+    /// What this project switches itself, over its mode.
+    pub project: ProjectOverrides,
 }
 
 /// Per-tab lazy loader and usage cache for an interactive panel session.
@@ -1640,6 +1643,45 @@ fn picker_rows(
     model: &Model,
     show_disabled: bool,
 ) -> Vec<(Entry, Target)> {
+    let mut rows = mode_rows(scope, tab, model, show_disabled);
+    for (entry, target) in &mut rows {
+        let own = project_item(target).and_then(|(kind, name)| model.project.get(kind, name));
+        if let Some(on) = own {
+            entry.title.push_str(if on {
+                " \u{b7} project: on"
+            } else {
+                " \u{b7} project: off"
+            });
+        }
+    }
+    rows
+}
+
+/// What a row is called in the project's own switches.
+fn project_item(target: &Target) -> Option<(Kind, &str)> {
+    match target {
+        Target::Tool(name) => Some((Kind::Tool, name)),
+        Target::Mcp(id) => Some((Kind::Mcp, id)),
+        Target::Skill(name) => Some((Kind::Skill, name)),
+        _ => None,
+    }
+}
+
+/// Ctrl+P goes from following the mode to on, to off, and back.
+fn next_switch(current: Option<bool>) -> Option<bool> {
+    match current {
+        None => Some(true),
+        Some(true) => Some(false),
+        Some(false) => None,
+    }
+}
+
+fn mode_rows(
+    scope: Scope,
+    tab: usize,
+    model: &Model,
+    show_disabled: bool,
+) -> Vec<(Entry, Target)> {
     match (scope, tab) {
         (Scope::Plugins | Scope::Skills, 0) => {
             installed_entries(scope, model, show_disabled, Utc::now())
@@ -1656,15 +1698,15 @@ fn picker_hint(scope: Scope, tab: usize) -> (&'static str, &'static [Key]) {
     if scope == Scope::Tools && tab == 0 {
         (
             TOOL_HINT,
-            &[Key::Left, Key::Right, Key::Space, Key::Tab],
+            &[Key::Left, Key::Right, Key::Space, Key::Tab, Key::Ctrl('p')],
         )
     } else if matches!((scope, tab), (Scope::Skills, 0) | (Scope::Tools, 1)) {
         (
-            "Type to search · Enter to set state · Space to toggle with empty search · ←/→ tabs · Esc to close",
-            &[Key::Left, Key::Right, Key::Space],
+            "Type to search · Enter to set state · Space to toggle with empty search · Ctrl+P: this project only · ←/→ tabs · Esc to close",
+            &[Key::Left, Key::Right, Key::Space, Key::Ctrl('p')],
         )
     } else {
-        (INSTALLED_HINT, &[Key::Left, Key::Right, Key::Space])
+        (INSTALLED_HINT, &[Key::Left, Key::Right, Key::Space, Key::Ctrl('p')])
     }
 }
 
@@ -1732,6 +1774,7 @@ pub(crate) async fn run(
             continue;
         }
 
+        cache.model.project = project::load(&paths.data_dir, Some(&session.workspace));
         let rows = picker_rows(scope, tab, &cache.model, show_disabled);
         // Group headers are separators: start on the first row that acts.
         if matches!(scope, Scope::Tools) {
@@ -1786,6 +1829,51 @@ pub(crate) async fn run(
         let Some((_, target)) = rows.into_iter().nth(index) else {
             continue;
         };
+        // Ctrl+P, and Space on an item the project switches itself: changing the
+        // mode would have no effect here.
+        if let Some((kind, name)) = project_item(&target) {
+            let own = cache.model.project.get(kind, name);
+            let next = match (&key, own) {
+                (Some(Key::Ctrl(_)), _) => Some(next_switch(own)),
+                (Some(Key::Space), Some(on)) => Some(Some(!on)),
+                _ => None,
+            };
+            if let Some(next) = next {
+                let guide = kind == Kind::Skill
+                    && cache
+                        .model
+                        .skills
+                        .iter()
+                        .any(|skill| skill.name == name && states::is_tool_guide(name, skill.bundled));
+                if guide {
+                    notice = Some(format!("{name} is a tool guide for all sessions"));
+                    continue;
+                }
+                project::set(&paths.data_dir, &session.workspace, kind, name, next)?;
+                notice = Some(format!(
+                    "{name}: {}",
+                    match next {
+                        Some(true) => "on in this project",
+                        Some(false) => "off in this project",
+                        None => "follows the mode",
+                    }
+                ));
+                changed = true;
+                match kind {
+                    Kind::Tool => cache.model.tools = tool_rows(paths, &session.workspace)?,
+                    Kind::Skill => {
+                        let with_usage = cache.skills_usage_applied;
+                        cache.load_skills(paths, session, with_usage)?;
+                    }
+                    Kind::Mcp => {
+                        use deepseek_code_core::services::session_worker::McpOp;
+                        session.mcp_call(McpOp::SyncMode).await?;
+                        cache.load_mcp(paths, session, false).await?;
+                    }
+                }
+                continue;
+            }
+        }
         match target {
             Target::Header => {}
             Target::ToggleDisabled => show_disabled = !show_disabled,
@@ -1990,6 +2078,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap();
         let five_days = now - chrono::Duration::days(5);
         let model = Model {
+            project: Default::default(),
             skipped_sessions: 0,
             usage_deferred: false,
             skills: vec![
@@ -2180,6 +2269,28 @@ mod tests {
     }
 
     #[test]
+    fn rows_show_what_the_project_switches_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let mut switch = None;
+        for (shown, next) in [(None, Some(true)), (Some("project: on"), Some(false)), (Some("project: off"), None)] {
+            project::set(root.path(), root.path(), Kind::Tool, "Grep", switch).unwrap();
+            let model = Model {
+                tools: vec![ToolRow { name: "Grep".into(), core: true, enabled: true, on_demand: true, context_tokens: 0 }],
+                project: project::load(root.path(), Some(root.path())),
+                ..Default::default()
+            };
+            let rows = picker_rows(Scope::Tools, 0, &model, false);
+            let (entry, _) = rows.iter().find(|(_, t)| *t == Target::Tool("Grep".into())).unwrap();
+            match shown {
+                Some(text) => assert!(entry.title.ends_with(text), "{}", entry.title),
+                None => assert!(!entry.title.contains("project")),
+            }
+            switch = next_switch(model.project.get(Kind::Tool, "Grep"));
+            assert_eq!(switch, next);
+        }
+    }
+
+    #[test]
     fn tool_rows_are_grouped_with_an_other_fallback() {
         let tool = |name: &str| ToolRow {
             name: name.to_owned(),
@@ -2189,6 +2300,7 @@ mod tests {
             context_tokens: 10,
         };
         let model = Model {
+            project: Default::default(),
             skipped_sessions: 0,
             usage_deferred: false,
             skills: Vec::new(),
@@ -2270,6 +2382,7 @@ mod tests {
     fn installed_model(now: DateTime<Utc>) -> Model {
         let five_days = now - chrono::Duration::days(5);
         Model {
+            project: Default::default(),
             skipped_sessions: 0,
             usage_deferred: false,
             skills: vec![
@@ -2454,6 +2567,7 @@ mod tests {
         let full = "synced:1234-abcd:translate";
         let long = "x".repeat(50);
         let model = Model {
+            project: Default::default(),
             skipped_sessions: 0,
             usage_deferred: false,
             skills: vec![
@@ -2509,6 +2623,7 @@ mod tests {
     fn skills_sort_by_shown_name() {
         let now = Utc.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap();
         let model = Model {
+            project: Default::default(),
             skipped_sessions: 0,
             usage_deferred: false,
             skills: vec![

@@ -289,6 +289,8 @@ pub struct CallRequest {
     pub effort: Option<String>,
     /// Only present on shared lines. Never infer from the daemon cwd.
     pub shared_project: Option<PathBuf>,
+    /// The line's project, whose own tool switches apply to its calls.
+    pub project: PathBuf,
     /// Only for lines that opted in.
     pub web_search: bool,
 }

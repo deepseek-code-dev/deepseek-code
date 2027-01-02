@@ -684,6 +684,7 @@ async fn host_rules_are_system_only_and_tagged_user_text_stays_user() {
         "deploy-location-marker",
     ];
     let reminders = SessionReminders {
+        tools: Default::default(),
         standalone_frontend: true,
         user_instructions,
         project_instructions,

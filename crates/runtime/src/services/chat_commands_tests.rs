@@ -91,3 +91,71 @@ fn a_permission_mode_is_set_for_one_session_and_kept() {
     assert_eq!(mode("a", Some("bypass")).unwrap(), ("bypass", true));
     assert_eq!(mode("b", None).unwrap().0, "auto");
 }
+
+#[tokio::test]
+async fn a_project_switches_single_items_over_its_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (root, one, two) = (root.path(), Some(one.path()), Some(two.path()));
+    std::fs::write(
+        root.join("mcp-servers.json"),
+        serde_json::json!({"mcpServers":{"my-gh":{"command":"/no/such/program","enabled":false}}}).to_string(),
+    )
+    .unwrap();
+    say(root, one, None, "mode pi").await.unwrap();
+    say(root, two, None, "mode pi").await.unwrap();
+    assert!(say(root, one, None, "mode project").await.unwrap().contains("follows its mode"));
+    for (line, reply) in [
+        ("mode project tool grep on", "✅ tool Grep: on in this project"),
+        ("mode project tool write off", "✅ tool FileEdit: off in this project"),
+        ("mode project mcp My-GH on", "✅ mcp my-gh: on in this project"),
+        ("mode project skill docx on", "✅ skill docx: on in this project"),
+    ] {
+        assert_eq!(say(root, one, None, line).await.unwrap(), reply);
+    }
+    let list = say(root, one, None, "mode project").await.unwrap();
+    for line in ["tool FileEdit: off", "tool Grep: on", "mcp my-gh: on", "skill docx: on"] {
+        assert!(list.contains(line), "{list}");
+    }
+    assert!(say(root, one, None, "tools Grep").await.unwrap().contains("Grep: on"));
+    assert!(say(root, one, None, "tools FileEdit").await.unwrap().contains("FileEdit: off"));
+    assert!(say(root, two, None, "tools Grep").await.unwrap().contains("Grep: off"));
+    assert!(say(root, two, None, "tools FileEdit").await.unwrap().contains("FileEdit: "));
+    // A setting for all sessions is saved, and the reply names what wins here.
+    let set = say(root, one, None, "tools FileEdit on").await.unwrap();
+    assert!(set.contains("/mode project tool FileEdit inherit"), "{set}");
+    for wrong in ["tool NoSuchTool on", "tool Grep", "tool Grep maybe", "thing Grep on", "mcp nothing on", "tool on"] {
+        assert!(say(root, one, None, &format!("mode project {wrong}")).await.is_err(), "{wrong}");
+    }
+    assert!(say(root, None, None, "mode project").await.is_err());
+    std::fs::remove_file(root.join("mcp-servers.json")).unwrap();
+    say(root, one, None, "mode project mcp my-gh inherit").await.unwrap();
+    say(root, one, None, "mode project tool Grep inherit").await.unwrap();
+    assert!(say(root, one, None, "tools Grep").await.unwrap().contains("Grep: off"));
+}
+
+#[tokio::test]
+async fn a_mode_keeps_its_own_instructions_for_a_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (root, work) = (root.path(), Some(work.path()));
+    let phone = say(root, work, None, "mode instructions phone").await.unwrap();
+    assert!(phone.contains("WebSearch: ") && phone.contains("spoken sentences"), "{phone}");
+    let set = say(root, work, None, "mode instructions code websearch Cite every source.").await.unwrap();
+    assert_eq!(set, "✅ code: WebSearch: Cite every source.");
+    let tools = crate::native_engine::tool_loop::builtin_tool_catalog();
+    let described = |mode: &str| {
+        let store = modes::load(root);
+        let settings = customization::load(root).unwrap().with_mode(store.get(mode).unwrap());
+        settings.described(tools.clone()).into_iter().find(|tool| tool.name == "WebSearch").unwrap().description
+    };
+    assert!(described("code").ends_with("\n\nCite every source."));
+    assert!(described("phone").contains("spoken sentences") && !described("phone").contains("Cite every"));
+    assert!(!described("pi").contains("Cite every"));
+    say(root, work, None, "mode instructions code WebSearch none").await.unwrap();
+    assert!(!described("code").contains("Cite every"));
+    say(root, work, None, "mode instructions phone WebSearch default").await.unwrap();
+    for wrong in ["", " nothing", " code NoSuchTool text"] {
+        assert!(say(root, work, None, &format!("mode instructions{wrong}")).await.is_err(), "{wrong}");
+    }
+}

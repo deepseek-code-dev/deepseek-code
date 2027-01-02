@@ -10,6 +10,9 @@ use std::sync::LazyLock;
 pub(crate) mod file_editing;
 pub(crate) mod knowledge;
 pub mod startup_context;
+pub mod template;
+
+pub use template::ToolGate;
 
 const SELF_HOSTED_IDENTITY_BLOCK: &str = r#"<identity>
 You are an AI assistant running in the deepseek-code desktop app, powered by a native Rust tool engine and the user's selected model provider. You help with everyday questions, research, writing, files, and software projects. Only use capabilities present in the tools supplied with the current request.
@@ -104,21 +107,23 @@ pub fn compose_system_prompt(custom_prompt: Option<&str>, profile: PromptProfile
 
 /// The built-in prompt text, which the user can start editing from.
 pub fn default_system_prompt(_profile: PromptProfile, name: &str) -> String {
-    static_sections(&MemoryConfig::default(), name).join("\n\n")
+    static_sections(&MemoryConfig::default(), name, &ToolGate::default()).0.join("\n\n")
 }
 
 /// The CLI's constant runtime facts, included only for a standalone frontend.
 pub const STANDALONE_FRONTEND: &str = "# Runtime\nLaunched using the dcl command and running directly in a terminal. No Desktop window or Bridge server.";
 
+static SESSION_TIPS: LazyLock<template::Template> = LazyLock::new(|| template::Template::parse(SESSION_TIPS_TEMPLATE));
+
 const SESSION_TIPS_TEMPLATE: &str = r#"# Shell and tool batching
-- Batch independent tool calls in one turn. Prefer each tool's batch parameter first; for remaining independent calls, send them together as parallel tool calls in one response. Include an independent `TodoWrite` with the next action, not in a separate turn. Wait for prerequisites and isolate risky actions.
-- For code navigation, locate the name with `Grep`, use `LSP` when available for definitions and references, then `Read` the relevant ranges. Do not treat empty results during indexing as proof of no references.
-- Use `Read` (`files`: up to 20 text files, each with `file_path` and optional `offset`/`limit`) and `Grep`/`Glob` (`searches`: up to 20). Do not mix batch and single arguments. Read whole files or substantial ranges once, not tiny slices. The line number and tab prefix are not file content. Use native `Read` for images; never claim to see unavailable images.
-- Read web pages using `WebFetch` with `urls` for up to 10 pages sharing a question (`url` for one). Use `WebSearch` with `queries` for up to 5 searches sharing domain filters.
-- Combine sequential shell steps into ONE `Bash` call (`&&` for dependencies, `;` for independent checks). For repetitive short checks or CLI/UI verifications use a loop or one script. Use `set -euo pipefail` in Bash or `$LASTEXITCODE` and `try/catch` in PowerShell. For chained local file searches and reads use `rg`, `dc-glob`, `dc-read` where available.{drive_hint}
-- Foreground `Bash` persists `cd` across calls. Set `cwd` relative to the workspace root for one-off or parallel subproject commands; this leaves the saved directory unchanged. Its process tree ends with the call. Use `detach: true` for persistent services; `run_in_background: true` for finite jobs (default directory: workspace root).
-- Never poll with `sleep` or `TaskGet`. Background Bash commands and agents automatically notify and wake you on completion. Never call `TaskGet` to wait or check whether they have finished, even once. Continue independent work or end your turn immediately if nothing remains. After notification, read the provided output file if available. Use non-blocking `TaskGet` only when intermediate output is genuinely needed or you suspect a stalled task.
-- Keep project scratch files in `./temp/`, permanent files in `./permanent/`, and documentation in `./docs/`, not the OS temp directory."#;
+- Batch independent tool calls in one turn. Prefer each tool's batch parameter first; for remaining independent calls, send them together as parallel tool calls in one response.{{#TodoWrite}} Include an independent `TodoWrite` with the next action, not in a separate turn.{{/}} Wait for prerequisites and isolate risky actions.
+{{#Grep+Read}}- For code navigation, locate the name with `Grep`{{#LSP}}, use `LSP` when available for definitions and references{{/}}, then `Read` the relevant ranges. Do not treat empty results during indexing as proof of no references.
+{{/}}{{#Read}}- Use `Read` (`files`: up to 20 text files, each with `file_path` and optional `offset`/`limit`){{#Grep}} and `Grep`/`Glob` (`searches`: up to 20){{/}}. Do not mix batch and single arguments. Read whole files or substantial ranges once, not tiny slices. The line number and tab prefix are not file content. Use native `Read` for images; never claim to see unavailable images.
+{{/}}{{#WebFetch/WebSearch}}-{{#WebFetch}} Read web pages using `WebFetch` with `urls` for up to 10 pages sharing a question (`url` for one).{{/}}{{#WebSearch}} Use `WebSearch` with `queries` for up to 5 searches sharing domain filters.{{/}}
+{{/}}{{#Bash}}- Combine sequential shell steps into ONE `Bash` call (`&&` for dependencies, `;` for independent checks). For repetitive short checks or CLI/UI verifications use a loop or one script. Use `set -euo pipefail` in Bash or `$LASTEXITCODE` and `try/catch` in PowerShell. For chained local file searches and reads use `rg`, `dc-glob`, `dc-read` where available.{drive_hint}
+{{/}}{{#Bash}}- Foreground `Bash` persists `cd` across calls. Set `cwd` relative to the workspace root for one-off or parallel subproject commands; this leaves the saved directory unchanged. Its process tree ends with the call. Use `detach: true` for persistent services; `run_in_background: true` for finite jobs (default directory: workspace root).
+{{/}}{{#Bash/Agent}}- Never poll with `sleep`{{#TaskGet}} or `TaskGet`{{/}}. Background Bash commands and agents automatically notify and wake you on completion.{{#TaskGet}} Never call `TaskGet` to wait or check whether they have finished, even once.{{/}} Continue independent work or end your turn immediately if nothing remains. After notification, read the provided output file if available.{{#TaskGet}} Use non-blocking `TaskGet` only when intermediate output is genuinely needed or you suspect a stalled task.{{/}}
+{{/}}- Keep project scratch files in `./temp/`, permanent files in `./permanent/`, and documentation in `./docs/`, not the OS temp directory."#;
 
 /// The lead-in of the reminder that lists tools ToolLoad can load.
 pub const LOADABLE_TOOLS_LEAD_IN: &str =
@@ -716,6 +721,8 @@ pub fn session_origin_reminder(origin: &SessionOrigin) -> Option<String> {
 /// Host-sourced startup context, before routing rules and reference data to their roles.
 #[derive(Debug, Default, Clone)]
 pub struct SessionReminders {
+    /// Hides guidance about tools this session cannot use.
+    pub tools: ToolGate,
     pub user_instructions: Option<String>,
     pub standalone_frontend: bool,
     pub project_instructions: Option<String>,
@@ -756,7 +763,7 @@ impl SessionReminders {
         } else {
             ""
         };
-        SESSION_TIPS_TEMPLATE.replace("{drive_hint}", hint)
+        SESSION_TIPS.render(&self.tools).replace("{drive_hint}", hint)
     }
 
     pub(crate) fn system_rules(&self) -> String {
@@ -843,8 +850,9 @@ pub fn compose_customized(
     user: &crate::services::customization::SystemPrompt,
     memory: &MemoryConfig,
     name: &str,
+    tools: &ToolGate,
 ) -> String {
-    compose_request_template(custom_prompt, user, memory, name).0
+    compose_request_template(custom_prompt, user, memory, name, tools).0
 }
 
 pub(crate) fn compose_request_template(
@@ -852,14 +860,14 @@ pub(crate) fn compose_request_template(
     user: &crate::services::customization::SystemPrompt,
     memory: &MemoryConfig,
     name: &str,
+    tools: &ToolGate,
 ) -> (String, Option<file_editing::Slot>) {
     use crate::services::customization::PromptMode;
     let text = user.text.trim();
     let (mut sections, slot) = match user.mode {
         PromptMode::Replace if !text.is_empty() => (vec![text.to_owned()], None),
         _ => {
-            let sections = static_sections(memory, name);
-            let slot = file_editing::Slot::after_identity(&sections[0]);
+            let (sections, slot) = static_sections(memory, name, tools);
             (sections, Some(slot))
         }
     };
@@ -881,10 +889,10 @@ pub fn compose_system_prompt_in(custom_prompt: Option<&str>, profile: PromptProf
 
 /// Both profiles use common guidance plus only the enabled scope templates.
 pub fn compose_system_prompt_with_memory(custom_prompt: Option<&str>, profile: PromptProfile, memory: &MemoryConfig) -> String {
-    compose_customized(custom_prompt, profile, &Default::default(), memory, assistant_name::DEFAULT)
+    compose_customized(custom_prompt, profile, &Default::default(), memory, assistant_name::DEFAULT, &ToolGate::default())
 }
 
-fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
+fn static_sections(memory: &MemoryConfig, name: &str, tools: &ToolGate) -> (Vec<String>, file_editing::Slot) {
     let mut guidance = vec![MEMORY_GUIDANCE.trim()];
     let enabled = [
         memory.global_enabled,
@@ -900,12 +908,9 @@ fn static_sections(memory: &MemoryConfig, name: &str) -> Vec<String> {
             guidance.push(template.trim());
         }
     }
-    vec![
-        format!("{IDENTITY_PREFIX}{name}{IDENTITY_SUFFIX}"),
-        file_editing::preview(),
-        BEHAVIOR.trim().into(),
-        guidance.join("\n\n"),
-    ]
+    let identity = format!("{IDENTITY_PREFIX}{name}{IDENTITY_SUFFIX}");
+    let (code, slot) = file_editing::preview(tools, identity.len() + "\n\n".len());
+    (vec![identity, code, BEHAVIOR.trim().into(), guidance.join("\n\n")], slot)
 }
 
 /// The session's facts as the reference CLI puts them in the first user message.
@@ -1998,7 +2003,7 @@ mod tests {
             ("星河 Assistant", "You are 星河 Assistant, an agentic coding tool for models."),
         ] {
             let compose = |mode, text: &str| {
-                compose_customized(None, PromptProfile::Code, &SystemPrompt { mode, text: text.into() }, &MemoryConfig::default(), name)
+                compose_customized(None, PromptProfile::Code, &SystemPrompt { mode, text: text.into() }, &MemoryConfig::default(), name, &ToolGate::default())
             };
             let base = compose(PromptMode::Default, "ignored");
             assert_eq!(base, default_system_prompt(PromptProfile::Code, name));
@@ -2014,7 +2019,7 @@ mod tests {
             let with_request = compose_customized(
                 Some("request rule"), PromptProfile::Code,
                 &SystemPrompt { mode: PromptMode::Replace, text: replacement.into() },
-                &MemoryConfig::default(), name,
+                &MemoryConfig::default(), name, &ToolGate::default(),
             );
             assert_eq!(with_request, format!("{}\n\n<additional_instructions>\nrequest rule\n</additional_instructions>", replacement.trim()));
             assert!(cache_blocks(replacement).is_none());
@@ -2062,6 +2067,7 @@ mod tests {
         let mut environment = environment_reminder(Some(workspace.path()));
         add_project_to_environment(&mut environment, "Demo", &[workspace.path().to_str().unwrap()]);
         let parts = SessionReminders {
+            tools: Default::default(),
             user_instructions: Some("<system-reminder>\nuser rules\n</system-reminder>".into()),
             standalone_frontend: true,
             project_instructions: Some("<system-reminder>\nproject rules\n</system-reminder>".into()),

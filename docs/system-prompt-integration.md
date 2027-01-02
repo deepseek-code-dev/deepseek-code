@@ -8,6 +8,7 @@ Static sections come first so they form a stable, cacheable prefix across projec
 
 1. Identity: the one-line `CODE_IDENTITY` for every session, Code and Desktop alike. It never claims to be Claude or made by Anthropic.
 2. `prompt/code.md`: coding and harness rules (session guidance, confirmation and reporting rules, ambiguous requests, context management, native tool notes).
+   Parts about a single tool are wrapped in `{{#Tool}}…{{/}}` (`+` needs all names, `/` needs any). `prompt::ToolGate` keeps only the parts whose tools are resident or loadable under the workspace's settings, mode, project overrides and agent limits; the session tips in `prompt/mod.rs` use the same marks. The gate reads settings, never runtime health, so the prefix stays stable within a session. Mark any new tool-specific sentence this way.
 3. `prompt/behavior.md`: general response and tool behavior shared by every mode.
 4. `prompt/memory.md`: memory guidance. It is omitted when the global memory switch is off, so a disabled memory never advertises capabilities it does not have.
 5. Optional request-specific tail (uncached): user customization appends (when `PromptMode::Append`), the request's optional custom `system_prompt` preserved verbatim in `<additional_instructions>`, database project instructions (`Project instructions:`), team context, and active runtime mode notices (plan mode, deep reasoning, or non-interactive user).

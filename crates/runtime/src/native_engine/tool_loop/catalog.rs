@@ -1019,8 +1019,14 @@ impl ToolLoopExecutor {
             .map(crate::services::customization::load)
             .transpose()?
             .unwrap_or_default();
-        if let Some(mode) = mode.filter(|_| !(nested && script_only)) {
-            base = base.with_mode(&mode);
+        if let Some(mode) = mode {
+            // Scripts may call more than the mode's one direct tool, but never
+            // what the project turned off.
+            base = if nested && script_only {
+                base.with_project_tools(&mode.project)
+            } else {
+                base.with_mode(&mode)
+            };
         }
         Ok((
             base.with_browser_available(self.native_browser || self.has_browser_fake())

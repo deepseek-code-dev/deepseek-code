@@ -1287,6 +1287,12 @@ pub enum ModeCommands {
     Use { id: String },
     /// Delete a custom mode by ID.
     Delete { id: String },
+    /// Switch single items for this project only, over its mode:
+    /// `project tool|mcp|skill NAME on|off|inherit`. Without arguments, list them.
+    Project { words: Vec<String> },
+    /// Show or change how a mode tells the model to use a tool:
+    /// `instructions MODE [TOOL [TEXT|default|none]]`.
+    Instructions { words: Vec<String> },
 }
 
 #[derive(Debug, Subcommand)]

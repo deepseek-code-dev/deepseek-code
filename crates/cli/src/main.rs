@@ -2918,8 +2918,36 @@ async fn run(cli: &mut Cli) -> Result<()> {
                             }
                             Err(error) => command_eprintln!("Error: {error:#}"),
                         },
-                        _ => command_eprintln!("Usage: /mode [ID|list|use ID|delete ID]"),
+                        _ => command_eprintln!("Usage: /mode [ID|list|use ID|delete ID|project ...|instructions ...]"),
                     },
+                    Some(sub @ ("project" | "instructions")) => {
+                        use deepseek_code_core::services::chat_commands::{instructions_command, project_command};
+                        let words: Vec<String> = words.map(str::to_owned).collect();
+                        let result = if sub == "project" {
+                            project_command(&paths.data_dir, &session.workspace, &words)
+                        } else {
+                            instructions_command(&paths.data_dir, &words)
+                        };
+                        match result {
+                            Ok(text) => {
+                                command_eprintln!("{text}");
+                                if sub == "project" && !words.is_empty() {
+                                    let _ = session
+                                        .mcp_call(deepseek_code_core::services::session_worker::McpOp::SyncMode)
+                                        .await;
+                                    if let Some(input_ref) = input.as_mut() {
+                                        let updated = session_commands::status_bar(&session).await;
+                                        input_ref.set_effort(Some(updated.render_single_line(session.permission_mode())));
+                                        input_ref.set_status_bar(updated);
+                                    }
+                                    if let Err(error) = reload_skill_commands(&paths, &session.workspace, &mut skills, &mut input).await {
+                                        command_eprintln!("Skill reload error: {error:#}");
+                                    }
+                                }
+                            }
+                            Err(error) => command_eprintln!("Error: {error:#}"),
+                        }
+                    }
                     Some("delete") => match (words.next(), words.next()) {
                         (Some(id), None) => match deepseek_code_core::modes::delete_mode(&paths.data_dir, id) {
                             Ok(()) => {
@@ -2942,7 +2970,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                             }
                             Err(error) => command_eprintln!("Error: {error:#}"),
                         },
-                        _ => command_eprintln!("Usage: /mode [ID|list|use ID|delete ID]"),
+                        _ => command_eprintln!("Usage: /mode [ID|list|use ID|delete ID|project ...|instructions ...]"),
                     },
                     Some(id) if words.next().is_none() => {
                         match deepseek_code_core::modes::set_workspace_mode(&paths.data_dir, &session.workspace, id) {
@@ -2963,7 +2991,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                             Err(error) => command_eprintln!("Error: {error:#}"),
                         }
                     }
-                    _ => command_eprintln!("Usage: /mode [ID|list|use ID|delete ID]"),
+                    _ => command_eprintln!("Usage: /mode [ID|list|use ID|delete ID|project ...|instructions ...]"),
                 }
                 continue;
             }
@@ -3429,6 +3457,14 @@ async fn run_mode_subcommand(
             let active =
                 deepseek_code_core::modes::set_workspace_mode(&paths.data_dir, workspace, id)?;
             println!("Active mode: {} ({})", active.name, active.id);
+        }
+        Some(ModeCommands::Project { words }) => {
+            use deepseek_code_core::services::chat_commands::project_command;
+            println!("{}", project_command(&paths.data_dir, workspace, words)?);
+        }
+        Some(ModeCommands::Instructions { words }) => {
+            use deepseek_code_core::services::chat_commands::instructions_command;
+            println!("{}", instructions_command(&paths.data_dir, words)?);
         }
         Some(ModeCommands::Delete { id }) => {
             deepseek_code_core::modes::delete_mode(&paths.data_dir, id)?;

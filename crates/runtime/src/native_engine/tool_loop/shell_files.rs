@@ -50,9 +50,14 @@ impl ToolLoopExecutor {
                 )
             })
         });
+        let project = mode
+            .as_ref()
+            .map(|mode| mode.project.clone())
+            .unwrap_or_default();
+        let settings = settings.with_project_tools(&project);
         if let Some(mode) = mode {
             let selected = settings.clone().with_mode(&mode);
-            if mode.id != "bash" || !mode.tools.allows_exact("Bash") {
+            if mode.id != "bash" || !mode.offers_tool("Bash") {
                 anyhow::ensure!(
                     selected
                         .mode_tools
@@ -62,6 +67,10 @@ impl ToolLoopExecutor {
                 );
             }
         }
+        anyhow::ensure!(
+            settings.project_tools.get(name) != Some(&false),
+            "{name} is disabled in this project"
+        );
         for tool in [name, "FileEdit"] {
             if tool == "FileEdit" && matches!(name, "Read" | "LSP") {
                 continue;

@@ -1432,7 +1432,10 @@ impl ToolLoopExecutor {
         skills.extend(crate::skills::discovery::discover(root, &workspace)?);
         let lines = skills
             .values()
-            .filter(|skill| skill.listed())
+            .filter(|skill| {
+                customization.can_offer_builtin("Skill", self.allowed_tools.as_deref(), false)
+                    && skill.listed()
+            })
             .map(|skill| {
                 crate::native_engine::engine_core::skill_listing_line(
                     &skill.name,
@@ -1479,6 +1482,7 @@ impl ToolLoopExecutor {
         self.knowledge_hints = hints;
         let memory = crate::services::memory_files::config(context)?;
         self.set_session_reminders(crate::prompt::SessionReminders {
+            tools: crate::prompt::ToolGate::new(&customization, self.allowed_tools.as_deref()),
             user_instructions,
             project_instructions,
             resident_indexes,

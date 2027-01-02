@@ -133,7 +133,9 @@ pub(crate) fn discover_for_tool<'a>(
             continue;
         }
         let state = states::effective_in(&stored, name, bundled);
-        let reason = if state == SkillState::Off {
+        let reason = if mode.project.get(crate::modes::project::Kind::Skill, name) == Some(false) {
+            format!("Skill \"{name}\" is installed but turned off in this project. Check /mode project.")
+        } else if state == SkillState::Off {
             format!("Skill \"{name}\" is installed but turned off in /skills.")
         } else {
             format!(

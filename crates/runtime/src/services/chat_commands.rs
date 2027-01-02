@@ -8,7 +8,7 @@ use crate::{
     config::ui_language::{is_chinese, text as t},
     db::session_store::SessionAccess,
     mcp::{states as mcp_states, states::McpState, McpServerManager, McpServerStatus},
-    modes::{self, ModeConfig},
+    modes::{self, project::{self, Kind}, ModeConfig},
     permissions::PermissionManager,
     runtime::RuntimePaths,
     services::{
@@ -144,8 +144,16 @@ fn named<'a>(names: impl Iterator<Item = &'a String> + Clone, query: &str) -> Op
     found.next().is_none().then_some(first)
 }
 
-/// Says that the workspace's mode, not the setting just saved, decides.
-fn mode_note(mode: &ModeConfig) -> String {
+/// Says that the workspace's mode or project, not the setting just saved, decides.
+fn mode_note(mode: &ModeConfig, kind: Kind, name: &str) -> String {
+    if mode.project.get(kind, name).is_some() {
+        let command = format!("`/mode project {} {name} inherit`", kind.label());
+        return if is_chinese() {
+            format!("\n设置已保存，但当前项目单独设置了它；发送 {command} 可恢复跟随模式。")
+        } else {
+            format!("\nSaved, but this project has its own setting for it; send {command} to follow the mode again.")
+        };
+    }
     if is_chinese() {
         format!("\n设置已保存，但当前工作区的模式 {} 限制了它；发送 /mode 查看模式。", mode.id)
     } else {
@@ -178,10 +186,25 @@ async fn mode(
             "",
             1,
             t(
-                "Switch: `/mode ID`. For tool approvals use /permissions.",
-                "切换：`/mode ID`。工具审批权限请用 /permissions。",
+                "Switch: `/mode ID`. Single items of this project: `/mode project`. For tool approvals use /permissions.",
+                "切换：`/mode ID`。单独设置本项目的某一项：`/mode project`。工具审批权限请用 /permissions。",
             ),
         ));
+    }
+    if words[0].eq_ignore_ascii_case("instructions") {
+        return instructions_command(data_dir, &words[1..]);
+    }
+    if words[0].eq_ignore_ascii_case("project") {
+        let workspace = workspace.context(t(
+            "This chat has no workspace; choose one with /workspace first",
+            "当前聊天没有工作区，请先用 /workspace 选择",
+        ))?;
+        let (root, work, words) = (data_dir.to_owned(), workspace.to_owned(), words[1..].to_vec());
+        let out = tokio::task::spawn_blocking(move || project_command(&root, &work, &words)).await??;
+        if let Some(manager) = mcp {
+            start_mcp(manager, data_dir, Some(workspace)).await;
+        }
+        return Ok(out);
     }
     let query = words.join(" ");
     if store.find(&query).is_none() {
@@ -248,7 +271,7 @@ fn skills(data_dir: &Path, workspace: Option<&Path>, words: &[String], page: usi
                 .with_context(|| format!("{}{STATES}", t("The states are: ", "可用状态：")))?;
             skill_states::set(data_dir, name, wanted)?;
             let now = state(name);
-            let note = if now == wanted { String::new() } else { mode_note(&mode) };
+            let note = if now == wanted { String::new() } else { mode_note(&mode, Kind::Skill, name) };
             return Ok(format!("✅ {name}: {}{note}", now.label()));
         }
     }
@@ -267,6 +290,146 @@ fn skills(data_dir: &Path, workspace: Option<&Path>, words: &[String], page: usi
         "搜索：`/skills 关键字`。设置（所有会话生效）：`/skills 名称 状态`",
     ), t("States: ", "状态："));
     Ok(listing(t("Skills:", "技能：").into(), &shown, "skills", &query, page, &usage))
+}
+
+/// `/mode project` and `dcl mode project`: lists what this project switches
+/// itself, or with `tool|mcp|skill NAME on|off|inherit` changes one item.
+pub fn project_command(data_dir: &Path, workspace: &Path, words: &[String]) -> Result<String> {
+    let usage = t(
+        "Set: `/mode project tool|mcp|skill NAME on|off|inherit`. An item without a setting here follows the mode.",
+        "设置：`/mode project tool|mcp|skill 名称 on|off|inherit`。没有单独设置的项目沿用模式。",
+    );
+    let current = project::load(data_dir, Some(workspace));
+    let label = |on| if on { t("on", "开启") } else { t("off", "关闭") };
+    let [kind, name @ .., value] = words else {
+        let mut lines: Vec<String> = current
+            .iter()
+            .map(|(kind, name, on)| format!("{} {name}: {}", kind.label(), label(on)))
+            .collect();
+        if lines.is_empty() {
+            lines.push(t("Nothing: this project follows its mode.", "无：本项目完全沿用模式。").into());
+        }
+        let title = format!("{} {}", t("Set for this project only:", "仅对本项目生效的设置："), workspace.display());
+        return Ok(format!("{title}\n{}\n\n{usage}", lines.join("\n")));
+    };
+    let kind = match kind.to_lowercase().as_str() {
+        "tool" | "tools" => Kind::Tool,
+        "mcp" => Kind::Mcp,
+        "skill" | "skills" => Kind::Skill,
+        _ => anyhow::bail!(usage),
+    };
+    let value = match value.to_lowercase().as_str() {
+        "on" | "enable" | "enabled" => Some(true),
+        "off" | "disable" | "disabled" => Some(false),
+        "inherit" | "default" => None,
+        _ => anyhow::bail!(usage),
+    };
+    ensure!(!name.is_empty(), usage);
+    let query = name.join(" ");
+    // An item that no longer exists can still be given back to the mode.
+    let known: Vec<String> = current.iter().filter(|(k, ..)| *k == kind).map(|(_, name, _)| name.to_owned()).collect();
+    let name = match named(known.iter(), &query).filter(|_| value.is_none()) {
+        Some(name) => name.clone(),
+        None => project_item(data_dir, workspace, kind, &query)?,
+    };
+    project::set(data_dir, workspace, kind, &name, value)?;
+    Ok(match value {
+        Some(on) => format!("✅ {} {name}: {} {}", kind.label(), label(on), t("in this project", "（仅本项目）")),
+        None => format!("✅ {} {name}: {}", kind.label(), t("follows the mode", "沿用模式")),
+    })
+}
+
+/// `/mode instructions` and `dcl mode instructions`: shows or changes how one
+/// mode tells the model to use a tool.
+pub fn instructions_command(data_dir: &Path, words: &[String]) -> Result<String> {
+    let usage = t(
+        "Show: `/mode instructions MODE`. Set: `/mode instructions MODE TOOL TEXT`; TEXT `default` restores the built-in text and `none` removes it.",
+        "查看：`/mode instructions 模式`。设置：`/mode instructions 模式 工具 说明文字`；说明写 `default` 恢复内置说明，写 `none` 去掉说明。",
+    );
+    let [mode, rest @ ..] = words else { anyhow::bail!(usage) };
+    let store = modes::load(data_dir);
+    let mode = store.find(mode).with_context(|| no_match(mode, "mode"))?;
+    let show = |mode: &ModeConfig, only: Option<&str>| {
+        let lines: Vec<String> = mode
+            .instructions()
+            .into_iter()
+            .filter(|(name, _)| only.is_none_or(|only| only == *name))
+            .map(|(name, text)| format!("{name}: {text}"))
+            .collect();
+        if lines.is_empty() { t("No instructions of its own", "没有单独的说明").to_owned() } else { lines.join("\n\n") }
+    };
+    let [tool, text @ ..] = rest else {
+        return Ok(format!("{} ({})\n{}\n\n{usage}", mode.id, mode.name, show(mode, None)));
+    };
+    let tool = tool_name(data_dir, tool)?.with_context(|| no_match(tool, "tools"))?;
+    if text.is_empty() {
+        return Ok(format!("{}: {}", mode.id, show(mode, Some(&tool))));
+    }
+    let text = text.join(" ");
+    ensure!(text.len() <= 4000, t("The text is too long (4000 bytes at most)", "说明过长（最多 4000 字节）"));
+    let text = match text.as_str() {
+        "default" => None,
+        "none" => Some(""),
+        text => Some(text),
+    };
+    let saved = modes::set_tool_instruction(data_dir, &mode.id, &tool, text)?;
+    Ok(format!("✅ {}: {}", saved.id, show(&saved, Some(&tool))))
+}
+
+/// The saved name of a built-in or custom tool.
+fn tool_name(data_dir: &Path, query: &str) -> Result<Option<String>> {
+    let mut names: BTreeSet<String> = crate::native_engine::tool_loop::builtin_tool_catalog()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    names.extend(customization::load(data_dir)?.custom_tools.into_iter().map(|tool| tool.name));
+    names.insert(customization::FILE_EDIT_TOOL_NAME.into());
+    // The model decides between the edit tools, so they switch together.
+    Ok(named(names.iter(), query).map(|name| {
+        if customization::is_file_edit_member(name) {
+            customization::FILE_EDIT_TOOL_NAME.to_owned()
+        } else {
+            name.clone()
+        }
+    }))
+}
+
+/// The saved name of a tool, MCP server or skill that exists.
+pub fn project_item(data_dir: &Path, workspace: &Path, kind: Kind, query: &str) -> Result<String> {
+    let found = match kind {
+        Kind::Tool => tool_name(data_dir, query)?,
+        Kind::Mcp => {
+            let servers = McpServerManager::read_configured_servers(&data_dir.join("mcp-servers.json"))?;
+            servers
+                .iter()
+                .find(|server| server.id == query)
+                .or_else(|| servers.iter().find(|server| normalized(&server.name) == normalized(query) || normalized(&server.id) == normalized(query)))
+                .map(|server| server.id.clone())
+        }
+        Kind::Skill => {
+            let paths = RuntimePaths { data_dir: data_dir.to_owned() };
+            crate::skills::SkillsManager::with_path(data_dir.join("skills")).ensure_installed()?;
+            let installed = discovery::installed_bundled_skills(data_dir);
+            let found = discovery::discover_unfiltered(data_dir, workspace);
+            let context = super::ServiceContext::open(paths, Arc::new(super::EnvironmentCredentials))?;
+            let mut names: BTreeSet<String> = installed.keys().chain(found.keys()).cloned().collect();
+            names.extend(super::plugins::all_skill_commands(&context)?.into_keys());
+            let name = named(names.iter(), query).cloned();
+            if let Some(name) = &name {
+                let bundled = found.get(name).map_or_else(
+                    || installed.contains_key(name),
+                    |skill| discovery::is_bundled_path(&skill.path, data_dir),
+                );
+                ensure!(!skill_states::is_tool_guide(name, bundled), "{name} is a tool guide for all sessions; use `/skills {name} STATE`");
+            }
+            name
+        }
+    };
+    found.with_context(|| no_match(query, match kind {
+        Kind::Tool => "tools",
+        Kind::Mcp => "mcp",
+        Kind::Skill => "skills",
+    }))
 }
 
 fn no_match(query: &str, command: &str) -> String {
@@ -320,7 +483,7 @@ fn tools(data_dir: &Path, workspace: Option<&Path>, words: &[String], page: usiz
                 customization::save_tools(data_dir, &next, &builtin)?
             };
             let now = saved.with_mode(&mode).loading(name);
-            let note = if now == wanted { String::new() } else { mode_note(&mode) };
+            let note = if now == wanted { String::new() } else { mode_note(&mode, Kind::Tool, name) };
             return Ok(format!("✅ {name}: {}{note}", tool_state(now)));
         }
     }
@@ -441,8 +604,9 @@ async fn change_mcp(
         "Use one of: off, user, on-demand, user-only, reconnect",
         "可用：off、user、on-demand、user-only、reconnect",
     ))?;
-    let failure = match workspace.filter(|_| !mode.mcp_servers.is_all()) {
-        // The mode lists its servers: change that list only.
+    let own = mode.project.get(Kind::Mcp, &server.id).is_some();
+    let failure = match workspace.filter(|_| own || !mode.mcp_servers.is_all()) {
+        // The project or the mode lists its servers: change that list only.
         Some(workspace) => {
             let enabled: Vec<String> = servers.iter().filter(|s| s.enabled).map(|s| s.id.clone()).collect();
             let on = wanted != McpState::Off;

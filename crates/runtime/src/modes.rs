@@ -4,6 +4,11 @@
 //! sessions. The built-in modes are always present: `code` is the default and
 //! inherits everything enabled globally, `bash` offers only Bash, and `pi`
 //! offers only Bash, Read, Edit and Write. `toolscript` offers one JS entry point.
+//!
+//! A project can switch single items on or off over its mode, see [`project`].
+pub mod project;
+
+use self::project::{Kind, ProjectOverrides};
 use crate::mcp::states::{self as mcp_states, McpState};
 use crate::mcp::tool_executor::normalize_name;
 use crate::skills::states::{self as skill_states, SkillState};
@@ -16,7 +21,18 @@ pub const DEFAULT_MODE_ID: &str = "code";
 const BASH_MODE_ID: &str = "bash";
 const PI_MODE_ID: &str = "pi";
 const TOOLSCRIPT_MODE_ID: &str = "toolscript";
+pub const PHONE_MODE_ID: &str = "phone";
 const FILE_NAME: &str = "modes.json";
+
+/// How the built-in phone mode uses a tool. Only the wording lives here; what
+/// keeps a caller from misusing a tool is fixed in the telephone code.
+const PHONE_INSTRUCTIONS: &[(&str, &str)] = &[
+    ("Read", "Look at the project's files only for questions about this project."),
+    (
+        "WebSearch",
+        "You can search the web in this call, even if an earlier answer or note said you could not. For weather, news, prices, opening hours or any other current public fact, call WebSearch before answering. Answer in one or two spoken sentences, without addresses or links.",
+    ),
+];
 
 fn default_mode_id() -> String {
     DEFAULT_MODE_ID.to_owned()
@@ -204,6 +220,14 @@ pub struct ModeConfig {
     /// `mcp_servers`.
     #[serde(default)]
     pub tools: ResourceFilter,
+    /// What this mode adds to a tool's description, by tool name. An empty text
+    /// removes what a built-in mode adds. See [`ModeConfig::instruction`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_instructions: BTreeMap<String, String>,
+    /// The workspace's own switches, which win over the lists above. Filled in
+    /// for one workspace and never saved with the mode.
+    #[serde(skip)]
+    pub project: ProjectOverrides,
 }
 
 impl ModeConfig {
@@ -215,6 +239,8 @@ impl ModeConfig {
             mcp_servers: ResourceFilter::All,
             skills: SkillFilter::default(),
             tools: ResourceFilter::All,
+            tool_instructions: BTreeMap::new(),
+            project: ProjectOverrides::default(),
         }
     }
 
@@ -227,6 +253,8 @@ impl ModeConfig {
             mcp_servers: ResourceFilter::selected([]),
             skills: SkillFilter::selected([]),
             tools: ResourceFilter::selected(tools.iter().map(|tool| (*tool).to_owned())),
+            tool_instructions: BTreeMap::new(),
+            project: ProjectOverrides::default(),
         }
     }
 
@@ -251,6 +279,12 @@ impl ModeConfig {
                     &["ToolScript"],
                 )
             },
+            Self::with_only_tools(
+                PHONE_MODE_ID,
+                "Phone",
+                "Used by every telephone call: project files and web search",
+                &["Read", "WebSearch"],
+            ),
         ]
     }
 
@@ -260,8 +294,33 @@ impl ModeConfig {
             BASH_MODE_ID,
             PI_MODE_ID,
             TOOLSCRIPT_MODE_ID,
+            PHONE_MODE_ID,
         ]
         .contains(&self.id.as_str())
+    }
+
+    /// How this mode wants `tool` used, in addition to its description.
+    pub fn instruction(&self, tool: &str) -> Option<&str> {
+        let text = match self.tool_instructions.get(tool) {
+            Some(text) => text.trim(),
+            None => {
+                PHONE_INSTRUCTIONS
+                    .iter()
+                    .find(|(name, _)| self.id == PHONE_MODE_ID && *name == tool)?
+                    .1
+            }
+        };
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Every instruction of this mode, by tool name.
+    pub fn instructions(&self) -> BTreeMap<&str, &str> {
+        self.tool_instructions
+            .keys()
+            .map(String::as_str)
+            .chain(PHONE_INSTRUCTIONS.iter().map(|(name, _)| *name))
+            .filter_map(|name| Some((name, self.instruction(name)?)))
+            .collect()
     }
 
     pub(crate) fn toolscript_only(&self) -> bool {
@@ -269,19 +328,74 @@ impl ModeConfig {
             && matches!(self.tools.selected_items(), Some([name]) if name == "ToolScript")
     }
 
+    /// The mode's own tool list with the project's switches applied. A mode that
+    /// follows the global settings stays `All`: the switches apply on top of
+    /// those settings instead.
+    pub fn tool_filter(&self) -> ResourceFilter {
+        use crate::services::customization::{is_file_edit_member, FILE_EDIT_TOOL_NAME};
+        let Some(items) = self.tools.selected_items() else {
+            return ResourceFilter::All;
+        };
+        let mut items = items.to_vec();
+        for (name, on) in &self.project.tools {
+            items.retain(|item| {
+                item != name && !(name == FILE_EDIT_TOOL_NAME && is_file_edit_member(item))
+            });
+            if *on {
+                items.push(name.clone());
+            }
+        }
+        ResourceFilter::selected(items)
+    }
+
+    pub fn offers_tool(&self, name: &str) -> bool {
+        self.project
+            .get(Kind::Tool, name)
+            .unwrap_or_else(|| self.tools.allows_exact(name))
+    }
+
+    /// Whether any MCP server can be active. A mode that follows the global
+    /// settings counts as having some.
+    pub fn has_mcp_servers(&self) -> bool {
+        let Some(items) = self.mcp_servers.selected_items() else {
+            return true;
+        };
+        self.project.mcp_servers.values().any(|on| *on)
+            || items
+                .iter()
+                .any(|id| self.project.get(Kind::Mcp, id) != Some(false))
+    }
+
     /// What the model is told when this mode limits the tools. The built-in
     /// prompt names tools that such a mode leaves out.
     pub fn tool_guidance(&self) -> Option<String> {
-        let tools = self.tools.selected_items()?;
-        if self.toolscript_only() {
-            return Some(concat!(
+        let filter = self.tool_filter();
+        let tools = filter.selected_items()?;
+        if self.toolscript_only() && self.offers_tool("ToolScript") {
+            let extra: Vec<_> = tools
+                .iter()
+                .filter(|name| *name != "ToolScript")
+                .map(|name| format!("`{name}`"))
+                .collect();
+            let text = concat!(
                 "# Tools in this mode\nThe only direct tool is `ToolScript`. Use its `source` field ",
                 "for JavaScript with top-level await and return. Example: `return (await tools.read('README.md',{limit:5})).content`. ",
                 "Use `return (await tools.list()).filter(t=>t.nested)` to discover available calls and ",
                 "`return await tools.schema('Bash')` to check native arguments. No ToolLoad or Skill calls. ",
                 "Use the corresponding tools.* methods for other tool instructions. Keep normal permissions, ",
                 "read existing files before edits, and return only the fields needed."
-            ).into());
+            );
+            return Some(if extra.is_empty() {
+                text.into()
+            } else {
+                text.replace(
+                    "The only direct tool is `ToolScript`. Use its",
+                    &format!(
+                        "The direct tools are `ToolScript` and {}. Use ToolScript's",
+                        extra.join(", ")
+                    ),
+                )
+            });
         }
         // FileEdit can expand to different concrete tools for each session.
         let mut names: Vec<_> = tools
@@ -510,7 +624,38 @@ pub fn active_mode_id(data_dir: &Path) -> String {
 }
 
 pub fn active_mode_for_workspace(data_dir: &Path, workspace: Option<&Path>) -> ModeConfig {
-    load(data_dir).active_for_workspace(workspace).clone()
+    let mut mode = load(data_dir).active_for_workspace(workspace).clone();
+    mode.project = project::load(data_dir, workspace);
+    mode
+}
+
+/// The mode of every telephone call about `project`, whatever mode the sessions
+/// of that project use. The project's own switches apply to calls as well.
+pub fn phone_mode(data_dir: &Path, project: &Path) -> ModeConfig {
+    let store = load(data_dir);
+    let mut mode = store.get(PHONE_MODE_ID).expect("built-in phone mode").clone();
+    mode.project = project::load(data_dir, Some(project));
+    mode
+}
+
+/// Changes what a mode adds to one tool's description. `None` restores the
+/// built-in text, and an empty text removes it.
+pub fn set_tool_instruction(
+    data_dir: &Path,
+    mode: &str,
+    tool: &str,
+    text: Option<&str>,
+) -> Result<ModeConfig> {
+    let mut store = load(data_dir);
+    let id = store.find(mode).with_context(|| format!("No such mode: {mode}"))?.id.clone();
+    let found = store.modes.iter_mut().find(|m| m.id == id).expect("found above");
+    match text {
+        Some(text) => found.tool_instructions.insert(tool.to_owned(), text.trim().to_owned()),
+        None => found.tool_instructions.remove(tool),
+    };
+    let updated = found.clone();
+    save(data_dir, &store)?;
+    Ok(updated)
 }
 
 pub fn active_mode_id_for_workspace(data_dir: &Path, workspace: Option<&Path>) -> String {
@@ -535,13 +680,16 @@ pub fn set_workspace_mode(data_dir: &Path, workspace: &Path, query: &str) -> Res
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Unknown mode {query:?}"))?;
     let key = normalize_workspace_key(workspace);
-    store.workspace_modes.insert(key, found.id.clone());
+    store.workspace_modes.insert(key, found.id);
     save(data_dir, &store)?;
-    Ok(found)
+    Ok(active_mode_for_workspace(data_dir, Some(workspace)))
 }
 
 /// Whether `server_id` is enabled under `mode` given its global `config_enabled` flag.
 pub fn effective_mcp_enabled(mode: &ModeConfig, server_id: &str, config_enabled: bool) -> bool {
+    if let Some(on) = mode.project.get(Kind::Mcp, server_id) {
+        return on;
+    }
     match &mode.mcp_servers {
         ResourceFilter::All => config_enabled,
         ResourceFilter::Selected { .. } => mode.mcp_servers.allows_mcp_server(server_id),
@@ -549,7 +697,9 @@ pub fn effective_mcp_enabled(mode: &ModeConfig, server_id: &str, config_enabled:
 }
 
 /// Enable or disable one MCP server strictly within `workspace`'s active mode
-/// (without mutating global `mcp-servers.json` or other modes).
+/// (without mutating global `mcp-servers.json` or other modes). When the project
+/// has its own switch for the server, that switch is changed instead: the mode
+/// would have no effect here.
 pub fn set_mode_mcp_enabled(
     data_dir: &Path,
     workspace: &Path,
@@ -557,6 +707,11 @@ pub fn set_mode_mcp_enabled(
     enabled: bool,
     currently_enabled_servers: &[String],
 ) -> Result<ModeConfig> {
+    let own = project::load(data_dir, Some(workspace));
+    if own.get(Kind::Mcp, server_id).is_some() {
+        project::set(data_dir, workspace, Kind::Mcp, server_id, Some(enabled))?;
+        return Ok(active_mode_for_workspace(data_dir, Some(workspace)));
+    }
     let mut store = load(data_dir);
     let active_id = store.active_id_for_workspace(Some(workspace)).to_owned();
     let mode = store
@@ -577,9 +732,8 @@ pub fn set_mode_mcp_enabled(
         selected.retain(|s| normalize_name(s) != target_norm);
     }
     mode.mcp_servers = ResourceFilter::selected(selected);
-    let updated = mode.clone();
     save(data_dir, &store)?;
-    Ok(updated)
+    Ok(active_mode_for_workspace(data_dir, Some(workspace)))
 }
 
 /// Change one named mode without switching workspaces or writing global states.
@@ -654,9 +808,8 @@ pub fn set_mode_tool_enabled(
         items.push(tool.to_owned());
     }
     mode.tools.normalize();
-    let updated = mode.clone();
     save(data_dir, &store)?;
-    Ok(updated)
+    Ok(active_mode_for_workspace(data_dir, Some(workspace)))
 }
 
 pub fn upsert_mode(data_dir: &Path, mut mode: ModeConfig) -> Result<ModeConfig> {
@@ -707,6 +860,16 @@ pub fn effective_mcp_state(
     stored: &BTreeMap<String, McpState>,
     server: &str,
 ) -> McpState {
+    match mode.project.get(Kind::Mcp, server) {
+        Some(false) => return McpState::Off,
+        Some(true) => {
+            return match mcp_states::effective(stored, server) {
+                McpState::Off => McpState::User,
+                state => state,
+            }
+        }
+        None => {}
+    }
     match &mode.mcp_servers {
         ResourceFilter::All => mcp_states::effective(stored, server),
         ResourceFilter::Selected { .. } => {
@@ -740,7 +903,7 @@ pub fn effective_mcp_states_for_tools_in_workspace<'a>(
 ) -> BTreeMap<String, McpState> {
     let stored = mcp_states::load(data_dir);
     let mode = active_mode_for_workspace(data_dir, workspace);
-    if mode.mcp_servers.is_all() {
+    if mode.mcp_servers.is_all() && mode.project.mcp_servers.is_empty() {
         return stored;
     }
     let mut servers: BTreeSet<String> = stored.keys().cloned().collect();
@@ -766,9 +929,17 @@ pub fn effective_skill_state(
     bundled: bool,
 ) -> SkillState {
     let global = skill_states::effective_in(stored, name, bundled);
-    let locked = skill_states::is_tool_guide(name, bundled)
-        || skill_states::stored_in(stored, name, bundled) == Some(SkillState::Off);
-    mode.skills.effective(name, global, locked)
+    let guide = skill_states::is_tool_guide(name, bundled);
+    let locked = guide || skill_states::stored_in(stored, name, bundled) == Some(SkillState::Off);
+    let inherited = mode.skills.effective(name, global, locked);
+    match mode.project.get(Kind::Skill, name).filter(|_| !guide) {
+        None => inherited,
+        Some(false) => SkillState::Off,
+        // Keep the invocation style the mode or the global setting has.
+        Some(true) if inherited != SkillState::Off => inherited,
+        Some(true) if global != SkillState::Off => global,
+        Some(true) => SkillState::User,
+    }
 }
 
 #[cfg(test)]
@@ -781,7 +952,7 @@ mod tests {
         let store = load(dir.path());
         assert_eq!(store.active_mode, "code");
         let ids: Vec<_> = store.modes.iter().map(|mode| mode.id.as_str()).collect();
-        assert_eq!(ids, ["code", "bash", "pi", "toolscript"]);
+        assert_eq!(ids, ["code", "bash", "pi", "toolscript", "phone"]);
         assert_eq!(store.active().id, "code");
         assert!(store.active().is_builtin());
         assert!(store.active().mcp_servers.is_all());
@@ -802,6 +973,8 @@ mod tests {
                 mcp_servers: ResourceFilter::selected(["github".into()]),
                 skills: SkillFilter::selected(["deep-research".into(), "docx".into()]),
                 tools: ResourceFilter::All,
+                tool_instructions: BTreeMap::new(),
+                project: ProjectOverrides::default(),
             },
         )
         .unwrap();
@@ -812,14 +985,14 @@ mod tests {
         assert_eq!(active_mode_id(dir.path()), "research-mode");
 
         // Built-in code mode cannot be deleted.
-        for id in ["code", "bash", "pi", "toolscript"] {
+        for id in ["code", "bash", "pi", "toolscript", "phone"] {
             assert!(delete_mode(dir.path(), id).is_err());
         }
 
         // Deleting active custom mode falls back to code.
         delete_mode(dir.path(), "research-mode").unwrap();
         assert_eq!(active_mode_id(dir.path()), "code");
-        assert_eq!(load(dir.path()).modes.len(), 4);
+        assert_eq!(load(dir.path()).modes.len(), 5);
     }
 
     #[test]
@@ -831,6 +1004,8 @@ mod tests {
             mcp_servers: ResourceFilter::selected(["my.server".into()]),
             skills: SkillFilter::selected(["docx".into()]),
             tools: ResourceFilter::All,
+            tool_instructions: BTreeMap::new(),
+            project: ProjectOverrides::default(),
         };
         let mut mcp_stored = BTreeMap::new();
         mcp_stored.insert("my.server".into(), McpState::OnDemand);
@@ -962,6 +1137,8 @@ mod tests {
                 mcp_servers: ResourceFilter::selected(["gh".into()]),
                 skills: SkillFilter::selected(["alpha".into()]),
                 tools: ResourceFilter::All,
+                tool_instructions: BTreeMap::new(),
+                project: ProjectOverrides::default(),
             },
         )
         .unwrap();
@@ -1003,6 +1180,8 @@ mod tests {
                 mcp_servers: ResourceFilter::selected(["gh".into()]),
                 skills: SkillFilter::selected(["alpha".into()]),
                 tools: ResourceFilter::All,
+                tool_instructions: BTreeMap::new(),
+                project: ProjectOverrides::default(),
             },
         )
         .unwrap();
@@ -1042,6 +1221,8 @@ mod tests {
                 mcp_servers: ResourceFilter::selected(["mobile-mcp".into()]),
                 skills: SkillFilter::selected(["android-skill".into()]),
                 tools: ResourceFilter::All,
+                tool_instructions: BTreeMap::new(),
+                project: ProjectOverrides::default(),
             },
         )
         .unwrap();
@@ -1123,5 +1304,131 @@ mod tests {
         let worktree = workspace.join(".git/desktop-worktrees/task");
         std::fs::create_dir_all(&worktree).unwrap();
         assert_eq!(active_mode_id_for_workspace(dir.path(), Some(&worktree)), "pi");
+    }
+
+    #[test]
+    fn a_project_switch_wins_over_the_mode_and_everything_else_is_inherited() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let (own, other) = (root.path().join("own"), root.path().join("other"));
+        let worktree = own.join(".git/desktop-worktrees/task");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let set = |kind, name: &str, on| project::set(&data, &own, kind, name, on).unwrap();
+        let mode = |workspace: &Path| active_mode_for_workspace(&data, Some(workspace));
+        let mut stored = BTreeMap::from([("gh".to_owned(), McpState::Off)]);
+        stored.insert("fs".into(), McpState::OnDemand);
+        let skills = BTreeMap::from([("off".to_owned(), SkillState::Off)]);
+
+        // `code` follows the global settings; the project switches both ways.
+        for (kind, name, on) in [
+            (Kind::Mcp, "my.gh", true),
+            (Kind::Mcp, "fs", false),
+            (Kind::Skill, "off", true),
+            (Kind::Skill, "plain", false),
+        ] {
+            set(kind, name, Some(on));
+        }
+        for workspace in [&own, &worktree] {
+            let mode = mode(workspace);
+            // The normalized server name finds the same switch.
+            assert_eq!(effective_mcp_state(&mode, &stored, "my_gh"), McpState::User);
+            assert!(effective_mcp_enabled(&mode, "my.gh", false));
+            assert_eq!(effective_mcp_state(&mode, &stored, "fs"), McpState::Off);
+            assert!(!effective_mcp_enabled(&mode, "fs", true));
+            let skill = |name| effective_skill_state(&mode, &skills, name, false);
+            assert_eq!(skill("off"), SkillState::User);
+            assert_eq!(skill("plain"), SkillState::Off);
+            assert_eq!(skill("unset"), SkillState::User);
+        }
+        let states =
+            effective_mcp_states_for_tools_in_workspace(&data, Some(&own), ["mcp__fs__read"]);
+        assert_eq!(states.get("fs"), Some(&McpState::Off));
+        let inherited = mode(&other);
+        assert!(inherited.project.is_empty());
+        assert!(effective_mcp_enabled(&inherited, "fs", true));
+        assert_eq!(effective_skill_state(&inherited, &skills, "off", false), SkillState::Off);
+
+        // In a mode with its own lists too, and after switching modes.
+        set(Kind::Tool, "Grep", Some(true));
+        set(Kind::Tool, "FileEdit", Some(false));
+        let pi = set_workspace_mode(&data, &own, "pi").unwrap();
+        assert_eq!(pi.tool_filter().selected_items().unwrap(), ["Bash", "Grep", "Read"]);
+        assert!(pi.offers_tool("Grep") && pi.has_mcp_servers());
+        assert!(pi.tool_guidance().unwrap().contains("limits the built-in tools to: Bash, Grep, Read."));
+        assert!(effective_mcp_enabled(&pi, "my.gh", false));
+        assert!(!effective_mcp_enabled(&pi, "other", true));
+        // The mode itself is unchanged, so other projects keep it.
+        assert_eq!(load(&data).get("pi").unwrap().tools.selected_items().unwrap().len(), 4);
+
+        // Changing a switched item in this project changes the switch.
+        let after = set_mode_mcp_enabled(&data, &own, "my.gh", false, &[]).unwrap();
+        assert!(!after.has_mcp_servers());
+        assert!(load(&data).get("pi").unwrap().mcp_servers.selected_items().unwrap().is_empty());
+
+        // Back to the mode, and no entry stays behind.
+        for (kind, name) in [
+            (Kind::Mcp, "my_gh"),
+            (Kind::Mcp, "fs"),
+            (Kind::Skill, "off"),
+            (Kind::Skill, "plain"),
+            (Kind::Tool, "Grep"),
+            (Kind::Tool, "FileEdit"),
+        ] {
+            set(kind, name, None);
+        }
+        assert!(mode(&own).project.is_empty());
+
+        // A damaged file is never overwritten.
+        let file = crate::data_layout::DataLayout::from_root(&data)
+            .config_file("project-overrides.json");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("own"));
+        std::fs::write(&file, "{").unwrap();
+        assert!(mode(&own).project.is_empty());
+        assert!(project::set(&data, &own, Kind::Tool, "Grep", Some(true)).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+    }
+
+    #[test]
+    fn toolscript_stays_the_script_entry_point_with_an_extra_direct_tool() {
+        let root = tempfile::tempdir().unwrap();
+        set_workspace_mode(root.path(), root.path(), "toolscript").unwrap();
+        project::set(root.path(), root.path(), Kind::Tool, "Read", Some(true)).unwrap();
+        let mode = active_mode_for_workspace(root.path(), Some(root.path()));
+        assert!(mode.toolscript_only());
+        let text = mode.tool_guidance().unwrap();
+        assert!(text.contains("The direct tools are `ToolScript` and `Read`.") && text.contains("tools.schema"));
+        project::set(root.path(), root.path(), Kind::Tool, "ToolScript", Some(false)).unwrap();
+        let mode = active_mode_for_workspace(root.path(), Some(root.path()));
+        assert!(mode.tool_guidance().unwrap().contains("tools to: Read."));
+    }
+
+    #[test]
+    fn the_phone_mode_has_its_own_tools_and_wording() {
+        let root = tempfile::tempdir().unwrap();
+        let (data, project) = (root.path().join("data"), root.path().join("project"));
+        std::fs::create_dir_all(&project).unwrap();
+        set_workspace_mode(&data, &project, "bash").unwrap();
+        let phone = phone_mode(&data, &project);
+        assert!(phone.is_builtin() && phone.offers_tool("WebSearch") && !phone.offers_tool("Bash"));
+        assert!(phone.instruction("WebSearch").unwrap().contains("spoken sentences"));
+        // No other mode gets the telephone wording.
+        assert!(load(&data).get("code").unwrap().instructions().is_empty());
+
+        set_tool_instruction(&data, "code", "WebSearch", Some("Cite every source.")).unwrap();
+        set_tool_instruction(&data, "phone", "WebSearch", Some("Always say the date.")).unwrap();
+        set_tool_instruction(&data, "phone", "Read", Some("")).unwrap();
+        let phone = phone_mode(&data, &project);
+        assert_eq!(phone.instructions(), BTreeMap::from([("WebSearch", "Always say the date.")]));
+        let code = load(&data).get("code").unwrap().clone();
+        assert_eq!(code.instruction("WebSearch"), Some("Cite every source."));
+        // Restoring brings the shipped text back, also after later updates.
+        set_tool_instruction(&data, "phone", "WebSearch", None).unwrap();
+        assert!(phone_mode(&data, &project).instruction("WebSearch").unwrap().contains("weather"));
+        assert!(set_tool_instruction(&data, "nothing", "Read", None).is_err());
+
+        // A project can refuse a tool on the telephone too.
+        project::set(&data, &project, Kind::Tool, "WebSearch", Some(false)).unwrap();
+        assert!(!phone_mode(&data, &project).offers_tool("WebSearch"));
     }
 }

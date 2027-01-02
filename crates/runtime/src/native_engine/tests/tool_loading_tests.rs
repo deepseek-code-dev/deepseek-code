@@ -240,6 +240,7 @@ fn file_editing_guidance_tracks_the_request_tools_and_cache_boundaries() {
             },
             &Default::default(),
             "星河 Assistant",
+            &Default::default(),
         )
     };
     let (system, slot) = template(PromptMode::Append);
@@ -425,6 +426,7 @@ fn execution_policy_follows_customization_session_rules_and_host_notice_once() {
             },
             &Default::default(),
             "builtin-name",
+            &Default::default(),
         );
         executor.system_prompt = Some(base.clone());
         executor.file_editing_slot = slot;

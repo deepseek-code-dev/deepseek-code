@@ -291,6 +291,7 @@ impl Call {
                 system,
                 history,
                 effort: self.line.effort.clone(),
+                project: self.line.project.clone(),
                 shared_project: self.line.share_project.then(|| self.line.project.clone()),
                 web_search: self.line.web_search,
             },

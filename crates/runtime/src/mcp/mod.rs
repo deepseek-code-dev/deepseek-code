@@ -256,11 +256,11 @@ impl McpServerManager {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             guard.clear();
-            if !mode.mcp_servers.is_all() {
-                for server in &servers {
-                    if mode.mcp_servers.allows_mcp_server(&server.id) {
-                        guard.insert(server.id.clone());
-                    }
+            // Only those the mode or the project asks for by name: the others
+            // follow their own flag.
+            for server in &servers {
+                if crate::modes::effective_mcp_enabled(mode, &server.id, false) {
+                    guard.insert(server.id.clone());
                 }
             }
         }

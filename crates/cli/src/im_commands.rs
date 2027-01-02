@@ -1458,7 +1458,9 @@ impl AgentPort for CliAgentPort {
                 eprintln!("[phone] selected provider or model unavailable");
                 ImError::Other(e)
             })?;
-        Ok(crate::phone::turn(provider, request, call.notes.clone()))
+        // Read for every answer, so a changed mode applies during the call.
+        let mode = deepseek_code_core::modes::phone_mode(&self.paths.data_dir, &request.project);
+        Ok(crate::phone::turn(provider, request, call.notes.clone(), &mode))
     }
 
     async fn append_call_message(

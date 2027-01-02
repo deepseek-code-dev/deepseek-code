@@ -1,3 +1,4 @@
+use super::template::{Template, ToolGate};
 use crate::tools::ToolDefinition;
 use std::sync::LazyLock;
 
@@ -25,15 +26,15 @@ pub(crate) fn instruction(tools: &[ToolDefinition]) -> &'static str {
     }
 }
 
-static PARTS: LazyLock<(&str, &str)> = LazyLock::new(|| {
-    include_str!("code.md")
-        .trim()
-        .split_once(PLACEHOLDER)
-        .expect("built-in file editing slot")
-});
+pub(super) static CODE: LazyLock<Template> =
+    LazyLock::new(|| Template::parse(include_str!("code.md").trim()));
 
-pub(super) fn preview() -> String {
-    format!("{}{PREVIEW}{}", PARTS.0, PARTS.1)
+/// The code section with a neutral editing text, and where that text is when
+/// the section starts at byte `start` of the prompt.
+pub(super) fn preview(tools: &ToolGate, start: usize) -> (String, Slot) {
+    let text = CODE.render(tools);
+    let at = text.find(PLACEHOLDER).expect("built-in file editing slot");
+    (text.replacen(PLACEHOLDER, PREVIEW, 1), Slot(start + at))
 }
 
 /// Byte position in the host-owned code section, before any custom instructions.
@@ -42,10 +43,6 @@ pub(super) fn preview() -> String {
 pub(crate) struct Slot(usize);
 
 impl Slot {
-    pub(super) fn after_identity(identity: &str) -> Self {
-        Self(identity.len() + "\n\n".len() + PARTS.0.len())
-    }
-
     pub(crate) fn render(self, prompt: &mut String, tools: &[ToolDefinition]) {
         let range = self.0..self.0 + PREVIEW.len();
         if prompt.get(range.clone()) == Some(PREVIEW) {
@@ -54,10 +51,16 @@ impl Slot {
     }
 }
 
-/// Cache only an exact built-in section, whether from a preview or a real request.
+/// Cache only an exact built-in section, whether from a preview or a real
+/// request, and whichever tools it was written for.
 pub(super) fn strip_code(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix(PARTS.0)?;
-    VARIANTS
-        .iter()
-        .find_map(|s| rest.strip_prefix(s)?.strip_prefix(PARTS.1))
+    CODE.strip(text, &|text, part| {
+        let Some((before, after)) = part.split_once(PLACEHOLDER) else {
+            return text.strip_prefix(part);
+        };
+        let rest = text.strip_prefix(before)?;
+        VARIANTS
+            .iter()
+            .find_map(|variant| rest.strip_prefix(variant)?.strip_prefix(after))
+    })
 }

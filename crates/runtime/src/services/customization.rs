@@ -217,6 +217,16 @@ pub struct Customization {
     /// settings. It comes from `modes.json` and is never saved here.
     #[serde(skip)]
     pub mode_tools: Option<BTreeSet<String>>,
+    /// The project's own tool switches, which win over the mode and these
+    /// settings. Never saved here either.
+    #[serde(skip)]
+    pub project_tools: BTreeMap<String, bool>,
+    /// The one direct tool is ToolScript, and scripts can call the others.
+    #[serde(skip)]
+    pub script_entry: bool,
+    /// What the active mode adds to the tools' descriptions.
+    #[serde(skip)]
+    pub mode_instructions: BTreeMap<String, String>,
 }
 
 pub fn path(data_dir: &Path) -> PathBuf {
@@ -336,17 +346,21 @@ impl Customization {
         self.disabled_tools.iter().any(|disabled| disabled == name)
     }
 
-    /// Applies a mode: its tool list, and no MCP resource tools when it enables
-    /// no MCP server.
+    /// Applies a mode: its tool list, the project's switches, and no MCP
+    /// resource tools when no MCP server is enabled.
     pub fn with_mode(self, mode: &crate::modes::ModeConfig) -> Self {
-        let mut custom = self.with_mode_tools(&mode.tools);
-        if mode
-            .mcp_servers
-            .selected_items()
-            .is_some_and(|servers| servers.is_empty())
-        {
+        let mut custom = self
+            .with_mode_tools(&mode.tool_filter())
+            .with_project_tools(&mode.project);
+        custom.script_entry = mode.toolscript_only() && mode.offers_tool("ToolScript");
+        custom.mode_instructions = mode
+            .instructions()
+            .into_iter()
+            .map(|(name, text)| (name.to_owned(), text.to_owned()))
+            .collect();
+        if !mode.has_mcp_servers() {
             for name in ["ListMcpResources", "ReadMcpResource"] {
-                if !custom.is_disabled(name) {
+                if !custom.is_disabled(name) && custom.project_tools.get(name) != Some(&true) {
                     custom.disabled_tools.push(name.to_owned());
                 }
             }
@@ -374,6 +388,33 @@ impl Customization {
         self
     }
 
+    /// Applies only the project's switches. A tool it turns on is usable even
+    /// when the saved settings turned it off.
+    pub fn with_project_tools(mut self, project: &crate::modes::project::ProjectOverrides) -> Self {
+        for (name, &on) in &project.tools {
+            let members: &[&str] = if name == FILE_EDIT_TOOL_NAME { FILE_EDIT_MEMBERS } else { &[] };
+            for name in std::iter::once(name.as_str()).chain(members.iter().copied()) {
+                self.project_tools.insert(name.to_owned(), on);
+                let off = |l: &ToolLoading| !l.enabled && !l.on_demand;
+                if on && self.tool_loading.get(name).is_some_and(off) {
+                    self.tool_loading.remove(name);
+                }
+                if on {
+                    self.disabled_tools.retain(|tool| tool != name);
+                }
+            }
+            if on {
+                for tool in self.custom_tools.iter_mut().filter(|tool| tool.name == *name) {
+                    tool.enabled = true;
+                }
+            } else if self.custom_tools.iter().any(|tool| tool.name == *name) {
+                self.custom_tools.retain(|tool| tool.name != *name);
+                self.disabled_tools.push(name.clone());
+            }
+        }
+        self
+    }
+
     /// Whether any concrete file edit tool (`ApplyPatch`, `Edit`, `Write`) has
     /// an explicit per-tool override in `customization.json`.
     pub fn has_explicit_file_edit_override(&self) -> bool {
@@ -384,7 +425,7 @@ impl Customization {
 
     /// Effective switches for the unified `FileEdit` entry.
     pub fn file_edit_loading(&self) -> ToolLoading {
-        if self.mode_tools.is_some() {
+        if self.mode_tools.is_some() || self.project_tools.contains_key(FILE_EDIT_TOOL_NAME) {
             let member_loadings: Vec<ToolLoading> = FILE_EDIT_MEMBERS
                 .iter()
                 .map(|member| self.concrete_loading(member))
@@ -427,8 +468,9 @@ impl Customization {
     }
 
     /// The switches that apply to a built-in tool: the saved ones, limited by
-    /// the active mode. A tool the mode selects is always usable, so one that is
-    /// off in the settings, or that nothing could load, is resident.
+    /// the active mode and the project. A tool one of them selects is always
+    /// usable, so one that is off in the settings, or that nothing could load,
+    /// is resident.
     pub fn loading(&self, name: &str) -> ToolLoading {
         if crate::mcp::tool_executor::is_resource_tool(name) && self.is_disabled(name) {
             return ToolLoading { enabled: false, on_demand: false };
@@ -441,18 +483,24 @@ impl Customization {
 
     fn concrete_loading(&self, name: &str) -> ToolLoading {
         let saved = self.saved_loading(name);
-        let Some(selected) = &self.mode_tools else {
+        let project = self.project_tools.get(name);
+        if self.mode_tools.is_none() && project.is_none() {
             return saved;
+        }
+        let selects = |tool: &str| {
+            self.project_tools.get(tool).copied().unwrap_or_else(|| {
+                self.mode_tools.as_ref().is_none_or(|tools| tools.contains(tool))
+            })
         };
         let off = ToolLoading {
             enabled: false,
             on_demand: false,
         };
-        if !selected.contains(name) {
+        if !selects(name) {
             return off;
         }
         // With both edit styles selected, the session's edit profile decides.
-        let usable = |other: &str| selected.contains(other) && self.saved_loading(other) != off;
+        let usable = |other: &str| selects(other) && self.saved_loading(other) != off;
         let replaced = match name {
             "ApplyPatch" => usable("Edit") || usable("Write"),
             "Edit" | "Write" => usable("ApplyPatch"),
@@ -461,7 +509,7 @@ impl Customization {
         if saved == off && replaced {
             return off;
         }
-        let loader = selected.contains("ToolLoad") && self.saved_loading("ToolLoad").enabled;
+        let loader = selects("ToolLoad") && self.saved_loading("ToolLoad").enabled;
         ToolLoading {
             enabled: saved.enabled || !saved.on_demand || !loader,
             on_demand: saved.on_demand,
@@ -554,6 +602,14 @@ impl Customization {
             .map(|mut tool| {
                 if let Some(description) = self.tool_descriptions.get(&tool.name).filter(|text| !text.trim().is_empty()) {
                     tool.description = description.clone();
+                }
+                let added = self.mode_instructions.get(&tool.name).or_else(|| {
+                    is_file_edit_member(&tool.name)
+                        .then(|| self.mode_instructions.get(FILE_EDIT_TOOL_NAME))?
+                });
+                if let Some(added) = added {
+                    tool.description.push_str("\n\n");
+                    tool.description.push_str(added);
                 }
                 tool
             })
@@ -1070,6 +1126,28 @@ mod tests {
         assert!(openai.loading("ApplyPatch").enabled && !openai.loading("Edit").enabled);
         let other = both.with_edit_profile(EditToolProfile::EditWrite);
         assert!(!other.loading("ApplyPatch").enabled && other.loading("Edit").enabled);
+        // A project's switches win over the settings, with or without a list.
+        let mut settings = base.clone();
+        let off = ToolLoading { enabled: false, on_demand: false };
+        settings.tool_loading.insert("Grep".into(), off);
+        settings.set_file_edit_loading(off);
+        let project = crate::modes::project::ProjectOverrides {
+            tools: [("Grep", true), ("FileEdit", true), ("WebFetch", false), ("Mine", false)]
+                .map(|(name, on)| (name.to_owned(), on))
+                .into(),
+            ..Default::default()
+        };
+        let own = settings.clone().with_project_tools(&project);
+        assert!(own.loading("Grep").enabled && own.loading("Bash").enabled);
+        assert!(own.file_edit_loading().enabled);
+        assert_eq!(usable(&own, "WebFetch"), (false, false));
+        assert!(own.custom_tool("Mine").is_none() && own.is_disabled("Mine"));
+        assert!(own.custom_tool("Other").is_some());
+        assert_eq!(serde_json::to_value(&own).unwrap().get("project_tools"), None);
+        let openai = own.clone().with_edit_profile(EditToolProfile::ApplyPatch);
+        assert!(openai.loading("ApplyPatch").enabled && !openai.loading("Edit").enabled);
+        let other = own.with_edit_profile(EditToolProfile::EditWrite);
+        assert!(!other.loading("ApplyPatch").enabled && other.loading("Write").enabled);
         // Without ToolLoad a selected on-demand tool is resident.
         assert!(pick(&["SQLite"]).loading("SQLite").enabled);
         assert_eq!(usable(&pick(&["SQLite", "ToolLoad"]), "SQLite"), (false, true));

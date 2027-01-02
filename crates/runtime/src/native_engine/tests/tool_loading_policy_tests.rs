@@ -1177,6 +1177,8 @@ fn tool_load_cua_js_skips_the_skill_reminder_only_when_the_user_disabled_it() {
             mcp_servers: crate::modes::ResourceFilter::All,
             skills: crate::modes::SkillFilter::selected(["dc-docs".into()]),
             tools: crate::modes::ResourceFilter::All,
+            tool_instructions: Default::default(),
+            project: Default::default(),
         },
     )
     .unwrap();

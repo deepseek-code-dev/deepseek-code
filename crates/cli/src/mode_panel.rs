@@ -340,6 +340,8 @@ struct EditorState {
     mcp: Checklist,
     skills: Checklist,
     tools: Checklist,
+    /// Changed by `/mode instructions`; kept as it is here.
+    tool_instructions: std::collections::BTreeMap<String, String>,
     notice: Option<String>,
 }
 
@@ -362,6 +364,7 @@ impl EditorState {
                 &ResourceFilter::All,
                 &catalog.choices(EditorTab::Tools),
             ),
+            tool_instructions: Default::default(),
             notice: None,
         }
     }
@@ -380,6 +383,7 @@ impl EditorState {
             mcp: list(&mode.mcp_servers, EditorTab::Mcp),
             skills: Checklist::from_skills(&mode.skills, catalog),
             tools: list(&mode.tools, EditorTab::Tools),
+            tool_instructions: mode.tool_instructions.clone(),
             notice: None,
         }
     }
@@ -430,6 +434,8 @@ impl EditorState {
             mcp_servers: self.mcp.to_filter(),
             skills: self.skills.skills.clone().expect("Skills tab has a policy"),
             tools: self.tools.to_filter(),
+            tool_instructions: self.tool_instructions.clone(),
+            project: Default::default(),
         }
     }
 }

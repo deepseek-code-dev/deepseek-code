@@ -1428,11 +1428,18 @@ impl QueryEngine {
             .flatten()
             .collect::<Vec<_>>()
             .join("\n\n");
+        // The same settings decide the request's tools, so the prompt names only
+        // what this session can use.
+        let tool_gate = crate::prompt::ToolGate::new(
+            &customization,
+            agent.as_ref().and_then(|agent| agent.tools.as_deref()),
+        );
         let (system, file_editing_slot) = crate::prompt::compose_request_template(
             Some(&additional),
             &customization.system_prompt,
             &memory,
             &crate::prompt::runtime_assistant_name(&plugin_context.paths.data_dir),
+            &tool_gate,
         );
         request.system_prompt = Some(system);
         let snapshot_root = plugin_context.paths.data_dir.clone();
@@ -1547,9 +1554,15 @@ impl QueryEngine {
                 turn_blocks.push((block, Some(skill)));
             }
         }
+        // Nothing could start a listed skill without the Skill tool.
+        let lists_skills = customization.can_offer_builtin(
+            "Skill",
+            agent.as_ref().and_then(|agent| agent.tools.as_deref()),
+            false,
+        );
         let model_skills: Vec<_> = discovered_skills
             .values()
-            .filter(|skill| skill.listed())
+            .filter(|skill| lists_skills && skill.listed())
             .collect();
         let available_skills = model_skills
             .iter()
@@ -1998,6 +2011,7 @@ impl QueryEngine {
             }
         };
         let mut context_reminders = crate::prompt::SessionReminders {
+            tools: tool_gate,
             user_instructions,
             environment: Some(environment),
             model_tips,
