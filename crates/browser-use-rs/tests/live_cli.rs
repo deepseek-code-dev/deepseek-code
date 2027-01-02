@@ -1074,7 +1074,7 @@ fn live_cli_frames_popups_network_downloads_and_more() {
 fn live_cli_output_modes_doctor_and_extension_restart() {
     let home = tempfile::tempdir().unwrap();
     let ext = tempfile::tempdir().unwrap();
-    let from = browser_fixtures::extension_dir("proxy-settings");
+    let from = browser_test_site::extension_dir("proxy-settings");
     for entry in std::fs::read_dir(&from).unwrap().flatten() {
         std::fs::copy(entry.path(), ext.path().join(entry.file_name())).unwrap();
     }

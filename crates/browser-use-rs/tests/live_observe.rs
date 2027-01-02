@@ -97,8 +97,8 @@ async fn live_private_code_confirmation_is_bound_to_the_focused_field() {
 #[tokio::test]
 #[ignore = "needs Chrome"]
 async fn live_login_scoped_wait_and_inspection() {
-    let site = browser_fixtures::start();
-    let idp = browser_fixtures::start();
+    let site = browser_test_site::start();
+    let idp = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let mut options = LaunchOptions::discover().unwrap();
     options.headless = true;
@@ -209,7 +209,7 @@ async fn live_login_scoped_wait_and_inspection() {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_observe_wait_for_any_returns_the_first_outcome() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let cases = [
@@ -279,7 +279,7 @@ async fn live_observe_wait_for_any_returns_the_first_outcome() {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_visible_login_locators_filter_before_resolution() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let out = script(
@@ -322,7 +322,7 @@ async fn live_visible_login_locators_filter_before_resolution() {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_browser_rejection_is_not_a_bad_password() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let out = script(
@@ -357,7 +357,7 @@ async fn live_browser_rejection_is_not_a_bad_password() {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_observe_click_and_diff() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let first = script(

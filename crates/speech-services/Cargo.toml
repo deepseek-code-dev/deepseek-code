@@ -1,0 +1,22 @@
+[package]
+name = "deepseek-code-speech-services"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Speech recognition and synthesis by DeepSeek and OpenAI, for spoken conversations"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+futures = "0.3"
+reqwest = { version = "0.12", features = ["json", "multipart", "stream", "rustls-tls"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "time"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+axum = "0.8"
+hound = "3.5"
+tokio = { version = "1", features = ["full"] }

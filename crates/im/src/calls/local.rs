@@ -1,11 +1,10 @@
 //! The model is shared, but a TinySession is neither shared nor Send.
-use super::{
-    Hints, Phase, Recognition, Segment, Speaker, SpeechService, Transcriber, Transcription,
-};
+use super::{Phase, Recognition, Segment, Speaker, Transcriber, Transcription};
 use crate::i18n::t;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
 use deepseek_code_asr::{recites, Remote, StreamEvent, TinyAsr};
+use deepseek_code_speech_services::{Hints, SpeechService};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -295,8 +294,8 @@ impl Utterance {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DeepSeek, OpenAi};
     use super::*;
+    use deepseek_code_speech_services::{DeepSeek, OpenAi};
 
     /// DCL_TEST_VOICE is the model directory, DCL_TEST_WAV 16 kHz mono speech,
     /// and DCL_TEST_SAID what it answers. Plays in real time.

@@ -18,7 +18,7 @@ async fn script(controller: &session::NativeSession, code: &str, args: Value) ->
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_profiles_keep_sign_ins_and_are_used_once() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let paths = |s: &str| Paths::new(&state, &dir.path().join("shots"), s);

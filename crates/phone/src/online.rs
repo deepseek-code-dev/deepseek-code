@@ -3,10 +3,9 @@ use crate::speech::{self, output_len, play, Framer, Local, Paced};
 use anyhow::{ensure, Result};
 use async_trait::async_trait;
 use deepseek_code_im::calls::reply::{plain, Pieces, NOTICES};
-use deepseek_code_im::calls::{
-    CallVoice, SpeechService, Voice, VoiceEngine, DEEPSEEK_VOICES, OPENAI_VOICES,
-};
+use deepseek_code_im::calls::{CallVoice, Voice, VoiceEngine};
 use deepseek_code_im::i18n::t;
+use deepseek_code_speech_services::{SpeechService, DEEPSEEK_VOICES, OPENAI_VOICES};
 use futures::{stream, StreamExt, TryStreamExt};
 use std::{
     collections::{HashMap, VecDeque},
@@ -236,7 +235,7 @@ impl Voice for Online {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deepseek_code_im::calls::{DeepSeek, OpenAi};
+    use deepseek_code_speech_services::{DeepSeek, OpenAi};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Answers each request with the next of these.

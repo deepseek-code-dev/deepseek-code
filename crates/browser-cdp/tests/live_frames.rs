@@ -38,7 +38,7 @@ async fn is_out_of_process(page: &mut ControlledPage) -> bool {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_frames_cross_site_nested_and_replaced() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let mut page = page(dir.path()).await;
 
@@ -99,7 +99,7 @@ async fn live_frames_cross_site_nested_and_replaced() {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_frames_identity_frame_sign_in() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let mut page = page(dir.path()).await;
     for (fail, expected) in [(false, "Signed in as alice"), (true, "Signed out")] {

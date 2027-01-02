@@ -1,6 +1,5 @@
 //! OpenAI's speech services. Audio of the call leaves the computer here.
-use super::service::{wav, Hints, Key, Samples, SpeechService, SpeechStream, MAX_TURN, WAIT};
-use super::VOICE_HZ;
+use super::{wav, Hints, Key, Samples, SpeechService, SpeechStream, MAX_TURN, VOICE_HZ, WAIT};
 use anyhow::{bail, ensure, Context};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -173,7 +172,9 @@ impl SpeechService for OpenAi {
         if !hints.context.is_empty() {
             form = form.text("prompt", hints.context.clone());
         }
-        let request = self.http.post(format!("{}/audio/transcriptions", self.base));
+        let request = self
+            .http
+            .post(format!("{}/audio/transcriptions", self.base));
         let request = request.bearer_auth(self.key()?).multipart(form);
         let response = timeout(WAIT, request.send()).await?;
         let response = response.map_err(reqwest::Error::without_url)?;
@@ -253,9 +254,15 @@ mod tests {
             let mut events = vec![json!({"type": "session.created"})];
             // Samples are split between parts.
             for part in [&[1u8, 0, 2][..], &[0, 3], &[1]] {
-                events.push(json!({"type": "response.output_audio.delta", "delta": STANDARD.encode(part)}));
+                events.push(
+                    json!({"type": "response.output_audio.delta", "delta": STANDARD.encode(part)}),
+                );
             }
-            let status = if text == "Fail." { "failed" } else { "completed" };
+            let status = if text == "Fail." {
+                "failed"
+            } else {
+                "completed"
+            };
             events.push(json!({"type": "response.done", "response": {"status": status}}));
             for event in events {
                 socket.send(Message::Text(event.to_string())).await.unwrap();
@@ -265,22 +272,22 @@ mod tests {
 
     async fn recognizer(listener: TcpListener) {
         let app = Router::new().route(
-                "/audio/transcriptions",
-                post(|headers: HeaderMap, body: Bytes| async move {
-                    assert_eq!(headers["authorization"], "Bearer key");
-                    let body = String::from_utf8_lossy(&body);
-                    let has = |name: &str, value: &str| {
-                        let field = format!("name=\"{name}\"\r\n\r\n{value}\r\n");
-                        body.contains(&field)
-                    };
-                    assert!(has("model", "gpt-transcribe") && body.contains("RIFF"));
-                    let hinted = has("prompt", "Which city? Honolulu");
-                    // Without a hint it may be either language.
-                    assert!(has("languages[]", "en") && has("languages[]", "zh") != hinted);
-                    let text = if hinted { "Honolulu." } else { " Hello. " };
-                    Json(json!({"text": text, "languages": []}))
-                }),
-            );
+            "/audio/transcriptions",
+            post(|headers: HeaderMap, body: Bytes| async move {
+                assert_eq!(headers["authorization"], "Bearer key");
+                let body = String::from_utf8_lossy(&body);
+                let has = |name: &str, value: &str| {
+                    let field = format!("name=\"{name}\"\r\n\r\n{value}\r\n");
+                    body.contains(&field)
+                };
+                assert!(has("model", "gpt-transcribe") && body.contains("RIFF"));
+                let hinted = has("prompt", "Which city? Honolulu");
+                // Without a hint it may be either language.
+                assert!(has("languages[]", "en") && has("languages[]", "zh") != hinted);
+                let text = if hinted { "Honolulu." } else { " Hello. " };
+                Json(json!({"text": text, "languages": []}))
+            }),
+        );
         axum::serve(listener, app).await.unwrap();
     }
 
@@ -300,7 +307,10 @@ mod tests {
             language: Some("en"),
             context: "Which city? Honolulu".into(),
         };
-        assert_eq!(service.recognize(&[7; 320], &hints).await.unwrap(), "Honolulu.");
+        assert_eq!(
+            service.recognize(&[7; 320], &hints).await.unwrap(),
+            "Honolulu."
+        );
         let signed_out = OpenAi::at("http://127.0.0.1:1", || None);
         assert!(!signed_out.ready());
         assert!(signed_out.recognize(&[0], &none).await.is_err());
@@ -319,7 +329,12 @@ mod tests {
             assert_eq!(pcm, [1, 2, 259]);
         }
         assert_eq!(sockets.load(Ordering::SeqCst), 1);
-        let parts: Vec<_> = service.speak("Fail.", "marin").await.unwrap().collect().await;
+        let parts: Vec<_> = service
+            .speak("Fail.", "marin")
+            .await
+            .unwrap()
+            .collect()
+            .await;
         assert!(parts.last().unwrap().is_err());
         // A socket that failed is not used again.
         assert!(!service.idle.any());

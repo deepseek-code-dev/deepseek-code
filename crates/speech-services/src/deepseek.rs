@@ -1,6 +1,5 @@
 //! DeepSeek's speech services. Audio of the call leaves the computer here.
-use super::service::{wav, Hints, Key, Samples, SpeechService, SpeechStream, MAX_TURN, WAIT};
-use super::VOICE_HZ;
+use super::{wav, Hints, Key, Samples, SpeechService, SpeechStream, MAX_TURN, VOICE_HZ, WAIT};
 use anyhow::{bail, ensure, Context};
 use async_trait::async_trait;
 use futures::StreamExt;

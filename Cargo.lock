@@ -2703,7 +2703,7 @@ dependencies = [
  "base64 0.22.1",
  "chromiumoxide",
  "chromiumoxide_types",
- "deepseek-code-browser-fixtures",
+ "deepseek-code-browser-test-site",
  "futures",
  "libc",
  "regex",
@@ -2720,7 +2720,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "deepseek-code-browser-fixtures"
+name = "deepseek-code-browser-test-site"
 version = "1.0.0"
 
 [[package]]
@@ -2731,7 +2731,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "deepseek-code-browser-cdp",
- "deepseek-code-browser-fixtures",
+ "deepseek-code-browser-test-site",
  "deepseek-code-toolscript",
  "libc",
  "png 0.18.1",
@@ -2764,6 +2764,7 @@ dependencies = [
  "deepseek-code-phone",
  "deepseek-code-provider-config",
  "deepseek-code-runtime",
+ "deepseek-code-speech-services",
  "deepseek-code-tui",
  "deepseek-code-vault",
  "dirs 5.0.1",
@@ -2994,6 +2995,7 @@ dependencies = [
  "cipher",
  "deepseek-code-asr",
  "deepseek-code-foundation",
+ "deepseek-code-speech-services",
  "ecb",
  "futures",
  "hex",
@@ -3055,6 +3057,7 @@ dependencies = [
  "chrono",
  "deepseek-code-asr",
  "deepseek-code-im",
+ "deepseek-code-speech-services",
  "futures",
  "hound",
  "ipnet",
@@ -3158,7 +3161,7 @@ dependencies = [
  "chrono",
  "cron",
  "deepseek-code-asr",
- "deepseek-code-browser-fixtures",
+ "deepseek-code-browser-test-site",
  "deepseek-code-browser-use-rs",
  "deepseek-code-computer-control",
  "deepseek-code-computer-use",
@@ -3291,6 +3294,23 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "deepseek-code-speech-services"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum 0.8.9",
+ "base64 0.22.1",
+ "futures",
+ "hound",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
 ]
 
 [[package]]

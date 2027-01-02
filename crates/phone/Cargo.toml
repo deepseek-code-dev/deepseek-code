@@ -8,6 +8,7 @@ description = "Project-scoped SIP voice calls for DeepSeek Code"
 [dependencies]
 deepseek-code-asr = { path = "../asr" }
 deepseek-code-im = { path = "../im" }
+deepseek-code-speech-services = { path = "../speech-services" }
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"

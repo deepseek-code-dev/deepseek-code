@@ -32,7 +32,7 @@ async fn close(slot: PageSlot) {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_snapshot_shadow_dom_and_closed_roots() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let out = script(
@@ -66,7 +66,7 @@ return { applied, deep, inFrame, snap };"#,
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_snapshot_refs_dialogs_frames_and_ambiguity() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     // The purchase dialog is open: only its contents can be used.
@@ -133,7 +133,7 @@ return { snap, agree, billing, terms, note, ambiguous, frames, again: await brow
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_snapshot_stale_refs_and_frame_lookup() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let out = script(
@@ -178,7 +178,7 @@ return { refresh, stale, fresh, dyn, cross: nested.isCrossSite(), count: all.len
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_file_inputs_and_wait_for_function() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("orders.xlsx");
     std::fs::write(&file, "x").unwrap();

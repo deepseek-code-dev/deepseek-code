@@ -19,7 +19,7 @@ use tokio::time::{sleep, timeout, Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Speech is mono PCM16 at this rate, in frames of 20 ms.
-pub const VOICE_HZ: u32 = 24_000;
+pub use deepseek_code_speech_services::VOICE_HZ;
 pub const VOICE_FRAME: usize = VOICE_HZ as usize / 50;
 
 /// Speech synthesis, supplied by the host.

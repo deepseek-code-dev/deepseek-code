@@ -301,7 +301,7 @@ async fn verify_vault_page(managed: bool) -> Result<()> {
         ensure!(cli(&["stop"])?.status.success());
         let missing = run(json!({"session":"fixture","code":"return 1"})).await.unwrap_err();
         ensure!(format!("{missing:#}").contains("SESSION_NOT_RUNNING"));
-        let ext = browser_fixtures::extension_dir("notes");
+        let ext = browser_test_site::extension_dir("notes");
         let start = cli(&["start", "--headless", "--extension", ext.to_str().unwrap()])?;
         ensure!(start.status.success(), "{start:?}");
         run(json!({"session":"fixture","code":"return await browserUse.status()"})).await?;
@@ -608,7 +608,7 @@ async fn bench_native_latency_and_memory() -> Result<()> {
 #[ignore = "needs a real Chrome and a display"]
 async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
     use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let run = |input: Value| {
@@ -700,7 +700,7 @@ async fn live_v2_privacy_sign_in_and_outcomes() -> Result<()> {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_v2_snapshot_refs_and_frames() -> Result<()> {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let run = |input: Value| {
@@ -740,7 +740,7 @@ async fn live_v2_snapshot_refs_and_frames() -> Result<()> {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_v2_compact_output_and_stats() -> Result<()> {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let run = |input: Value| {
@@ -786,7 +786,7 @@ async fn live_v2_compact_output_and_stats() -> Result<()> {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_v2_profiles_through_the_tool() -> Result<()> {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let run = |input: Value| {
@@ -819,7 +819,7 @@ async fn live_v2_profiles_through_the_tool() -> Result<()> {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_v2_attachments_and_events() -> Result<()> {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let run = |input: Value| {
@@ -849,12 +849,12 @@ async fn live_v2_attachments_and_events() -> Result<()> {
 #[ignore = "needs a real Chrome and a display"]
 async fn live_v2_extensions_through_the_tool() -> Result<()> {
     use deepseek_code_vault::{Entry, Fields, Vault, Zeroizing};
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().to_path_buf();
     let ext = tmp.path().join("notes");
     std::fs::create_dir_all(&ext)?;
-    for entry in std::fs::read_dir(browser_fixtures::extension_dir("notes"))?.flatten() {
+    for entry in std::fs::read_dir(browser_test_site::extension_dir("notes"))?.flatten() {
         std::fs::copy(entry.path(), ext.join(entry.file_name()))?;
     }
     let added = crate::tools::browser_extensions(&root, "add", Some("ext"), Some(ext.to_str().unwrap()), false)?;

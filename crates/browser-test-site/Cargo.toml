@@ -1,11 +1,11 @@
 [package]
-name = "deepseek-code-browser-fixtures"
+name = "deepseek-code-browser-test-site"
 version.workspace = true
 edition.workspace = true
 publish = false
 description = "Local test site for the native Browser: forms, sign-in steps, cross-site frames, shadow DOM and failure cases. Test use only."
 
 [lib]
-name = "browser_fixtures"
+name = "browser_test_site"
 
 [dependencies]

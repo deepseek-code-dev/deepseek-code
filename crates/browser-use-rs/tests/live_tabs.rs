@@ -45,7 +45,7 @@ fn left_pixel(path: &str) -> (u8, u8, u8, u32, u32) {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_tabs_oauth_popup_new_tab_and_closed_tab_recovery() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     script(&slot, "await page.goto(browserUse.args.url); return 1", json!({"url": site.url("/popup")}))
@@ -122,7 +122,7 @@ async fn live_tabs_oauth_popup_new_tab_and_closed_tab_recovery() {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_tabs_events_and_frame_screenshots() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let slot = slot(dir.path()).await;
     let mark = script(

@@ -6,7 +6,7 @@ later task can be compared with the same pages, inputs and machine.
 
 ## Test site
 
-`crates/browser-fixtures` is a dependency-free local site (test use only,
+`crates/browser-test-site` is a dependency-free local site (test use only,
 `publish = false`). One listener answers as two sites, `http://127.0.0.1:PORT`
 and `http://localhost:PORT`; Chrome isolates them, so a page of one framed by
 the other is an out-of-process iframe (OOPIF). The driver's own refusal

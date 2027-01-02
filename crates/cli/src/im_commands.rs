@@ -24,7 +24,8 @@ use deepseek_code_im::agent_port::{
     PermissionDecision, PermissionModeView, PromptInput, QuestionAnswer, RestartSupport,
     SessionSummary, WorkspaceInfo,
 };
-use deepseek_code_im::calls::{DeepSeek, OpenAi, Recognition, SpeechService};
+use deepseek_code_im::calls::Recognition;
+use deepseek_code_speech_services::{DeepSeek, OpenAi, SpeechService};
 use deepseek_code_im::channel::{AuthState, ImChannel};
 use deepseek_code_im::channels::dingtalk::{DingTalkAccount, DingTalkChannel};
 use deepseek_code_im::channels::discord::DiscordChannel;

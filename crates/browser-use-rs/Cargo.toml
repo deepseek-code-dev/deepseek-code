@@ -24,6 +24,6 @@ tokio = { version = "1", features = ["full"] }
 libc = "0.2"
 
 [dev-dependencies]
-deepseek-code-browser-fixtures = { path = "../browser-fixtures" }
+deepseek-code-browser-test-site = { path = "../browser-test-site" }
 png = "0.18"
 tokio = { version = "1", features = ["full", "test-util"] }

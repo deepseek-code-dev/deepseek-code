@@ -26,6 +26,7 @@ deepseek-code-vault = { path = "../vault" }
 deepseek-code-tui = { path = "../tui" }
 deepseek-code-im = { path = "../im", features = ["local-asr"] }
 deepseek-code-phone = { path = "../phone" }
+deepseek-code-speech-services = { path = "../speech-services" }
 futures = "0.3"
 # Signing in to and chatting with a dc-server (`dcl server`); same features as runtime.
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

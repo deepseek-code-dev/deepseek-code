@@ -2,14 +2,8 @@
 //! about recording, time limits, recognition and posting to a text conversation.
 mod audio;
 mod command;
-mod deepseek;
-mod openai;
-mod service;
 pub use audio::Doubler;
 pub(crate) use command::Command;
-pub use deepseek::{DeepSeek, DEEPSEEK_VOICES};
-pub use openai::{OpenAi, OPENAI_VOICES};
-pub use service::{Hints, SpeechService, SpeechStream};
 #[cfg(feature = "local-asr")]
 mod local;
 #[cfg(feature = "local-asr")]

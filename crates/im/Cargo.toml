@@ -11,6 +11,7 @@ discord-voice = ["dep:songbird", "dep:symphonia", "local-asr"]
 [dependencies]
 deepseek-code-asr = { path = "../asr", optional = true }
 deepseek-code-foundation = { path = "../foundation" }
+deepseek-code-speech-services = { path = "../speech-services" }
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"

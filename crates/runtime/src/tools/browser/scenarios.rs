@@ -21,7 +21,7 @@ fn call(code: &str, args: Value) -> Call {
 
 /// The calls a careful model makes with the API as it stands before v2:
 /// learn the page with getBrowserState, act, then look again.
-pub(super) fn baseline(site: &browser_fixtures::Site) -> Vec<(&'static str, Vec<Call>)> {
+pub(super) fn baseline(site: &browser_test_site::Site) -> Vec<(&'static str, Vec<Call>)> {
     let state = "return await browserUse.getBrowserState({includeElements:true})";
     let mut navigation = vec![call("await page.goto(browserUse.args.url); return await page.title()", json!({"url": site.url("/list")}))];
     for i in 0..10 {
@@ -72,7 +72,7 @@ pub(super) fn baseline(site: &browser_fixtures::Site) -> Vec<(&'static str, Vec<
 /// The same scenarios as a careful model writes them with the v2 API: one
 /// snapshot per page, predictable steps in one call, waits on outcomes
 /// instead of sleeps, and only the changes back.
-pub(super) fn v2(site: &browser_fixtures::Site) -> Vec<(&'static str, Vec<Call>)> {
+pub(super) fn v2(site: &browser_test_site::Site) -> Vec<(&'static str, Vec<Call>)> {
     let snap = "return await browserUse.snapshot()";
     let navigation = baseline(site).pop().map(|(_, calls)| calls).unwrap_or_default();
     vec![
@@ -132,7 +132,7 @@ pub(super) async fn measure(root: &std::path::Path, session: &str, calls: Vec<Ca
 
 /// Abilities the v2 spec asks for, checked on the fixtures: `true` where the
 /// API as it stands does the job in one call.
-pub(super) async fn probes(root: &std::path::Path, site: &browser_fixtures::Site) -> Value {
+pub(super) async fn probes(root: &std::path::Path, site: &browser_test_site::Site) -> Value {
     let run = |input: Value| async move { native::execute(root, "probes", &input, false, None).await };
     let text = |r: &Result<Value>| match r {
         Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
@@ -184,7 +184,7 @@ fn bounded_text(text: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Chrome and a display"]
 async fn scenarios_v2() -> Result<()> {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let mut report = serde_json::Map::new();
     for (name, calls) in v2(&site) {
@@ -212,7 +212,7 @@ async fn scenarios_v2() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Chrome and a display"]
 async fn scenarios_baseline() -> Result<()> {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let tmp = tempfile::tempdir()?;
     let mut report = serde_json::Map::new();
     for (name, calls) in baseline(&site) {

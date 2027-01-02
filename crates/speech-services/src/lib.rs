@@ -3,16 +3,24 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tokio::time::Duration;
 
-pub(super) const ASR_HZ: usize = 16_000;
+mod deepseek;
+mod openai;
+
+pub use deepseek::{DeepSeek, DEEPSEEK_VOICES};
+pub use openai::{OpenAi, OPENAI_VOICES};
+
+/// The sample rate of the speech that a service makes.
+pub const VOICE_HZ: u32 = 24_000;
+const ASR_HZ: usize = 16_000;
 /// The longest turn that is sent.
-pub(super) const MAX_TURN: usize = 110 * ASR_HZ;
+const MAX_TURN: usize = 110 * ASR_HZ;
 /// Someone is waiting, and the local models can take over.
-pub(super) const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(5);
 
 /// Asked for every request, so a new key needs no restart.
-pub(super) type Key = Box<dyn Fn() -> Option<String> + Send + Sync>;
+type Key = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Mono speech at [`super::VOICE_HZ`], as it is made. An error means that the
+/// Mono speech at [`VOICE_HZ`], as it is made. An error means that the
 /// rest is missing.
 pub type SpeechStream = BoxStream<'static, anyhow::Result<Vec<i16>>>;
 
@@ -43,7 +51,7 @@ pub trait SpeechService: Send + Sync {
     async fn speak(&self, text: &str, voice: &str) -> anyhow::Result<SpeechStream>;
 }
 
-pub(super) fn wav(pcm: &[i16]) -> Vec<u8> {
+fn wav(pcm: &[i16]) -> Vec<u8> {
     let bytes = pcm.len() as u32 * 2;
     let mut out = Vec::with_capacity(44 + bytes as usize);
     out.extend_from_slice(b"RIFF");
@@ -65,7 +73,7 @@ pub(super) fn wav(pcm: &[i16]) -> Vec<u8> {
 
 /// Joins samples that are split between two parts.
 #[derive(Default)]
-pub(super) struct Samples(Option<u8>);
+struct Samples(Option<u8>);
 
 impl Samples {
     pub fn push(&mut self, part: &[u8]) -> Vec<i16> {

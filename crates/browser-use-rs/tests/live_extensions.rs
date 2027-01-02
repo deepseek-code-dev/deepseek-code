@@ -52,7 +52,7 @@ fn id_named(list: &Value, name: &str) -> String {
 #[tokio::test]
 #[ignore = "needs a real Chrome and a display"]
 async fn live_extensions_per_profile_survive_restarts() {
-    let site = browser_fixtures::start();
+    let site = browser_test_site::start();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let paths = |s: &str| Paths::new(&state, &dir.path().join("shots"), s);
@@ -60,8 +60,8 @@ async fn live_extensions_per_profile_survive_restarts() {
     // Copies the browser can read, as an extension folder a person keeps.
     let proxy_dir: PathBuf = dir.path().join("ext/proxy-settings");
     let notes_dir: PathBuf = dir.path().join("ext/notes");
-    copy(&browser_fixtures::extension_dir("proxy-settings"), &proxy_dir);
-    copy(&browser_fixtures::extension_dir("notes"), &notes_dir);
+    copy(&browser_test_site::extension_dir("proxy-settings"), &proxy_dir);
+    copy(&browser_test_site::extension_dir("notes"), &notes_dir);
     let host = paths("host");
     session::change_profile_extensions(&host, "work", true, |s| {
         s.load = vec![proxy_dir.canonicalize()?, notes_dir.canonicalize()?];
