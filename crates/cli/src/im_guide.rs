@@ -126,7 +126,7 @@ pub fn guide(channel: &str, extra: &str) -> Option<String> {
   5. Optional discord-voice build (off by default): dcl voice-config local --model tinyasr.
      With consent, join voice and send @bot join in an existing thread. Explicit allowlist
      required. Recording starts after the public notice. Stop with @bot leave.
-     After dcl phone setup, listed users can also ask aloud: "Hey assistant, …" (dcl im voice).",
+     After dcl phone setup, listed users can also ask aloud: “Hey assistant, …” (dcl im voice).",
             "Discord（Gateway，无需公网回调）
   1. https://discord.com/developers/applications → New Application → Bot。
      开启 Message Content Intent 并保存。Interactions Endpoint URL 留空。
