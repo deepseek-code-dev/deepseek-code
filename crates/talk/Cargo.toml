@@ -1,0 +1,26 @@
+[package]
+name = "deepseek-code-talk"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Talking to DeepSeek Code through this computer's microphone and speakers"
+
+[dependencies]
+deepseek-code-asr = { path = "../asr" }
+deepseek-code-foundation = { path = "../foundation" }
+deepseek-code-im = { path = "../im" }
+deepseek-code-speech-services = { path = "../speech-services" }
+anyhow = "1"
+rubato = { version = "0.16", default-features = false }
+# WebRTC's echo canceller in Rust, as in Codex.
+sonora = { version = "=0.2.0", default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cpal = "0.15"
+
+[dev-dependencies]
+async-trait = "0.1"
+futures = "0.3"
+tokio = { version = "1", features = ["test-util"] }

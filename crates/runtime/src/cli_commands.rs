@@ -67,6 +67,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "Manage tasks and sessions: list|show|attach|pending|answer|cancel|sessions|stop-session",
     ),
     ("/plan", "Enter planning mode (optionally with a task to plan), show the plan, or open it in an editor"),
+    ("/voice", "Talk to dcl and hear its answers; run it again to stop: [off|VOICE]"),
     ("/vim", "Toggle vim-style editing of the prompt (Esc for normal mode)"),
     ("/im", "IM channels: account status, or setup steps for one: [status|wechat|feishu|lark|dingtalk|telegram|slack|discord|qq|hula] (/im slack manifest prints the Slack app manifest)"),
     ("/lsp", "Language server status and installs: [status] | install LANGUAGE (java, python, typescript, html, css, vue, csharp, go, rust)"),

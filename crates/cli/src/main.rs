@@ -121,6 +121,8 @@ mod settings_dialog;
 mod shell_mode;
 mod skill_commands;
 mod speech_models;
+#[cfg_attr(not(feature = "devices"), path = "talk_unavailable.rs")]
+mod talk;
 mod startup_options;
 mod startup_prompts;
 mod stats_view;
@@ -1901,6 +1903,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
         let mut loops: Vec<(std::time::Duration, String, std::time::Instant)> = Vec::new();
         background_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut remote = remote_commands::Remote::default();
+        let _voice = talk::Guard;
         if !session.is_missing_workspace() {
             remote.attach_host().await;
             // As in the reference CLI, remoteControlAtStartup connects every session.
@@ -2089,6 +2092,7 @@ async fn run(cli: &mut Cli) -> Result<()> {
                 }
             }
             terminal::title::apply(&session.id);
+            if let Err(error) = talk::follow(&session) { command_eprintln!("Voice: {error:#}"); }
             let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut idle_notified = false;
             if !read_only_missing {
@@ -2260,6 +2264,13 @@ async fn run(cli: &mut Cli) -> Result<()> {
                         if composer.is_pending() { command_eprintln!("Unfinished prompt discarded."); }
                         observing_exit |= leaving_observing_session(&session, observe_announced, observe_state);
                         break 'repl;
+                    }
+                },
+                _ = talk::heard() => {
+                    if last_occupancy_error.is_empty() && !composer.is_pending()
+                        && background_commands::next_idle_input(&session).ok().flatten().is_some()
+                        && input.as_mut().expect("interactive reader").yield_prompt().await? {
+                        continue 'repl;
                     }
                 },
                 _ = background_refresh.tick() => {
@@ -3106,6 +3117,14 @@ async fn run(cli: &mut Cli) -> Result<()> {
                     },
                     Ok(None) => {}
                     Err(error) => command_eprintln!("Error: {error:#}"),
+                }
+                continue;
+            }
+            if command == "/voice" {
+                let notices = input.as_ref().expect("interactive reader").notifier();
+                match talk::command(argument, &paths, &session, notices).await {
+                    Ok(message) => command_eprintln!("{message}"),
+                    Err(error) => command_eprintln!("Voice: {error:#}"),
                 }
                 continue;
             }

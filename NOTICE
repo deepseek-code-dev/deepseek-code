@@ -10,9 +10,12 @@ https://github.com/dkaraush/tinyasr at 82df8aa
 under the Apache License, Version 2.0. See crates/tinyasr/LICENSE and
 crates/tinyasr/README.md for the original license and local changes.
 Local speech recognition links transcribe-cpp (MIT) with ggml (MIT).
-Model files are not bundled. Local speech setup downloads TinyASR weights
-(Apache-2.0), Silero VAD (https://github.com/snakers4/silero-vad, MIT),
-Whisper Small (MIT) or Qwen3-ASR 0.6B (Apache-2.0).
+crates/asr/assets contains Silero VAD (https://github.com/snakers4/silero-vad,
+MIT, Copyright (c) 2020-present Silero Team). Other model files are not
+bundled. Local speech setup downloads TinyASR weights (Apache-2.0), Whisper
+Small (MIT) or Qwen3-ASR 0.6B (Apache-2.0).
+Talking in the terminal links sonora (BSD-3-Clause), a Rust port of WebRTC's
+audio processing.
 Phone calls link rsipstack (MIT). `dcl phone setup` downloads speech.cpp
 (https://github.com/nyosegawa/speech.cpp, MIT) and Qwen3-TTS 0.6B weights
 (Apache-2.0); neither is bundled.

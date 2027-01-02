@@ -95,7 +95,7 @@ fn configured_providers(
 }
 
 /// The speech services take the keys of the companies' own APIs.
-fn speech_services(paths: &RuntimePaths) -> [(Recognition, Arc<dyn SpeechService>); 2] {
+pub(crate) fn speech_services(paths: &RuntimePaths) -> [(Recognition, Arc<dyn SpeechService>); 2] {
     [
         (Recognition::DeepSeek, Arc::new(DeepSeek::new(provider_key(paths, "api.deepseek.com")))),
         (Recognition::OpenAi, Arc::new(openai(paths))),

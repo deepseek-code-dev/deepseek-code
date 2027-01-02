@@ -426,6 +426,11 @@ impl TerminalInput {
         }
     }
 
+    /// Shows notices from tasks that outlive this borrow.
+    pub fn notifier(&self) -> std::sync::mpsc::Sender<String> {
+        self.notices.clone()
+    }
+
     pub fn notice(&self, text: String) {
         let _ = self.notices.send(text);
     }

@@ -14,7 +14,7 @@ default = ["devices"]
 discord-voice = ["deepseek-code-im/discord-voice"]
 # Microphone, mouse and keyboard. Without it, dcl needs no desktop libraries:
 # `cargo build -p deepseek-code-cli --no-default-features`.
-devices = ["deepseek-code-runtime/devices", "dep:cpal"]
+devices = ["deepseek-code-runtime/devices", "dep:cpal", "dep:deepseek-code-talk"]
 
 [dependencies]
 deepseek-code-acp = { path = "../acp" }
@@ -27,6 +27,7 @@ deepseek-code-tui = { path = "../tui" }
 deepseek-code-im = { path = "../im", features = ["local-asr"] }
 deepseek-code-phone = { path = "../phone" }
 deepseek-code-speech-services = { path = "../speech-services" }
+deepseek-code-talk = { path = "../talk", optional = true }
 futures = "0.3"
 # Signing in to and chatting with a dc-server (`dcl server`); same features as runtime.
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

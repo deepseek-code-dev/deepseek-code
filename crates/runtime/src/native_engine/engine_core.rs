@@ -1935,6 +1935,9 @@ impl QueryEngine {
         let persistent_mode = selected
             .read(|r| r.setting(crate::db::session_store::settings::PERSISTENT_MODE))?
             .unwrap_or(false);
+        let spoken = selected
+            .read(|r| r.setting(crate::db::session_store::settings::VOICE_CONVERSATION))?
+            .unwrap_or(false);
         let handoff = crate::services::handoff::staged(&selected, &workspace)?;
         if !replay && super_agent_role.is_supervisor() {
             let task = selected.read(|r| r.setting(crate::db::session_store::settings::CHECKPOINT_TASK))?;
@@ -1946,10 +1949,10 @@ impl QueryEngine {
                 if let Some(block) = crate::services::handoff::change(&sent, handoff) {
                     turn_blocks.push((block, None));
                 }
-                turn_blocks.extend(
-                    crate::services::persistent_mode::change(&sent, persistent_mode)
-                        .map(|block| (block, None)),
-                );
+                use crate::services::persistent_mode::{PERSISTENT, SPOKEN};
+                for (mode, on) in [(PERSISTENT, persistent_mode), (SPOKEN, spoken)] {
+                    turn_blocks.extend(mode.change(&sent, on).map(|block| (block, None)));
+                }
             }
             for (block, skill) in turn_blocks {
                 if let Some(entry) =

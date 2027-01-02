@@ -274,7 +274,7 @@ pub(crate) async fn status_bar(session: &Session) -> crate::terminal::status_bar
         active_mode: deepseek_code_core::modes::active_mode_id_for_workspace(
             &session.paths.data_dir,
             Some(&session.workspace),
-        ),
+        ) + if crate::talk::is_on() { " · voice on" } else { "" },
         model,
         effort,
         user_host: crate::terminal::status_bar::current_user_host(),
@@ -862,6 +862,7 @@ pub(crate) fn is_live_inspection(line: &str) -> bool {
             | "/copy-session-id"
             | "/status"
             | "/status --check"
+            | "/voice off"
             | "/effort +"
             | "/effort -"
             | "/tasks"
@@ -873,6 +874,9 @@ pub(crate) fn is_live_inspection(line: &str) -> bool {
 pub async fn live_inspection(session: &Session, prompt: &str) -> Option<String> {
     if !is_live_inspection(prompt) {
         return None;
+    }
+    if prompt.trim() == "/voice off" {
+        return Some(crate::talk::stop().into());
     }
     if prompt.trim() == "/copy-session-id" {
         return Some(

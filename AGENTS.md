@@ -13,6 +13,7 @@
 - `crates/embedded-python/`: CPython inside the process as the `python3` command of the built-in shell, for iOS.
 - `crates/browser-test-site/`: local website and sample Chrome extensions for tests of the built-in Browser; test use only.
 - `crates/speech-services/`: speech recognition and synthesis by DeepSeek and OpenAI behind `SpeechService`, shared by `crates/im` and `crates/phone`.
+- `crates/talk/`: microphone, echo cancellation and speech behind `/voice` in the terminal.
 - `crates/toolscript/`: embedded QuickJS (`rquickjs`) bounded scripting and persistent REPL (`ReplSession`) engine.
 - `crates/app-server-protocol/`: client-side serde wire types and constants; keep it independent of Tokio, core and the CLI.
 - `crates/app-server/`, `crates/acp/`: embeddable JSONL servers over async streams. Both use the `Engine` trait in `crates/headless/`; the CLI supplies the child-process implementation.

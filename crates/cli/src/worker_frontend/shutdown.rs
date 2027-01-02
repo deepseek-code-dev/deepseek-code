@@ -629,6 +629,7 @@ impl Shutdown {
     }
 
     pub(super) fn cancel(&self, cause: &'static str) {
+        crate::talk::interrupt();
         self.request(Instant::now(), |state| {
             state.add_cancel(cause);
         });

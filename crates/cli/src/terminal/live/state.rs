@@ -169,6 +169,7 @@ pub(super) const LIVE_COMMANDS: &[&str] = &[
     "/status",
     "/tasks",
     "/vault",
+    "/voice",
 ];
 
 /// Spinner glyphs, played forward and back.
@@ -725,7 +726,7 @@ impl State {
             return None;
         }
         if text.trim().starts_with('/') && !(self.goal_proposal.is_some() && self.activity.starts_with("Task complete")) {
-            return Some("While working, use /btw QUESTION, /mcp, /status, /tasks, /tasks show ID, /vault or type a prompt to queue; other commands are available after completion.".into());
+            return Some("While working, use /btw QUESTION, /mcp, /status, /tasks, /tasks show ID, /vault, /voice off or type a prompt to queue; other commands are available after completion.".into());
         }
         // Plain text waits under the work until the model reads it; the turn's
         // owner says when anything else runs.

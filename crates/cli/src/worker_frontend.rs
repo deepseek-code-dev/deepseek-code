@@ -1565,6 +1565,7 @@ fn attached_worker_shows_compaction_notice_and_keeps_recovery_footer() {
 }
 
 fn render_text(display: &mut TurnDisplay, text: &str) -> Result<()> {
+    crate::talk::text(text);
     display.before_text(text);
     if !display.is_live() {
         use std::io::Write;
@@ -1578,6 +1579,7 @@ fn render_text(display: &mut TurnDisplay, text: &str) -> Result<()> {
 }
 
 fn render(display: &mut TurnDisplay, event: &Value) -> Result<()> {
+    crate::talk::event(event);
     let text = |name: &str| event[name].as_str().unwrap_or("");
     match text("type") {
         "hook_progress" => display.hook_progress(text("hook_id"), event["status_message"].as_str()),

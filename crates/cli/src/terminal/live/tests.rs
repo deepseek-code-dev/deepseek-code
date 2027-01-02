@@ -1884,7 +1884,8 @@ fn slash_menu_lists_only_commands_that_run_during_a_turn() {
             "/status",
             "/subagents",
             "/tasks",
-            "/vault"
+            "/vault",
+            "/voice"
         ]
     );
     state.draft.set("/bt");

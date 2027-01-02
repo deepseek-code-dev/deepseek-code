@@ -49,8 +49,13 @@ impl Interruption {
     }
 }
 
+fn detector(data: &[u8]) -> Result<Arc<Vad>> {
+    let vad = Vad::from_onnx(data).map_err(anyhow::Error::msg)?;
+    Ok(Arc::new(vad))
+}
+
 pub struct PhoneAsr {
-    vad: Vad,
+    vad: Arc<Vad>,
     model: Finisher,
 }
 
@@ -60,8 +65,7 @@ impl PhoneAsr {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let data = VAD.load(dir, &AtomicBool::new(false))?;
-        let vad = Vad::from_onnx(&data).map_err(anyhow::Error::msg)?;
+        let vad = detector(&VAD.load(dir, &AtomicBool::new(false))?)?;
         let model = Finisher::load(dir, crate::gguf::QUICK)?
             .filter(|m| m.qwen)
             .context("Qwen3-ASR is required")?;
@@ -69,13 +73,7 @@ impl PhoneAsr {
     }
 
     pub fn session(self: &Arc<Self>) -> PhoneSession {
-        PhoneSession {
-            models: self.clone(),
-            activity: Activity::default(),
-            interruption: Interruption::default(),
-            frame: Vec::with_capacity(FRAME),
-            audio: Vec::new(),
-        }
+        PhoneSession::new(self.vad.clone(), PAUSE)
     }
 
     pub fn recognize(&self, audio: &[f32], lang: &str) -> Result<String> {
@@ -99,7 +97,8 @@ pub enum PhoneEvent {
 }
 
 pub struct PhoneSession {
-    models: Arc<PhoneAsr>,
+    vad: Arc<Vad>,
+    pause: usize,
     activity: Activity,
     interruption: Interruption,
     frame: Vec<f32>,
@@ -107,6 +106,24 @@ pub struct PhoneSession {
 }
 
 impl PhoneSession {
+    fn new(vad: Arc<Vad>, pause: usize) -> Self {
+        Self {
+            vad,
+            pause,
+            activity: Activity::default(),
+            interruption: Interruption::default(),
+            frame: Vec::with_capacity(FRAME),
+            audio: Vec::new(),
+        }
+    }
+
+    /// Finds the turns only, for speech that is recognized elsewhere.
+    /// `pause_ms` of silence end a turn.
+    pub fn turns(pause_ms: usize) -> Result<Self> {
+        let vad = detector(&crate::weights::Asset::detector()?)?;
+        Ok(Self::new(vad, pause_ms * RATE / 1000))
+    }
+
     /// A phone packet is shorter than one Silero frame.
     pub fn push(&mut self, pcm: &[i16]) -> Result<Option<PhoneEvent>> {
         ensure!(pcm.len() <= FRAME, "oversized phone packet");
@@ -119,7 +136,7 @@ impl PhoneSession {
         let drafted = self.activity.quiet >= DRAFT;
         let end = self
             .activity
-            .ended(&self.models.vad, &self.frame[..FRAME], PAUSE);
+            .ended(&self.vad, &self.frame[..FRAME], self.pause);
         if !speaking {
             self.interruption = Interruption::default();
         }

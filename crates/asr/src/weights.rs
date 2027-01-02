@@ -179,6 +179,14 @@ impl Asset {
         Ok(raw)
     }
 
+    /// The detector of speech comes with the program: talking in a terminal
+    /// needs nothing else.
+    pub(super) fn detector() -> Result<Vec<u8>> {
+        let mut raw = Vec::with_capacity(VAD.raw.size as usize);
+        VAD.expand(include_bytes!("../assets/silero_vad.onnx.gz"), &mut raw)?;
+        Ok(raw)
+    }
+
     fn expand(self, gzip: &[u8], out: &mut impl io::Write) -> Result<()> {
         let mut decoded = GzDecoder::new(gzip).take(self.raw.size + 1);
         ensure!(

@@ -1682,3 +1682,15 @@ SQLite 管理的主库、`-wal`、`-shm` 与回滚日志不再由本进程用独
 4. 手工：以 `plan` 模式让模型写计划并批准，`thread/resume` 返回批准后的模式，下一轮可以修改文件。
 
 自动回归：`app_server_offers_efforts_and_modes_and_applies_the_chosen_ones`、`each_model_lists_its_own_efforts`、`planning_tools_report_the_mode_they_leave_behind`、`catalog_lists_enabled_text_models_of_enabled_providers`。
+
+## 终端语音对话（`/voice`）
+
+需要麦克风、扬声器，以及已启用的 OpenAI 或 DeepSeek 官方接口供应商。真实服务会产生费用。
+
+- `/voice`：状态栏出现 `voice on`。说一句话，停顿后文字进入会话，回答逐句朗读，代码块不朗读。
+- 不戴耳机时让 dcl 朗读较长的回答：它的声音不会被当作您说的话，也不会自己打断自己。
+- 朗读时开口说话：立即停声，新的话得到回答。按 `Esc` 同样停声。
+- 工具运行中说话：内容在当前步骤后送达。需要审批时仍用键盘确认。
+- `/voice cedar` 换声音，重启后 `/voice` 仍使用它；`/voice off` 后麦克风指示消失。
+- 拔下正在使用的耳机：改用默认设备，或显示原因并关闭。
+- 系统禁止访问麦克风：几秒后提示检查隐私设置。
