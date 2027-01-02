@@ -204,6 +204,23 @@ impl Packet {
         party.uri.user().map(str::to_owned)
     }
 
+    pub fn caller(&self) -> Option<String> {
+        // Some PBXs forward the numeric From even when identity is withheld.
+        for header in self.message.headers().iter() {
+            if header.name().eq_ignore_ascii_case("Privacy")
+                && header.value().split([';', ',']).any(|token| {
+                    matches!(
+                        token.trim().to_ascii_lowercase().as_str(),
+                        "id" | "user" | "header"
+                    )
+                })
+            {
+                return None;
+            }
+        }
+        self.party("From").filter(|s| crate::number(s).is_ok())
+    }
+
     // Match dialog tags, not display names or angle-bracket formatting.
     pub fn in_dialog(&self, remote: &str, local: &str) -> bool {
         let tag = |value: &str| typed::From::parse(value).ok()?.tag().cloned();
@@ -323,6 +340,20 @@ pub fn content(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn withheld_identity_never_selects_a_previous_call() {
+        for (privacy, withheld) in [
+            ("none", false),
+            ("id", true),
+            ("user;critical", true),
+            ("Header", true),
+        ] {
+            let raw = format!("INVITE sip:5550100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bKtest\r\nFrom: <sip:5550102@127.0.0.1>;tag=test\r\nTo: <sip:5550100@127.0.0.1>\r\nCall-ID: test\r\nCSeq: 1 INVITE\r\nPrivacy: {privacy}\r\nContent-Length: 0\r\n\r\n");
+            let caller = Packet::parse(raw.as_bytes()).unwrap().caller();
+            assert_eq!(caller.as_deref(), (!withheld).then_some("5550102"));
+        }
+    }
+
     #[test]
     fn framing_bounds_and_pipelining() {
         assert!(size(&[0; LIMIT], true).is_err());

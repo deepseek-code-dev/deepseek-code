@@ -358,7 +358,7 @@ impl Dialog {
         handler: &dyn Handler,
         busy: bool,
     ) -> Result<Option<Self>> {
-        let caller = p.party("From").filter(|s| number(s).is_ok());
+        let caller = p.caller();
         let line = &ep.line;
         let tag = id();
         // A registered SIP URI can be addressed by login in both fields.
