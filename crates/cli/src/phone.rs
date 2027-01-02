@@ -21,6 +21,8 @@ use std::{
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
     /// Register one project line. Optional --model PROVIDER::MODEL and --effort apply to calls only.
+    /// Calls reuse a session per number, with notes if session memory is enabled.
+    /// Forged caller ID can expose earlier conversations, notes and shared project files.
     Add {
         number: String,
         #[arg(long)]
@@ -28,9 +30,12 @@ pub enum Action {
         /// Share a snapshot of the project's public PHONE.md with this line's callers.
         #[arg(long)]
         use_phone_md: bool,
-        /// Let allowed callers or outbound recipients hear project files. Caller ID can be forged.
-        #[arg(long, conflicts_with = "accept_anyone")]
+        /// Allow read-only project lookups (Linux). Required to share with --accept-anyone.
+        #[arg(long, conflicts_with = "no_share_project")]
         share_project: bool,
+        /// Disable project reading (on by default on Linux for allowed callers or outbound only).
+        #[arg(long)]
+        no_share_project: bool,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -48,6 +53,7 @@ pub enum Action {
         /// Exact allowed caller ID. Repeat for each caller.
         #[arg(long = "allow-caller", conflicts_with = "accept_anyone")]
         callers: Vec<String>,
+        /// Accept all callers. Project reading defaults off even with outbound enabled.
         #[arg(long)]
         accept_anyone: bool,
         #[arg(long)]
@@ -110,6 +116,24 @@ fn public_brief(_: &std::path::Path) -> Result<String> {
     bail!("public phone briefing requires a Unix project directory")
 }
 
+fn sharing(
+    supported: bool,
+    restricted: bool,
+    anyone: bool,
+    enable: bool,
+    disable: bool,
+) -> Result<bool> {
+    ensure!(
+        !enable || supported,
+        "--share-project requires Linux openat2"
+    );
+    ensure!(
+        !enable || restricted || anyone,
+        "--share-project requires --allow-caller, --allow-outbound or --accept-anyone"
+    );
+    Ok(enable || (supported && restricted && !anyone && !disable))
+}
+
 pub async fn run(
     paths: &RuntimePaths,
     action: &Action,
@@ -129,6 +153,7 @@ pub async fn run(
             project,
             use_phone_md,
             share_project,
+            no_share_project,
             server,
             port,
             transport,
@@ -144,6 +169,13 @@ pub async fn run(
             max_seconds,
             silence_seconds,
         } => {
+            let share_project = sharing(
+                cfg!(target_os = "linux"),
+                !callers.is_empty() || *allow_outbound,
+                *accept_anyone,
+                *share_project,
+                *no_share_project,
+            )?;
             deepseek_code_phone::setup::supported()?;
             validate_media_networks(media_networks)?;
             let protocol = match transport.as_str() {
@@ -154,14 +186,15 @@ pub async fn run(
             let project = project
                 .canonicalize()
                 .context("cannot resolve project directory")?;
-            if *share_project {
-                ensure!(
-                    !callers.is_empty() || *allow_outbound,
-                    "--share-project requires --allow-caller or --allow-outbound"
-                );
+            if share_project {
                 project::check(&project)?;
-                eprintln!("Warning: caller ID can be forged. Allowed callers and outbound recipients can hear project content.");
+                if *accept_anyone {
+                    eprintln!("Warning: anyone who calls this line can hear project files.");
+                } else {
+                    eprintln!("Warning: callers and outbound recipients can hear project files. Use --no-share-project to disable.");
+                }
             }
+            eprintln!("Warning: forged caller ID can expose earlier calls, notes and any shared project files.");
             let password = if let Some(var) = password_env {
                 ensure!(
                     !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
@@ -181,7 +214,7 @@ pub async fn run(
                 number: number.clone(),
                 model,
                 effort,
-                share_project: *share_project,
+                share_project,
                 brief: if *use_phone_md {
                     public_brief(&project)?
                 } else {
@@ -251,12 +284,17 @@ pub async fn run(
                     media.push_str(&format!(", {net}"));
                 }
                 println!(
-                    "{} → {} · {} · {} · outbound {} · media: {media}",
+                    "{} → {} · {} · {} · outbound {} · project reading {} · media: {media}",
                     line.number,
                     line.project.display(),
                     line.protocol.name(),
                     status,
-                    if line.outbound { "enabled" } else { "disabled" }
+                    if line.outbound { "enabled" } else { "disabled" },
+                    if line.share_project {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
                 );
             }
         }
@@ -373,6 +411,21 @@ pub async fn append(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_defaults_only_for_restricted_linux_lines() -> Result<()> {
+        assert!(sharing(true, true, false, false, false)?);
+        assert!(!sharing(true, false, false, false, false)?);
+        assert!(!sharing(true, true, false, false, true)?);
+        assert!(!sharing(false, true, false, false, false)?);
+        assert!(sharing(false, true, false, true, false).is_err());
+        assert!(sharing(true, false, false, true, false).is_err());
+        for outbound in [true, false] {
+            assert!(!sharing(true, outbound, true, false, false)?);
+            assert!(sharing(true, outbound, true, true, false)?);
+        }
+        Ok(())
+    }
 
     fn incoming(root: &std::path::Path) -> CallStart {
         CallStart {

@@ -13,6 +13,27 @@ fn old_line(port: u16) -> Line {
 }
 
 #[test]
+fn old_line_keeps_its_sharing_policy_and_public_opt_in_is_valid() {
+    let mut line = old_line(5060);
+    assert!(!line.share_project);
+    for enabled in [true, false] {
+        line.share_project = enabled;
+        let stored = serde_json::to_value(&line).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Line>(stored)
+                .unwrap()
+                .share_project,
+            enabled
+        );
+    }
+    line.share_project = true;
+    line.outbound = false;
+    assert!(line.validate().is_err());
+    line.anyone = true;
+    line.validate().unwrap();
+}
+
+#[test]
 fn old_line_defaults_to_peer_only_and_saved_networks_are_rechecked() {
     let mut line = old_line(5060);
     line.validate().unwrap();

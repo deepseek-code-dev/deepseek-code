@@ -98,8 +98,8 @@ impl Line {
         number(&self.number)?;
         validate_media_networks(&self.media_networks)?;
         ensure!(
-            !self.share_project || (!self.anyone && (!self.callers.is_empty() || self.outbound)),
-            "project sharing requires allowed callers or outbound only; incompatible with --accept-anyone"
+            !self.share_project || self.anyone || !self.callers.is_empty() || self.outbound,
+            "project sharing requires inbound or outbound permission"
         );
         if let Some(model) = &self.model {
             ensure!(
