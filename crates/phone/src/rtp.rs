@@ -147,36 +147,103 @@ impl Format {
     }
 }
 
+/// Buffers received audio. The delay grows when packets start to arrive later,
+/// so late speech is heard instead of dropped, and shrinks again in pauses.
 #[derive(Default)]
 struct Jitter {
     next: Option<u32>,
+    /// End of the newest audio received.
+    end: u32,
     pending: HashMap<u32, i16>,
+    /// Smallest amount of audio left after playout, and frames since it reset.
+    spare: i32,
+    frames: u32,
+    /// Times the delay had to grow.
+    late: u32,
 }
 
 impl Jitter {
     fn put(&mut self, law: Law, stamp: u32, audio: &[u8]) {
-        let delta = self.next.map(|n| stamp.wrapping_sub(n) as i32);
-        if delta.is_none_or(|d| d.unsigned_abs() > 8000) {
-            self.pending.clear();
-            self.next = Some(stamp.wrapping_sub(320));
+        let gap = self.next.map(|n| stamp.wrapping_sub(n) as i32);
+        let newest = self.next.is_none() || stamp.wrapping_sub(self.end) as i32 >= 0;
+        match gap {
+            Some(gap) if gap.unsigned_abs() <= 8000 => {
+                // A reordered old packet is useless, but when the newest audio
+                // is late, all that follows will be late as well.
+                if gap < 0 && newest {
+                    self.next = Some(stamp.wrapping_sub(SAMPLES as u32));
+                    self.late += 1;
+                    self.measure();
+                }
+            }
+            _ => {
+                self.pending.clear();
+                self.next = Some(stamp.wrapping_sub(320));
+                self.end = stamp;
+                self.measure();
+            }
         }
         if let Some(next) = self.next {
             for (i, &sample) in audio.iter().enumerate() {
                 let t = stamp.wrapping_add(i as u32);
-                if t.wrapping_sub(next) < 2400 {
+                if t.wrapping_sub(next) < 9600 {
                     self.pending.insert(t, law.decode(sample));
                 }
+            }
+            let end = stamp.wrapping_add(audio.len() as u32);
+            if end.wrapping_sub(self.end) as i32 > 0 {
+                self.end = end;
             }
         }
     }
 
+    fn measure(&mut self) {
+        self.spare = i32::MAX;
+        self.frames = 0;
+    }
+
     fn take(&mut self) -> Frame {
+        let frame = self.pop();
+        let Some(next) = self.next else {
+            return frame;
+        };
+        self.spare = self.spare.min(self.end.wrapping_sub(next) as i32);
+        self.frames += 1;
+        if self.frames < 100 {
+            return frame;
+        }
+        // More than 60 ms was never needed in two seconds: catch up in a pause.
+        if self.spare > 480 {
+            if frame.iter().all(|s| s.unsigned_abs() < 400) {
+                self.spare -= SAMPLES as i32;
+                return self.pop();
+            }
+        } else {
+            self.measure();
+        }
+        frame
+    }
+
+    fn pop(&mut self) -> Frame {
         let Some(t) = self.next else {
             return [0; SAMPLES];
         };
         self.next = Some(t.wrapping_add(SAMPLES as u32));
         std::array::from_fn(|i| self.pending.remove(&t.wrapping_add(i as u32)).unwrap_or(0))
     }
+}
+
+/// What arrived from the other side, for the call record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Received {
+    pub packets: u32,
+    /// Packets from another sender or with an unexpected format.
+    pub ignored: u32,
+    /// Times audio started to arrive later than the buffer allowed for.
+    pub delayed: u32,
+    /// Longest time without audio, and the time without it until now.
+    pub longest_gap_ms: u32,
+    pub gap_ms: u32,
 }
 
 pub(crate) struct Rtp {
@@ -188,6 +255,7 @@ pub(crate) struct Rtp {
     remote: Option<u32>,
     event: Option<u32>,
     jitter: Jitter,
+    received: Received,
 }
 
 impl Rtp {
@@ -201,6 +269,7 @@ impl Rtp {
             remote: None,
             event: None,
             jitter: Jitter::default(),
+            received: Received::default(),
         }
     }
 
@@ -210,6 +279,7 @@ impl Rtp {
             || p.len() < 12
             || p[0] >> 6 != 2
         {
+            self.received.ignored += 1;
             return None;
         }
         let mut pos = 12 + 4 * usize::from(p[0] & 15);
@@ -230,12 +300,15 @@ impl Rtp {
             .remote
             .is_some_and(|id| ssrc != id || addr != self.format.addr)
         {
+            self.received.ignored += 1;
             return None;
         }
         if pt == self.format.law.payload() && (1..=960).contains(&data.len()) {
             self.remote = Some(ssrc);
             self.format.addr = addr;
             self.jitter.put(self.format.law, stamp, data);
+            self.received.packets += 1;
+            self.received.gap_ms = 0;
         } else if Some(pt) == self.format.event
             && data.len() >= 4
             && data[1] & 128 != 0
@@ -255,6 +328,7 @@ impl Media for Rtp {
     fn exchange(&mut self, output: &Frame) -> io::Result<(Frame, Option<char>)> {
         let mut buf = [0; 1501];
         let mut digit = None;
+        self.received.gap_ms += 20;
         for _ in 0..32 {
             match self.socket.recv_from(&mut buf) {
                 Ok((n, addr)) if n <= 1500 => digit = self.receive(addr, &buf[..n]).or(digit),
@@ -275,7 +349,14 @@ impl Media for Rtp {
             .send_to(&buf[..12 + SAMPLES], self.format.addr)?;
         self.seq = self.seq.wrapping_add(1);
         self.stamp = self.stamp.wrapping_add(SAMPLES as u32);
+        let received = &mut self.received;
+        received.longest_gap_ms = received.longest_gap_ms.max(received.gap_ms);
+        received.delayed = self.jitter.late;
         Ok((self.jitter.take(), digit))
+    }
+
+    fn received(&self) -> Option<Received> {
+        Some(self.received)
     }
 }
 
@@ -341,5 +422,55 @@ mod tests {
         assert_eq!(j.take(), [32124; 160]);
         assert_eq!(j.take(), [-32124; 160]);
         assert_eq!(j.take(), [0; 160]);
+    }
+
+    /// Plays `packets` of (arrival frame, timestamp) and returns what was heard.
+    fn heard(packets: impl Fn(u32) -> Option<u32>, count: u32, frames: u32) -> Vec<i16> {
+        let mut j = Jitter::default();
+        let mut out = Vec::new();
+        for now in 0..frames {
+            for n in (0..count).filter(|&n| packets(n) == Some(now)) {
+                // Every packet has its own loud level, never silence.
+                j.put(Law::Mu, n * 160, &[n as u8 & 63; 160]);
+            }
+            out.push(j.take()[0]);
+        }
+        out
+    }
+
+    #[test]
+    fn audio_that_becomes_late_is_still_heard() {
+        for late in [3, 10, 40, 49] {
+            // On time for a second, then `late` frames behind for good.
+            let out = heard(|n| Some(if n < 50 { n } else { n + late }), 200, 300);
+            let heard = out.iter().filter(|s| **s != 0).count();
+            assert_eq!(heard, 200, "{late} frames late");
+        }
+        // One stall, then the packets that waited arrive together.
+        let out = heard(|n| Some(if (50..60).contains(&n) { 60 } else { n }), 200, 300);
+        assert_eq!(out.iter().filter(|s| **s != 0).count(), 200);
+        // A single reordered packet neither adds delay nor is lost.
+        let out = heard(|n| Some(if n == 50 { 51 } else { n }), 200, 300);
+        assert!(out[2..202].iter().all(|s| *s != 0));
+    }
+
+    #[test]
+    fn delay_shrinks_in_a_pause_after_a_stall() {
+        let mut j = Jitter::default();
+        for now in 0..500u32 {
+            for n in 0..500u32 {
+                if now == if (50..60).contains(&n) { 60 } else { n } {
+                    j.put(Law::Mu, n * 160, &[255; 160]);
+                }
+            }
+            j.take();
+            let spare = j.end.wrapping_sub(j.next.unwrap()) / 160;
+            match now {
+                70..=150 => assert!(spare >= 9, "{now}: {spare}"),
+                400.. => assert!(spare <= 3, "{now}: {spare}"),
+                _ => (),
+            }
+        }
+        assert_eq!(j.late, 1);
     }
 }

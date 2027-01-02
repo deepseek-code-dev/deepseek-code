@@ -4,6 +4,7 @@ mod call;
 pub mod daemon;
 mod reply;
 mod rtp;
+pub use rtp::Received;
 mod save;
 pub use call::Switch;
 pub mod setup;
@@ -162,6 +163,10 @@ pub type Frame = [i16; SAMPLES];
 /// queued by the transport: a cancelled turn stops at the very next tick.
 pub trait Media: Send {
     fn exchange(&mut self, output: &Frame) -> std::io::Result<(Frame, Option<char>)>;
+    /// Statistics for the call record, if the transport keeps them.
+    fn received(&self) -> Option<Received> {
+        None
+    }
 }
 
 #[cfg(test)]

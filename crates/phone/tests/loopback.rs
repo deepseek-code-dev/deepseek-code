@@ -652,6 +652,7 @@ async fn inbound_routes_busy_barge_in_dtmf_and_recovery() {
         if log.contains("Question") {
             assert!(project.ends_with("5550100"));
             assert!(dir.join("track-1.wav").is_file());
+            assert!(log.contains("\"packets\":2"), "{log}");
         }
         if log.contains("daemon stopped") {
             assert!(project.ends_with("5550101"));

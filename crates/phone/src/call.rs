@@ -343,7 +343,8 @@ impl Call {
         let mut valid_draft = false;
         let mut clock = interval(Duration::from_millis(20));
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let reason = loop {
+        let mut lost = false;
+        let reason = 'call: loop {
             tokio::select! {biased; r=control.reason()=>break r, _=clock.tick()=>()}
             let now = self.ms();
             let limit = u64::from(self.line.max_seconds) * 1000;
@@ -386,7 +387,7 @@ impl Call {
                     Ok(Playback::Done) => {
                         reply = None;
                         if let Some(reason) = closing {
-                            return Ok(reason);
+                            break 'call reason;
                         }
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -394,6 +395,17 @@ impl Call {
                 }
             }
             let (input, digit) = media.exchange(&output)?;
+            if let Some(received) = media.received() {
+                // Tells a silent caller from one whose audio does not arrive.
+                if lost != (received.gap_ms >= 1000) {
+                    lost = !lost;
+                    self.mark(if lost {
+                        "caller_audio_stopped"
+                    } else {
+                        "caller_audio_resumed"
+                    })?;
+                }
+            }
             let echoed = echo.matches(output, &input);
             if let Some(digit) = digit {
                 self.recording.line(json!({"dtmf":digit,"at_ms":now}))?;
@@ -491,6 +503,9 @@ impl Call {
             }
         };
         drop(reply);
+        if let Some(received) = media.received() {
+            self.recording.line(json!({"received":received}))?;
+        }
         // A BYE immediately after a word must not discard that last utterance.
         let _ = timeout(Duration::from_secs(4), async {
             for decode in jobs {
