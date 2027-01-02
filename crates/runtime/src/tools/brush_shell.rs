@@ -325,9 +325,12 @@ fn run_exec_role(args: &[OsString]) -> i32 {
                     return 1;
                 }
             };
-            match shell.run_dash_c_command(script).await {
+            match shell.run_dash_c_command(script.clone()).await {
                 Ok(res) => {
                     let exited = res.is_exit();
+                    if let Some(note) = exited.then(|| no_match::stopped(&shell, &script)).flatten() {
+                        eprintln!("{note}");
+                    }
                     if let Some(path) = cwd_output.filter(|_| !exited) {
                         use std::io::Write;
                         if let Ok(mut file) = std::fs::File::create_new(path) {
@@ -2016,6 +2019,12 @@ async fn execute_inner(
     } else {
         shell.working_dir().to_path_buf()
     };
+
+    if let Some(note) = exited.then(|| no_match::stopped(&shell, command)).flatten() {
+        if let Some(mut stderr) = shell.open_files().try_stderr().cloned() {
+            let _ = writeln!(stderr, "{note}");
+        }
+    }
 
     let (mut exit_code, mut timed_out) = match run_result {
         Some(Ok(exec_res)) => (vault_builtin::exit_code(&shell, exec_res), false),

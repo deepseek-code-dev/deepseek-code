@@ -29,6 +29,49 @@ pub(super) fn reason(shell: &Shell<BrushExtensions>) -> Option<&'static str> {
     reason
 }
 
+/// Names the command at which `set -e` ended the script. It often is a search
+/// without matches, and Bash says nothing about the rest that did not run.
+pub(super) fn stopped(shell: &Shell<BrushExtensions>, script: &str) -> Option<String> {
+    if !shell.options().exit_on_nonzero_command_exit
+        || shell.process_launcher().vault_failure.get().is_some()
+    {
+        return None;
+    }
+    let (pipeline, statuses) = shell.last_failed_pipeline()?;
+    if let Some(Command::Simple(command)) = pipeline.seq.first() {
+        let name = command
+            .word_or_name
+            .as_ref()
+            .map(|name| name.value.as_str());
+        if matches!(name, Some("exit" | "exec" | "return" | "eval")) {
+            return None;
+        }
+    }
+    let stages: Vec<_> = pipeline
+        .seq
+        .iter()
+        .map(|stage| {
+            let text = stage.to_string();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .collect();
+    let text = stages.join(" | ");
+    // Nothing was left to run.
+    let plain = |text: &str| text.split_whitespace().collect::<String>();
+    if plain(script).ends_with(&plain(&text)) {
+        return None;
+    }
+    let status = statuses.iter().rev().find(|status| **status != 0)?;
+    let mut shown: String = text.chars().take(160).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    let why = reason(shell).map_or(String::new(), |reason| format!(", {reason}"));
+    Some(format!(
+        "set -e ended the script at this command (exit {status}{why}); any later ones did not run: {shown}"
+    ))
+}
+
 /// Option of `dcl brush` that makes it report a reason through its exit code.
 pub(in crate::tools) const REPORT: &str = "report-results";
 /// Exit codes of such a process, and what they stand for.
@@ -119,6 +162,39 @@ mod tests {
     use super::*;
     use crate::tools::brush_shell::execute;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_script_that_set_e_ends_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        for (command, expected) in [
+            (
+                "set -euo pipefail; grep nothing a.txt | head -5; echo later",
+                Some(
+                    "(exit 1, no match); any later ones did not run: grep nothing a.txt | head -5",
+                ),
+            ),
+            (
+                "set -e\nfor f in a.txt; do\n  false\n  echo $f\ndone\necho later",
+                Some("(exit 1); any later ones did not run: false"),
+            ),
+            // A subshell keeps its commands to itself.
+            ("set -e; (exit 3); echo later", None),
+            // The script's own choice, or nothing was left to run.
+            ("set -e; grep nothing a.txt || exit 4; echo later", None),
+            ("set -e; echo first; grep nothing a.txt", None),
+            ("set -e; echo first", None),
+            ("false; exit 1", None),
+        ] {
+            let out = execute(command, dir.path(), Duration::from_secs(20), None)
+                .await
+                .unwrap();
+            match expected {
+                Some(text) => assert!(out.stderr.contains(text), "{command}: {}", out.stderr),
+                None => assert_eq!(out.stderr, "", "{command}"),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn only_an_empty_search_at_the_end_is_a_result() {
