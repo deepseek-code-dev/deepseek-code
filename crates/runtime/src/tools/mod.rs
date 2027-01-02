@@ -188,7 +188,7 @@ pub mod monitor;
 mod monitor_completion;
 pub(crate) mod output_page;
 pub(crate) mod path_scope;
-pub(crate) mod provider_search;
+pub mod provider_search;
 pub(crate) mod node;
 pub mod python;
 mod pty_bash;

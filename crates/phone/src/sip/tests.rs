@@ -31,6 +31,9 @@ fn old_line_keeps_its_sharing_policy_and_public_opt_in_is_valid() {
     assert!(line.validate().is_err());
     line.anyone = true;
     line.validate().unwrap();
+    assert!(!line.web_search);
+    line.web_search = true;
+    assert!(line.validate().is_err());
 }
 
 #[test]

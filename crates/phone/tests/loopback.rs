@@ -334,6 +334,7 @@ impl Peer {
             project,
             brief: String::new(),
             share_project: false,
+            web_search: false,
             model: None,
             effort: None,
             server: "127.0.0.1".into(),

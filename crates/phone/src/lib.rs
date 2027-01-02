@@ -44,6 +44,8 @@ pub struct Line {
     #[serde(default)]
     pub share_project: bool,
     #[serde(default)]
+    pub web_search: bool,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -100,6 +102,10 @@ impl Line {
         ensure!(
             !self.share_project || self.anyone || !self.callers.is_empty() || self.outbound,
             "project sharing requires inbound or outbound permission"
+        );
+        ensure!(
+            !self.web_search || !self.anyone,
+            "web search is not available to everyone who calls"
         );
         if let Some(model) = &self.model {
             ensure!(

@@ -4,7 +4,12 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use deepseek_code_asr::{PhoneAsr, PhoneEvent, PhoneSession};
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Stdio, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, LazyLock},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
@@ -154,7 +159,73 @@ impl Speech for Models {
     }
 }
 
+const TAPS: usize = 121;
+
+/// Low-pass at 3.6 kHz. Plain averaging folds "s" and "t" back as harsh noise.
+static FILTER: LazyLock<[f32; TAPS]> = LazyLock::new(|| {
+    use std::f32::consts::PI;
+    let taps: [f32; TAPS] = std::array::from_fn(|i| {
+        let x = i as f32 - (TAPS / 2) as f32;
+        let sinc = if x == 0.0 {
+            0.3
+        } else {
+            (0.3 * PI * x).sin() / (PI * x)
+        };
+        let phase = 2.0 * PI * i as f32 / (TAPS - 1) as f32;
+        sinc * (0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos())
+    });
+    let sum: f32 = taps.iter().sum();
+    taps.map(|t| t / sum)
+});
+
+/// 24 kHz speech to 20 ms telephone frames, continuous across chunks.
+struct Downsample {
+    pcm: Vec<i16>,
+}
+impl Downsample {
+    fn new() -> Self {
+        Self {
+            pcm: vec![0; TAPS / 2],
+        }
+    }
+    fn push(&mut self, pcm: impl IntoIterator<Item = i16>) -> Vec<Frame> {
+        self.pcm.extend(pcm);
+        let mut frames = Vec::new();
+        let mut used = 0;
+        while self.pcm.len() >= used + 3 * (SAMPLES - 1) + TAPS {
+            frames.push(std::array::from_fn(|i| {
+                let at = used + 3 * i;
+                let sum: f32 = self.pcm[at..at + TAPS]
+                    .iter()
+                    .zip(FILTER.iter())
+                    .map(|(&s, t)| f32::from(s) * t)
+                    .sum();
+                sum.round() as i16
+            }));
+            used += 3 * SAMPLES;
+        }
+        self.pcm.drain(..used);
+        frames
+    }
+    /// The last partial frame and the filter's tail, padded with silence.
+    fn finish(mut self) -> Vec<Frame> {
+        self.push(std::iter::repeat_n(0, 3 * SAMPLES + TAPS / 2))
+    }
+}
+
+/// Frames to have ready before speaking starts, so playback never catches up.
+/// The first chunks are short and always need some; `pace` is work time per
+/// second of speech, measured on this computer.
+fn headroom(text: &str, pace: f32) -> usize {
+    let seconds: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.075 } else { 0.25 })
+        .sum();
+    (12.0 + 50.0 * (seconds * (pace - 0.9)).clamp(0.0, 3.0)) as usize
+}
+
 struct Worker {
+    pace: f32,
     _child: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -171,6 +242,7 @@ impl Worker {
         let input = child.stdin.take().context("speech stdin")?;
         let output = BufReader::new(child.stdout.take().context("speech stdout")?).lines();
         let mut worker = Self {
+            pace: 0.9,
             _child: child,
             input,
             output,
@@ -208,8 +280,14 @@ impl Worker {
         let id = uuid::Uuid::new_v4().to_string();
         self.write(json!({"type":"synthesize","id":id,"text":text,"language":lang,"voice":"serena","seed":42})).await?;
         let mut cancelled = false;
-        let mut pcm = Vec::new();
-        let mut sent = false;
+        let mut pcm = Downsample::new();
+        let started = Instant::now();
+        let mut samples = 0;
+        let mut ready = VecDeque::new();
+        // Speech still queued from the previous clause counts as ready.
+        let queued = output_len(tx);
+        let hold = headroom(text, self.pace).saturating_sub(queued);
+        let mut playing = hold == 0;
         loop {
             let m = tokio::select! {
                 biased;
@@ -226,32 +304,50 @@ impl Worker {
                 Some("chunk") if cancelled => (),
                 Some("chunk") => {
                     let bytes = STANDARD.decode(m["pcm"].as_str().context("missing PCM")?)?;
-                    pcm.extend(
-                        bytes
-                            .chunks_exact(2)
-                            .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                    samples += bytes.len() / 2;
+                    ready.extend(
+                        pcm.push(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                        ),
                     );
-                    while pcm.len() >= 3 * SAMPLES {
-                        let frame = std::array::from_fn(|i| {
-                            (pcm[i * 3..i * 3 + 3]
-                                .iter()
-                                .map(|&s| i32::from(s))
-                                .sum::<i32>()
-                                / 3) as i16
-                        });
-                        pcm.drain(..3 * SAMPLES);
-                        tokio::select! {
-                            biased;
-                            _=cancel.cancelled()=>break,
-                            r=tx.send(Playback::Samples(frame))=>if r.is_err() {break},
-                        }
-                        sent = true;
+                    playing |= ready.len() >= hold;
+                    if playing {
+                        play(&mut ready, tx, cancel).await;
                     }
                 }
                 Some("cancelled" | "end") if cancelled => return Ok(()),
-                Some("end") if sent && m["stop"] == "complete" => return Ok(()),
+                Some("end") if samples > 0 && m["stop"] == "complete" => {
+                    // A full queue delays reading, so only an unhindered clause is a measurement.
+                    if tx.capacity() > 0 && samples >= 24_000 {
+                        let pace = started.elapsed().as_secs_f32() * 24_000.0 / samples as f32;
+                        self.pace = pace.min(2.0);
+                    }
+                    ready.extend(pcm.finish());
+                    play(&mut ready, tx, cancel).await;
+                    return Ok(());
+                }
                 _ => bail!("speech synthesis incomplete"),
             }
+        }
+    }
+}
+
+fn output_len(tx: &mpsc::Sender<Playback>) -> usize {
+    tx.max_capacity() - tx.capacity()
+}
+
+async fn play(
+    frames: &mut VecDeque<Frame>,
+    tx: &mpsc::Sender<Playback>,
+    cancel: &CancellationToken,
+) {
+    while let Some(frame) = frames.pop_front() {
+        tokio::select! {
+            biased;
+            _=cancel.cancelled()=>break,
+            r=tx.send(Playback::Samples(frame))=>if r.is_err() {break},
         }
     }
 }
@@ -259,6 +355,42 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tone(hz: f32, chunk: usize) -> f32 {
+        let pcm: Vec<i16> = (0..24_000)
+            .map(|i| (10_000.0 * (std::f32::consts::TAU * hz * i as f32 / 24_000.0).sin()) as i16)
+            .collect();
+        let mut down = Downsample::new();
+        let mut out = Vec::new();
+        for part in pcm.chunks(chunk) {
+            out.extend(down.push(part.iter().copied()));
+        }
+        out.extend(down.finish());
+        // 1 s of speech, never truncated, and at most one padded frame more.
+        assert!((50..=51).contains(&out.len()), "{}", out.len());
+        let mid: Vec<f32> = out[5..45].iter().flatten().map(|&s| f32::from(s)).collect();
+        (mid.iter().map(|s| s * s).sum::<f32>() / mid.len() as f32).sqrt() / 7071.0
+    }
+
+    #[test]
+    fn downsampling_keeps_speech_and_removes_what_would_fold_back() {
+        for hz in [200.0, 1000.0, 3000.0] {
+            assert!((0.97..1.03).contains(&tone(hz, 1920)), "{hz}");
+        }
+        for hz in [4600.0, 6000.0, 9000.0] {
+            assert!(tone(hz, 777) < 0.003, "{hz}: {}", tone(hz, 777));
+        }
+    }
+
+    #[test]
+    fn slower_computers_prepare_more_speech_first() {
+        let text = "I don't have weather information for today.";
+        assert_eq!(headroom(text, 0.8), 12);
+        let slow = headroom(text, 1.2);
+        // The shortfall of 3.2 s of speech made at 1.2 times its length.
+        assert!((40..=80).contains(&slow), "{slow}");
+        assert!(headroom(&"long ".repeat(200), 2.0) <= 162);
+    }
 
     #[tokio::test]
     #[ignore = "requires DCL_PHONE_TEST_VOICE containing verified phone setup assets"]

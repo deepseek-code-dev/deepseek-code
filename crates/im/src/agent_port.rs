@@ -289,6 +289,8 @@ pub struct CallRequest {
     pub effort: Option<String>,
     /// Only present on shared lines. Never infer from the daemon cwd.
     pub shared_project: Option<PathBuf>,
+    /// Only for lines that opted in.
+    pub web_search: bool,
 }
 
 /// Abstract agent backend interface consumed by [`crate::hub::ImHub`].

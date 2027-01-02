@@ -179,7 +179,8 @@ impl Reply {
         speech: Arc<dyn Speech>,
         lang: String,
     ) -> (Self, mpsc::Sender<String>, mpsc::Sender<Playback>) {
-        let (send, rx) = mpsc::channel(24);
+        // Ten seconds: speech made ahead of playback covers a later slow moment.
+        let (send, rx) = mpsc::channel(500);
         let (text, mut clauses) = mpsc::channel::<String>(6);
         let reply = Self {
             rx,

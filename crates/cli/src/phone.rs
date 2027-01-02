@@ -12,6 +12,7 @@ use deepseek_code_phone::{
 mod model;
 mod notes;
 mod project;
+mod web;
 pub use model::{finish_notes, turn};
 use std::{
     io::{self, IsTerminal, Write},
@@ -37,6 +38,10 @@ pub enum Action {
         /// Disable project reading (on by default on Linux for allowed callers or outbound only).
         #[arg(long)]
         no_share_project: bool,
+        /// Let allowed callers ask for public web searches, such as the weather. Uses and bills the
+        /// line's model provider, which must support web search.
+        #[arg(long, conflicts_with = "accept_anyone")]
+        web_search: bool,
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -155,6 +160,7 @@ pub async fn run(
             use_phone_md,
             share_project,
             no_share_project,
+            web_search,
             server,
             port,
             transport,
@@ -216,6 +222,7 @@ pub async fn run(
                 model,
                 effort,
                 share_project,
+                web_search: *web_search,
                 brief: if *use_phone_md {
                     public_brief(&project)?
                 } else {
@@ -285,7 +292,7 @@ pub async fn run(
                     media.push_str(&format!(", {net}"));
                 }
                 println!(
-                    "{} → {} · {} · {} · outbound {} · project reading {} · media: {media}",
+                    "{} → {} · {} · {} · outbound {} · project reading {} · web search {} · media: {media}",
                     line.number,
                     line.project.display(),
                     line.protocol.name(),
@@ -295,7 +302,8 @@ pub async fn run(
                         "enabled"
                     } else {
                         "disabled"
-                    }
+                    },
+                    if line.web_search { "enabled" } else { "disabled" }
                 );
             }
         }

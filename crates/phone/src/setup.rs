@@ -27,10 +27,12 @@ const WORKER: Asset = Asset {
     size: 11_917_392,
     hash: "fb4ed0b3dc0ce907f40fcfe82f61be036cd72f0e45f8f88033f4f4232f26a021",
 };
+/// Q8_0 is slower than speech on computers with a single memory channel, and
+/// Q4_K is misheard more often.
 const MODEL: Asset = Asset {
-    name: "Qwen3-TTS-12Hz-0.6B-CustomVoice-Q8_0.gguf",
-    size: 1_213_534_464,
-    hash: "f606ea3981aa42762b16db9a94826d2d560eb60f0b102001618f40d5a2f78cc6",
+    name: "Qwen3-TTS-12Hz-0.6B-CustomVoice-Q5_K.gguf",
+    size: 873_894_144,
+    hash: "4bb9ba9e822ab614798c416c7f0187994f349be41221966fa911aca24f237930",
 };
 
 pub fn supported() -> Result<()> {
