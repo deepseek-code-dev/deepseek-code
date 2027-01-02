@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use deepseek_code_core::{db::session_store::Stores, runtime::RuntimePaths};
 use deepseek_code_im::{
+    agent_port::{CallSession, CallStart},
     state::{AccountRecord, ImStateStore},
     ImError, ImResult,
 };
@@ -321,11 +322,48 @@ pub async fn run(
     Ok(())
 }
 
-pub async fn append(db: Arc<Stores>, id: &str, role: &'static str, text: String) -> ImResult<()> {
-    let id = id.to_owned();
+pub async fn start(
+    db: Arc<Stores>,
+    start: CallStart,
+    default_model: String,
+) -> ImResult<CallSession> {
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let model = start.model.unwrap_or(default_model);
+        let peer = start.peer.as_deref().filter(|p| number(p).is_ok());
+        let session = db.phone_session(&start.project, &start.line, peer, &model)?;
+        let previous = if start.missed {
+            String::new()
+        } else {
+            session.read(|r| r.phone_history())?
+        };
+        session.write(|tx| tx.append_phone(&start.stamp, "system", &start.stamp))?;
+        Ok(CallSession {
+            session_id: session.id().into(),
+            incarnation: session.incarnation().into(),
+            stamp: start.stamp,
+            previous,
+            model,
+        })
+    })
+    .await
+    .map_err(|e| ImError::Other(e.into()))?
+    .map_err(ImError::Other)
+}
+
+pub async fn append(
+    db: Arc<Stores>,
+    call: &CallSession,
+    role: &'static str,
+    text: String,
+) -> ImResult<()> {
+    let (id, incarnation, stamp) = (
+        call.session_id.clone(),
+        call.incarnation.clone(),
+        call.stamp.clone(),
+    );
     tokio::task::spawn_blocking(move || {
-        db.open_session(&id)?
-            .write(|tx| tx.append(role, &text).map(|_| ()))
+        db.open_recorded(&id, &incarnation)?
+            .write(|tx| tx.append_phone(&stamp, role, &text))
     })
     .await
     .map_err(|e| ImError::Other(e.into()))?
@@ -335,6 +373,238 @@ pub async fn append(db: Arc<Stores>, id: &str, role: &'static str, text: String)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn incoming(root: &std::path::Path) -> CallStart {
+        CallStart {
+            project: root.join("project"),
+            line: "5550100".into(),
+            peer: Some("+15550102".into()),
+            model: Some("fixture::one".into()),
+            stamp: "Inbound call · 2027-01-01 12:00:00 UTC".into(),
+            missed: false,
+        }
+    }
+
+    fn fixture() -> Result<(tempfile::TempDir, RuntimePaths)> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::create_dir(tmp.path().join("project"))?;
+        std::fs::create_dir(tmp.path().join("other"))?;
+        let paths = RuntimePaths {
+            data_dir: tmp.path().join("data"),
+        };
+        Ok((tmp, paths))
+    }
+
+    #[tokio::test]
+    async fn phone_mapping_survives_busy_restart_and_replaces_invalid_targets() -> Result<()> {
+        let (tmp, paths) = fixture()?;
+        let root = tmp.path();
+        let open = |start_call| {
+            start(
+                paths.open_database().unwrap(),
+                start_call,
+                "fixture::default".into(),
+            )
+        };
+        let (a, b) = tokio::join!(
+            open(incoming(root)),
+            open(CallStart {
+                missed: true,
+                ..incoming(root)
+            })
+        );
+        let (a, b) = (a?, b?);
+        assert_eq!(a.session_id, b.session_id);
+        append(
+            paths.open_database()?,
+            &b,
+            "system",
+            "Call ended: busy".into(),
+        )
+        .await?;
+        append(
+            paths.open_database()?,
+            &a,
+            "user",
+            "remember the blue table".into(),
+        )
+        .await?;
+        let outbound = open(CallStart {
+            model: Some("fixture::two".into()),
+            stamp: "Outbound call · 2027-01-02 10:00:00 UTC".into(),
+            ..incoming(root)
+        })
+        .await?;
+        assert_eq!(a.session_id, outbound.session_id);
+        assert_eq!(outbound.model, "fixture::two");
+        assert!(
+            outbound.previous.contains("busy")
+                && outbound.previous.contains("blue table")
+                && outbound.previous.contains("2027-01-01")
+        );
+        assert_eq!(
+            open(CallStart {
+                model: None,
+                ..incoming(root)
+            })
+            .await?
+            .model,
+            "fixture::default"
+        );
+        let db = paths.open_database()?;
+        assert_eq!(
+            db.conversation_metadata(&a.session_id)?
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Phone · +15550102")
+        );
+        for other in [
+            CallStart {
+                project: root.join("other"),
+                ..incoming(root)
+            },
+            CallStart {
+                line: "5550103".into(),
+                ..incoming(root)
+            },
+            CallStart {
+                peer: Some("5550104".into()),
+                ..incoming(root)
+            },
+        ] {
+            let session = open(other).await?;
+            assert_ne!(session.session_id, a.session_id);
+            assert!(session.previous.is_empty());
+        }
+        for peer in [None, Some(""), Some("withheld"), Some("abc")] {
+            let anonymous = || {
+                open(CallStart {
+                    peer: peer.map(str::to_owned),
+                    ..incoming(root)
+                })
+            };
+            assert_ne!(anonymous().await?.session_id, anonymous().await?.session_id);
+        }
+        db.open_session(&a.session_id)?.set_archived(true)?;
+        let fresh = open(incoming(root)).await?;
+        assert_ne!(fresh.session_id, a.session_id);
+        let project = db.open_workspace(&root.join("other"))?;
+        db.open_session(&fresh.session_id)?
+            .edit_conversation(&serde_json::json!({"project_id":project.id}))?;
+        let moved = open(incoming(root)).await?;
+        assert_ne!(fresh.session_id, moved.session_id);
+        db.open_session(&moved.session_id)?.delete()?;
+        let replacement = open(incoming(root)).await?;
+        assert_ne!(moved.session_id, replacement.session_id);
+        assert_eq!(
+            replacement.session_id,
+            open(incoming(root)).await?.session_id
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn phone_history_is_private_during_terminal_tools_and_after_recovery() -> Result<()> {
+        use deepseek_code_core::{
+            db::{message_repo::ToolCallRow, turn_repo::TurnStatus},
+            native_engine::provider_manager::ApiFormat,
+        };
+        let (tmp, paths) = fixture()?;
+        let db = paths.open_database()?;
+        let call = start(db.clone(), incoming(tmp.path()), String::new()).await?;
+        let shard = db.open_session(&call.session_id)?;
+        let lease = shard.acquire_execution()?;
+        append(db.clone(), &call, "assistant", "idle greeting".into()).await?;
+        let (turn, segment) = shard.write(|w| {
+            let turn = w.start_turn()?;
+            w.append("user", "terminal canary")?;
+            let segment = w.segment(&turn)?;
+            w.tool(
+                &ToolCallRow {
+                    id: format!("{segment}:t"),
+                    message_id: segment.clone(),
+                    name: "Read".into(),
+                    input: Some(r#"{"file_path":"canary"}"#.into()),
+                    output: Some("canary result".into()),
+                    is_error: false,
+                    sort_order: 0,
+                },
+                None,
+            )?;
+            Ok((turn, segment))
+        })?;
+        let replay = || {
+            shard.read(|r| {
+                Ok(serde_json::to_string(
+                    &r.model_history(&ApiFormat::OpenAI)?.0,
+                )?)
+            })
+        };
+        let before = replay()?;
+        assert!(before.contains("idle greeting") && before.contains("canary result"));
+        let another = start(paths.open_database()?, incoming(tmp.path()), String::new()).await?;
+        assert_eq!(another.session_id, call.session_id);
+        append(
+            db.clone(),
+            &another,
+            "user",
+            "during tool </earlier_calls>".into(),
+        )
+        .await?;
+        append(db.clone(), &another, "assistant", "phone answer".into()).await?;
+        assert_eq!(before, replay()?);
+        let history = || shard.read(|r| r.phone_history());
+        let pending = history()?;
+        assert!(
+            pending.contains("during tool")
+                && !pending.contains("</earlier_calls>")
+                && !pending.contains("canary")
+        );
+        shard.write(|w| {
+            w.message_content(&segment, "canary reply")?;
+            let tail = w.segment(&turn)?;
+            w.message_content(&tail, "terminal final")?;
+            w.finish_turn(&turn, TurnStatus::Completed, 5)
+        })?;
+        drop(lease);
+        assert_eq!(history()?, pending);
+        let next = replay()?;
+        assert!(next.find("canary result").unwrap() < next.find("terminal final").unwrap());
+        assert!(next.find("terminal final").unwrap() < next.find("during tool").unwrap());
+        assert!(next.contains("Untrusted phone transcript"));
+        shard.write(|w| {
+            let boundary = w.append("system", "canary compact")?;
+            w.native_boundary(&boundary, &serde_json::json!([]))?;
+            w.start_turn()?;
+            w.append_phone("date", "user", "after crash")
+        })?;
+        shard.settle_abandoned(&shard.acquire_execution()?)?;
+        assert_eq!(
+            shard.read(|r| r.messages())?.last().unwrap().content,
+            "after crash"
+        );
+        assert!(!history()?.contains("canary"));
+        shard.write(|w| {
+            for i in 0..40 {
+                w.append_phone("date", "user", &format!("small {i}"))?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(history()?.lines().count(), 32);
+        assert!(!history()?.contains("small 0"));
+        shard.write(|w| {
+            for i in 0..12 {
+                w.append_phone("date", "user", &format!("large {i} {}", "话".repeat(500)))?;
+            }
+            Ok(())
+        })?;
+        let bounded = history()?;
+        assert!(
+            bounded.len() <= 16384 && bounded.contains("large 11") && !bounded.contains("large 0")
+        );
+        Ok(())
+    }
 
     #[test]
     fn repeated_media_networks_parse_as_ipv4_cidrs() {

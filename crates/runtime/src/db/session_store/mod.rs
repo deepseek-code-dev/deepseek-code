@@ -54,6 +54,7 @@ mod mcp_control;
 pub use mcp_control::McpControl;
 mod global_format;
 mod history;
+mod phone;
 
 #[cfg(feature = "desktop")]
 mod im;

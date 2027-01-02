@@ -1,5 +1,5 @@
 //! Phone lines are independent endpoints. A call owns a media connection and
-//! a fresh host session; no protocol credentials cross that boundary.
+//! a per-call context in a host session; no protocol credentials cross that boundary.
 mod call;
 pub mod daemon;
 mod reply;

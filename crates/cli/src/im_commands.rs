@@ -1311,23 +1311,32 @@ struct CliAgentPort {
 }
 
 impl CliAgentPort {
+    fn default_model_key(&self) -> String {
+        match &self.default_model.0 {
+            Some(p) if !p.is_empty() && !self.default_model.1.contains("::") => {
+                format!("{p}::{}", self.default_model.1)
+            }
+            _ => self.default_model.1.clone(),
+        }
+    }
+
     async fn new_session(
         &self,
         title: Option<&str>,
         workspace: Option<&Path>,
-        model: Option<&str>,
     ) -> ImResult<SessionSummary> {
         let summary = SessionSummary {
             session_id: uuid::Uuid::new_v4().to_string(),
-            title: title.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("IM Session").into(),
+            title: title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("IM Session")
+                .into(),
             workspace_path: workspace.map(Path::to_path_buf),
             updated_at: Utc::now(),
             archived: false,
         };
-        let model_key = model.map(str::to_owned).unwrap_or_else(|| match &self.default_model.0 {
-            Some(p) if !p.is_empty() && !self.default_model.1.contains("::") => format!("{p}::{}", self.default_model.1),
-            _ => self.default_model.1.clone(),
-        });
+        let model_key = self.default_model_key();
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             use deepseek_code_core::db::session_store::{CreateOptions, ProjectSelection};
@@ -1429,42 +1438,55 @@ impl CliAgentPort {
 impl AgentPort for CliAgentPort {
     async fn create_call_session(
         &self,
-        title: &str,
-        project: &Path,
-        model: Option<&str>,
-    ) -> ImResult<SessionSummary> {
-        self.new_session(Some(title), Some(project), model).await
+        start: deepseek_code_im::agent_port::CallStart,
+    ) -> ImResult<deepseek_code_im::agent_port::CallSession> {
+        crate::phone::start(self.db.clone(), start, self.default_model_key()).await
     }
 
     async fn call_turn(
         &self,
-        session_id: &str,
+        call: &deepseek_code_im::agent_port::CallSession,
         request: deepseek_code_im::agent_port::CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
-        // Calls can include project data. Never reroute to the current global
-        // provider when a stored line selection is missing or unreadable.
-        let db = self.db.clone();
-        let id = session_id.to_owned();
-        let row = tokio::task::spawn_blocking(move || db.conversation_metadata(&id))
-            .await.map_err(|e| ImError::Other(e.into()))?
-            .map_err(ImError::Other)?.ok_or(ImError::Unsupported)?;
-        let model = row.model.ok_or(ImError::Unsupported)?;
-        let provider = self.engine.resolved_provider(
-            row.provider.as_deref().unwrap_or_default(), &model,
-        ).await.map_err(|e| {
-            eprintln!("[phone] selected provider or model unavailable");
-            ImError::Other(e)
-        })?;
+        // Pin the current line, never change or follow a terminal's model binding.
+        let (provider, model) = call.model.split_once("::").unwrap_or(("", &call.model));
+        let provider = self
+            .engine
+            .resolved_provider(provider, model)
+            .await
+            .map_err(|e| {
+                eprintln!("[phone] selected provider or model unavailable");
+                ImError::Other(e)
+            })?;
         Ok(crate::phone::turn(provider, request))
     }
 
-    async fn append_call_message(&self, session_id: &str, message: deepseek_code_im::agent_port::CallMessage) -> ImResult<()> {
-        let role = if message.assistant { "assistant" } else { "user" };
-        crate::phone::append(self.db.clone(), session_id, role, message.text).await
+    async fn append_call_message(
+        &self,
+        call: &deepseek_code_im::agent_port::CallSession,
+        message: deepseek_code_im::agent_port::CallMessage,
+    ) -> ImResult<()> {
+        let role = if message.assistant {
+            "assistant"
+        } else {
+            "user"
+        };
+        crate::phone::append(self.db.clone(), call, role, message.text).await
     }
 
-    async fn call_ended(&self, session_id: &str, reason: &str, seconds: u64) -> ImResult<()> {
-        crate::phone::append(self.db.clone(), session_id, "system", format!("Call ended: {reason} ({seconds}s)")).await
+    async fn call_ended(
+        &self,
+        call: &deepseek_code_im::agent_port::CallSession,
+        reason: &str,
+        seconds: u64,
+    ) -> ImResult<()> {
+        crate::phone::append(
+            self.db.clone(),
+            call,
+            "system",
+            format!("Call ended: {reason} ({seconds}s)"),
+        )
+        .await
     }
 
     async fn call_directory(&self, session_id: &str) -> ImResult<PathBuf> {
@@ -1534,7 +1556,7 @@ impl AgentPort for CliAgentPort {
         title: Option<&str>,
         workspace: Option<&Path>,
     ) -> ImResult<SessionSummary> {
-        self.new_session(title, workspace, None).await
+        self.new_session(title, workspace).await
     }
 
     async fn session_exists(&self, session_id: &str) -> ImResult<bool> {

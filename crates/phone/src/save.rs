@@ -2,7 +2,7 @@
 use crate::{Frame, SAMPLES};
 use anyhow::{Context, Result};
 use deepseek_code_im::{
-    agent_port::{AgentPort, CallMessage},
+    agent_port::{AgentPort, CallMessage, CallSession},
     calls::{Phase, Recording, Segment},
 };
 use serde_json::{json, Value};
@@ -33,7 +33,11 @@ pub fn upsample(frame: &Frame) -> [i16; 2 * SAMPLES] {
 }
 
 impl Writer {
-    pub async fn open(dir: PathBuf, host: Arc<dyn AgentPort>, session: String) -> Result<Self> {
+    pub async fn open(
+        dir: PathBuf,
+        host: Arc<dyn AgentPort>,
+        session: Arc<CallSession>,
+    ) -> Result<Self> {
         let mut recording =
             tokio::task::spawn_blocking(move || Recording::open(&dir, 512 * 1024 * 1024)).await??;
         // At most two seconds queued, in addition to the eight-second checkpoint.

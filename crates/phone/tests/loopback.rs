@@ -64,6 +64,16 @@ impl Fake {
 
 #[async_trait]
 impl AgentPort for Fake {
+    async fn create_call_session(&self, start: CallStart) -> ImResult<CallSession> {
+        let session = self
+            .create_session(Some(&start.stamp), Some(&start.project))
+            .await?;
+        Ok(CallSession {
+            session_id: session.session_id,
+            stamp: start.stamp,
+            ..Default::default()
+        })
+    }
     async fn create_session(
         &self,
         title: Option<&str>,
@@ -92,7 +102,7 @@ impl AgentPort for Fake {
     }
     async fn call_turn(
         &self,
-        _: &str,
+        _: &CallSession,
         request: CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
         let CallRequest {
@@ -133,7 +143,7 @@ impl AgentPort for Fake {
             }))
             .boxed())
     }
-    async fn append_call_message(&self, id: &str, m: CallMessage) -> ImResult<()> {
+    async fn append_call_message(&self, call: &CallSession, m: CallMessage) -> ImResult<()> {
         if self.delay_write.swap(false, Ordering::SeqCst) {
             self.writing.notify_one();
             tokio::time::sleep(Duration::from_millis(700)).await;
@@ -142,11 +152,11 @@ impl AgentPort for Fake {
         self.history
             .lock()
             .unwrap()
-            .push((id.into(), m.assistant, m.text));
+            .push((call.session_id.clone(), m.assistant, m.text));
         self.changed.notify_one();
         Ok(())
     }
-    async fn call_ended(&self, _: &str, reason: &str, _: u64) -> ImResult<()> {
+    async fn call_ended(&self, _: &CallSession, reason: &str, _: u64) -> ImResult<()> {
         self.ends.lock().unwrap().push(reason.into());
         self.changed.notify_one();
         Ok(())

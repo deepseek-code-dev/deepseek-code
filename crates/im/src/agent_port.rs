@@ -252,11 +252,30 @@ pub struct CallMessage {
     pub text: String,
 }
 
+pub struct CallStart {
+    pub line: String,
+    pub peer: Option<String>,
+    pub project: PathBuf,
+    pub model: Option<String>,
+    pub stamp: String,
+    pub missed: bool,
+}
+
+/// Immutable for the lifetime of one leg, even when a busy call shares the shard.
+#[derive(Default)]
+pub struct CallSession {
+    pub session_id: String,
+    pub incarnation: String,
+    pub stamp: String,
+    pub previous: String,
+    pub model: String,
+}
+
 pub struct CallRequest {
     pub system: String,
     pub history: Vec<CallMessage>,
     pub effort: Option<String>,
-    /// Only present on explicitly shared lines. Never infer from the daemon cwd.
+    /// Only present on shared lines. Never infer from the daemon cwd.
     pub shared_project: Option<PathBuf>,
 }
 
@@ -280,30 +299,29 @@ pub trait AgentPort: Send + Sync {
         Err(crate::ImError::Unsupported)
     }
 
-    /// Pin the call's model without changing the operator's defaults.
-    async fn create_call_session(
-        &self,
-        title: &str,
-        project: &Path,
-        _model: Option<&str>,
-    ) -> ImResult<SessionSummary> {
-        self.create_session(Some(title), Some(project)).await
+    /// Select the session and load private phone context before answering.
+    async fn create_call_session(&self, _start: CallStart) -> ImResult<CallSession> {
+        Err(crate::ImError::Unsupported)
     }
 
     /// Dropping the stream cancels generation. Never persist generated text here.
     async fn call_turn(
         &self,
-        _session_id: &str,
+        _call: &CallSession,
         _request: CallRequest,
     ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
         Err(crate::ImError::Unsupported)
     }
 
-    async fn append_call_message(&self, _session_id: &str, _message: CallMessage) -> ImResult<()> {
+    async fn append_call_message(
+        &self,
+        _call: &CallSession,
+        _message: CallMessage,
+    ) -> ImResult<()> {
         Err(crate::ImError::Unsupported)
     }
 
-    async fn call_ended(&self, _session_id: &str, _reason: &str, _seconds: u64) -> ImResult<()> {
+    async fn call_ended(&self, _call: &CallSession, _reason: &str, _seconds: u64) -> ImResult<()> {
         Err(crate::ImError::Unsupported)
     }
 

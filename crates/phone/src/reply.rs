@@ -1,7 +1,7 @@
 use crate::speech::{Playback, Speech};
 use crate::Line;
 use anyhow::bail;
-use deepseek_code_im::agent_port::{AgentPort, AgentTurnEvent, CallRequest};
+use deepseek_code_im::agent_port::{AgentPort, AgentTurnEvent, CallRequest, CallSession};
 use futures::StreamExt;
 use regex::Regex;
 use std::sync::{Arc, LazyLock};
@@ -214,7 +214,7 @@ impl Reply {
         speech: Arc<dyn Speech>,
         lang: &str,
         host: Arc<dyn AgentPort>,
-        session: String,
+        session: Arc<CallSession>,
         request: CallRequest,
     ) -> Self {
         let zh = lang == "zh";

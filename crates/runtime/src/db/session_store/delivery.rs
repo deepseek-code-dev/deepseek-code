@@ -799,7 +799,9 @@ impl SessionDb {
         if interrupted {
             while let Some(record) = self.write_locked("settle interrupted execution", |tx| {
                 tx.2.set(true);
-                crate::db::turn_repo::settle_next(tx.0, tx.1)
+                let record = crate::db::turn_repo::settle_next(tx.0, tx.1)?;
+                tx.flush_phone()?;
+                Ok(record)
             })? {
                 settled.push(record);
             }

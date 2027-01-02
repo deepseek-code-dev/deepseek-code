@@ -764,7 +764,7 @@ impl SessionWrite<'_> {
         );
         self.0.execute("UPDATE deepseek_code_manifest SET updated_at=?1 WHERE singleton=1 AND julianday(updated_at)<julianday(?1)",[ended_at])?;
         self.2.set(true);
-        Ok(())
+        self.flush_phone()
     }
     pub fn settle_interrupted(&self) -> Result<Vec<turn_repo::TurnRecord>> {
         self.2.set(true);
@@ -772,6 +772,7 @@ impl SessionWrite<'_> {
         while let Some(turn) = turn_repo::settle_next(self.0, self.1)? {
             settled.push(turn);
         }
+        self.flush_phone()?;
         Ok(settled)
     }
     pub fn message_content(&self, id: &str, content: &str) -> Result<()> {
