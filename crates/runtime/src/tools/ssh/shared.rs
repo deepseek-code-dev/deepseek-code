@@ -78,6 +78,18 @@ fn socket(base: &Path, profile: &Profile) -> Option<std::path::PathBuf> {
     (text.len() <= MAX_PATH && !text.contains(['%', ' ', '"'])).then_some(path)
 }
 
+/// Closing the file is not enough: a process started at that moment holds a
+/// copy of it, and with it the lock, until it runs its program.
+#[cfg(unix)]
+struct Unlock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg(unix)]
 async fn connect_at(
     ssh: &Path,
@@ -109,6 +121,7 @@ async fn connect_at(
     if lock.try_lock().is_err() {
         return Ok(direct());
     }
+    let _lock = Unlock(lock);
     if socket.exists() {
         if alive().await? {
             return Ok(ready(String::new()));
