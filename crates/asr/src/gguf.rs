@@ -31,10 +31,16 @@ pub(crate) fn open(asset: Asset, dir: &Path, cancel: &AtomicBool) -> Result<Sess
     )
 }
 
-fn run(session: &mut Session, audio: &[f32], lang: &str) -> Result<transcribe_cpp::Transcript> {
+fn run(
+    session: &mut Session,
+    audio: &[f32],
+    lang: &str,
+    context: &str,
+) -> Result<transcribe_cpp::Transcript> {
     let options = RunOptions {
         language: (lang != "auto").then(|| lang.to_owned()),
         timestamps: TimestampKind::Auto,
+        prompt: (!context.is_empty()).then(|| context.to_owned()),
         ..Default::default()
     };
     match session.run(audio, &options) {
@@ -63,7 +69,7 @@ pub(crate) fn transcribe(
 ) -> Result<Transcript> {
     let mut session = open(asset, dir, cancel)?;
     session.set_cancel_token(token);
-    let result = run(&mut session, audio, lang)?;
+    let result = run(&mut session, audio, lang, "")?;
     Ok(Transcript {
         text: result.text.trim().to_owned(),
         segments: result
@@ -106,6 +112,11 @@ impl CallLanguage {
         } else {
             "auto"
         }
+    }
+
+    /// What a short turn of this person is in, if that is beyond doubt.
+    pub(crate) fn known(&self) -> Option<&'static str> {
+        Some(self.hint(None, 0)).filter(|&lang| lang != "auto")
     }
 
     /// Learns from a recognizer that cannot be told the language, unless it
@@ -166,6 +177,23 @@ impl CallLanguage {
 pub(crate) struct Finisher {
     session: Mutex<Session>,
     pub(super) qwen: bool,
+    /// The small model repeats the context more often than it uses it.
+    pub(super) reads_context: bool,
+}
+
+/// Without clear speech the model recites its context.
+fn recites(text: &str, context: &str) -> bool {
+    const RUN: usize = 24;
+    let plain = |s: &str| -> String {
+        let letters = s.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let (text, context) = (plain(text), plain(context));
+    let starts = text.char_indices().map(|(at, _)| &text[at..]);
+    starts.take_while(|rest| rest.len() >= RUN).any(|rest| {
+        let end = (RUN..).find(|&at| rest.is_char_boundary(at));
+        end.is_some_and(|end| context.contains(&rest[..end]))
+    })
 }
 
 // VAD leaves little before the first consonant. Give English turns a quiet
@@ -192,19 +220,22 @@ impl Finisher {
         let this = Self {
             session: Mutex::new(session),
             qwen,
+            reads_context: asset == QWEN_LARGE,
         };
         // The first run sets up buffers; do it before anyone waits for it.
-        let _ = this.text(&[0.; RATE], "en", None, &Mutex::default());
+        let _ = this.text(&[0.; RATE], "en", None, &Mutex::default(), "");
         Ok(Some(this))
     }
 
-    /// The words of one turn, empty when there are none.
+    /// The words of one turn, empty when there are none. `context` is what the
+    /// person may be answering.
     pub fn text(
         &self,
         audio: &[f32],
         lang: &str,
         onset: Option<&str>,
         history: &Mutex<CallLanguage>,
+        context: &str,
     ) -> Result<String> {
         // Padding all turns also changes Chinese homophones after a switch.
         let english = lang == "en" || (lang == "auto" && onset == Some("en"));
@@ -220,7 +251,15 @@ impl Finisher {
             lang
         };
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let mut result = run(&mut session, &padded, hint);
+        let context = if self.reads_context && hint != "auto" {
+            context
+        } else {
+            ""
+        };
+        let mut result = run(&mut session, &padded, hint, context);
+        if result.as_ref().is_ok_and(|r| recites(&r.text, context)) {
+            result = run(&mut session, &padded, hint, "");
+        }
         // Accented words can pass for a language nobody in the call speaks.
         // Only Chinese and English are supported, so decide between those.
         let other = |r: &transcribe_cpp::Transcript| {
@@ -229,7 +268,7 @@ impl Finisher {
         if hint == "auto" && auto && result.as_ref().is_ok_and(other) {
             let known = if onset == Some("en") { "en" } else { "zh" };
             hint = known;
-            result = run(&mut session, &padded, known);
+            result = run(&mut session, &padded, known, "");
         }
         if auto {
             let spoken = result.as_ref().ok().filter(|r| !r.text.trim().is_empty());
@@ -302,6 +341,28 @@ mod tests {
         assert!(person.accept("我们换成中文说吧。", "auto", None, long));
         assert!(!person.accept("Hello.", "zh", None, long));
         assert!(person.accept("", "zh", None, long));
+    }
+
+    #[test]
+    fn a_recited_context_is_noticed() {
+        let question = "Got it, you're looking for noodles. What area should I search in? Honolulu";
+        assert!(recites(
+            "Honolulu. Got it, you're looking for noodles. What area should",
+            question
+        ));
+        assert!(recites(
+            "请问您想在哪个城市找面馆",
+            "好的，请问您想在哪个城市找面馆？"
+        ));
+        for text in [
+            "Honolulu.",
+            "I'm looking for noodles in Honolulu.",
+            "",
+            "面馆",
+        ] {
+            assert!(!recites(text, question), "{text}");
+        }
+        assert!(!recites("Anything at all that was said", ""));
     }
 
     #[test]

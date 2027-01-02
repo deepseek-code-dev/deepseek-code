@@ -778,6 +778,9 @@ impl CallSession {
                     "asker":said.asker,"question":said.question,"interrupted":said.interrupted,
                     "waited_ms":said.waited_ms,"speech_ms":said.played.speech_ms,"gaps_ms":said.played.gaps_ms}}))?;
                 self.answers += 1;
+                if let Some(engine) = &self.engine {
+                    engine.said(&said.text);
+                }
                 let mut text = said.text;
                 if said.interrupted {
                     text.push_str(t(" (interrupted)", "（被打断）"));

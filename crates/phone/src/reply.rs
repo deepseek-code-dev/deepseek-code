@@ -2,7 +2,7 @@ use crate::speech::{Playback, Speech};
 use crate::Line;
 use deepseek_code_im::agent_port::{AgentPort, CallRequest, CallSession};
 pub use deepseek_code_im::calls::reply::greeting;
-use deepseek_code_im::calls::reply::{apology, generate};
+use deepseek_code_im::calls::reply::{apology, generate, Pieces};
 use std::sync::Arc;
 use tokio::{
     sync::mpsc,
@@ -104,9 +104,17 @@ impl Reply {
         let (reply, text, tx) = Self::start(speech, lang.to_owned());
         let cancel = reply.model.clone();
         tokio::spawn(async move {
-            let generate = generate(host.as_ref(), &session, request, zh, false, &text, || {
-                let _ = tx.try_send(Playback::Token);
-            });
+            let generate = generate(
+                host.as_ref(),
+                &session,
+                request,
+                zh,
+                Pieces::default(),
+                &text,
+                || {
+                    let _ = tx.try_send(Playback::Token);
+                },
+            );
             tokio::select! {
                 _=cancel.cancelled()=>(),
                 r=timeout(Duration::from_secs(30),generate)=>if !matches!(r,Ok(Ok(()))) {

@@ -60,6 +60,11 @@ impl DeepSeek {
         (self.key)().is_some()
     }
 
+    /// Connects ahead of the next request, which otherwise waits for that.
+    pub async fn connect(&self) {
+        let _ = timeout(WAIT, self.http.head(&self.base).send()).await;
+    }
+
     async fn send(&self, request: RequestBuilder) -> anyhow::Result<Response> {
         let key = (self.key)().context("no DeepSeek API key")?;
         let response = timeout(WAIT, request.bearer_auth(key).send())

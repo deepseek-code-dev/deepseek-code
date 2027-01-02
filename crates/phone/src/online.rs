@@ -2,10 +2,14 @@
 use crate::speech::{self, output_len, play, Framer, Local, Paced};
 use anyhow::{ensure, Result};
 use async_trait::async_trait;
+use deepseek_code_im::calls::reply::{plain, Pieces, NOTICES};
 use deepseek_code_im::calls::{CallVoice, DeepSeek, Voice, VoiceEngine};
 use deepseek_code_im::i18n::t;
-use futures::StreamExt;
-use std::{collections::VecDeque, sync::Arc};
+use futures::{stream, StreamExt, TryStreamExt};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -19,15 +23,66 @@ pub fn all_voices() -> Vec<&'static str> {
     speech::VOICES.into_iter().chain(VOICES).collect()
 }
 
+/// The service needs a second for any sentence. These are made when a call
+/// begins, so that an answer can start with one of them without that wait.
+const OPENERS: [&str; 24] = [
+    "Sure",
+    "Okay",
+    "Yes",
+    "No",
+    "Well",
+    "Right",
+    "Got it",
+    "Hi",
+    "Thanks",
+    "Sorry",
+    "Hmm",
+    "Good question",
+    "Goodbye",
+    "Let me see",
+    "好的",
+    "是的",
+    "不是",
+    "嗯",
+    "明白了",
+    "你好",
+    "谢谢",
+    "抱歉",
+    "再见",
+    "我想想",
+];
+
+/// Speech by [`plain`] text.
+type Phrases = HashMap<String, Vec<Vec<i16>>>;
+type Prepared = Arc<OnceLock<Phrases>>;
+
 /// The voices of this computer and DeepSeek's.
 pub struct Voices {
     local: Local,
     service: Arc<DeepSeek>,
+    /// By voice and percent of its speed.
+    prepared: Mutex<HashMap<(String, u32), Prepared>>,
 }
 
 impl Voices {
     pub fn new(local: Local, service: Arc<DeepSeek>) -> Self {
-        Self { local, service }
+        Self {
+            local,
+            service,
+            prepared: Mutex::default(),
+        }
+    }
+
+    fn online(&self, voice: &str, speed: f32) -> Online {
+        let key = (voice.to_owned(), (speed * 100.0) as u32);
+        let mut prepared = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+        Online {
+            local: self.local.clone(),
+            service: self.service.clone(),
+            voice: voice.to_owned(),
+            speed,
+            prepared: prepared.entry(key).or_default().clone(),
+        }
     }
 }
 
@@ -47,12 +102,14 @@ impl VoiceEngine for Voices {
                 "没有为此声音配置 DeepSeek API 密钥。",
             ));
         }
-        Ok(Arc::new(Online {
-            local: self.local.clone(),
-            service: self.service.clone(),
-            voice: voice.to_owned(),
-            speed,
-        }))
+        let voice = Arc::new(self.online(voice, speed));
+        let online = voice.clone();
+        tokio::spawn(async move {
+            if let Err(e) = online.prepare().await {
+                eprintln!("[IM Call] could not prepare short phrases: {e}");
+            }
+        });
+        Ok(voice)
     }
 }
 
@@ -61,9 +118,39 @@ struct Online {
     service: Arc<DeepSeek>,
     voice: String,
     speed: f32,
+    prepared: Prepared,
 }
 
 impl Online {
+    /// All or nothing: a phrase that is missing would take longer, not less.
+    async fn prepare(&self) -> Result<()> {
+        if self.prepared.get().is_some() {
+            return Ok(());
+        }
+        let mut phrases: Vec<String> = NOTICES.concat().into_iter().map(str::to_owned).collect();
+        for opener in OPENERS {
+            let end = if opener.is_ascii() { '.' } else { '。' };
+            phrases.push(format!("{opener}{end}"));
+        }
+        let made: Phrases = stream::iter(phrases)
+            .map(|text| async move {
+                let mut framer = Paced::new(self.speed, PAUSE_MS);
+                let mut frames = vec![];
+                let mut parts = self.service.speak(&text, &self.voice).await?;
+                while let Some(part) = parts.next().await {
+                    frames.extend(framer.push(part?));
+                }
+                ensure!(!frames.is_empty(), "no speech");
+                frames.extend(framer.finish());
+                anyhow::Ok((plain(&text), frames))
+            })
+            .buffer_unordered(14)
+            .try_collect()
+            .await?;
+        let _ = self.prepared.set(made);
+        Ok(())
+    }
+
     /// `heard` is set once any of the sentence was handed over.
     async fn stream(
         &self,
@@ -95,8 +182,12 @@ impl Online {
 
 #[async_trait]
 impl Voice for Online {
-    fn whole_sentences(&self) -> bool {
-        true
+    fn pieces(&self) -> Pieces {
+        let ready = self.prepared.get().is_some();
+        Pieces {
+            whole: true,
+            openers: if ready { &OPENERS } else { &[] },
+        }
     }
 
     async fn speak(
@@ -106,6 +197,11 @@ impl Voice for Online {
         output: &mpsc::Sender<Vec<i16>>,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let phrase = self.prepared.get().and_then(|p| p.get(&plain(text)));
+        if let Some(phrase) = phrase {
+            play(&mut phrase.iter().cloned().collect(), output, cancel).await;
+            return Ok(());
+        }
         for _ in 0..2 {
             let mut heard = false;
             let spoken = tokio::select! {
@@ -156,8 +252,8 @@ mod tests {
     async fn speak(answers: Vec<Vec<u8>>) -> (Result<()>, usize) {
         let missing = Local::new("/nonexistent".into());
         let voices = Voices::new(missing, service(answers).await);
-        let voice = voices.open("stella", 1.0).await.unwrap();
-        assert!(voice.whole_sentences());
+        let voice = voices.online("stella", 1.0);
+        assert!(voice.pieces().whole && voice.pieces().openers.is_empty());
         let (output, mut played) = mpsc::channel(500);
         let cancel = CancellationToken::new();
         let result = voice.speak("Hello there.", "en", &output, &cancel).await;
@@ -185,6 +281,30 @@ mod tests {
         assert_eq!(frames, 0);
     }
 
+    #[tokio::test]
+    async fn prepared_phrases_need_no_service() {
+        let all = OPENERS.len() + NOTICES.len() * 2;
+        let answers = vec![answer(24_000, 12_000); all];
+        let voices = Voices::new(Local::new("/nonexistent".into()), service(answers).await);
+        let voice = voices.online("stella", 1.0);
+        voice.prepare().await.unwrap();
+        // A later call in the same voice has them too; another speed does not.
+        let voice = voices.online("stella", 1.0);
+        assert_eq!(voice.pieces().openers, OPENERS);
+        assert!(voices.online("stella", 1.2).pieces().openers.is_empty());
+        let (output, mut played) = mpsc::channel(500);
+        for text in ["Sure,", "好的，", "One moment, please."] {
+            let cancel = CancellationToken::new();
+            voice.speak(text, "en", &output, &cancel).await.unwrap();
+        }
+        drop(output);
+        let mut frames = 0;
+        while played.recv().await.is_some() {
+            frames += 1;
+        }
+        assert!(frames >= 60, "{frames}");
+    }
+
     /// With DCL_TEST_DEEPSEEK_KEY, writes what a call would hear.
     #[tokio::test]
     #[ignore = "uses DeepSeek's paid service"]
@@ -193,16 +313,17 @@ mod tests {
         let key = std::env::var("DCL_TEST_DEEPSEEK_KEY")?;
         let service = Arc::new(DeepSeek::new(move || Some(key.clone())));
         let voices = Voices::new(Local::new("/nonexistent".into()), service);
-        let voice = voices
-            .open("stella", 1.0)
-            .await
-            .map_err(anyhow::Error::msg)?;
+        let voice = Arc::new(voices.online("stella", 1.0));
+        let begun = Instant::now();
+        voice.prepare().await?;
+        println!("{} phrases in {:?}", OPENERS.len() + 4, begun.elapsed());
         for round in 0..3 {
             let (output, mut played) = mpsc::channel(500);
             let voice = voice.clone();
             let asked = Instant::now();
             tokio::spawn(async move {
                 for sentence in [
+                    "Sure,",
                     "You decided to meet on Tuesday.",
                     "The blue table costs forty dollars, and the shop closes at six in the evening.",
                     "Nobody has booked a room yet.",

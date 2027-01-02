@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 use tokio::sync::{mpsc, OnceCell};
@@ -27,6 +27,17 @@ pub struct LocalTranscriber {
     service: Option<Arc<DeepSeek>>,
     /// The setting when the last call began.
     online: AtomicBool,
+    context: Arc<Mutex<String>>,
+}
+
+/// Where this computer is, by its time zone. Names nearby are the ones that
+/// are hardest to recognize.
+fn place() -> String {
+    let zone = iana_time_zone::get_timezone().unwrap_or_default();
+    match zone.rsplit_once('/') {
+        Some((area, city)) if area != "Etc" => city.replace('_', " "),
+        _ => String::new(),
+    }
 }
 
 impl LocalTranscriber {
@@ -37,6 +48,7 @@ impl LocalTranscriber {
             models: OnceCell::new(),
             service: None,
             online: AtomicBool::new(false),
+            context: Arc::default(),
         }
     }
 
@@ -59,6 +71,7 @@ impl Transcriber for LocalTranscriber {
             ));
         }
         self.online.store(service.is_some(), Ordering::SeqCst);
+        self.said("");
         self.models
             .get_or_try_init(|| async {
                 let dir = self.directory.clone();
@@ -72,6 +85,14 @@ impl Transcriber for LocalTranscriber {
             .map(|_| service.is_some())
     }
 
+    fn said(&self, text: &str) {
+        const LONGEST: usize = 300;
+        let skip = text.chars().count().saturating_sub(LONGEST);
+        let text: String = text.chars().skip(skip).collect();
+        let context = format!("{text} {}", place()).trim().to_owned();
+        *self.context.lock().unwrap_or_else(|e| e.into_inner()) = context;
+    }
+
     fn open(&self, speaker: &Speaker) -> ImResult<Box<dyn Transcription>> {
         let models = self.models.get().ok_or(ImError::Unsupported)?.clone();
         let (input, mut audio) = mpsc::channel::<(u64, Vec<i16>)>(QUEUE);
@@ -80,8 +101,10 @@ impl Transcriber for LocalTranscriber {
         let (output, results) = mpsc::channel(64);
         let service = self.service.clone();
         let service = service.filter(|_| self.online.load(Ordering::SeqCst));
+        let runtime = tokio::runtime::Handle::current();
+        let connect = service.clone().map(|service| (service, runtime.clone()));
+        let context = self.context.clone();
         let remote = service.map(|service| -> Remote {
-            let runtime = tokio::runtime::Handle::current();
             Arc::new(move |audio| {
                 let pcm: Vec<_> = audio.iter().map(|s| (s * 32768.) as i16).collect();
                 let text = runtime.block_on(service.recognize(&pcm));
@@ -94,7 +117,8 @@ impl Transcriber for LocalTranscriber {
         let task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let mut session = models
                 .resume(language.as_deref(), history)?
-                .with_remote(remote);
+                .with_remote(remote)
+                .with_context(context);
             let mut text = Utterance::default();
             while let Some((at, samples)) = audio.blocking_recv() {
                 if output.is_closed() {
@@ -103,6 +127,12 @@ impl Transcriber for LocalTranscriber {
                 let pcm: Vec<_> = samples.iter().map(|&s| s as f32 / 32768.).collect();
                 text.origin.get_or_insert(at);
                 let events = session.push(&pcm)?;
+                if let Some((service, runtime)) = &connect {
+                    if events.iter().any(|e| matches!(e, StreamEvent::Speaking)) {
+                        let service = service.clone();
+                        runtime.spawn(async move { service.connect().await });
+                    }
+                }
                 let lines = text.update(events, at + pcm.len() as u64 / 16);
                 if !lines.is_empty() && output.blocking_send(lines).is_err() {
                     return Ok(());
@@ -249,7 +279,8 @@ impl Utterance {
 mod tests {
     use super::*;
 
-    /// DCL_TEST_VOICE is the model directory, DCL_TEST_WAV 16 kHz mono speech.
+    /// DCL_TEST_VOICE is the model directory, DCL_TEST_WAV 16 kHz mono speech,
+    /// and DCL_TEST_SAID what it answers. Plays in real time.
     #[tokio::test]
     #[ignore = "uses DeepSeek's paid service with DCL_TEST_DEEPSEEK_KEY"]
     async fn online_finals_replace_local_ones() {
@@ -265,18 +296,23 @@ mod tests {
             let sent = asr.prepare(wanted).await.unwrap();
             assert_eq!(sent, wanted == Recognition::DeepSeek);
             let mut stream = asr.open(&Speaker::default()).unwrap();
+            asr.said(&std::env::var("DCL_TEST_SAID").unwrap_or_default());
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+            let mut finals = 0;
+            let mut show = |lines: Vec<Segment>, now: u64| {
+                for line in lines.iter().filter(|l| l.phase == Phase::Final) {
+                    finals += 1;
+                    let (end, text) = (line.end_ms, &line.text);
+                    println!("{wanted:?} turn until {end}, text at {now} ms: {text}");
+                }
+            };
             for (i, part) in pcm.chunks(320).enumerate() {
-                stream.push(i as u64 * 20, part).unwrap();
+                tick.tick().await;
+                let now = i as u64 * 20;
+                show(stream.push(now, part).unwrap(), now);
             }
-            let begun = std::time::Instant::now();
-            let lines = stream.finish().await.unwrap();
-            let finals: Vec<_> = lines
-                .iter()
-                .filter(|l| l.phase == Phase::Final)
-                .map(|l| &l.text)
-                .collect();
-            println!("{wanted:?} {:?}: {finals:?}", begun.elapsed());
-            assert!(!finals.is_empty());
+            show(stream.finish().await.unwrap(), pcm.len() as u64 / 16);
+            assert!(finals > 0);
         }
     }
 }

@@ -5,6 +5,7 @@ use anyhow::{ensure, Result};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use tinyasr::{lid, Event, Files, Models, Session, Transcription, Vad, VadState, Word};
 
 pub(super) mod phone;
@@ -17,6 +18,13 @@ const PAUSE: usize = 19 * FRAME;
 // After this much speech without a pause, the next short one ends the turn.
 /// Start writing the final text before it is certain that the turn is over.
 const EARLY: usize = 9 * FRAME;
+/// A few words are written fast, and need no such caution.
+const SHORT_EARLY: usize = 5 * FRAME;
+/// Ask the online service at any pause: its answer is slow but costs nothing
+/// here.
+const ASK: usize = 3 * FRAME;
+/// Speech too short to be understood without knowing what it answers.
+const FEW_WORDS: usize = 42 * FRAME;
 const LONG_TURN: usize = 15 * RATE;
 const SHORT_PAUSE: usize = 6 * FRAME;
 pub(super) const LIVE_PREFIX: usize = 2 * RATE;
@@ -230,6 +238,9 @@ impl TinyAsr {
             speech: Vec::new(),
             draft: String::new(),
             remote: None,
+            context: Arc::default(),
+            voiced: 0,
+            asked: None,
             early: None,
         })
     }
@@ -280,6 +291,11 @@ pub struct TinySession<'a> {
     speech: Vec<f32>,
     draft: String,
     remote: Option<Remote>,
+    context: Arc<Mutex<String>>,
+    /// Samples with a voice in this turn.
+    voiced: usize,
+    /// The service's text if nothing more is said.
+    asked: Option<JoinHandle<Option<String>>>,
     /// The final text if nothing more is said, and what it taught.
     early: Option<(String, CallLanguage)>,
 }
@@ -288,6 +304,27 @@ impl TinySession<'_> {
     pub fn with_remote(mut self, remote: Option<Remote>) -> Self {
         self.remote = remote;
         self
+    }
+
+    /// What was last said to this person; read at the end of each short turn.
+    pub fn with_context(mut self, context: Arc<Mutex<String>>) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Whether these few words are best recognized here, where the context can
+    /// be told. The service guesses at them, often in another language.
+    fn few_words(&self) -> bool {
+        let finisher = self.models.finisher.as_ref();
+        self.voiced < FEW_WORDS
+            && finisher.is_some_and(|f| f.reads_context)
+            && (self.lang != "auto"
+                || self
+                    .history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .known()
+                    .is_some())
     }
 
     /// Whether another model writes the final text of each turn.
@@ -327,10 +364,14 @@ impl TinySession<'_> {
                     output.push(StreamEvent::Speaking);
                 }
                 self.feed(end, &mut output)?;
-                if self.activity.speaking && self.activity.quiet == 0 {
+                if !self.activity.speaking {
+                    self.voiced = 0;
+                } else if self.activity.quiet == 0 {
+                    self.voiced += FRAME;
                     self.early = None;
-                } else if self.activity.speaking && self.activity.quiet == EARLY {
-                    self.early = self.finished();
+                    self.asked = None;
+                } else {
+                    self.prepare();
                 }
             }
         }
@@ -392,8 +433,24 @@ impl TinySession<'_> {
         Ok(())
     }
 
-    /// The finisher's text of the turn so far. Learns nothing yet.
-    fn finished(&self) -> Option<(String, CallLanguage)> {
+    /// Starts on the final text during a pause.
+    fn prepare(&mut self) {
+        let few = self.few_words();
+        let remote = self.remote.as_ref().filter(|_| !few);
+        if let Some(remote) = remote.filter(|_| self.activity.quiet == ASK) {
+            let (remote, speech) = (remote.clone(), self.speech.clone());
+            self.asked = Some(std::thread::spawn(move || remote(&speech)));
+        }
+        let early = if few { SHORT_EARLY } else { EARLY };
+        if self.activity.quiet == early && self.asked.is_none() {
+            self.early = self.finished();
+        }
+    }
+
+    /// The final text of the turn so far. Learns nothing yet.
+    fn finished(&mut self) -> Option<(String, CallLanguage)> {
+        let few = self.few_words();
+        let asked = self.asked.take();
         let finisher = self.models.finisher.as_ref();
         if !self.rewrites() {
             return None;
@@ -409,15 +466,27 @@ impl TinySession<'_> {
         let known = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let learned = Mutex::new(known.clone());
         drop(known);
-        let remote = self.remote.as_ref().and_then(|remote| remote(&self.speech));
+        let remote = match (asked, &self.remote) {
+            (Some(asked), _) => asked.join().ok().flatten(),
+            (None, Some(remote)) if !few => remote(&self.speech),
+            _ => None,
+        };
         let remote = remote.filter(|text| {
             let mut learned = learned.lock().unwrap_or_else(|e| e.into_inner());
             learned.accept(text, self.lang, onset, self.speech.len())
         });
+        let context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        let context = context.clone();
         let text = match (remote, finisher) {
             (Some(text), _) => text,
             (None, Some(finisher)) => finisher
-                .text(&self.speech, self.lang, onset, &learned)
+                .text(
+                    &self.speech,
+                    self.lang,
+                    onset,
+                    &learned,
+                    if few { &context } else { "" },
+                )
                 .unwrap_or_default(),
             (None, None) => String::new(),
         };

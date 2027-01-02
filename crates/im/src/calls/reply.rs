@@ -70,13 +70,28 @@ fn spoken(text: &str, zh: bool) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// How a voice wants the text of an answer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pieces {
+    /// Sentences in one piece, and short ones together. It sounds better, if
+    /// the voice is fast enough.
+    pub whole: bool,
+    /// Words it can say at once. An answer that begins with one is split there.
+    pub openers: &'static [&'static str],
+}
+
+/// Letters only, to compare what is written in different ways.
+pub fn plain(text: &str) -> String {
+    let letters = text.chars().filter(|c| c.is_alphanumeric());
+    letters.flat_map(char::to_lowercase).collect()
+}
+
 #[derive(Default)]
 struct Clauses {
     pending: String,
     code: bool,
     first: bool,
-    /// Keep sentences in one piece, and short ones together.
-    whole: bool,
+    pieces: Pieces,
 }
 
 /// Speech of about two seconds: enough to have the next sentence ready.
@@ -114,9 +129,17 @@ impl Clauses {
                 continue;
             }
             let sentence = period || matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';');
+            let opener = !self.first
+                && matches!(c, ',' | '.' | '!' | '，' | '。' | '！')
+                && self
+                    .pieces
+                    .openers
+                    .iter()
+                    .any(|o| plain(o) == plain(&self.pending));
             if c == '\n'
-                || (sentence && (!self.whole || width(&self.pending) >= SENTENCE))
-                || (!self.whole
+                || opener
+                || (sentence && (!self.pieces.whole || width(&self.pending) >= SENTENCE))
+                || (!self.pieces.whole
                     && !self.first
                     && matches!(c, ',' | '，')
                     && self.pending.chars().count() >= 5)
@@ -138,6 +161,11 @@ pub fn greeting(text: &str, zh: bool) -> String {
         .join(if zh { "" } else { " " })
 }
 
+/// Said while a tool runs: first, and again.
+pub const NOTICES: [[&str; 2]; 2] = [
+    ["One moment, please.", "请稍等。"],
+    ["Still looking.", "还在查，请稍等。"],
+];
 /// Silence after a notice before the next one.
 const AGAIN: Duration = Duration::from_secs(8);
 const MAX_NOTICES: usize = 3;
@@ -149,13 +177,13 @@ pub async fn generate(
     session: &CallSession,
     request: CallRequest,
     zh: bool,
-    whole: bool,
+    pieces: Pieces,
     text: &mpsc::Sender<String>,
     mut token: impl FnMut() + Send,
 ) -> anyhow::Result<()> {
     let mut stream = host.call_turn(session, request).await?;
     let mut clauses = Clauses {
-        whole,
+        pieces,
         ..Default::default()
     };
     let mut first = true;
@@ -166,12 +194,7 @@ pub async fn generate(
         let event = tokio::select! {
             e = stream.next() => e,
             _ = async { if let Some(at) = waiting { sleep_until(at).await } }, if waiting.is_some() => {
-                let notice = match (announced, zh) {
-                    (0, true) => "请稍等。",
-                    (0, false) => "One moment, please.",
-                    (_, true) => "还在查，请稍等。",
-                    (_, false) => "Still looking.",
-                };
+                let notice = NOTICES[usize::from(announced > 0)][usize::from(zh)];
                 text.send(notice.into()).await?;
                 announced += 1;
                 waiting = (announced < MAX_NOTICES).then(|| Instant::now() + AGAIN);
@@ -229,7 +252,10 @@ mod tests {
     #[test]
     fn whole_sentences_are_not_cut_at_commas() {
         let mut c = Clauses {
-            whole: true,
+            pieces: Pieces {
+                whole: true,
+                openers: &["Sure", "好的"],
+            },
             ..Default::default()
         };
         assert!(c.push("Yes. Well, it opens at ten", false).is_empty());
@@ -239,6 +265,24 @@ mod tests {
         );
         assert_eq!(c.push("\n", false), ["Then"]);
         assert_eq!(c.push("好的，今天下午会下雨。", true).len(), 1);
+    }
+
+    #[test]
+    fn an_opener_is_spoken_at_once_but_only_in_front() {
+        let pieces = Pieces {
+            whole: true,
+            openers: &["Sure", "Got it", "好的"],
+        };
+        let clauses = || Clauses {
+            pieces,
+            ..Default::default()
+        };
+        let mut c = clauses();
+        assert!(c.push("Got", false).is_empty());
+        assert_eq!(c.push(" it, noodles in town. Sure, I", false), ["Got it,"]);
+        assert_eq!(c.push("\n", false), ["noodles in town. Sure, I"]);
+        assert_eq!(clauses().push("好的，我来查。", true), ["好的，"]);
+        assert!(clauses().push("Surely, that is so", false).is_empty());
     }
 
     #[test]

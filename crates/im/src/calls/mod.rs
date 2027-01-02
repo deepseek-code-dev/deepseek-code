@@ -203,6 +203,8 @@ pub trait Transcriber: Send + Sync {
     async fn prepare(&self, _wanted: Recognition) -> Result<bool, &'static str> {
         Ok(false)
     }
+    /// What the assistant just said aloud, which the next words may answer.
+    fn said(&self, _text: &str) {}
     /// A person gets a new stream after every pause, with the same `speaker`.
     fn open(&self, speaker: &Speaker) -> ImResult<Box<dyn Transcription>>;
 }
