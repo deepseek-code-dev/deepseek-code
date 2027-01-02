@@ -241,7 +241,7 @@ impl Listener for Detect {
 struct Voice(Arc<Fake>);
 #[async_trait]
 impl Factory for Voice {
-    async fn prepare(&self) -> Result<Arc<dyn Speech>> {
+    async fn prepare(&self, _: &Line) -> Result<Arc<dyn Speech>> {
         if self.0.blocked.load(Ordering::SeqCst) {
             self.0.gate.notified().await;
         }
@@ -253,7 +253,7 @@ impl Speech for Voice {
     fn listener(&self) -> Box<dyn Listener> {
         Box::new(Detect::default())
     }
-    async fn recognize(&self, audio: Vec<f32>, _: &str) -> Result<String> {
+    async fn recognize(&self, audio: Vec<f32>, _: &str, _: &str) -> Result<String> {
         if audio == [0.] {
             return Ok("Stale draft".into());
         }
@@ -354,6 +354,8 @@ impl Peer {
             outbound: true,
             record: recover,
             language: "en".into(),
+            voice: None,
+            recognition: Default::default(),
             notice: String::new(),
             max_seconds,
             silence_seconds: 15,

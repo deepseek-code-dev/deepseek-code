@@ -102,6 +102,23 @@ fn speech_services(paths: &RuntimePaths) -> [(Recognition, Arc<dyn SpeechService
     ]
 }
 
+/// Checks that these settings have the API key they need.
+pub(crate) fn chosen_speech(paths: &RuntimePaths, voice: Option<&str>, recognition: Option<&str>) -> Result<Option<Recognition>> {
+    let recognition = recognition.map(|name| match name {
+        "deepseek" => Recognition::DeepSeek,
+        "openai" => Recognition::OpenAi,
+        _ => Recognition::Local,
+    });
+    for (setting, service) in speech_services(paths) {
+        let chosen = recognition == Some(setting) || voice.is_some_and(|v| service.voices().contains(&v));
+        if chosen && !service.ready() {
+            let name = service.name();
+            bail!("{name}'s speech services need an enabled provider for api.{}.com with an API key.", name.to_lowercase());
+        }
+    }
+    Ok(recognition)
+}
+
 fn provider_key(paths: &RuntimePaths, service: &'static str) -> impl Fn() -> Option<String> + Send + Sync + 'static {
     let paths = paths.clone();
     move || {
@@ -364,19 +381,7 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             if let Some(model) = model {
                 known_model(paths, model)?;
             }
-            let recognition = recognition.as_deref().map(|name| match name {
-                "deepseek" => Recognition::DeepSeek,
-                "openai" => Recognition::OpenAi,
-                _ => Recognition::Local,
-            });
-            for (setting, service) in speech_services(paths) {
-                let chosen = recognition == Some(setting)
-                    || voice.as_deref().is_some_and(|v| service.voices().contains(&v));
-                if chosen && !service.ready() {
-                    let name = service.name();
-                    bail!("{name}'s speech services need an enabled provider for api.{}.com with an API key.", name.to_lowercase());
-                }
-            }
+            let recognition = chosen_speech(paths, voice.as_deref(), recognition.as_deref())?;
             let changed = recognition.is_some() || voice.is_some() || speed.is_some() || model.is_some() || *session_model;
             let voice = if changed || *off || *on || *default_name || !names.is_empty() {
                 state
@@ -1218,7 +1223,10 @@ async fn run_daemon(
     hub.set_call_transcriber(Arc::new(transcriber));
     // One speech worker for the telephone and for calls in chat channels.
     let speech = deepseek_code_phone::speech::Local::new(paths.layout().resources_dir("voice"));
-    hub.set_call_voice(Arc::new(deepseek_code_phone::online::Voices::new(speech.clone(), services.map(|(_, s)| s).into())));
+    let voices = services.iter().map(|(_, s)| s.clone()).collect();
+    let voices = Arc::new(deepseek_code_phone::online::Voices::new(speech.clone(), voices));
+    hub.set_call_voice(voices.clone());
+    let speech = deepseek_code_phone::Chosen::new(speech, voices, services.into());
     hub.register_channel(Arc::new(WeChatChannel::new(state.clone(), media_dir.clone())?)).await;
     hub.register_channel(Arc::new(FeishuChannel::feishu(state.clone())?.with_long_connection())).await;
     hub.register_channel(Arc::new(FeishuChannel::lark(state.clone())?.with_long_connection())).await;
@@ -1252,7 +1260,7 @@ async fn run_daemon(
     state.sync_accounts_from_disk().await?;
 
     let phones = deepseek_code_phone::daemon::Daemon::start(
-        state.clone(), port.clone(), im_dir.to_owned(), speech,
+        state.clone(), port.clone(), im_dir.to_owned(), Arc::new(speech),
     );
 
     // Start the MCP servers now, so the first question does not wait for them.

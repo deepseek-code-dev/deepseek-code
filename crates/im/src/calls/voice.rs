@@ -78,6 +78,17 @@ pub enum Recognition {
     OpenAi,
 }
 
+impl Recognition {
+    /// Who receives the speech.
+    pub fn company(self) -> Option<&'static str> {
+        match self {
+            Self::Local => None,
+            Self::DeepSeek => Some("DeepSeek"),
+            Self::OpenAi => Some("OpenAI"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CallVoice {
@@ -531,21 +542,8 @@ impl Assistant {
             ),
         });
         let pieces = self.voice.pieces();
-        // Words that can be heard at once, while the rest is being spoken.
-        let openers: Vec<_> = pieces
-            .openers
-            .iter()
-            .filter(|o| o.is_ascii() != zh)
-            .map(|o| format!("\"{o}\""))
-            .collect();
-        let begin = if openers.is_empty() {
-            "start with the answer itself".to_owned()
-        } else {
-            format!(
-                "begin with the one of these that fits best, then a comma and the answer, and vary them: {}",
-                openers.join(" ")
-            )
-        };
+        let begin = pieces.beginning(zh);
+        let begin = begin.unwrap_or_else(|| "start with the answer itself".to_owned());
         let request = CallRequest {
             system: format!(
                 "You are an AI assistant in a group voice call. Someone is talking to you, and everyone in the call hears your answer. \

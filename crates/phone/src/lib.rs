@@ -1,6 +1,8 @@
 //! Phone lines are independent endpoints. A call owns a media connection and
 //! a per-call context in a host session; no protocol credentials cross that boundary.
 mod call;
+mod chosen;
+pub use chosen::Chosen;
 pub mod daemon;
 pub mod online;
 mod pace;
@@ -14,6 +16,7 @@ pub mod sip;
 pub mod speech;
 
 use anyhow::{ensure, Result};
+use deepseek_code_im::calls::Recognition;
 pub use deepseek_code_im::phone::number;
 pub use ipnet::Ipv4Net as MediaNetwork;
 use serde::{Deserialize, Serialize};
@@ -65,6 +68,11 @@ pub struct Line {
     pub outbound: bool,
     pub record: bool,
     pub language: String,
+    /// Another voice than [`speech::PHONE_VOICE`].
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub recognition: Recognition,
     pub notice: String,
     pub max_seconds: u32,
     pub silence_seconds: u32,
@@ -137,6 +145,12 @@ impl Line {
                 && self.notice.len() <= 512
                 && !self.notice.chars().any(char::is_control),
             "invalid speech settings"
+        );
+        ensure!(
+            self.voice
+                .as_deref()
+                .is_none_or(|v| online::all_voices().contains(&v)),
+            "unknown voice"
         );
         ensure!(
             (1..=3600).contains(&self.max_seconds) && (1..=300).contains(&self.silence_seconds),

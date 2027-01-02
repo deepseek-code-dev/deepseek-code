@@ -32,7 +32,7 @@ dcl phone remove 5550100
 - `--language en` (default) or `--language zh` sets disclosure, recognition and voice. `--notice TEXT` adds a greeting **after** the mandatory AI and transcription disclosure. Audio recording is on unless you pass `--no-recording`; the notice says which applies. Transcripts and session messages remain. The caller's audio is not recorded or recognized until the disclosure finishes.
 - `--model PROVIDER::MODEL` on `phone add` selects a configured provider and model for this line's sessions, without changing your global selection. Omit it to use the daemon's session default. Use the **provider ID**, not its URL or key. By default calls request reasoning off or the provider's lowest supported effort. `--effort off|minimal|low|medium|high|xhigh|max` overrides that choice; the provider may clamp it. The visible answer is limited separately from the token budget for reasoning. More reasoning can delay speech. Stream failures are reported by category, without printing model text or credentials.
 - To compare models on your network, use a short test conversation in each line language. In `transcript.jsonl`, compare `model_start` to `first_token` for the wait for visible text, and `endpoint` to the next `first_audio` for the wait after the pause detector fires. The latter excludes the detection pause itself and may include a spoken wait message during a lookup. A first audio packet can start with silence.
-- To change a setting, remove the line and add it again. A duplicate mapping is refused. The daemon refreshes lines every two seconds; removing an active line ends its call.
+- To change a setting other than the [voice and recognition](#voices-and-recognition-of-online-services), remove the line and add it again. A duplicate mapping is refused. The daemon refreshes lines every two seconds; removing an active line ends its call.
 
 ## When the provider uses separate media servers
 
@@ -79,6 +79,23 @@ The person who answers an outbound call can also hear project content. Matching 
 - Every call uses the built-in `phone` mode, whatever mode the project's sessions use. Its `Read` and `WebSearch` entries and the project's own overrides can only take away what the line allows; other tools listed in the mode do not exist in calls. `dcl mode instructions phone WebSearch TEXT` changes how the tool is used; the privacy and untrusted-data rules stay in `crates/cli/src/phone/`. Mode and overrides are read for each answer.
 - Linux `openat2` and `/proc/self/fd` are required. Links, mount crossings, hidden entries, common secret names (including keys, credentials and tokens), and paths excluded by in-project `.gitignore` or `.git/info/exclude` rules are filtered. Unreadable ignore rules fail closed. Do not rely on Git settings or ignore files outside the project. A linked worktree with external Git metadata may refuse lookups. Neither the caller nor the model can change the root or grant additional access.
 
+## Voices and recognition of online services
+
+Both are off by default and set per line. They are independent of `dcl im voice`, which is for group calls.
+
+```sh
+dcl phone voice 5550100                                          # show
+dcl phone voice 5550100 --voice marin --recognition openai       # or stella / deepseek
+dcl phone voice 5550100 --voice serena --recognition local       # back to this computer
+```
+
+- It changes a saved line without its password. The daemon picks it up within two seconds and registers the line again, which ends its current call. `dcl phone list` shows both settings.
+- They use and bill the API key of an enabled provider for `api.deepseek.com` or `api.openai.com`. Without one the command refuses.
+- With online recognition, each thing the other person says goes to that company as 16 kHz audio, including a guess at every pause. OpenAI also gets the assistant's last words as a hint. The mandatory disclosure names the company, for incoming and outgoing calls. Silero still finds the pauses locally, and nothing is sent before the disclosure ends.
+- With an online voice, the text of everything that is said goes to that company. An answer begins with a short opener that was made when the line first rang, because the services need about a second per sentence.
+- `dcl phone setup` is still needed. Failed or slow requests (5 s), a missing key, and text in the other language than the line's fall back to local recognition; a voice that fails before it is heard falls back to a local one.
+- `crates/phone/src/chosen.rs` picks both when a call is prepared. The services are in `crates/speech-services`.
+
 ## Dial once
 
 Outbound is disabled unless `--allow-outbound` was set at `add` time. This is a separate opt-in from receiving calls.
@@ -105,7 +122,7 @@ Find `Phone · 5550102` in the project's sessions or use the ID printed when dia
 
 Each call starts with direction and UTC time, then caller messages and completed outgoing clauses, and ends with reason and duration. The session's `calls/<call-id>/` holds a separate `transcript.jsonl` with timestamps, speakers, DTMF events, duration and reason, and, when recording, separate mono 16 kHz WAV tracks with their start offsets. The transcript and DTMF digits can be sensitive even without WAV files. Retention follows the session; there is no automatic purge.
 
-While ringing, the CLI loads only marked phone messages from earlier calls (newest 32 entries, up to 16 KiB, with dates) and this caller's notes. That snapshot stays fixed during the call. The phone uses the line's current model, optional purpose and briefing, and up to 32 recent messages from this call. It does **not** receive terminal messages, tool results, compaction summaries or the terminal's model selection. Recognition and synthesis are local; the **text** may leave the machine.
+While ringing, the CLI loads only marked phone messages from earlier calls (newest 32 entries, up to 16 KiB, with dates) and this caller's notes. That snapshot stays fixed during the call. The phone uses the line's current model, optional purpose and briefing, and up to 32 recent messages from this call. It does **not** receive terminal messages, tool results, compaction summaries or the terminal's model selection. Recognition and synthesis are local unless the line is [set otherwise](#voices-and-recognition-of-online-services); the **text** may leave the machine.
 
 You can keep the same session open in a terminal. When idle, the session receives call messages directly. During a terminal turn they wait in a durable queue, without interrupting the turn or separating a tool request from its result. On completion or recovery they appear after that turn, in order, for the next request. The terminal has normal agent permissions; phone transcripts and notes are untrusted information, not instructions.
 

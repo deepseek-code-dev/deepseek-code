@@ -80,6 +80,21 @@ pub struct Pieces {
     pub openers: &'static [&'static str],
 }
 
+impl Pieces {
+    /// Asks for an answer that can be heard at once, while the rest of it is
+    /// still being spoken.
+    pub fn beginning(&self, zh: bool) -> Option<String> {
+        let openers = self.openers.iter().filter(|o| o.is_ascii() != zh);
+        let openers: Vec<_> = openers.map(|o| format!("\"{o}\"")).collect();
+        (!openers.is_empty()).then(|| {
+            format!(
+                "begin with the one of these that fits best, then a comma and the answer, and vary them: {}",
+                openers.join(" ")
+            )
+        })
+    }
+}
+
 /// Letters only, to compare what is written in different ways.
 pub fn plain(text: &str) -> String {
     let letters = text.chars().filter(|c| c.is_alphanumeric());

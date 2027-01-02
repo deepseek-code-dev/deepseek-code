@@ -9,6 +9,7 @@ description = "Speech recognition and synthesis by DeepSeek and OpenAI, for spok
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
+deepseek-code-foundation = { path = "../foundation" }
 futures = "0.3"
 reqwest = { version = "0.12", features = ["json", "multipart", "stream", "rustls-tls"], default-features = false }
 serde = { version = "1", features = ["derive"] }

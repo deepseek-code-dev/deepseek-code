@@ -11,13 +11,21 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub fn disclosure(line: &Line) -> String {
-    match (line.language.as_str(), line.record) {
+    let mut text = match (line.language.as_str(), line.record) {
         ("zh", true) => "您好，我是人工智能助手。本次通话将录音并转写。",
         ("zh", false) => "您好，我是人工智能助手。本次通话将转写，不录音。",
         (_, true) => "Hello, I'm an AI assistant. This call is recorded and transcribed.",
         (_, false) => "Hello, I'm an AI assistant. This call is transcribed, but not recorded.",
     }
-    .to_owned()
+    .to_owned();
+    if let Some(company) = line.recognition.company() {
+        text.push_str(&if line.language == "zh" {
+            format!("您的语音会发送给 {company} 转写。")
+        } else {
+            format!(" Your speech is sent to {company} for transcription.")
+        });
+    }
+    text
 }
 
 pub fn goodbye(text: &str) -> bool {
@@ -99,22 +107,15 @@ impl Reply {
         host: Arc<dyn AgentPort>,
         session: Arc<CallSession>,
         request: CallRequest,
+        pieces: Pieces,
     ) -> Self {
         let zh = lang == "zh";
         let (reply, text, tx) = Self::start(speech, lang.to_owned());
         let cancel = reply.model.clone();
         tokio::spawn(async move {
-            let generate = generate(
-                host.as_ref(),
-                &session,
-                request,
-                zh,
-                Pieces::default(),
-                &text,
-                || {
-                    let _ = tx.try_send(Playback::Token);
-                },
-            );
+            let generate = generate(host.as_ref(), &session, request, zh, pieces, &text, || {
+                let _ = tx.try_send(Playback::Token);
+            });
             tokio::select! {
                 _=cancel.cancelled()=>(),
                 r=timeout(Duration::from_secs(30),generate)=>if !matches!(r,Ok(Ok(()))) {

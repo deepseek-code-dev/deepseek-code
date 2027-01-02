@@ -1,9 +1,9 @@
-use crate::{pace::Tempo, setup, Frame, SAMPLES};
+use crate::{pace::Tempo, setup, Frame, Line, SAMPLES};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use deepseek_code_asr::{PhoneAsr, PhoneEvent, PhoneSession};
-use deepseek_code_im::calls::{Voice, VoiceEngine, VOICE_FRAME};
+use deepseek_code_im::calls::{reply::Pieces, Voice, VoiceEngine, VOICE_FRAME};
 use deepseek_code_im::i18n::t;
 use serde_json::{json, Value};
 use std::{
@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 pub const VOICES: [&str; 9] = [
     "aiden", "dylan", "eric", "ono_anna", "ryan", "serena", "sohee", "uncle_fu", "vivian",
 ];
-/// Telephone lines.
-const PHONE_VOICE: &str = "serena";
+/// Telephone lines, unless they are set to another.
+pub const PHONE_VOICE: &str = "serena";
 
 pub trait Listener: Send {
     fn push(&mut self, pcm: &[i16]) -> Result<Option<PhoneEvent>>;
@@ -52,7 +52,12 @@ pub enum Playback {
 #[async_trait]
 pub trait Speech: Send + Sync {
     fn listener(&self) -> Box<dyn Listener>;
-    async fn recognize(&self, audio: Vec<f32>, lang: &str) -> Result<String>;
+    /// `said` is what the speaker was told before.
+    async fn recognize(&self, audio: Vec<f32>, lang: &str, said: &str) -> Result<String>;
+    /// How it wants the text of an answer. Asked when an answer begins.
+    fn pieces(&self) -> Pieces {
+        Pieces::default()
+    }
     async fn speak(
         &self,
         text: &str,
@@ -64,7 +69,7 @@ pub trait Speech: Send + Sync {
 
 #[async_trait]
 pub trait Factory: Send + Sync {
-    async fn prepare(&self) -> Result<Arc<dyn Speech>>;
+    async fn prepare(&self, line: &Line) -> Result<Arc<dyn Speech>>;
 }
 
 #[derive(Clone)]
@@ -134,9 +139,8 @@ impl Local {
     }
 }
 
-#[async_trait]
-impl Factory for Local {
-    async fn prepare(&self) -> Result<Arc<dyn Speech>> {
+impl Local {
+    pub(crate) async fn prepare(&self) -> Result<Arc<dyn Speech>> {
         // Cancelling the ringing call cannot cancel a blocking ASR load. Let
         // it finish under the cache lock instead of starting another copy.
         let local = self.clone();
@@ -238,7 +242,7 @@ impl Speech for Models {
     fn listener(&self) -> Box<dyn Listener> {
         Box::new(self.asr.session())
     }
-    async fn recognize(&self, audio: Vec<f32>, lang: &str) -> Result<String> {
+    async fn recognize(&self, audio: Vec<f32>, lang: &str, _: &str) -> Result<String> {
         let asr = self.asr.clone();
         let lang = lang.to_owned();
         tokio::task::spawn_blocking(move || asr.recognize(&audio, &lang)).await?
@@ -338,11 +342,11 @@ impl Framer for Paced {
 }
 
 /// For telephones, at 8 kHz.
-struct Downsample {
+pub(crate) struct Downsample {
     pcm: Vec<i16>,
 }
 impl Downsample {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             pcm: vec![0; TAPS / 2],
         }

@@ -1,4 +1,4 @@
-//! Voices of online services for group calls. Telephone lines stay local.
+//! Voices of online services.
 use crate::speech::{self, output_len, play, Framer, Local, Paced};
 use anyhow::{ensure, Result};
 use async_trait::async_trait;

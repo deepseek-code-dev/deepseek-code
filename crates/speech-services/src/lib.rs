@@ -1,5 +1,6 @@
 //! Speech services on the internet. What they are given leaves the computer.
 use async_trait::async_trait;
+use deepseek_code_foundation::speech_text::recites;
 use futures::stream::BoxStream;
 use tokio::time::Duration;
 
@@ -49,6 +50,21 @@ pub trait SpeechService: Send + Sync {
     /// The words of one turn of mono 16 kHz speech.
     async fn recognize(&self, pcm: &[i16], hints: &Hints) -> anyhow::Result<String>;
     async fn speak(&self, text: &str, voice: &str) -> anyhow::Result<SpeechStream>;
+}
+
+/// The words of one turn, without the hints that a model repeats instead of
+/// what it could not make out.
+pub async fn recognize(
+    service: &dyn SpeechService,
+    pcm: &[i16],
+    mut hints: Hints,
+) -> anyhow::Result<String> {
+    let text = service.recognize(pcm, &hints).await?;
+    if !recites(&text, &hints.context) {
+        return Ok(text);
+    }
+    hints.context.clear();
+    service.recognize(pcm, &hints).await
 }
 
 fn wav(pcm: &[i16]) -> Vec<u8> {

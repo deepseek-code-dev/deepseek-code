@@ -2,7 +2,7 @@
 use crate::weights::{Asset, QWEN, QWEN_LARGE, WHISPER};
 use crate::{Segment, Transcript, RATE};
 use anyhow::Result;
-use deepseek_code_foundation::speech_text::mostly_chinese;
+use deepseek_code_foundation::speech_text::{mostly_chinese, recites};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, Once};
@@ -181,21 +181,6 @@ pub(crate) struct Finisher {
     pub(super) reads_context: bool,
 }
 
-/// Without clear speech the model recites its context.
-pub fn recites(text: &str, context: &str) -> bool {
-    const RUN: usize = 24;
-    let plain = |s: &str| -> String {
-        let letters = s.chars().filter(|c| c.is_alphanumeric());
-        letters.flat_map(char::to_lowercase).collect()
-    };
-    let (text, context) = (plain(text), plain(context));
-    let starts = text.char_indices().map(|(at, _)| &text[at..]);
-    starts.take_while(|rest| rest.len() >= RUN).any(|rest| {
-        let end = (RUN..).find(|&at| rest.is_char_boundary(at));
-        end.is_some_and(|end| context.contains(&rest[..end]))
-    })
-}
-
 // VAD leaves little before the first consonant. Give English turns a quiet
 // lead-in without waiting for more audio or shifting the speaker's timestamps.
 fn turn_audio(audio: &[f32], lead: usize) -> Vec<f32> {
@@ -342,28 +327,6 @@ mod tests {
         assert!(person.accept("我们换成中文说吧。", "auto", None, long));
         assert!(!person.accept("Hello.", "zh", None, long));
         assert!(person.accept("", "zh", None, long));
-    }
-
-    #[test]
-    fn a_recited_context_is_noticed() {
-        let question = "Got it, you're looking for noodles. What area should I search in? Honolulu";
-        assert!(recites(
-            "Honolulu. Got it, you're looking for noodles. What area should",
-            question
-        ));
-        assert!(recites(
-            "请问您想在哪个城市找面馆",
-            "好的，请问您想在哪个城市找面馆？"
-        ));
-        for text in [
-            "Honolulu.",
-            "I'm looking for noodles in Honolulu.",
-            "",
-            "面馆",
-        ] {
-            assert!(!recites(text, question), "{text}");
-        }
-        assert!(!recites("Anything at all that was said", ""));
     }
 
     #[test]

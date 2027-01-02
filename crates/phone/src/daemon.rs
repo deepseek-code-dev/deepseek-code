@@ -1,7 +1,7 @@
 //! Keeps the configured lines registered and serves the local control channel.
 use crate::{
     sip::{self, Dial, Started},
-    speech::Local,
+    speech::Factory,
     Line, Switch,
 };
 use anyhow::{ensure, Context, Result};
@@ -206,7 +206,7 @@ impl Daemon {
         state: Arc<ImStateStore>,
         agent: Arc<dyn AgentPort>,
         dir: PathBuf,
-        voice: Local,
+        voice: Arc<dyn Factory>,
     ) -> Self {
         let stop = CancellationToken::new();
         let shutdown = stop.clone();
@@ -227,11 +227,11 @@ async fn serve(
     state: Arc<ImStateStore>,
     agent: Arc<dyn AgentPort>,
     dir: PathBuf,
-    voice: Local,
+    voice: Arc<dyn Factory>,
     stop: CancellationToken,
 ) -> Result<()> {
     let _guard = stop.clone().drop_guard();
-    let switch = Arc::new(Switch::new(agent, Arc::new(voice)));
+    let switch = Arc::new(Switch::new(agent, voice));
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let address = Address::path(&dir);
     let addr = Address {

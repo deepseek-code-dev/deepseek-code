@@ -3,8 +3,8 @@ use super::{Phase, Recognition, Segment, Speaker, Transcriber, Transcription};
 use crate::i18n::t;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
-use deepseek_code_asr::{recites, Remote, StreamEvent, TinyAsr};
-use deepseek_code_speech_services::{Hints, SpeechService};
+use deepseek_code_asr::{Remote, StreamEvent, TinyAsr};
+use deepseek_code_speech_services::{recognize, Hints, SpeechService};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -111,16 +111,8 @@ impl Transcriber for LocalTranscriber {
             let text = move |audio: &[f32], language| {
                 let pcm: Vec<_> = audio.iter().map(|s| (s * 32768.) as i16).collect();
                 let context = said.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut hints = Hints { language, context };
-                let text = runtime.block_on(async {
-                    let text = service.recognize(&pcm, &hints).await?;
-                    if !recites(&text, &hints.context) {
-                        return Ok(text);
-                    }
-                    hints.context.clear();
-                    service.recognize(&pcm, &hints).await
-                });
-                let text: anyhow::Result<String> = text;
+                let hints = Hints { language, context };
+                let text = runtime.block_on(recognize(service.as_ref(), &pcm, hints));
                 text.inspect_err(|e| eprintln!("[IM Call] online recognition failed: {e}"))
                     .ok()
             };

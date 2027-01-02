@@ -7,7 +7,9 @@ use deepseek_code_im::{
 };
 use deepseek_code_phone::{
     daemon::{self, Command},
-    number, validate_media_networks, Line, MediaNetwork, Protocol,
+    number,
+    speech::PHONE_VOICE,
+    validate_media_networks, Line, MediaNetwork, Protocol,
 };
 mod model;
 mod notes;
@@ -77,6 +79,21 @@ pub enum Action {
         silence_seconds: u32,
     },
     List,
+    /// Show or change the voice and the speech recognition of a line. Changing them ends its current
+    /// call. Everything stays on this computer unless you choose a company's voice or recognition,
+    /// which costs a little.
+    Voice {
+        number: String,
+        /// serena (default), aiden, dylan, eric, ono_anna, ryan, sohee, uncle_fu or vivian on this
+        /// computer; stella or tide from DeepSeek; marin, cedar, alloy, ash, ballad, coral, echo,
+        /// sage, shimmer or verse from OpenAI. The text of answers is sent to that company.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(deepseek_code_phone::online::all_voices()))]
+        voice: Option<String>,
+        /// Who writes down what the other person says: `local` (default), or `deepseek` or `openai`,
+        /// which sends their speech to that company. They are told when the call begins.
+        #[arg(long, value_parser = ["local", "deepseek", "openai"])]
+        recognition: Option<String>,
+    },
     Remove {
         number: String,
     },
@@ -143,6 +160,17 @@ fn sharing(
         "--share-project requires --allow-caller, --allow-outbound or --accept-anyone"
     );
     Ok(enable || (supported && restricted && !anyone && !disable))
+}
+
+fn speech(line: &Line) -> String {
+    format!(
+        "voice {} · transcribed {}",
+        line.voice.as_deref().unwrap_or(PHONE_VOICE),
+        match line.recognition.company() {
+            Some(company) => format!("by {company}"),
+            None => "on this computer".to_owned(),
+        }
+    )
 }
 
 pub async fn run(
@@ -249,6 +277,8 @@ pub async fn run(
                 outbound: *allow_outbound,
                 record: !*no_recording,
                 language: language.clone(),
+                voice: None,
+                recognition: Default::default(),
                 notice: notice.clone(),
                 max_seconds: *max_seconds,
                 silence_seconds: *silence_seconds,
@@ -277,6 +307,35 @@ pub async fn run(
             );
             println!("Added {number}. Use dcl im run to receive calls.");
         }
+        Action::Voice {
+            number,
+            voice,
+            recognition,
+        } => {
+            let recognition =
+                crate::im_commands::chosen_speech(paths, voice.as_deref(), recognition.as_deref())?;
+            let line = state
+                .update(|s| -> Result<Line> {
+                    let account = s
+                        .accounts
+                        .get_mut(&ImStateStore::account_key("phone", number))
+                        .context("unknown line")?;
+                    let mut line: Line = serde_json::from_value(account.data.clone())?;
+                    if let Some(voice) = voice {
+                        line.voice = (voice != PHONE_VOICE).then(|| voice.clone());
+                    }
+                    if let Some(recognition) = recognition {
+                        line.recognition = recognition;
+                    }
+                    if voice.is_some() || recognition.is_some() {
+                        account.data = serde_json::to_value(&line)?;
+                        account.updated_at = chrono::Utc::now();
+                    }
+                    Ok(line)
+                })
+                .await??;
+            println!("{number}: {}", speech(&line));
+        }
         Action::List => {
             let online = daemon::request(&dir, Command::Status)
                 .await
@@ -297,7 +356,7 @@ pub async fn run(
                     media.push_str(&format!(", {net}"));
                 }
                 println!(
-                    "{} → {} · {} · {} · outbound {} · project reading {} · web search {} · media: {media}",
+                    "{} → {} · {} · {} · outbound {} · project reading {} · web search {} · {} · media: {media}",
                     line.number,
                     line.project.display(),
                     line.protocol.name(),
@@ -308,7 +367,8 @@ pub async fn run(
                     } else {
                         "disabled"
                     },
-                    if line.web_search { "enabled" } else { "disabled" }
+                    if line.web_search { "enabled" } else { "disabled" },
+                    speech(&line)
                 );
             }
         }
@@ -766,6 +826,85 @@ mod tests {
         assert!(
             bounded.len() <= 16384 && bounded.contains("large 11") && !bounded.contains("large 0")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_line_changes_its_voice_but_not_without_an_api_key() -> Result<()> {
+        use deepseek_code_im::calls::Recognition;
+        let (tmp, paths) = fixture()?;
+        let dir = crate::im_commands::resolve_im_dir(&paths);
+        std::fs::create_dir_all(&dir)?;
+        // As an earlier version saved it.
+        let data = serde_json::json!({
+            "number": "5550100", "project": tmp.path().join("project"), "server": "pbx.invalid",
+            "port": 5061, "protocol": "tls", "username": "desk", "password": "fixture",
+            "callers": [], "anyone": false, "outbound": true, "record": true, "language": "en",
+            "notice": "", "max_seconds": 900, "silence_seconds": 45
+        });
+        let saved = || async {
+            let state = ImStateStore::open(dir.join("state.json"))?;
+            let account = state.get_account("phone", "5550100").await.unwrap();
+            let line: Line = serde_json::from_value(account.data)?;
+            line.validate()?;
+            anyhow::Ok((line, account.updated_at))
+        };
+        let record = AccountRecord {
+            channel_id: "phone".into(),
+            account_id: "5550100".into(),
+            display_name: None,
+            data,
+            updated_at: chrono::Utc::now(),
+        };
+        ImStateStore::open(dir.join("state.json"))?
+            .update(|s| {
+                let key = ImStateStore::account_key("phone", "5550100");
+                s.accounts.insert(key, record)
+            })
+            .await?;
+        let change = |number: &str, voice: Option<&str>, recognition: Option<&str>| Action::Voice {
+            number: number.into(),
+            voice: voice.map(str::to_owned),
+            recognition: recognition.map(str::to_owned),
+        };
+        let (line, first) = saved().await?;
+        assert!(line.voice.is_none() && line.recognition == Recognition::Local);
+        for refused in [
+            change("5550100", Some("marin"), None),
+            change("5550100", None, Some("deepseek")),
+            change("5550101", Some("vivian"), None),
+        ] {
+            assert!(run(&paths, &refused, None, None).await.is_err());
+        }
+        run(&paths, &change("5550100", None, None), None, None).await?;
+        assert_eq!(saved().await?.1, first);
+
+        let config = serde_json::json!({"providers":[{"id":"speech","name":"Speech","base_url":"https://api.openai.com/v1",
+            "api_key":"fixture-only","provider_type":"openai","enabled":true,"is_default":false,
+            "models":[],"settings":{},"supports_web_search":false}]});
+        let file = paths.layout().config_file("config.json");
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(file, config.to_string())?;
+        run(
+            &paths,
+            &change("5550100", Some("marin"), Some("openai")),
+            None,
+            None,
+        )
+        .await?;
+        let (line, second) = saved().await?;
+        assert_eq!(line.voice.as_deref(), Some("marin"));
+        assert!(line.recognition == Recognition::OpenAi && line.password == "fixture");
+        assert!(second > first);
+        run(
+            &paths,
+            &change("5550100", Some("serena"), Some("local")),
+            None,
+            None,
+        )
+        .await?;
+        let (line, _) = saved().await?;
+        assert!(line.voice.is_none() && line.recognition == Recognition::Local);
         Ok(())
     }
 

@@ -4,7 +4,7 @@ mod tiny;
 mod weights;
 
 use anyhow::{ensure, Result};
-pub use gguf::{recites, CallLanguage};
+pub use gguf::CallLanguage;
 use serde::Deserialize;
 use std::io::Cursor;
 use std::path::Path;
