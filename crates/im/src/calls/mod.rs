@@ -1,7 +1,9 @@
 //! Media adapters terminate the platform protocol here. Only the session knows
 //! about recording, time limits, recognition and posting to a text conversation.
 mod audio;
+mod command;
 pub use audio::Doubler;
+pub(crate) use command::Command;
 #[cfg(feature = "local-asr")]
 mod local;
 #[cfg(feature = "local-asr")]
@@ -194,7 +196,20 @@ pub trait Transcriber: Send + Sync {
     async fn prepare(&self) -> Result<(), &'static str> {
         Ok(())
     }
-    fn open(&self) -> ImResult<Box<dyn Transcription>>;
+    /// A person gets a new stream after every pause, with the same `speaker`.
+    fn open(&self, speaker: &Speaker) -> ImResult<Box<dyn Transcription>>;
+}
+
+/// What a transcriber wants to remember about one person during a call.
+#[derive(Clone, Default)]
+pub struct Speaker(Arc<std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>>);
+
+impl Speaker {
+    /// The same value for every stream. Each transcriber uses one type.
+    pub fn memory<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
+        let memory = self.0.get_or_init(|| Arc::new(T::default()));
+        memory.clone().downcast().unwrap_or_default()
+    }
 }
 
 #[async_trait]

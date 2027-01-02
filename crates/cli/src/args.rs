@@ -650,7 +650,7 @@ pub enum Commands {
     /// Use `local` to install offline speech recognition, or a remote URL.
     VoiceConfig {
         endpoint: String,
-        /// Local: tinyasr (~75 MB), whisper (~190 MB) or qwen3-asr (~925 MB, most accurate). Remote: provider model (default whisper-1).
+        /// Local: tinyasr (~75 MB), whisper (~190 MB) qwen3-asr (~925 MB) or qwen3-asr-1.7b (~1.6 GB, most accurate). Remote: provider model (default whisper-1).
         #[arg(long)]
         model: Option<String>,
         #[arg(long, default_value = "VOICE_API_KEY")]
@@ -1508,7 +1508,7 @@ mod tests {
     #[test]
     fn voice_config_distinguishes_an_omitted_model_from_an_explicit_switch() {
         use clap::Parser;
-        for model in [None, Some("tinyasr"), Some("whisper"), Some("qwen3-asr")] {
+        for model in [None, Some("tinyasr"), Some("whisper"), Some("qwen3-asr"), Some("qwen3-asr-1.7b")] {
             let mut args = vec!["dcl", "voice-config", "local", "--language", "zh"];
             if let Some(name) = model {
                 args.extend(["--model", name]);

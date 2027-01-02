@@ -103,16 +103,16 @@ impl Threads {
         // Removing an inline mention must not manufacture a call command
         // (e.g. `jo<@id>in`). Require one leading mention. Phones write `Join`.
         if group {
-            if let Some(command) = ["join", "leave"].into_iter().find(|c| text.eq_ignore_ascii_case(c)) {
+            if let Some(command) = crate::calls::Command::parse(&text) {
                 let content = content.trim();
                 if !mentions
                     .iter()
                     .filter_map(|mention| content.strip_prefix(mention.as_str()))
-                    .any(|rest| rest.trim().eq_ignore_ascii_case(command))
+                    .any(|rest| crate::calls::Command::parse(rest) == Some(command))
                 {
                     return None;
                 }
-                text = command.into();
+                text = command.as_str().into();
             }
         }
         let files: Vec<_> = data["attachments"]

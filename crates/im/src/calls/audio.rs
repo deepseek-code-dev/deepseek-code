@@ -1,4 +1,4 @@
-use super::{Segment, Transcriber, Transcription};
+use super::{Segment, Speaker, Transcriber, Transcription};
 use crate::{ImError, ImResult};
 use std::f64::consts::PI;
 use std::sync::LazyLock;
@@ -89,6 +89,7 @@ impl Converter {
 
 pub(super) struct Track {
     converter: Converter,
+    speaker: Speaker,
     stream: Option<Box<dyn Transcription>>,
     pub epoch: u64,
     /// First sample not yet covered by a final or an end-of-speech event.
@@ -101,6 +102,7 @@ impl Track {
     pub fn new(rate: u32) -> ImResult<Self> {
         Ok(Self {
             converter: Converter::new(rate)?,
+            speaker: Speaker::default(),
             stream: None,
             epoch: 0,
             pending_ms: 0,
@@ -133,7 +135,7 @@ impl Track {
             }
             self.epoch += 1;
             self.pending_ms = at;
-            self.stream = Some(engine.open()?);
+            self.stream = Some(engine.open(&self.speaker)?);
         }
         self.stream.as_mut().unwrap().push(at, pcm)
     }

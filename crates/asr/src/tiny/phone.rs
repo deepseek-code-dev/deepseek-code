@@ -62,7 +62,7 @@ impl PhoneAsr {
     pub fn load(dir: &Path) -> Result<Self> {
         let data = VAD.load(dir, &AtomicBool::new(false))?;
         let vad = Vad::from_onnx(&data).map_err(anyhow::Error::msg)?;
-        let model = Finisher::load(dir)?
+        let model = Finisher::load(dir, crate::gguf::QUICK)?
             .filter(|m| m.qwen)
             .context("Qwen3-ASR is required")?;
         Ok(Self { vad, model })
@@ -83,7 +83,7 @@ impl PhoneAsr {
             audio,
             language(Some(lang))?,
             None,
-            &mut CallLanguage::default(),
+            &std::sync::Mutex::new(CallLanguage::default()),
         )
     }
 }

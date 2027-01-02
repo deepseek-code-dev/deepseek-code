@@ -4,18 +4,20 @@ mod tiny;
 mod weights;
 
 use anyhow::{ensure, Result};
+pub use gguf::CallLanguage;
 use serde::Deserialize;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-pub use tiny::{StreamEvent, TinyAsr, TinySession};
 pub use tiny::phone::{PhoneAsr, PhoneEvent, PhoneSession};
+pub use tiny::{StreamEvent, TinyAsr, TinySession};
 use transcribe_cpp::CancelToken;
 
 pub const MODEL: &str = "ggml-small-q5_1.bin";
 pub const TINYASR: &str = "tinyasr";
 pub const QWEN: &str = "qwen3-asr";
+pub const QWEN_LARGE: &str = "qwen3-asr-1.7b";
 const RATE: usize = 16_000;
 
 /// Download size in MB of a local model, for prompts.
@@ -23,6 +25,7 @@ pub fn download_mb(model: &str) -> u32 {
     match model {
         TINYASR => 75,
         QWEN => 925,
+        QWEN_LARGE => 1590,
         _ => 190,
     }
 }
@@ -31,8 +34,10 @@ pub fn download_mb(model: &str) -> u32 {
 pub enum Engine {
     Whisper,
     TinyAsr,
-    /// Qwen3-ASR 0.6B: the most accurate, and the largest.
+    /// Qwen3-ASR 0.6B: accurate, and fast enough for a telephone call.
     Qwen,
+    /// Qwen3-ASR 1.7B: the most accurate, with accents above all.
+    QwenLarge,
 }
 
 impl Engine {
@@ -41,6 +46,7 @@ impl Engine {
             MODEL => Ok(Self::Whisper),
             TINYASR => Ok(Self::TinyAsr),
             QWEN => Ok(Self::Qwen),
+            QWEN_LARGE => Ok(Self::QwenLarge),
             _ => anyhow::bail!("Unsupported local speech model"),
         }
     }
@@ -168,6 +174,7 @@ impl Engine {
             }
             let asset = match self {
                 Engine::Qwen => weights::QWEN,
+                Engine::QwenLarge => weights::QWEN_LARGE,
                 _ => weights::WHISPER,
             };
             let result = gguf::transcribe(asset, &dir, &audio, language, &flag, &token)?;

@@ -525,7 +525,7 @@ impl ImHub {
         if let Some(text) = (!has_media).then(|| ch.guide(&msg)).flatten() {
             return self.send_and_cache(&ch, &msg.target, OutboundMessage::text(text)).await.map(|_| ());
         }
-        if !has_media && matches!(msg.text.trim(), "join" | "leave")
+        if !has_media && crate::calls::Command::parse(&msg.text).is_some()
             && (ch.calls().is_some() || (msg.is_group && msg.mentioned_bot))
         {
             return self.calls.command(self, ch, &msg).await;

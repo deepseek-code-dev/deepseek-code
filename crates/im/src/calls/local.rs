@@ -1,5 +1,5 @@
 //! The model is shared, but a TinySession is neither shared nor Send.
-use super::{Phase, Segment, Transcriber, Transcription};
+use super::{Phase, Segment, Speaker, Transcriber, Transcription};
 use crate::i18n::t;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
@@ -46,15 +46,16 @@ impl Transcriber for LocalTranscriber {
             .map(|_| ())
     }
 
-    fn open(&self) -> ImResult<Box<dyn Transcription>> {
+    fn open(&self, speaker: &Speaker) -> ImResult<Box<dyn Transcription>> {
         let models = self.models.get().ok_or(ImError::Unsupported)?.clone();
         let (input, mut audio) = mpsc::channel::<(u64, Vec<i16>)>(QUEUE);
         let language = self.language.clone();
+        let history = speaker.memory();
         let (output, results) = mpsc::channel(64);
         // Keep the non-Send session on one blocking worker. The runtime tracks
         // it through shutdown even if a timed-out stream is dropped mid-decode.
         let task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut session = models.session(language.as_deref())?;
+            let mut session = models.resume(language.as_deref(), history)?;
             let mut text = Utterance::default();
             while let Some((at, samples)) = audio.blocking_recv() {
                 if output.is_closed() {

@@ -1,6 +1,10 @@
 # 本地中英文转写
 
-三个本地引擎：TinyASR（约 75 MB，最快，默认）、Whisper Small（约 190 MB）、Qwen3-ASR 0.6B Q8_0（连同通话所需的 TinyASR 共约 925 MB，运行时约 1.5 GB 内存，最准确）。Whisper 与 Qwen3-ASR 都经 [transcribe-cpp](https://crates.io/crates/transcribe-cpp) 在 CPU 上运行。`deepseek-code-asr` 可在终端单独转写 WAV，`--live` 模拟通话逐句输出。
+本地引擎：TinyASR（约 75 MB，最快，默认）、Whisper Small（约 190 MB）、Qwen3-ASR 0.6B Q8_0（连同通话所需的 TinyASR 共约 925 MB，运行时约 1.5 GB 内存，最准确）。Whisper 与 Qwen3-ASR 都经 [transcribe-cpp](https://crates.io/crates/transcribe-cpp) 在 CPU 上运行。`deepseek-code-asr` 可在终端单独转写 WAV，`--live` 模拟通话逐句输出。
+
+Qwen3-ASR 1.7B Q5_K_M（`qwen3-asr-1.7b`，共约 1.6 GB，运行时约 2 GB 内存）对口音和短句更准，逐句定稿耗时与 0.6B 接近。装有它时，通话转写优先用它；电话仍优先用 0.6B，以免与语音合成争用内存。
+
+通话中按人记住说过的语言（`CallLanguage`，每次通话清空，不含文字）：只说过英文的人，短于 3 秒的话按英文识别，只说过中文的人同理；两种都说过的人仍自动判断。模型判为其他语言时，在中英文中重选。同一人停顿后会换新的识别流，语言记录由 `calls::Speaker` 带过去。
 
 Ryzen 7 8745H 实测（`--live`，每句停顿后到定稿的耗时；中英文各 10 条 FLEURS，另 20 条中国人说的英文）：英文 11/195 = 5.6%，中文 6/344 = 1.7%，带口音英文 19/111 = 17.1%；定稿中位 0.58 秒，最长 1.44 秒。短句语言不明时，只有本句起音和同一说话人的前文都判为英文才提示英文。以下各节的旧数据只涉及 TinyASR 和 Whisper Small。
 

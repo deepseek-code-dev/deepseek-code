@@ -242,7 +242,7 @@ struct Recognizer {
     cancelled: Arc<AtomicUsize>,
 }
 impl Transcriber for Fake {
-    fn open(&self) -> ImResult<Box<dyn Transcription>> {
+    fn open(&self, _: &Speaker) -> ImResult<Box<dyn Transcription>> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         let fault = self.faults.lock().unwrap().pop_front();
         if matches!(fault, Some(Fault::Open)) {
@@ -1330,6 +1330,60 @@ async fn a_question_may_follow_its_name_and_can_be_stopped() {
     s.closed();
     assert!(s.fake.played.lock().unwrap()[3].len() < 50 * VOICE_FRAME);
     assert_eq!(s.log().matches("（被打断）").count(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_chat_answers_everything_its_sender_says_until_stop_chat() {
+    let (s, _, task) = Setup::talking().await;
+    let send = |id: &'static str, text: &'static str| {
+        s.hub
+            .clone()
+            .handle_event(InboundEvent::Message(message(id, text)))
+    };
+    s.say(2, Some("81"), 1, "What does it cost?");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(s.asked().await.is_empty());
+
+    send("2", "start_chat").await;
+    s.say(3, Some("81"), 10, "What does it cost?");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    s.say(4, Some("81"), 20, "Um."); // not a word
+    s.say(5, Some("82"), 21, "What does it cost?"); // somebody else
+    s.say(6, None, 22, "What does it cost?"); // unknown speaker
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 1);
+
+    send("3", "stop_chat").await;
+    s.say(7, Some("81"), 30, "What does it cost?");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 1);
+
+    send("4", "leave").await;
+    task.await.unwrap();
+    s.closed();
+    send("5", "stop_chat").await;
+    let messages = s.fake.messages.lock().unwrap();
+    for text in ["开启聊天", "聊天已关闭", "没有进行中的通话"] {
+        assert!(messages.iter().any(|(_, m)| m.contains(text)), "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_chat_without_a_call_joins_one() {
+    let s = Setup::new(Speakers::Separate, true, false, Default::default()).await;
+    s.hub.set_call_voice(Arc::new(Synthesizer::default()));
+    let hub = s.hub.clone();
+    let task = tokio::spawn(async move {
+        hub.handle_event(InboundEvent::Message(message("1", "start_chat")))
+            .await;
+    });
+    s.fake.started.notified().await;
+    s.send(1, Event::Participants(vec![member("81", Some("owner"), false)]));
+    s.say(2, Some("81"), 1, "What does it cost?");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 1);
+    s.send(3, Event::Ended(EndReason::Empty));
+    task.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

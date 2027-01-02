@@ -1,10 +1,11 @@
 //! Transcribe files with the local models, without dcl or its settings.
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, ValueEnum};
-use deepseek_code_asr::{Engine, StreamEvent, TinyAsr};
+use deepseek_code_asr::{CallLanguage, Engine, StreamEvent, TinyAsr};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -12,6 +13,8 @@ enum Model {
     Tinyasr,
     Whisper,
     Qwen,
+    #[value(name = "qwen-1.7b")]
+    QwenLarge,
 }
 
 /// Offline speech recognition for audio files.
@@ -32,7 +35,10 @@ struct Args {
     /// Uses TinyASR, and Qwen3-ASR or Whisper for the final text if installed
     #[arg(long, conflicts_with = "model")]
     live: bool,
-    /// Download the model first (TinyASR ~75 MB, Whisper ~190 MB, Qwen ~850 MB)
+    /// The files are turns of one person in a call, in order
+    #[arg(long, requires = "live")]
+    one_speaker: bool,
+    /// Download the model first (TinyASR ~75 MB, Whisper ~190 MB, Qwen ~850 MB, Qwen 1.7B ~1.5 GB)
     #[arg(long)]
     install: bool,
     /// Folder with the models [default: ~/.deepseek-code/resources/voice]
@@ -47,7 +53,18 @@ fn read(path: &Path) -> Result<Vec<u8>> {
         // A recording still in progress, or cut short, states no length yet.
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "s16le", "-"])
+        .args([
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "-",
+        ])
         .stderr(Stdio::piped())
         .output();
     let pcm = match output {
@@ -70,12 +87,17 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(wav)
 }
 
-fn live(models: &TinyAsr, wav: &[u8], language: &str) -> Result<serde_json::Value> {
+fn live(
+    models: &TinyAsr,
+    wav: &[u8],
+    language: &str,
+    speaker: Arc<Mutex<CallLanguage>>,
+) -> Result<serde_json::Value> {
     let pcm: Vec<f32> = hound::WavReader::new(wav)?
         .samples::<i16>()
         .map(|s| s.map(|s| f32::from(s) / 32768.))
         .collect::<Result<_, _>>()?;
-    let mut session = models.session(Some(language))?;
+    let mut session = models.resume(Some(language), speaker)?;
     let (mut turns, mut text) = (Vec::new(), String::new());
     let mut take = |events: Vec<StreamEvent>, spent: Instant| {
         for event in events {
@@ -115,23 +137,36 @@ async fn run(args: Args) -> Result<bool> {
         Model::Tinyasr => Engine::TinyAsr,
         Model::Whisper => Engine::Whisper,
         Model::Qwen => Engine::Qwen,
+        Model::QwenLarge => Engine::QwenLarge,
     };
     if args.install {
         std::fs::create_dir_all(&models)?;
         engine.install(&models).await?;
     }
     let session = args.live.then(|| TinyAsr::load(&models)).transpose()?;
+    let speaker = Arc::default();
     let mut ok = true;
     for file in &args.files {
         let started = Instant::now();
         let result = match read(file) {
             Ok(wav) => match &session {
-                Some(session) => live(session, &wav, &args.language),
+                Some(session) => {
+                    let speaker = if args.one_speaker {
+                        Arc::clone(&speaker)
+                    } else {
+                        Arc::default()
+                    };
+                    live(session, &wav, &args.language, speaker)
+                }
                 None => engine
                     .recognize(&models, wav, Some(&args.language))
                     .await
                     .map(|t| {
-                        let lines: Vec<_> = t.segments.iter().map(|s| json!({"start": s.start, "end": s.end, "text": s.text.trim()})).collect();
+                        let lines: Vec<_> = t
+                            .segments
+                            .iter()
+                            .map(|s| json!({"start": s.start, "end": s.end, "text": s.text.trim()}))
+                            .collect();
                         json!({"text": t.text, "segments": lines})
                     }),
             },

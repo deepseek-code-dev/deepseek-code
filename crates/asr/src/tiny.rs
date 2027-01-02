@@ -1,9 +1,10 @@
-use crate::gguf::{CallLanguage, Finisher};
+use crate::gguf::{CallLanguage, Finisher, ACCURATE};
 use crate::weights::{EN, LID, VAD, ZH};
 use crate::{check_cancel, language, threads, Segment, Transcript, RATE};
 use anyhow::{ensure, Result};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use tinyasr::{lid, Event, Files, Models, Session, Transcription, Vad, VadState, Word};
 
 pub(super) mod phone;
@@ -199,15 +200,24 @@ impl TinyAsr {
             detector: Detector::load(dir, &vad, &cancel)?,
             zh: decoder(dir, &vad, CHINESE, &cancel)?,
             en: decoder(dir, &vad, "en", &cancel)?,
-            finisher: Finisher::load(dir)?,
+            finisher: Finisher::load(dir, ACCURATE)?,
         })
     }
 
     pub fn session(&self, lang: Option<&str>) -> Result<TinySession<'_>> {
+        self.resume(lang, Arc::default())
+    }
+
+    /// Another session of the same person, whose languages are in `history`.
+    pub fn resume(
+        &self,
+        lang: Option<&str>,
+        history: Arc<Mutex<CallLanguage>>,
+    ) -> Result<TinySession<'_>> {
         Ok(TinySession {
             models: self,
             lang: language(lang)?,
-            history: CallLanguage::default(),
+            history,
             activity: Activity::default(),
             decoder: None,
             frame: Vec::with_capacity(FRAME),
@@ -246,7 +256,7 @@ fn publish_final(output: &mut Vec<StreamEvent>, text: String, draft: &mut String
 pub struct TinySession<'a> {
     models: &'a TinyAsr,
     lang: &'static str,
-    history: CallLanguage,
+    history: Arc<Mutex<CallLanguage>>,
     activity: Activity,
     decoder: Option<Session<'a>>,
     frame: Vec<f32>,
@@ -324,7 +334,7 @@ impl TinySession<'_> {
                     None => None,
                 };
                 finisher
-                    .text(&self.speech, self.lang, onset, &mut self.history)
+                    .text(&self.speech, self.lang, onset, &self.history)
                     .unwrap_or_default()
             }
             None => String::new(),

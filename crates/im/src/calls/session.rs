@@ -1,7 +1,7 @@
 use super::audio::Track;
 use super::recording::Recording;
 use super::transcript::{publish, Quotes, Transcript, Update};
-use super::voice::{Assistant, Heard, Outcome};
+use super::voice::{Assistant, Chat, Heard, Outcome};
 use super::*;
 use crate::agent_port::CallContext;
 use crate::channel::{ImChannel, InboundMessage, OutboundMessage};
@@ -12,6 +12,7 @@ use crate::ImError;
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::time::{interval, timeout, Duration, Instant};
 
@@ -34,6 +35,7 @@ struct Active {
     stop: CancellationToken,
     closed: CancellationToken,
     quotes: Quotes,
+    chat: Arc<Chat>,
 }
 
 #[derive(Default)]
@@ -61,6 +63,25 @@ fn parent(target: &ChatTarget) -> ChatTarget {
         thread_id: None,
         ..target.clone()
     }
+}
+
+fn no_call() -> &'static str {
+    t(
+        "There is no call in progress here.",
+        "这里没有进行中的通话。",
+    )
+}
+
+fn chat_started() -> &'static str {
+    t("Chat is on for the person who sent start_chat: I answer everything they say in the call, without my name. Send \"@bot stop_chat\" to end it.",
+      "已为发送 start_chat 的人开启聊天：不用叫名字，TA 在通话中说的每句话我都会回答。发送 @机器人 stop_chat 结束。")
+}
+
+fn chat_stopped() -> &'static str {
+    t(
+        "Chat is off. Say my name to ask something.",
+        "聊天已关闭。叫我的名字仍可提问。",
+    )
 }
 
 impl Calls {
@@ -141,7 +162,38 @@ impl Calls {
             return Ok(());
         }
         let key = parent(target).conversation_key();
-        if msg.text.trim() == "leave" {
+        let command = Command::parse(&msg.text).unwrap_or(Command::Join);
+        let chats = matches!(command, Command::StartChat | Command::StopChat);
+        if chats {
+            let active = self
+                .registry
+                .lock()
+                .unwrap()
+                .active
+                .get(&key)
+                .filter(|call| target.thread_id.is_none() || target == &call.target)
+                .map(|call| call.chat.clone());
+            let on = command == Command::StartChat;
+            if let Some(chat) = active {
+                chat.set(&msg.sender_id, on);
+                reply(if !on {
+                    chat_stopped()
+                } else if chat.ready.load(Ordering::SeqCst) {
+                    chat_started()
+                } else {
+                    t("This call is still connecting, or I can only listen in it. If I can answer aloud, the notice in the channel says so, and chat is on.",
+                      "通话还在连接，或者我在这次通话中只能听。如果能出声回答，频道公告里会写明，并且聊天已开启。")
+                })
+                .await?;
+                return Ok(());
+            }
+            if !on {
+                reply(no_call()).await?;
+                return Ok(());
+            }
+            // Without a call, join one and chat in it.
+        }
+        if command == Command::Leave {
             let stopped = self
                 .registry
                 .lock()
@@ -156,11 +208,7 @@ impl Calls {
                     true
                 });
             if !stopped {
-                reply(t(
-                    "There is no call in progress here.",
-                    "这里没有进行中的通话。",
-                ))
-                .await?;
+                reply(no_call()).await?;
             }
             return Ok(());
         }
@@ -235,6 +283,8 @@ impl Calls {
         let stop = CancellationToken::new();
         let closed = CancellationToken::new();
         let quotes = Quotes::default();
+        let chat = Arc::new(Chat::default());
+        chat.set(&msg.sender_id, chats);
         let occupied = {
             let mut registry = self.registry.lock().unwrap();
             if registry.stopped.contains(&target.channel_id) {
@@ -251,6 +301,7 @@ impl Calls {
                         stop: stop.clone(),
                         closed: closed.clone(),
                         quotes: quotes.clone(),
+                        chat: chat.clone(),
                     },
                 );
                 false
@@ -273,6 +324,8 @@ impl Calls {
             limits,
             stop,
             quotes: quotes.clone(),
+            chat,
+            chats,
             engine: self.engine.lock().unwrap().clone(),
             voice: self.voice.lock().unwrap().clone(),
             talk,
@@ -334,6 +387,8 @@ struct Request {
     limits: CallLimits,
     stop: CancellationToken,
     quotes: Quotes,
+    chat: Arc<Chat>,
+    chats: bool,
     engine: Option<Arc<dyn Transcriber>>,
     voice: Option<Arc<dyn VoiceEngine>>,
     talk: CallVoice,
@@ -470,6 +525,15 @@ impl Request {
                 "\nAllowed users can ask me aloud: “{example}”. The voice that answers is an AI; I stay silent otherwise.",
                 "\n白名单用户可以直接出声问我：“{example}”。回答的是 AI 语音，其他时候我不说话。"
             ));
+            announcement.push('\n');
+            announcement.push_str(if self.chats {
+                chat_started()
+            } else {
+                t(
+                    "To talk without saying my name, send \"@bot start_chat\".",
+                    "想不叫名字直接对话，请发送 @机器人 start_chat。",
+                )
+            });
         }
         let channel = parent(&self.target);
         *announced = tokio::select! {
@@ -494,7 +558,9 @@ impl Request {
         let (outcomes, spoken) = mpsc::channel(64);
         let listener = talker.map(|((voice, context), speaker)| {
             let (tx, heard) = mpsc::unbounded_channel();
+            self.chat.ready.store(true, Ordering::SeqCst);
             let assistant = Assistant {
+                chat: self.chat.clone(),
                 channel: self.target.channel_id.clone(),
                 settings: self.talk.clone(),
                 state: hub.state().clone(),

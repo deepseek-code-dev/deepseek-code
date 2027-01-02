@@ -1,5 +1,5 @@
 //! Whisper and Qwen3-ASR, both run by transcribe.cpp.
-use crate::weights::{Asset, QWEN, WHISPER};
+use crate::weights::{Asset, QWEN, QWEN_LARGE, WHISPER};
 use crate::{Segment, Transcript, RATE};
 use anyhow::Result;
 use std::path::Path;
@@ -78,21 +78,45 @@ pub(crate) fn transcribe(
     })
 }
 
-/// Per speaker, never shared with the model. Keep no words or audio.
+/// Turns shorter than this are often too little to tell the language from.
+const SHORT: usize = 3 * RATE;
+
+/// The languages one person has spoken in a call. Keep no words or audio.
 #[derive(Default)]
-pub(crate) struct CallLanguage {
+pub struct CallLanguage {
     english_turns_left: u8,
+    /// Samples of speech that showed each language beyond doubt.
+    english: usize,
+    chinese: usize,
 }
 
 impl CallLanguage {
-    // On short turns, require two independent votes: TinyLID on the current
-    // onset and an unprompted Qwen decode nearby. Leave longer turns and
-    // possible switches multilingual, even when the previous turn was English.
+    // Interjections of someone who only speaks English come out as Chinese
+    // characters. Trust what they spoke so far over the sound of a short turn.
+    // For people who speak both, require two independent votes: TinyLID on the
+    // current onset and an unprompted Qwen decode nearby. Leave longer turns
+    // and possible switches multilingual.
     fn hint(&self, onset: Option<&str>, samples: usize) -> &'static str {
-        if self.english_turns_left > 0 && onset == Some("en") && samples < 5 * RATE {
+        if samples < SHORT && self.english > 4 * self.chinese {
+            "en"
+        } else if samples < SHORT && self.chinese > 4 * self.english {
+            "zh"
+        } else if self.english_turns_left > 0 && onset == Some("en") && samples < 5 * RATE {
             "en"
         } else {
             "auto"
+        }
+    }
+
+    /// `detected` is missing when the language was given to the model.
+    fn learn(&mut self, detected: Option<&str>, text: &str, samples: usize) {
+        match detected {
+            // "OK" says nothing about a person's language.
+            Some("en") if samples >= SHORT || text.split_whitespace().count() > 1 => {
+                self.english += samples;
+            }
+            Some("zh") if samples >= SHORT => self.chinese += samples,
+            _ => {}
         }
     }
 
@@ -124,21 +148,25 @@ fn turn_audio(audio: &[f32], lead: usize) -> Vec<f32> {
     padded
 }
 
+/// For a call whose text is read: accuracy first.
+pub(crate) const ACCURATE: &[Asset] = &[QWEN_LARGE, QWEN, WHISPER];
+/// For a telephone call, where somebody is waiting for the answer.
+pub(crate) const QUICK: &[Asset] = &[QWEN, QWEN_LARGE, WHISPER];
+
 impl Finisher {
-    /// The most accurate installed model, if any.
-    pub fn load(dir: &Path) -> Result<Option<Self>> {
-        let qwen = QWEN.exists(dir);
-        let asset = if qwen { QWEN } else { WHISPER };
-        if !qwen && !asset.exists(dir) {
+    /// The first of these models that is installed, if any.
+    pub fn load(dir: &Path, preferred: &[Asset]) -> Result<Option<Self>> {
+        let Some(&asset) = preferred.iter().find(|a| a.exists(dir)) else {
             return Ok(None);
-        }
+        };
+        let qwen = asset != WHISPER;
         let session = open(asset, dir, &AtomicBool::new(false))?;
         let this = Self {
             session: Mutex::new(session),
             qwen,
         };
         // The first run sets up buffers; do it before anyone waits for it.
-        let _ = this.text(&[0.; RATE], "en", None, &mut CallLanguage::default());
+        let _ = this.text(&[0.; RATE], "en", None, &Mutex::default());
         Ok(Some(this))
     }
 
@@ -148,28 +176,42 @@ impl Finisher {
         audio: &[f32],
         lang: &str,
         onset: Option<&str>,
-        history: &mut CallLanguage,
+        history: &Mutex<CallLanguage>,
     ) -> Result<String> {
         // Padding all turns also changes Chinese homophones after a switch.
         let english = lang == "en" || (lang == "auto" && onset == Some("en"));
         let lead = if self.qwen && english { RATE / 2 } else { 0 };
         let padded = turn_audio(audio, lead);
         let auto = self.qwen && lang == "auto";
-        let hint = if auto {
-            history.hint(onset, audio.len())
+        let mut hint = if auto {
+            history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hint(onset, audio.len())
         } else {
             lang
         };
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let result = run(&mut session, &padded, hint);
+        let mut result = run(&mut session, &padded, hint);
+        // Accented words can pass for a language nobody in the call speaks.
+        // Only Chinese and English are supported, so decide between those.
+        let other = |r: &transcribe_cpp::Transcript| {
+            !matches!(r.language.as_deref(), None | Some("en" | "zh"))
+        };
+        if hint == "auto" && auto && result.as_ref().is_ok_and(other) {
+            let known = if onset == Some("en") { "en" } else { "zh" };
+            hint = known;
+            result = run(&mut session, &padded, known);
+        }
         if auto {
-            let detected = result
-                .as_ref()
-                .ok()
-                .filter(|r| !r.text.trim().is_empty())
+            let spoken = result.as_ref().ok().filter(|r| !r.text.trim().is_empty());
+            let detected = spoken
+                .filter(|_| hint == "auto")
                 .and_then(|r| r.language.as_deref());
             let draft = onset.filter(|_| audio.len() >= crate::tiny::LIVE_PREFIX);
+            let mut history = history.lock().unwrap_or_else(|e| e.into_inner());
             history.observe(detected, draft);
+            history.learn(detected, spoken.map_or("", |r| &r.text), audio.len());
         }
         Ok(result?.text.trim().to_owned())
     }
@@ -200,6 +242,25 @@ mod tests {
         assert_eq!(speaker.hint(Some("en"), short), "en");
         speaker.observe(Some("zh"), Some("zh-Hans"));
         assert_eq!(speaker.hint(Some("en"), short), "auto");
+    }
+
+    #[test]
+    fn short_turns_follow_the_language_a_person_has_spoken() {
+        let (short, long) = (RATE, 6 * RATE);
+        let mut english = CallLanguage::default();
+        english.learn(Some("en"), "Okay.", short);
+        english.learn(Some("zh"), "嗯。", short);
+        assert_eq!(english.hint(None, short), "auto");
+        english.learn(Some("en"), "And hello.", short);
+        assert_eq!(english.hint(Some("zh-Hans"), short), "en");
+        assert_eq!(english.hint(None, long), "auto");
+        // Once they spoke both at length, neither is taken for granted.
+        english.learn(Some("en"), "Let me say a little more about that.", long);
+        english.learn(Some("zh"), "我们换成中文说吧。", long);
+        assert_eq!(english.hint(None, short), "auto");
+        let mut chinese = CallLanguage::default();
+        chinese.learn(Some("zh"), "我们换成中文说吧。", long);
+        assert_eq!(chinese.hint(Some("en"), short), "zh");
     }
 
     #[test]

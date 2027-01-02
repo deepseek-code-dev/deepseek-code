@@ -16,13 +16,16 @@ const WHISPER_URL: &str =
 const QWEN_URL: &str =
     "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/e4e16599b900eb0cb36e524514756bb92eb092b7";
 
-#[derive(Clone, Copy)]
+const QWEN_LARGE_URL: &str =
+    "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f";
+
+#[derive(Clone, Copy, PartialEq)]
 struct Fingerprint {
     size: u64,
     sha256: &'static str,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Asset {
     name: &'static str,
     gzip: Option<Fingerprint>,
@@ -35,6 +38,15 @@ pub(super) const QWEN: Asset = Asset {
     raw: Fingerprint {
         size: 850_423_456,
         sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8",
+    },
+};
+
+pub(super) const QWEN_LARGE: Asset = Asset {
+    name: "Qwen3-ASR-1.7B-Q5_K_M.gguf",
+    gzip: None,
+    raw: Fingerprint {
+        size: 1_517_290_464,
+        sha256: "034c557fe92ff8fcd9a9c041cbdaad347be0a86a58d3a348f63cf3f0180879d0",
     },
 };
 
@@ -193,6 +205,8 @@ impl Asset {
         } else {
             let base = if self.name == QWEN.name {
                 QWEN_URL
+            } else if self.name == QWEN_LARGE.name {
+                QWEN_LARGE_URL
             } else {
                 WHISPER_URL
             };
@@ -201,7 +215,7 @@ impl Asset {
         let mut response = reqwest::Client::builder()
             .https_only(true)
             .no_gzip()
-            .timeout(std::time::Duration::from_secs(600))
+            .timeout(std::time::Duration::from_secs(1800))
             .build()?
             .get(url)
             .header(reqwest::header::ACCEPT_ENCODING, "identity")
@@ -236,6 +250,7 @@ impl Engine {
             Self::Whisper => &[WHISPER],
             // Calls also need the small models, for turns and live drafts.
             Self::Qwen => &[VAD, LID, ZH, EN, QWEN],
+            Self::QwenLarge => &[VAD, LID, ZH, EN, QWEN_LARGE],
             Self::TinyAsr => &[VAD, LID, ZH, EN],
         };
         for file in files {

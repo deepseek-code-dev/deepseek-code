@@ -9,9 +9,9 @@ use crate::state::ImStateStore;
 use crate::ImResult;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration, Instant};
@@ -100,6 +100,11 @@ impl CallVoice {
 const GREETINGS: [&str; 12] = [
     "hey", "hi", "hello", "okay", "ok", "嘿", "嗨", "哈喽", "喂", "您好", "你好", "请问",
 ];
+/// Sounds people make before or instead of words.
+const FILLERS: [&str; 20] = [
+    "um", "uh", "uhm", "umm", "hmm", "mm", "mhm", "oh", "ah", "er", "well", "so", "啊", "嗯", "呃",
+    "哦", "噢", "唉", "哎", "那个",
+];
 const STOPS: [&str; 14] = [
     "stop",
     "stop talking",
@@ -162,6 +167,14 @@ fn strip_any<'a, S: AsRef<str>>(text: &'a str, words: &[S]) -> Option<&'a str> {
         .min_by_key(|rest| rest.len())
 }
 
+fn without_fillers(text: &str) -> &str {
+    let mut rest = text.trim_start_matches(mark);
+    while let Some(after) = strip_any(rest, &FILLERS) {
+        rest = after.trim_start_matches(mark);
+    }
+    rest
+}
+
 /// A question is direct if it starts with the name, or ends with ", name".
 /// Talking about the assistant ("the assistant said …") is not addressing it.
 fn addressed(text: &str, names: &[String]) -> Address {
@@ -173,7 +186,7 @@ fn addressed(text: &str, names: &[String]) -> Address {
             Address::Called
         }
     };
-    let whole = text.trim_start_matches(mark);
+    let whole = without_fillers(text);
     let (start, greeted) = match strip_any(whole, &GREETINGS) {
         Some(rest) => (rest.trim_start_matches(mark), true),
         None => (whole, false),
@@ -238,7 +251,32 @@ pub(super) struct Said {
     pub played: Played,
 }
 
+/// Who talks to the assistant without calling it by name, by platform account.
+/// Each person starts and stops this for themselves.
+#[derive(Default)]
+pub(super) struct Chat {
+    /// Whether this call can answer aloud at all.
+    pub ready: AtomicBool,
+    people: Mutex<HashSet<String>>,
+}
+
+impl Chat {
+    pub fn set(&self, sender: &str, on: bool) {
+        let mut people = self.people.lock().unwrap();
+        if on {
+            people.insert(sender.into());
+        } else {
+            people.remove(sender);
+        }
+    }
+
+    fn has(&self, sender: &str) -> bool {
+        self.people.lock().unwrap().contains(sender)
+    }
+}
+
 pub(super) struct Assistant {
+    pub chat: Arc<Chat>,
     pub channel: String,
     pub settings: CallVoice,
     pub state: Arc<ImStateStore>,
@@ -353,6 +391,8 @@ impl Assistant {
                         text.to_owned()
                     } else if let Some(q) = waiting.iter().chain(unheard).find(|q| more(q)) {
                         format!("{} {text}", q.text)
+                    } else if me.chat.has(&asker) && !without_fillers(text).is_empty() {
+                        text.to_owned()
                     } else {
                         continue;
                     }
@@ -415,7 +455,7 @@ impl Assistant {
         });
         let request = CallRequest {
             system: format!(
-                "You are an AI assistant in a group voice call. Someone asked you a question by name, and everyone in the call hears your answer. \
+                "You are an AI assistant in a group voice call. Someone is talking to you, and everyone in the call hears your answer. \
                  Answer in {} with one to three short, plain spoken sentences, and start with the answer itself. \
                  Never output code, URLs, lists or Markdown. You cannot take external actions. Say so if you do not know something. \
                  Speech recognition makes mistakes, so go by what was probably meant. \
@@ -552,6 +592,8 @@ mod tests {
         let names = CallVoice::default().names();
         let ask = |text: &str| addressed(text, &names);
         for (text, question) in [
+            ("啊，你好，助手，能听到我说话吗？", "能听到我说话吗？"),
+            ("Um, hey assistant, are you there?", "are you there?"),
             ("Hey assistant, what's the price?", "what's the price?"),
             ("Hey, Assistant. What time is it?", "What time is it?"),
             (
