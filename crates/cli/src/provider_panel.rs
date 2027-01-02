@@ -2336,6 +2336,29 @@ fn save_model_changes(
     })
 }
 
+/// Models that only speak or listen. They refuse chat requests.
+fn is_speech_model(id: &str) -> bool {
+    id.to_lowercase().split(['-', '/', '_', '.']).any(|part| {
+        matches!(
+            part,
+            "tts" | "asr" | "stt" | "transcribe" | "whisper" | "realtime"
+        )
+    })
+}
+
+fn speech_notice(draft: &ConnectionDraft) -> String {
+    let mut text = format!(
+        "Saved {}. Speech models cannot chat, so they are not in the model list",
+        draft.name
+    );
+    if draft.address.contains("//api.openai.com") {
+        text.push_str(" \u{b7} For calls: dcl im voice --voice marin --recognition openai");
+    }
+    text
+}
+
+/// Adds the models that can chat. Returns the first of them, or else the
+/// speech model that was asked for.
 fn save_provider_and_models(
     paths: &RuntimePaths,
     confirm: &ModelConfirmState,
@@ -2407,10 +2430,16 @@ fn save_provider_and_models(
             new_models.push(model);
         }
     }
+    let (speech, new_models): (Vec<_>, Vec<_>) =
+        new_models.into_iter().partition(|m| is_speech_model(&m.id));
+    let chosen = new_models.first().map_or(primary_id, |m| &m.id).to_owned();
 
     if let Some(removed_ids) = &confirm.selection_removals {
-        save_model_changes(paths, &id, removed_ids, new_models)?;
-        return Ok((id, primary_id.to_owned()));
+        // Earlier versions saved them with the others.
+        let speech = speech.into_iter().map(|m| m.id);
+        let removed_ids: Vec<_> = removed_ids.iter().cloned().chain(speech).collect();
+        save_model_changes(paths, &id, &removed_ids, new_models)?;
+        return Ok((id, chosen));
     }
 
     let name = confirm.draft.name.trim();
@@ -2437,6 +2466,9 @@ fn save_provider_and_models(
     if let Some(env_name) = key_env {
         provider.settings.insert("apiKeyEnv".into(), json!(env_name));
     }
+    provider
+        .models
+        .retain(|m| !speech.iter().any(|s| s.id == m.id));
     for mut model in new_models {
         if let Some(existing) = provider.models.iter_mut().find(|m| m.id == model.id) {
             if model.id != primary_id || !confirm.input_edited {
@@ -2469,7 +2501,7 @@ fn save_provider_and_models(
             c.providers.push(provider);
         }
     })?;
-    Ok((id, primary_id.to_owned()))
+    Ok((id, chosen))
 }
 
 /// Whether a model listing failure stops a new provider at its form: the
@@ -2505,6 +2537,16 @@ async fn fetch_models_for_draft(draft: &ConnectionDraft) -> Result<Vec<ListedMod
             model_listing::redact_secrets(&format!("{error:#}"), &key)
         )
     })
+}
+
+/// Checks the address, the key and that the endpoint has this model.
+async fn offers_model(draft: &ConnectionDraft, id: &str) -> Result<()> {
+    let models = fetch_models_for_draft(draft).await?;
+    ensure!(
+        models.iter().any(|m| m.id == id),
+        "the endpoint does not list {id}"
+    );
+    Ok(())
 }
 
 async fn switch_session_model(
@@ -3389,7 +3431,12 @@ async fn handle_model_confirm_key(
                     Ok((provider_id, model_id)) => {
                         state.reload(paths, session)?;
                         state.select_provider_by_id(&provider_id);
-                        state.notice = Some(format!("Saved {provider_id}::{model_id}"));
+                        state.notice = Some(match &state.view {
+                            View::ModelConfirm(c) if is_speech_model(&model_id) => {
+                                speech_notice(&c.draft)
+                            }
+                            _ => format!("Saved {provider_id}::{model_id}"),
+                        });
                         state.view = View::Overview;
                     }
                     Err(error) => {
@@ -3430,10 +3477,10 @@ async fn handle_model_confirm_key(
             return Ok(Action::Continue);
         }
         KeyCode::Enter => {
-            let (saved, draft_name, has_key) = match &state.view {
+            let (saved, draft, has_key) = match &state.view {
                 View::ModelConfirm(confirm) => (
                     save_provider_and_models(paths, confirm),
-                    confirm.draft.name.clone(),
+                    confirm.draft.clone(),
                     confirm.draft.effective_api_key().ok().flatten().is_some(),
                 ),
                 _ => return Ok(Action::Continue),
@@ -3450,17 +3497,29 @@ async fn handle_model_confirm_key(
             if has_key {
                 let _ = render_status_screen(
                     screen,
-                    &format!("add a model to {draft_name}"),
+                    &format!("add a model to {}", draft.name),
                     &format!("Checking the connection with {model_id}…"),
                 );
-                if let Err(error) = interactive_config::verify(paths, &provider_id, &model_id).await
-                {
+                let speech = is_speech_model(&model_id);
+                let checked = if speech {
+                    offers_model(&draft, &model_id).await
+                } else {
+                    interactive_config::verify(paths, &provider_id, &model_id).await
+                };
+                if let Err(error) = checked {
                     state.reload(paths, session)?;
                     if let View::ModelConfirm(confirm) = &mut state.view {
                         confirm.error = Some(format!(
                             "Connection test failed (saved): {error:#} · press ^s to keep or Esc to go back"
                         ));
                     }
+                    return Ok(Action::Continue);
+                }
+                if speech {
+                    state.reload(paths, session)?;
+                    state.select_provider_by_id(&provider_id);
+                    state.notice = Some(speech_notice(&draft));
+                    state.view = View::Overview;
                     return Ok(Action::Continue);
                 }
                 if let Err(error) =
@@ -4285,6 +4344,56 @@ mod tests {
         assert!(matches!(state.view, View::ProviderModels(_)));
         assert!(paths.read_config().unwrap().providers[0].models.is_empty());
         assert!(config::default_model(&paths).is_none());
+    }
+
+    #[tokio::test]
+    async fn speech_models_keep_the_connection_but_are_not_offered_for_chat() {
+        for id in [
+            "gpt-4o-mini-tts",
+            "gpt-transcribe",
+            "gpt-realtime-2.1-mini",
+            "whisper-1",
+            "tts-1-hd",
+        ] {
+            assert!(is_speech_model(id), "{id}");
+        }
+        for id in ["gpt-6.3-astra", "deepseek-flash", "gpt-4o-mini", "qwen3-max"] {
+            assert!(!is_speech_model(id), "{id}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("data")).unwrap();
+        let mut provider =
+            sample_provider("target", "Target", Protocol::OpenAI, "http://127.0.0.1:1");
+        // As an earlier version saved it.
+        let mut speech = provider.models[0].clone();
+        speech.id = "gpt-transcribe".into();
+        provider.models.push(speech);
+        let chat = provider.models[0].id.clone();
+        let (state, _) = open_fetched(&paths, provider, &["gpt-transcribe"]).await;
+        let View::FetchedModels(fetched) = &state.view else {
+            panic!("expected the list");
+        };
+        let mut confirm = ModelConfirmState::manual(fetched.draft.clone(), None, true, None);
+        confirm.model_id = "gpt-transcribe".into();
+        let saved = || -> Vec<String> {
+            let config = paths.read_config().unwrap();
+            let models = config.providers[0].models.iter();
+            models.map(|m| m.id.clone()).collect()
+        };
+        for removals in [None, Some(vec![])] {
+            confirm.selection_removals = removals;
+            let (_, model) = save_provider_and_models(&paths, &confirm).unwrap();
+            assert_eq!(model, "gpt-transcribe");
+            assert_eq!(saved(), [chat.as_str()]);
+        }
+        // Together with a chat model, that one is used.
+        confirm.extra_models = vec![ListedModel {
+            id: "new-chat".into(),
+            ..ListedModel::default()
+        }];
+        let (_, model) = save_provider_and_models(&paths, &confirm).unwrap();
+        assert_eq!(model, "new-chat");
+        assert_eq!(saved(), [chat.as_str(), "new-chat"]);
     }
 
     #[test]
