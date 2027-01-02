@@ -55,7 +55,11 @@ impl Upsample {
             if i % 2 == 0 {
                 return part[TAPS / 2 - 1];
             }
-            let sum: f32 = part.iter().zip(HALF.iter()).map(|(&s, t)| f32::from(s) * t).sum();
+            let sum: f32 = part
+                .iter()
+                .zip(HALF.iter())
+                .map(|(&s, t)| f32::from(s) * t)
+                .sum();
             sum.round() as i16
         })
     }
