@@ -219,7 +219,10 @@ impl AccountService {
                 "locale": locale,
                 "login_source": login_source,
             });
-            match svc.platform_post("/auth-api/v0/dsh/auth_init", body, None).await {
+            match svc
+                .platform_post("/auth-api/v0/dsh/auth_init", body, None)
+                .await
+            {
                 Ok(biz_data) => {
                     let authorize_url = biz_data
                         .get("authorize_url")
@@ -253,16 +256,17 @@ impl AccountService {
                         }
                         return;
                     }
-                    let Some(url) = authorize_url.filter(|u| {
-                        u.starts_with(&format!("{PLATFORM_ORIGIN}/dsh/authorize"))
-                    }) else {
+                    let Some(url) = authorize_url
+                        .filter(|u| u.starts_with(&format!("{PLATFORM_ORIGIN}/dsh/authorize")))
+                    else {
                         att.phase = "failed".into();
                         att.error_code = Some("protocol".into());
                         svc.notify(&inner);
                         return;
                     };
                     let now = now_ms();
-                    let expires_at = (now + (expires_in * 1000.0) as i64).min(now + ATTEMPT_TIMEOUT_MS);
+                    let expires_at =
+                        (now + (expires_in * 1000.0) as i64).min(now + ATTEMPT_TIMEOUT_MS);
                     att.authorize_id = authorize_id;
                     att.authorize_url = Some(url);
                     att.expires_at = Some(expires_at);
@@ -362,7 +366,10 @@ impl AccountService {
             inner.last_profile = Some(v.clone());
             return v;
         }
-        match self.platform_get("/auth-api/v0/users/current", &token).await {
+        match self
+            .platform_get("/auth-api/v0/users/current", &token)
+            .await
+        {
             Ok(biz_data) => {
                 let projected = project_profile(&biz_data);
                 let res = json!({ "status": "ready", "value": projected });
@@ -590,9 +597,9 @@ pub async fn handle_oauth_callback(
                     format!("{u}{sep}login_source={login_source}")
                 });
 
-            let initial_profile = biz_data.get("user").map(|u| {
-                json!({ "status": "ready", "value": project_profile(u) })
-            });
+            let initial_profile = biz_data
+                .get("user")
+                .map(|u| json!({ "status": "ready", "value": project_profile(u) }));
 
             {
                 let mut inner = svc.inner.lock().await;
@@ -601,7 +608,10 @@ pub async fn handle_oauth_callback(
                     .as_ref()
                     .is_some_and(|a| a.id == attempt_id && a.cancelled)
                 {
-                    return (StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, "no-store")])
+                    return (
+                        StatusCode::NO_CONTENT,
+                        [(header::CACHE_CONTROL, "no-store")],
+                    )
                         .into_response();
                 }
                 inner.stored.token = Some(token.clone());
@@ -678,7 +688,11 @@ async fn fail_callback(
         )
             .into_response()
     } else {
-        (StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, "no-store")]).into_response()
+        (
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "no-store")],
+        )
+            .into_response()
     }
 }
 
@@ -838,7 +852,9 @@ fn account_model(id: &str, name: &str, context_window: u32, max_tokens: u32) -> 
         supports_web_search: false,
         context_window: Some(context_window),
         pdf_text_only: false,
-        api: None,
+        // The only protocol `proxy_chat_completions` serves. The catalog would
+        // choose another one for some models and know none for the others.
+        api: Some("openai-completions".into()),
         effort: None,
         fast: false,
         reasoning: None,
@@ -878,7 +894,9 @@ pub async fn sync_account_provider(state: &PlatformState) -> bool {
             DEEPSEEK_ACCOUNT_PROVIDER_ID,
             build_deepseek_account_provider(&state.default_authority),
         );
-        tracing::info!("[deepseek-account] registered deepseek-account provider in ProviderManager");
+        tracing::info!(
+            "[deepseek-account] registered deepseek-account provider in ProviderManager"
+        );
     } else {
         pm.delete_provider(DEEPSEEK_ACCOUNT_PROVIDER_ID);
     }
@@ -932,8 +950,8 @@ pub async fn proxy_chat_completions(
 
     match upstream {
         Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let content_type = resp
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -955,6 +973,59 @@ pub async fn proxy_chat_completions(
                 format!(r#"{{"error":{{"message":"Upstream DeepSeek API error: {err}"}}}}"#),
             )
                 .into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::OriginalUri, Router};
+    use deepseek_code_core::native_engine::openai_client::{
+        OpenAIClient, OpenAIContent, OpenAIMessage,
+    };
+    use deepseek_code_core::native_engine::provider_manager::ResolvedProvider;
+
+    #[tokio::test]
+    async fn every_account_model_calls_the_path_of_the_proxy() {
+        let (tx, mut paths) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(uri.path().to_owned());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: [DONE]\n\n",
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let provider = build_deepseek_account_provider(&authority);
+        for model in provider.models.clone() {
+            let id = model.id.clone();
+            let provider = ResolvedProvider {
+                provider: provider.clone(),
+                model,
+            };
+            let message = OpenAIMessage {
+                role: "user".into(),
+                content: OpenAIContent::Text("Hello".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                provider_content: None,
+            };
+            let sent = OpenAIClient::new()
+                .send_message_stream(&provider, vec![message], None, vec![], 64)
+                .await;
+            assert!(sent.is_ok(), "{id}: {:?}", sent.err());
+            assert_eq!(
+                paths.recv().await.unwrap(),
+                "/_deepseek-account/v1/chat/completions",
+                "{id}"
+            );
         }
     }
 }
