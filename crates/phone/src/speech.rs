@@ -1,4 +1,4 @@
-use crate::{setup, Frame, SAMPLES};
+use crate::{pace::Tempo, setup, Frame, SAMPLES};
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -19,6 +19,13 @@ use tokio::{
     time::{timeout, Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+/// The voices of the speech model.
+pub const VOICES: [&str; 9] = [
+    "aiden", "dylan", "eric", "ono_anna", "ryan", "serena", "sohee", "uncle_fu", "vivian",
+];
+/// Telephone lines.
+const PHONE_VOICE: &str = "serena";
 
 pub trait Listener: Send {
     fn push(&mut self, pcm: &[i16]) -> Result<Option<PhoneEvent>>;
@@ -152,6 +159,7 @@ impl Talker {
         &self,
         text: &str,
         lang: &str,
+        voice: &str,
         framer: F,
         output: &mpsc::Sender<F::Frame>,
         cancel: &CancellationToken,
@@ -165,7 +173,7 @@ impl Talker {
         };
         timeout(
             Duration::from_secs(60),
-            worker.synthesize(text, lang, framer, output, cancel),
+            worker.synthesize(text, lang, voice, framer, output, cancel),
         )
         .await??;
         *slot = Some(worker);
@@ -175,7 +183,11 @@ impl Talker {
 
 #[async_trait]
 impl VoiceEngine for Local {
-    async fn open(&self) -> std::result::Result<Arc<dyn Voice>, &'static str> {
+    async fn open(
+        &self,
+        voice: &str,
+        speed: f32,
+    ) -> std::result::Result<Arc<dyn Voice>, &'static str> {
         setup::supported().map_err(|_| {
             t(
                 "Local speech does not run on this computer.",
@@ -185,7 +197,11 @@ impl VoiceEngine for Local {
         // Dropping a slow load must not leave the lock and the worker behind.
         let local = self.clone();
         match tokio::spawn(async move { local.talker().await }).await {
-            Ok(Ok(talker)) => Ok(talker),
+            Ok(Ok(talker)) => Ok(Arc::new(GroupVoice {
+                talker,
+                voice: voice.to_owned(),
+                speed,
+            })),
             _ => Err(t(
                 "Local speech is not installed; run dcl phone setup on the computer running the bot.",
                 "尚未安装本地语音，请在运行机器人的电脑上执行 dcl phone setup。",
@@ -194,8 +210,15 @@ impl VoiceEngine for Local {
     }
 }
 
+/// How one call sounds.
+struct GroupVoice {
+    talker: Arc<Talker>,
+    voice: String,
+    speed: f32,
+}
+
 #[async_trait]
-impl Voice for Talker {
+impl Voice for GroupVoice {
     async fn speak(
         &self,
         text: &str,
@@ -203,7 +226,12 @@ impl Voice for Talker {
         output: &mpsc::Sender<Vec<i16>>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        self.speak(text, language, Plain::default(), output, cancel)
+        let framer = Paced {
+            tempo: Tempo::new(self.speed),
+            plain: Plain::default(),
+        };
+        self.talker
+            .speak(text, language, &self.voice, framer, output, cancel)
             .await
     }
 }
@@ -226,7 +254,7 @@ impl Speech for Models {
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.talker
-            .speak(text, lang, Downsample::new(), output, cancel)
+            .speak(text, lang, PHONE_VOICE, Downsample::new(), output, cancel)
             .await
     }
 }
@@ -254,6 +282,10 @@ static FILTER: LazyLock<[f32; TAPS]> = LazyLock::new(|| {
 trait Framer: Send {
     type Frame: Send;
     fn push(&mut self, pcm: Vec<i16>) -> Vec<Self::Frame>;
+    /// How much faster than made the speech is played.
+    fn speed(&self) -> f32 {
+        1.0
+    }
     /// The last partial frame, padded with silence.
     fn finish(self) -> Vec<Self::Frame>;
 }
@@ -277,6 +309,26 @@ impl Framer for Plain {
         }
         self.0.resize(VOICE_FRAME, 0);
         vec![self.0]
+    }
+}
+
+/// For group calls.
+struct Paced {
+    tempo: Tempo,
+    plain: Plain,
+}
+impl Framer for Paced {
+    type Frame = Vec<i16>;
+    fn push(&mut self, pcm: Vec<i16>) -> Vec<Vec<i16>> {
+        self.plain.push(self.tempo.push(&pcm))
+    }
+    fn speed(&self) -> f32 {
+        self.tempo.speed()
+    }
+    fn finish(mut self) -> Vec<Vec<i16>> {
+        let mut frames = self.plain.push(self.tempo.finish());
+        frames.extend(self.plain.finish());
+        frames
     }
 }
 
@@ -379,19 +431,20 @@ impl Worker {
         &mut self,
         text: &str,
         lang: &str,
+        voice: &str,
         mut pcm: F,
         tx: &mpsc::Sender<F::Frame>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         let id = uuid::Uuid::new_v4().to_string();
-        self.write(json!({"type":"synthesize","id":id,"text":text,"language":lang,"voice":"serena","seed":42})).await?;
+        self.write(json!({"type":"synthesize","id":id,"text":text,"language":lang,"voice":voice,"seed":42})).await?;
         let mut cancelled = false;
         let started = Instant::now();
         let mut samples = 0;
         let mut ready = VecDeque::new();
         // Speech still queued from the previous clause counts as ready.
         let queued = output_len(tx);
-        let hold = headroom(text, self.pace).saturating_sub(queued);
+        let hold = headroom(text, self.pace * pcm.speed()).saturating_sub(queued);
         let mut playing = hold == 0;
         loop {
             let m = tokio::select! {
@@ -521,7 +574,7 @@ mod tests {
     async fn a_group_call_hears_an_answer_without_gaps() -> Result<()> {
         let dir = std::env::var_os("DCL_PHONE_TEST_VOICE").context("missing assets")?;
         let voice = Local::new(dir.into())
-            .open()
+            .open("aiden", 1.1)
             .await
             .map_err(anyhow::Error::msg)?;
         for round in 0..3 {

@@ -410,12 +410,13 @@ impl Request {
         else {
             return Ok(None);
         };
-        let voice = timeout(JOIN_WAIT, engine.open()).await.unwrap_or(Err(t(
+        let open = engine.open(&self.talk.voice, self.talk.speed);
+        let voice = timeout(JOIN_WAIT, open).await.unwrap_or(Err(t(
             "Local speech took too long to load.",
             "本地语音加载超时。",
         )))?;
         let host = hub.agent();
-        let context = host
+        let mut context = host
             .call_context(session, self.workspace.as_deref())
             .await
             .map_err(|_| {
@@ -424,6 +425,9 @@ impl Request {
                     "此程序不支持在通话中回答。",
                 )
             })?;
+        if let Some(model) = &self.talk.model {
+            context.session.model = model.clone();
+        }
         Ok(Some((voice, context)))
     }
 

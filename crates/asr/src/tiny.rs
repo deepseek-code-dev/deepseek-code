@@ -15,6 +15,8 @@ const FRAME: usize = 512;
 const PRE_ROLL: usize = 6 * FRAME;
 const PAUSE: usize = 19 * FRAME;
 // After this much speech without a pause, the next short one ends the turn.
+/// Start writing the final text before it is certain that the turn is over.
+const EARLY: usize = 9 * FRAME;
 const LONG_TURN: usize = 15 * RATE;
 const SHORT_PAUSE: usize = 6 * FRAME;
 pub(super) const LIVE_PREFIX: usize = 2 * RATE;
@@ -227,6 +229,7 @@ impl TinyAsr {
             committed: false,
             speech: Vec::new(),
             draft: String::new(),
+            early: None,
         })
     }
 }
@@ -271,6 +274,8 @@ pub struct TinySession<'a> {
     /// Initial audio until the draft starts; the whole turn with a finisher.
     speech: Vec<f32>,
     draft: String,
+    /// The final text if nothing more is said, and what it taught.
+    early: Option<(String, CallLanguage)>,
 }
 
 impl TinySession<'_> {
@@ -306,6 +311,11 @@ impl TinySession<'_> {
                     output.push(StreamEvent::Speaking);
                 }
                 self.feed(end, &mut output)?;
+                if self.activity.speaking && self.activity.quiet == 0 {
+                    self.early = None;
+                } else if self.activity.speaking && self.activity.quiet == EARLY {
+                    self.early = self.finished();
+                }
             }
         }
         Ok(output)
@@ -339,19 +349,10 @@ impl TinySession<'_> {
 
         // TinyASR's finish re-decodes the open sentence. Only pay for that
         // when we actually need its words. A short turn may have no draft yet.
-        let text = match &self.models.finisher {
-            Some(finisher) => {
-                let onset = match &self.decoder {
-                    Some(session) => Some(session.lang()),
-                    // The turn ended before TinyASR started. Only run TinyLID.
-                    None if finisher.qwen && self.lang == "auto" => {
-                        self.models.detector.choose(&self.speech).ok()
-                    }
-                    None => None,
-                };
-                finisher
-                    .text(&self.speech, self.lang, onset, &self.history)
-                    .unwrap_or_default()
+        let text = match self.early.take().or_else(|| self.finished()) {
+            Some((text, learned)) => {
+                *self.history.lock().unwrap_or_else(|e| e.into_inner()) = learned;
+                text
             }
             None => String::new(),
         };
@@ -373,6 +374,29 @@ impl TinySession<'_> {
             probability: self.probability.take(),
         });
         Ok(())
+    }
+
+    /// The finisher's text of the turn so far. Learns nothing yet.
+    fn finished(&self) -> Option<(String, CallLanguage)> {
+        let finisher = self.models.finisher.as_ref()?;
+        let onset = match &self.decoder {
+            Some(session) => Some(session.lang()),
+            // The turn ended before TinyASR started. Only run TinyLID.
+            None if finisher.qwen && self.lang == "auto" => {
+                self.models.detector.choose(&self.speech).ok()
+            }
+            None => None,
+        };
+        let known = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let learned = Mutex::new(known.clone());
+        drop(known);
+        let text = finisher
+            .text(&self.speech, self.lang, onset, &learned)
+            .unwrap_or_default();
+        Some((
+            text,
+            learned.into_inner().unwrap_or_else(|e| e.into_inner()),
+        ))
     }
 
     fn decode_draft(&mut self, output: &mut Vec<StreamEvent>) -> Result<()> {

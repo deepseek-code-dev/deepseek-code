@@ -201,7 +201,7 @@ impl CallSpeaker for Loudspeaker {
 struct Synthesizer(Arc<SyncMutex<Vec<(String, String)>>>, bool);
 #[async_trait]
 impl VoiceEngine for Synthesizer {
-    async fn open(&self) -> Result<Arc<dyn Voice>, &'static str> {
+    async fn open(&self, _: &str, _: f32) -> Result<Arc<dyn Voice>, &'static str> {
         if self.1 {
             return Err("not installed");
         }

@@ -82,6 +82,27 @@ fn or_channel_env(flag: &Option<String>, channel: &str, name: &str) -> Option<St
     })
 }
 
+fn configured_providers(
+    paths: &RuntimePaths,
+    config: &deepseek_code_core::config::AppConfig,
+) -> ProviderManager {
+    ProviderManager::in_memory(
+        config.providers.iter().map(runtime::provider_from_config).collect(),
+        paths.layout().config_file("providers.json"),
+    )
+}
+
+fn known_model(paths: &RuntimePaths, model: &str) -> Result<()> {
+    let Some((provider, id)) = model.split_once("::") else {
+        bail!("Name the model as PROVIDER::MODEL.");
+    };
+    let config = paths.read_config().unwrap_or_default();
+    if configured_providers(paths, &config).resolve_selected(provider, id).is_none() {
+        bail!("Model '{model}' is not set up. Use a provider and model from /model.");
+    }
+    Ok(())
+}
+
 async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
     let im_dir = resolve_im_dir(paths);
     let state = Arc::new(ImStateStore::open(im_dir.join("state.json"))?);
@@ -302,28 +323,48 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             on,
             names,
             default_name,
+            voice,
+            speed,
+            model,
+            session_model,
         } => {
             for name in names {
                 if name.chars().count() > 40 || !name.chars().any(char::is_alphanumeric) {
                     bail!("Invalid name '{name}'.");
                 }
             }
-            let voice = if *off || *on || *default_name || !names.is_empty() {
+            if speed.is_some_and(|s| !(0.8..=1.5).contains(&s)) {
+                bail!("Choose a speed from 0.8 to 1.5.");
+            }
+            if let Some(model) = model {
+                known_model(paths, model)?;
+            }
+            let changed = voice.is_some() || speed.is_some() || model.is_some() || *session_model;
+            let voice = if changed || *off || *on || *default_name || !names.is_empty() {
                 state
                     .update(|s| {
-                        let voice = &mut s.settings.call_voice;
-                        voice.enabled = *on || (voice.enabled && !*off);
-                        if *default_name || !names.is_empty() {
-                            voice.names = names.iter().map(|n| n.trim().to_owned()).collect();
+                        let talk = &mut s.settings.call_voice;
+                        talk.enabled = *on || (talk.enabled && !*off);
+                        if let Some(name) = voice {
+                            talk.voice = name.clone();
                         }
-                        voice.clone()
+                        if let Some(speed) = speed {
+                            talk.speed = *speed;
+                        }
+                        if model.is_some() || *session_model {
+                            talk.model = model.clone();
+                        }
+                        if *default_name || !names.is_empty() {
+                            talk.names = names.iter().map(|n| n.trim().to_owned()).collect();
+                        }
+                        talk.clone()
                     })
                     .await?
             } else {
                 state.read(|s| s.settings.call_voice.clone()).await
             };
             println!(
-                "{} · {}",
+                "{} · {} · {} {}x · {}",
                 if voice.enabled {
                     t("Spoken answers in calls: on", "通话中出声回答：开")
                 } else {
@@ -333,7 +374,13 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
                     "assistant / 助手".to_owned()
                 } else {
                     voice.names.join(", ")
-                }
+                },
+                voice.voice,
+                voice.speed,
+                voice
+                    .model
+                    .as_deref()
+                    .unwrap_or(t("the chat session's model", "聊天会话的模型"))
             );
             Ok(())
         }
@@ -1076,15 +1123,7 @@ async fn run_daemon(
     let db = paths.open_database()?;
     let voice_language = deepseek_code_core::services::voice::local_language(&*db);
     let app_config = paths.read_config().unwrap_or_default();
-    let provider_list: Vec<_> = app_config
-        .providers
-        .iter()
-        .map(runtime::provider_from_config)
-        .collect();
-    let providers = Arc::new(Mutex::new(ProviderManager::in_memory(
-        provider_list,
-        paths.layout().config_file("providers.json"),
-    )));
+    let providers = Arc::new(Mutex::new(configured_providers(paths, &app_config)));
     let mcp = Arc::new(McpServerManager::new(paths.data_dir.join("mcp-servers.json")));
     let engine = im_engine(paths, db.clone(), providers, mcp.clone());
 

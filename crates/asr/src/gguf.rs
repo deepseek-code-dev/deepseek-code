@@ -82,7 +82,7 @@ pub(crate) fn transcribe(
 const SHORT: usize = 3 * RATE;
 
 /// The languages one person has spoken in a call. Keep no words or audio.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CallLanguage {
     english_turns_left: u8,
     /// Samples of speech that showed each language beyond doubt.

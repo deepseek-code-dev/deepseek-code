@@ -822,6 +822,18 @@ pub enum ImCommands {
         /// Answer to the built-in names again.
         #[arg(long)]
         default_name: bool,
+        /// The voice that answers: aiden (default), dylan, eric, ono_anna, ryan, serena, sohee, uncle_fu or vivian.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(deepseek_code_phone::speech::VOICES))]
+        voice: Option<String>,
+        /// Speaking pace from 0.8 to 1.5. 1 is the voice's natural pace; the default is 1.1.
+        #[arg(long)]
+        speed: Option<f32>,
+        /// PROVIDER::MODEL for spoken answers only. A fast model shortens the wait.
+        #[arg(long, conflicts_with = "session_model")]
+        model: Option<String>,
+        /// Answer with the chat session's own model again.
+        #[arg(long)]
+        session_model: bool,
     },
     /// Run built-in IM channels in the foreground and bridge messages to DeepSeek Code.
     Run {

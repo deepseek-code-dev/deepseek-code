@@ -25,7 +25,8 @@ pub const VOICE_FRAME: usize = VOICE_HZ as usize / 50;
 #[async_trait]
 pub trait VoiceEngine: Send + Sync {
     /// Load once per call. Only return a safe public hint.
-    async fn open(&self) -> Result<Arc<dyn Voice>, &'static str>;
+    /// `speed` is 1 for the voice's natural pace.
+    async fn open(&self, voice: &str, speed: f32) -> Result<Arc<dyn Voice>, &'static str>;
 }
 
 #[async_trait]
@@ -66,6 +67,12 @@ pub struct CallVoice {
     pub enabled: bool,
     /// Names the assistant answers to. Empty means the built-in ones.
     pub names: Vec<String>,
+    /// One of the host's voices.
+    pub voice: String,
+    pub speed: f32,
+    /// `provider::model` for spoken answers. People on a call wait in silence,
+    /// so this can be a faster model than the session's own.
+    pub model: Option<String>,
 }
 
 impl Default for CallVoice {
@@ -73,6 +80,9 @@ impl Default for CallVoice {
         Self {
             enabled: true,
             names: vec![],
+            voice: "aiden".into(),
+            speed: 1.1,
+            model: None,
         }
     }
 }
@@ -682,6 +692,13 @@ mod tests {
         );
         assert_eq!(addressed("Hey assistant, are you open?", &own), Address::No);
         assert_eq!(addressed("Hanaford is closed?", &own), Address::No);
+    }
+
+    #[test]
+    fn settings_saved_before_there_were_voices_keep_their_names() {
+        let old: CallVoice = serde_json::from_str(r#"{"enabled":false,"names":["Hana"]}"#).unwrap();
+        assert!(!old.enabled && old.names == ["Hana"] && old.model.is_none());
+        assert_eq!((old.voice.as_str(), old.speed), ("aiden", 1.1));
     }
 
     #[test]

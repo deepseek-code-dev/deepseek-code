@@ -124,6 +124,10 @@ pub fn greeting(text: &str, zh: bool) -> String {
         .join(if zh { "" } else { " " })
 }
 
+/// Silence after a notice before the next one.
+const AGAIN: Duration = Duration::from_secs(8);
+const MAX_NOTICES: usize = 3;
+
 /// Streams one answer as clauses that can be spoken. `token` runs once, when
 /// the model starts to write. Dropping the future cancels the model.
 pub async fn generate(
@@ -138,15 +142,21 @@ pub async fn generate(
     let mut clauses = Clauses::default();
     let mut first = true;
     let mut waiting = None;
-    let mut announced = false;
+    let mut announced = 0;
     let mut size = 0;
     loop {
         let event = tokio::select! {
             e = stream.next() => e,
             _ = async { if let Some(at) = waiting { sleep_until(at).await } }, if waiting.is_some() => {
-                text.send(if zh { "请稍等。" } else { "One moment, please." }.into()).await?;
-                announced = true;
-                waiting = None;
+                let notice = match (announced, zh) {
+                    (0, true) => "请稍等。",
+                    (0, false) => "One moment, please.",
+                    (_, true) => "还在查，请稍等。",
+                    (_, false) => "Still looking.",
+                };
+                text.send(notice.into()).await?;
+                announced += 1;
+                waiting = (announced < MAX_NOTICES).then(|| Instant::now() + AGAIN);
                 continue;
             }
         };
@@ -165,8 +175,10 @@ pub async fn generate(
                 }
             }
             // Include the provider round trip after a fast lookup.
-            Some(AgentTurnEvent::ToolStarted { .. }) if !announced => {
-                waiting.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            Some(AgentTurnEvent::ToolStarted { tool_name, .. }) if announced == 0 => {
+                // A web search always takes seconds.
+                let fast = if tool_name == "WebSearch" { 0 } else { 2 };
+                waiting.get_or_insert_with(|| Instant::now() + Duration::from_secs(fast));
             }
             Some(
                 AgentTurnEvent::ApprovalRequested { .. }
