@@ -12,6 +12,18 @@ pub mod tool_loop;
 // The durable owner path depends on the embedded QuickJS bridge.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod toolscript_job;
+/// Script jobs run on computers only, so a phone never has one.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub mod toolscript_job {
+    use std::path::{Path, PathBuf};
+
+    pub(crate) fn in_background(_root: &Path, _id: &str) -> bool {
+        false
+    }
+    pub(crate) fn notice(_root: &Path, _id: &str) -> Option<(String, PathBuf)> {
+        None
+    }
+}
 pub mod mcp_host;
 pub mod request_trace;
 pub(crate) mod request_identity;
