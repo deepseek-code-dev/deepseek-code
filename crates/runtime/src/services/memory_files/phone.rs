@@ -1,5 +1,6 @@
 //! A call has one fixed session entry, never a file browser or a scope selector.
 use super::{settings, ExpectedVersion, FileMemoryStore, SessionDb, FILE_ACTIVE, FILE_CONFIG};
+use crate::memory::files::Entry;
 use anyhow::{ensure, Context, Result};
 
 const ACTIVE: settings::Setting<String> = settings::Setting::new("phone.active");
@@ -28,15 +29,46 @@ fn enabled(session: &SessionDb) -> Result<bool> {
             .session_enabled)
 }
 
-fn store(session: &SessionDb) -> Result<FileMemoryStore> {
+fn store(session: &SessionDb, read_only: bool) -> Result<FileMemoryStore> {
     Ok(FileMemoryStore::open_resident(
         session.scoped_stores().data_dir(),
         &session.memory_directory(),
-        false,
+        read_only,
     )?)
 }
 
 impl PhoneNotes {
+    fn decode(entry: &Entry) -> Result<String> {
+        ensure!(
+            entry.bytes.len() <= LIMIT
+                && entry.document.name == NAME
+                && entry.document.description == WARNING,
+            "not a phone entry"
+        );
+        let data = entry
+            .document
+            .body
+            .trim()
+            .strip_prefix(WARNING)
+            .and_then(|s| s.trim().strip_prefix("<caller_notes>"))
+            .and_then(|s| s.strip_suffix("</caller_notes>"))
+            .context("invalid phone entry")?;
+        Ok(serde_json::from_str(data)?)
+    }
+
+    /// Read-only terminal view. Opening /memory must not claim a new call,
+    /// initialize a store, or change the version held by an active call.
+    pub fn view(session: &SessionDb) -> Result<Option<String>> {
+        if !session.memory_directory().join(FILE).is_file() || !enabled(session)? {
+            return Ok(None);
+        }
+        let _guard = session.hold_incarnation()?;
+        store(session, true)?
+            .read(FILE)?
+            .map(|entry| Self::decode(&entry).map(|text| Self::quoted(&text)))
+            .transpose()
+    }
+
     pub fn begin(session: SessionDb) -> Result<Option<Self>> {
         // Invalidate even a same-content response from a previous call. No
         // database or file lock survives while the model is generating.
@@ -45,27 +77,11 @@ impl PhoneNotes {
         if !enabled(&session)? {
             return Ok(None);
         }
-        let (version, text) = match store(&session)?.read(FILE)? {
+        let (version, text) = match store(&session, false)?.read(FILE)? {
             None => (ExpectedVersion::Absent, String::new()),
             Some(entry) => {
-                ensure!(
-                    entry.bytes.len() <= LIMIT
-                        && entry.document.name == NAME
-                        && entry.document.description == WARNING,
-                    "not a phone entry"
-                );
-                let data = entry
-                    .document
-                    .body
-                    .trim()
-                    .strip_prefix(WARNING)
-                    .and_then(|s| s.trim().strip_prefix("<caller_notes>"))
-                    .and_then(|s| s.strip_suffix("</caller_notes>"))
-                    .context("invalid phone entry")?;
-                (
-                    ExpectedVersion::Hash(entry.hash),
-                    serde_json::from_str(data)?,
-                )
+                let text = Self::decode(&entry)?;
+                (ExpectedVersion::Hash(entry.hash), text)
             }
         };
         Ok(Some(Self {
@@ -97,7 +113,7 @@ impl PhoneNotes {
             "---\nname: {NAME}\ndescription: {WARNING}\nmetadata:\n  type: reference\n---\n{}\n",
             Self::quoted(&text)
         );
-        let store = store(&self.session)?;
+        let store = store(&self.session, false)?;
         // Serialize just the local commit with begin(); the file hash also
         // protects an operator's intervening edits from this same call.
         let entry = self.session.write(|tx| {

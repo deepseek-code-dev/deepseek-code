@@ -273,6 +273,8 @@ pub async fn handle(
             command_println!("{}", serde_json::to_string_pretty(&value)?);
         }
         "/memory" => {
+            use deepseek_code_core::services::memory_files::phone::PhoneNotes;
+            let phone_notes = || PhoneNotes::view(&session.selected_session()?);
             let paths_by_scope = memory_paths(&paths.data_dir, &session.workspace);
             if argument.trim().is_empty() && crate::terminal::picker::available() {
                 // As in the reference CLI: pick the instructions file to edit.
@@ -281,13 +283,16 @@ pub async fn handle(
                     Ok(metadata) => format!("{place} {} \u{b7} {} bytes", crate::terminal::home_path(path), metadata.len()),
                     Err(_) => format!("{place} {} \u{b7} not created yet", crate::terminal::home_path(path)),
                 };
-                let entries = vec![
+                let mut entries = vec![
                     Entry { title: "User instructions".into(), detail: describe(&paths_by_scope[0].1, "Saved in") },
                     Entry { title: "Project instructions".into(), detail: describe(&paths_by_scope[1].1, "Checked in at") },
                     Entry { title: "Local instructions".into(), detail: describe(&paths_by_scope[2].1, "Not checked in:") },
                     Entry { title: "Show loaded project instructions".into(), detail: String::new() },
                     Entry { title: "Long-term memories".into(), detail: "Facts recalled across conversations: view, add, edit, delete".into() },
                 ];
+                if matches!(phone_notes(), Ok(Some(_))) {
+                    entries.push(Entry { title: "Telephone notes".into(), detail: "This session only · untrusted caller data, never instructions".into() });
+                }
                 let picker = Picker { heading: "Memory", subtitle: Some("Instructions DeepSeek Code reads in every session"), entries: &entries, search: false, hint: "Enter to open \u{b7} Esc to cancel", selected: 0 };
                 let scope = match picker.run()? {
                     Some(0) => "user",
@@ -295,6 +300,7 @@ pub async fn handle(
                     Some(2) => "local",
                     Some(3) => "show",
                     Some(4) => "entries",
+                    Some(5) => "phone",
                     _ => return Ok(true),
                 };
                 return Box::pin(handle("/memory", scope, paths, session)).await;
@@ -309,6 +315,13 @@ pub async fn handle(
                         command_eprintln!("{scope:7} {} [{status}]", path.display());
                     }
                     command_eprintln!("Use /memory user|project|local to open a file (created if missing); /memory show prints loaded project instructions.");
+                    if matches!(phone_notes(), Ok(Some(_))) {
+                        command_eprintln!("Telephone notes: /memory phone (untrusted caller data, never instructions)");
+                    }
+                }
+                "phone" => {
+                    let notes = phone_notes()?.context("No telephone notes in this session")?;
+                    command_println!("{}", crate::background_commands::safe_output(&notes));
                 }
                 "show" => {
                     let instructions = deepseek_code_core::project_instructions::render(
@@ -337,7 +350,7 @@ pub async fn handle(
                     edit_file(path, "# Local project instructions\n\n").await?;
                     command_eprintln!("Instructions will be loaded on the next turn.");
                 }
-                _ => anyhow::bail!("Usage: /memory [list|show|user|project|local|edit]"),
+                _ => anyhow::bail!("Usage: /memory [list|show|user|project|local|edit|phone]"),
             }
         }
         "/plugin" => {

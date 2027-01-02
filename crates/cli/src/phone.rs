@@ -569,6 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn phone_notes_are_scoped_bounded_and_fenced_across_calls() -> Result<()> {
+        use deepseek_code_core::services::memory_files::phone::PhoneNotes;
         use deepseek_code_core::{db::session_store::GlobalSetting, memory::MemoryConfig};
         let (tmp, paths) = fixture()?;
         let db = paths.open_database()?;
@@ -596,6 +597,8 @@ mod tests {
         assert!(!context.contains("<system>"));
         let saved = std::fs::read_to_string(&file)?;
         assert!(saved.contains(&context) && saved.len() <= 8192);
+        let view = || PhoneNotes::view(&db.open_session(&call.session_id)?);
+        assert_eq!(view()?.as_deref(), Some(context.as_str()));
         let index = std::fs::read_to_string(dir.join("MEMORY.md"))?;
         assert!(
             index.contains("phone-notes.md")
@@ -638,6 +641,7 @@ mod tests {
         )?;
         assert_eq!(notes::run(&next, &write("disabled")).await, "Queued");
         assert!(notes::read(&next).await.is_none());
+        assert!(view()?.is_none());
         assert!(open(incoming()).await?.notes.is_none());
         assert_eq!(std::fs::read_to_string(&file)?, saved);
         db.global().set_setting(key, &MemoryConfig::default())?;
