@@ -1,19 +1,24 @@
 //! Media adapters terminate the platform protocol here. Only the session knows
 //! about recording, time limits, recognition and posting to a text conversation.
 mod audio;
+pub use audio::Doubler;
 #[cfg(feature = "local-asr")]
 mod local;
 #[cfg(feature = "local-asr")]
 pub use local::LocalTranscriber;
 mod recording;
 pub use recording::Recording;
+pub mod reply;
 mod session;
 mod transcript;
+mod voice;
+pub use voice::{CallSpeaker, CallVoice, Played, Voice, VoiceEngine, VOICE_FRAME, VOICE_HZ};
 
 use crate::channel::ChatTarget;
 use crate::ImResult;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -74,12 +79,20 @@ pub trait CallAccess: Send + Sync {
     fn capabilities(&self) -> CallCapabilities;
     async fn find_current(&self, source: &ChatTarget, sender: &str) -> ImResult<Option<CallRef>>;
     /// Revalidate the requester at join. Dropping an incomplete join must undo it.
-    async fn join(&self, call: &CallRef, cancel: CancellationToken) -> ImResult<Connection>;
+    /// Join muted unless `speak`, which is only asked for with `can_speak`.
+    async fn join(
+        &self,
+        call: &CallRef,
+        speak: bool,
+        cancel: CancellationToken,
+    ) -> ImResult<Connection>;
 }
 
 pub struct Connection {
     pub events: mpsc::Receiver<CallEvent>,
     pub control: Box<dyn CallControl>,
+    /// Present if the call was joined to speak.
+    pub speaker: Option<Arc<dyn CallSpeaker>>,
 }
 
 #[async_trait]

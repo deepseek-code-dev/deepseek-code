@@ -1,6 +1,6 @@
 use crate::{
     reply::{self, Reply},
-    save::{Upsample, Writer},
+    save::Writer,
     sip::{Dial, Handler, Leg, Started},
     speech::{Factory, Playback, Speech},
     Frame, Line, Media, SAMPLES,
@@ -8,7 +8,10 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use deepseek_code_asr::PhoneEvent;
-use deepseek_code_im::agent_port::{AgentPort, CallMessage, CallRequest, CallSession, CallStart};
+use deepseek_code_im::{
+    agent_port::{AgentPort, CallMessage, CallRequest, CallSession, CallStart},
+    calls::Doubler,
+};
 use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::{
@@ -362,7 +365,7 @@ impl Call {
         let mut interrupted = false;
         let mut pending_answer = false;
         let mut echo = Echo::default();
-        let mut heard = Upsample::default();
+        let mut heard = Doubler::default();
         let mut onset = 0;
         let mut playing = None;
         let mut last = 0;

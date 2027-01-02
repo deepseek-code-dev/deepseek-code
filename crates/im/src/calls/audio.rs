@@ -1,6 +1,7 @@
 use super::{Segment, Transcriber, Transcription};
 use crate::{ImError, ImResult};
 use std::f64::consts::PI;
+use std::sync::LazyLock;
 
 const RATE: u32 = 16_000;
 const TAPS: usize = 81;
@@ -169,9 +170,64 @@ impl Drop for Track {
     }
 }
 
+const HALF_TAPS: usize = 16;
+
+/// Band-limited value halfway between the two middle samples.
+static HALF: LazyLock<[f32; HALF_TAPS]> = LazyLock::new(|| {
+    use std::f32::consts::PI;
+    let taps: [f32; HALF_TAPS] = std::array::from_fn(|i| {
+        let x = i as f32 - (HALF_TAPS as f32 - 1.0) / 2.0;
+        let window = (PI * x / HALF_TAPS as f32).cos();
+        (PI * x).sin() / (PI * x) * window * window
+    });
+    let sum: f32 = taps.iter().sum();
+    taps.map(|t| t / sum)
+});
+
+/// Doubles the sample rate, continuous across frames and eight samples late.
+/// Converting each frame on its own would click 50 times a second.
+#[derive(Default)]
+pub struct Doubler {
+    past: [i16; HALF_TAPS - 1],
+}
+
+impl Doubler {
+    pub fn push(&mut self, pcm: &[i16]) -> Vec<i16> {
+        let mut all = self.past.to_vec();
+        all.extend(pcm);
+        self.past.copy_from_slice(&all[pcm.len()..]);
+        all.windows(HALF_TAPS)
+            .flat_map(|part| {
+                let sum: f32 = part
+                    .iter()
+                    .zip(HALF.iter())
+                    .map(|(&s, t)| f32::from(s) * t)
+                    .sum();
+                [part[HALF_TAPS / 2 - 1], sum.round() as i16]
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doubling_is_continuous_across_frames() {
+        for hz in [300.0, 1000.0, 3000.0] {
+            let tone = |at: f32| 10_000.0 * (std::f32::consts::TAU * hz * at).sin();
+            let mut up = Doubler::default();
+            let input: Vec<i16> = (0..1600).map(|i| tone(i as f32 / 8000.0) as i16).collect();
+            let out: Vec<i16> = input.chunks(137).flat_map(|p| up.push(p)).collect();
+            assert_eq!(out.len(), 3200);
+            // Delayed by the eight samples that the filter looks ahead.
+            let worst = (320..out.len())
+                .map(|i| (f32::from(out[i]) - tone((i as f32 / 2.0 - 8.0) / 8000.0)).abs())
+                .fold(0.0, f32::max);
+            assert!(worst < 300.0, "{hz} Hz: {worst}");
+        }
+    }
     #[test]
     fn low_pass_rejects_aliases_and_keeps_packet_clock() {
         for (rate, f) in [(48000, 12000.), (48000, 1000.), (44100, 1000.)] {

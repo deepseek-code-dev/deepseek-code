@@ -1,6 +1,6 @@
 # IM 通话与实时转写
 
-只接收，不发声；不自动入会，不上传音频。首个接入是 Discord。共享流程在 `crates/im/src/calls/`。默认使用[本机 TinyASR](local-asr.md#实时接口)，不使用远程语音服务。安装了 Qwen3-ASR（`dcl voice-config local --model qwen3-asr`）时，TinyASR 只写实时草稿，每句停顿后由 Qwen3-ASR 写定稿。语言沿用 `voice` 偏好。没有模型或校验失败时不入会，提示手动运行 `dcl voice-config local --model tinyasr`，绝不自行下载。
+默认只听不说，只在名单内用户点名提问时[出声回答](#出声问答)；不自动入会，不上传音频。首个接入是 Discord。共享流程在 `crates/im/src/calls/`。默认使用[本机 TinyASR](local-asr.md#实时接口)，不使用远程语音服务。安装了 Qwen3-ASR（`dcl voice-config local --model qwen3-asr`）时，TinyASR 只写实时草稿，每句停顿后由 Qwen3-ASR 写定稿。语言沿用 `voice` 偏好。没有模型或校验失败时不入会，提示手动运行 `dcl voice-config local --model tinyasr`，绝不自行下载。
 
 ## 三层契约
 
@@ -8,7 +8,25 @@
 2. **通话会话 `CallSession`**：唯一的流程实现，依赖接入、转写、现有 IM 收发接口和宿主提供的会话目录。负责准入、公告、限额、分轨、音频转换、记录、文字问答和退出。不能导入任何平台 SDK，也不按渠道名分支。
 3. **转写引擎 `Transcriber`**：入会前 `prepare()`，每轨 `open()`，流式 `push(起始时间, PCM16 单声道 16 kHz)`，`poll()` 收取异步结果，`finish()` 排空，`cancel()` 释放。输出 `Partial / Final / SpeechEnd`，带段 ID、起止时间和可选文本。CLI 和 Server 共用同一适配器：每个 Hub 延迟加载一份 `Arc<TinyAsr>`，每个说话人在独立工作线程中用 `auto` 创建会话。不可变词和临时后缀合并显示，停顿或结束时按段定稿；时间按送入音频的起点及 `Eou.at`，非逐字对齐。可换本地引擎；禁止外发音频。
 
-沿用 `ChannelCapabilities` 的声明方式，给 `ImChannel` 增加默认返回 `None` 的 `calls()`；有接入时由它声明 `CallCapabilities`：`can_join`、`join_via`（频道、会议号、链接、受邀）、`speakers`（独立轨、另给标签、未知）、`inputs`（音频、文字或两者）、`can_speak=false`。不实现发声接口。旧渠道零改动；无能力或方式不匹配时明确回复，不交给模型猜测，也不把邀请当作授权。
+沿用 `ChannelCapabilities` 的声明方式，给 `ImChannel` 增加默认返回 `None` 的 `calls()`；有接入时由它声明 `CallCapabilities`：`can_join`、`join_via`（频道、会议号、链接、受邀）、`speakers`（独立轨、另给标签、未知）、`inputs`（音频、文字或两者）、`can_speak`（能否在通话中发声）。旧渠道零改动；无能力或方式不匹配时明确回复，不交给模型猜测，也不把邀请当作授权。
+
+## 出声问答
+
+通话全程照常转写。名单内用户点名提问时，机器人出声回答。分工如下，除第 2 项外都与平台无关：
+
+1. **`calls/voice.rs`**：从定稿中认出直接提问，核对身份，生成并播放回答，处理打断。只接触文字、参与者和 PCM。`calls/reply.rs` 把模型输出切成可朗读的短句，电话也用它。
+2. **`CallSpeaker`**（平台实现）：`play(24 kHz 单声道 PCM 队列, 取消信号) → 播放了多少、补了多少静音`。平台还需声明 `can_speak`，并在 `join(…, speak)` 中按要求决定是否静音。Discord 的实现只在 `channels/discord/voice/media.rs`。
+3. **`VoiceEngine` / `Voice`**（宿主实现）：本机语音合成。CLI 用电话的 Qwen3-TTS 工作进程，与电话共用一个。宿主还要实现 `AgentPort::call_context`，给出会话的模型和项目。
+
+接入新平台只需实现 `CallAccess` 和 `CallSpeaker`。`hub/inbound_tests/calls.rs` 的假平台就是一个例子。
+
+**什么算直接提问**：句首是称呼（`assistant`、`助手`），前面可以有问候；或句尾是“，助手？”。只说“助手”后停顿，8 秒内同一人的下一句算问题。提到但没有点名（“我们的助手没来”）不算。没有免点名的追问时段。
+
+**谁可以问**：平台核实的 `sender_id` 必须明确列在该渠道的 `allowed_senders` 中，每个问题都重新核对，空名单不允许任何人问。机器人、没有核实账号的人、混音和说话人不明的发言都不触发。
+
+**回答**：用会话当前模型，按[电话模式](phone-calls.md)提供只读项目查询和网页搜索，不能执行操作。最近的转写随问题提供，标明仅供参考。一次只回答一个；同一人的新问题替换旧的，其他人的排队。名单内用户说“停”/“stop”立即停止。回答文字记入线程和 `transcript.jsonl`，声音另存为 `assistant` 音轨。`spoken_answer` 行记录 `waited_ms`（听清问题到出声）和 `gaps_ms`（因合成不及时补入的静音），用来区分本机问题和网络问题。
+
+没有安装本机语音、平台不能发声或 `dcl im voice --off` 时只听不说。设置在 IM 状态的 `settings.call_voice`（`enabled`、`names`），从下一次通话起生效。
 
 ## 统一事件和身份
 
@@ -42,7 +60,7 @@
 - macOS：Xcode Command Line Tools（Clang），同样可用 pkg-config 和静态 Opus，或走 CMake。
 - Windows MSVC：Visual Studio C++ Build Tools、Windows SDK 和 CMake，或用 `OPUS_LIB_DIR` 指向带 `lib/` 的匹配架构的预编译 Opus 前缀。
 
-复用文字 Gateway，增加 `GUILD_VOICE_STATES`。`VOICE_STATE_UPDATE` 和 `VOICE_SERVER_UPDATE` 配齐、公告成功后才启动 [Songbird 0.6.1](https://docs.rs/crate/songbird/0.6.1/features) 的 `Driver`。`receive` 所需的 dashmap 由 `gateway` 特性启用，不启动第二个机器人 Gateway。`self_mute=true, self_deaf=false`，驱动静音。按连接代次映射 SSRC → 参与者，输出 48 kHz 双声道 PCM，离开或重连清除旧映射。见[逐包许可证](im-discord-licenses.md)。
+复用文字 Gateway，增加 `GUILD_VOICE_STATES`。`VOICE_STATE_UPDATE` 和 `VOICE_SERVER_UPDATE` 配齐、公告成功后才启动 [Songbird 0.6.1](https://docs.rs/crate/songbird/0.6.1/features) 的 `Driver`。`receive` 所需的 dashmap 由 `gateway` 特性启用，不启动第二个机器人 Gateway。`self_deaf=false`；不需要发声时 `self_mute=true` 且驱动静音。回答经倍频到 48 kHz 后以原始 PCM 交给 Songbird，不再重采样；缺数据时淡出为静音，不会卡住音频线程。服务器静音或缺少 Speak 权限时不播放，并在父文字频道提示。按连接代次映射 SSRC → 参与者，输出 48 kHz 双声道 PCM，离开或重连清除旧映射。见[逐包许可证](im-discord-licenses.md)。
 
 [DAVE](https://docs.discord.com/developers/topics/voice-connections) 协商由 Songbird 处理。累计 50 个语音包或首个收包／发言信号后 5 秒仍无可解码帧，向父文字频道告警，每分钟最多一次。仅有发言信号时不声称已收包；无人说话不报警。告警不是加密协商状态的证明。
 

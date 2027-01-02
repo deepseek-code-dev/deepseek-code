@@ -21,6 +21,7 @@ struct Fake {
     cancelled: Arc<AtomicUsize>,
     delivery: SyncMutex<Delivery>,
     text_only: AtomicBool,
+    played: Arc<SyncMutex<Vec<Vec<i16>>>>,
 }
 
 #[derive(Default)]
@@ -143,7 +144,7 @@ impl CallAccess for Fake {
             via: JoinVia::Channel,
         }))
     }
-    async fn join(&self, _: &CallRef, _: CancellationToken) -> ImResult<Connection> {
+    async fn join(&self, _: &CallRef, speak: bool, _: CancellationToken) -> ImResult<Connection> {
         self.joins.fetch_add(1, Ordering::SeqCst);
         let events = self.events.lock().unwrap().take().unwrap();
         Ok(Connection {
@@ -153,6 +154,7 @@ impl CallAccess for Fake {
                 self.started.clone(),
                 self.left.clone(),
             )),
+            speaker: speak.then(|| Arc::new(Loudspeaker(self.played.clone())) as Arc<dyn CallSpeaker>),
         })
     }
 }
@@ -166,6 +168,63 @@ impl CallControl for Handle {
     }
     async fn leave(&self) {
         self.2.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Stands for any platform that takes PCM.
+struct Loudspeaker(Arc<SyncMutex<Vec<Vec<i16>>>>);
+#[async_trait]
+impl CallSpeaker for Loudspeaker {
+    async fn play(
+        &self,
+        mut audio: mpsc::Receiver<Vec<i16>>,
+        cancel: CancellationToken,
+    ) -> ImResult<Played> {
+        self.0.lock().unwrap().push(vec![]);
+        let mut played = Played::default();
+        while let Some(frame) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            frame = audio.recv() => frame,
+        } {
+            assert_eq!(frame.len(), VOICE_FRAME);
+            self.0.lock().unwrap().last_mut().unwrap().extend(frame);
+            played.speech_ms += 20;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(played)
+    }
+}
+
+/// One second per clause.
+#[derive(Clone, Default)]
+struct Synthesizer(Arc<SyncMutex<Vec<(String, String)>>>, bool);
+#[async_trait]
+impl VoiceEngine for Synthesizer {
+    async fn open(&self) -> Result<Arc<dyn Voice>, &'static str> {
+        if self.1 {
+            return Err("not installed");
+        }
+        Ok(Arc::new(self.clone()))
+    }
+}
+#[async_trait]
+impl Voice for Synthesizer {
+    async fn speak(
+        &self,
+        text: &str,
+        language: &str,
+        output: &mpsc::Sender<Vec<i16>>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push((language.into(), text.into()));
+        for _ in 0..50 {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = output.send(vec![1000; VOICE_FRAME]) => (),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -309,6 +368,7 @@ impl Setup {
             Default::default(),
             Default::default(),
             Some(dir.path().join("calls")),
+            Default::default(),
         ));
         let hub = ImHub::new(agent.clone(), state, dir.path().into());
         let (tx, rx) = mpsc::channel(64);
@@ -319,7 +379,7 @@ impl Setup {
                 speakers,
                 audio: !text,
                 transcript: text,
-                can_speak: false,
+                can_speak: true,
             },
             fail,
             events: SyncMutex::new(Some(rx)),
@@ -333,6 +393,7 @@ impl Setup {
             cancelled: Default::default(),
             delivery: Default::default(),
             text_only: Default::default(),
+            played: Default::default(),
         });
         hub.register_channel(Arc::new(Channel(fake.clone()))).await;
         hub.set_call_transcriber(fake.clone());
@@ -1128,4 +1189,170 @@ async fn joining_from_a_channel_opens_a_thread_with_the_same_session() {
     assert_eq!(s.fake.joins.load(Ordering::SeqCst), 0);
     let messages = s.fake.messages.lock().unwrap();
     assert!(matches!(&messages[..], [(t, m)] if *t == join.target && m.contains("创建线程")), "{messages:?}");
+}
+
+fn member(id: &str, sender: Option<&str>, bot: bool) -> Participant {
+    Participant {
+        sender_id: sender.map(str::to_owned),
+        bot,
+        ..user(id)
+    }
+}
+
+impl Setup {
+    async fn talking() -> (Self, Synthesizer, tokio::task::JoinHandle<()>) {
+        let s = Self::new(Speakers::Separate, true, false, Default::default()).await;
+        let voice = Synthesizer::default();
+        s.hub.set_call_voice(Arc::new(voice.clone()));
+        let task = s.begin().await;
+        s.send(
+            1,
+            Event::Participants(vec![
+                member("81", Some("owner"), false),
+                member("82", Some("guest"), false),
+                member("83", Some("owner"), true),
+                member("84", None, false),
+            ]),
+        );
+        (s, voice, task)
+    }
+    /// Each sentence lasts one second and starts at `at` seconds.
+    fn say(&self, seq: u64, who: Option<&str>, at: u64, text: &str) {
+        self.send(
+            seq,
+            Event::Transcript {
+                participant: who.map(str::to_owned),
+                segment: Segment {
+                    id: seq.to_string(),
+                    start_ms: at * 1000,
+                    end_ms: at * 1000 + 1000,
+                    phase: Phase::Final,
+                    text: text.into(),
+                },
+            },
+        );
+    }
+    async fn asked(&self) -> Vec<String> {
+        let requests = self.agent.3.lock().await;
+        let last = |r: &CallRequest| r.history.last().unwrap().text.clone();
+        requests.iter().map(last).collect()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_direct_question_from_an_allowed_speaker_is_answered_aloud() {
+    let (s, voice, task) = Setup::talking().await;
+    let question = "Hey assistant, what does the blue table cost?";
+    s.say(2, Some("81"), 1, "What does the blue table cost?");
+    s.say(3, Some("82"), 2, question); // not allowed
+    s.say(4, Some("83"), 3, question); // a bot, even with an allowed account
+    s.say(5, Some("84"), 4, question); // no verified account
+    s.say(6, None, 5, question); // unknown speaker
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(s.asked().await.is_empty());
+    assert!(s.fake.played.lock().unwrap().is_empty());
+
+    s.say(7, Some("81"), 10, question);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Transcription goes on while the answer is played.
+    s.say(8, Some("82"), 11, "Somebody talks over the answer.");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let asked = s.asked().await;
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].ends_with("Speaker 81 asks you aloud: what does the blue table cost?"));
+    assert!(asked[0].contains("Speaker 82: Hey assistant"));
+    assert_eq!(
+        *voice.0.lock().unwrap(),
+        [("en".into(), "Answer 1.".into()), ("en".into(), "It is forty dollars.".into())]
+    );
+    assert_eq!(s.fake.played.lock().unwrap()[0].len(), 100 * VOICE_FRAME);
+
+    // Permission is checked for every question.
+    s.hub
+        .state()
+        .update(|s| s.settings.allowed_senders.clear())
+        .await
+        .unwrap();
+    s.say(9, Some("81"), 20, question);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 1);
+
+    s.send(10, Event::Ended(EndReason::Empty));
+    task.await.unwrap();
+    s.closed();
+    let log = s.log();
+    assert!(log.contains("Somebody talks over the answer."));
+    assert!(log.contains(r#""question":"what does the blue table cost?""#));
+    assert!(log.contains(r#""speech_ms":2000"#), "{log}");
+    assert!(log.contains("Answer 1. It is forty dollars."));
+    // The bot's own voice is a track of its own: 2 s at 16 kHz.
+    let wav = fs::metadata(s.folder().join("track-1.wav")).unwrap().len();
+    assert!((63_900..=64_044).contains(&wav), "{wav}");
+    let messages = s.fake.messages.lock().unwrap();
+    assert!(messages.iter().any(|(_, m)| m.contains("AI 助手：Answer 1.")));
+    assert!(messages.iter().any(|(_, m)| m.starts_with("正在") && m.contains("助手，")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_may_follow_its_name_and_can_be_stopped() {
+    let (s, _, task) = Setup::talking().await;
+    s.say(2, Some("81"), 1, "Hey assistant.");
+    s.say(3, Some("82"), 2, "What about me?");
+    s.say(4, Some("81"), 4, "What does it cost?");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.asked().await.len(), 1);
+    assert!(s.asked().await[0].ends_with("What does it cost?"));
+    s.say(5, Some("82"), 5, "Stop."); // not allowed to
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let playing = s.fake.played.lock().unwrap()[0].len();
+    s.say(6, Some("81"), 6, "Assistant, stop.");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stopped = s.fake.played.lock().unwrap()[0].len();
+    assert!(playing > 0 && stopped < playing + 5 * VOICE_FRAME, "{playing} {stopped}");
+    assert_eq!(s.asked().await.len(), 1);
+
+    // A newer question replaces the one that is being answered.
+    s.say(7, Some("81"), 10, "Assistant, is it blue?");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.say(8, Some("81"), 12, "Assistant, or is it green?");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 3);
+    assert_eq!(s.fake.played.lock().unwrap()[2].len(), 100 * VOICE_FRAME);
+
+    // Leaving ends an answer at once.
+    s.say(9, Some("81"), 20, "Assistant, one more?");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.hub
+        .clone()
+        .handle_event(InboundEvent::Message(message("2", "leave")))
+        .await;
+    task.await.unwrap();
+    s.closed();
+    assert!(s.fake.played.lock().unwrap()[3].len() < 50 * VOICE_FRAME);
+    assert_eq!(s.log().matches("（被打断）").count(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_without_local_speech_or_with_it_switched_off_only_listen() {
+    for off in [true, false] {
+        let s = Setup::new(Speakers::Separate, true, false, Default::default()).await;
+        s.hub
+            .state()
+            .update(|s| s.settings.call_voice.enabled = !off)
+            .await
+            .unwrap();
+        s.hub
+            .set_call_voice(Arc::new(Synthesizer(Default::default(), !off)));
+        let task = s.begin().await;
+        s.send(1, Event::Participants(vec![member("81", Some("owner"), false)]));
+        s.say(2, Some("81"), 1, "Hey assistant, can you hear me?");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        s.send(3, Event::Ended(EndReason::Empty));
+        task.await.unwrap();
+        assert!(s.asked().await.is_empty());
+        assert!(s.log().contains("can you hear me?"));
+        let messages = s.fake.messages.lock().unwrap();
+        assert!(!messages.iter().any(|(_, m)| m.contains("直接出声问我")));
+        assert_eq!(messages.iter().any(|(_, m)| m.contains("not installed")), !off);
+    }
 }

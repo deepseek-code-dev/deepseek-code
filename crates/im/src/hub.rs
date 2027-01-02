@@ -228,6 +228,15 @@ impl ImHub {
         self.calls.set_engine(engine);
     }
 
+    /// Without one, calls are only transcribed.
+    pub fn set_call_voice(&self, voice: Arc<dyn crate::calls::VoiceEngine>) {
+        self.calls.set_voice(voice);
+    }
+
+    pub(crate) fn agent(&self) -> Arc<dyn AgentPort> {
+        self.agent.clone()
+    }
+
     pub(crate) async fn call_route(&self, target: &ChatTarget) -> ImResult<RouteOutcome> {
         self.router.route(target, "join", false).await
     }
@@ -660,7 +669,7 @@ impl ImHub {
                 };
 
                 let quote_text = if msg.mentioned_bot && msg.is_group && self.state.read(|s| {
-                    s.settings.allowed_senders.get(&msg.target.channel_id).is_some_and(|ids| ids.contains(&msg.sender_id))
+                    s.settings.names_sender(&msg.target.channel_id, &msg.sender_id)
                 }).await {
                     match (self.calls.quote(&msg.target, &session_id), quote_text) {
                         (Some(call), Some(quoted)) => Some(format!("{quoted}\n\n{call}")),

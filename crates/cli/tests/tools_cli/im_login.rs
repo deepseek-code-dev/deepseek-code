@@ -154,7 +154,7 @@ fn im_slash_command_lists_status_and_guides_without_a_model() {
             assert!(stdout.contains("socket_mode_enabled: true"));
         }
         if prompt == "/im discord" {
-            for note in ["discord-voice", "274879056896", "dcl voice-config local", "@bot join", "@bot leave"] {
+            for note in ["discord-voice", "274881154048", "dcl voice-config local", "@bot join", "@bot leave"] {
                 assert!(stdout.contains(note), "{stdout}");
             }
         }

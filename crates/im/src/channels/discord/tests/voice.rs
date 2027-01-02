@@ -87,7 +87,7 @@ async fn pairs_both_orders_resumes_and_cancels_before_capture() {
         let mut ws = handshake(&listener, 6).await;
         push(&mut ws, message(6)).await;
         next(&mut rx).await;
-        assert!(access.join(&stale, CancellationToken::new()).await.is_err());
+        assert!(access.join(&stale, false, CancellationToken::new()).await.is_err());
         let call = access.find_current(&target(), "88").await.unwrap().unwrap();
         assert_eq!(call.call_id, "78");
         let mut seq = 6;
@@ -106,13 +106,13 @@ async fn pairs_both_orders_resumes_and_cancels_before_capture() {
                     push(&mut ws, frame).await;
                 }
             };
-            let (conn, ()) = tokio::join!(access.join(&call, CancellationToken::new()), response);
+            let (conn, ()) = tokio::join!(access.join(&call, false, CancellationToken::new()), response);
             let mut conn = conn.unwrap();
             assert!(matches!(
                 conn.events.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
             ));
-            assert!(access.join(&call, CancellationToken::new()).await.is_err());
+            assert!(access.join(&call, false, CancellationToken::new()).await.is_err());
             // No public announcement: do not begin or connect to a media endpoint.
             conn.control.leave().await;
             conn.control.leave().await;
@@ -125,7 +125,7 @@ async fn pairs_both_orders_resumes_and_cancels_before_capture() {
             next(&mut rx).await;
         }
         let cancel = CancellationToken::new();
-        let (result, ()) = tokio::join!(access.join(&call, cancel.clone()), async {
+        let (result, ()) = tokio::join!(access.join(&call, false, cancel.clone()), async {
             command(&mut ws, json!("78")).await;
             cancel.cancel();
             command(&mut ws, Value::Null).await;

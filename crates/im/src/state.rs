@@ -82,6 +82,9 @@ pub struct AccountPolicy {
 pub struct ImSettings {
     #[serde(default)]
     pub call_limits: crate::calls::CallLimits,
+    /// Questions asked aloud in a call, answered aloud.
+    #[serde(default)]
+    pub call_voice: crate::calls::CallVoice,
     #[serde(default = "default_merge_window_ms")]
     pub attachment_merge_window_ms: u64,
     #[serde(default = "default_max_reply_chars")]
@@ -118,6 +121,14 @@ fn default_true() -> bool {
 }
 
 impl ImSettings {
+    /// Listed by name. An empty list allows everyone to write, but nobody to
+    /// start a call or to ask in one.
+    pub(crate) fn names_sender(&self, channel: &str, sender: &str) -> bool {
+        self.allowed_senders
+            .get(channel)
+            .is_some_and(|ids| ids.iter().any(|id| id == sender))
+    }
+
     pub(crate) fn allows_sender(&self, channel: &str, sender: &str) -> bool {
         self.allowed_senders
             .get(channel)
@@ -129,6 +140,7 @@ impl Default for ImSettings {
     fn default() -> Self {
         Self {
             call_limits: Default::default(),
+            call_voice: Default::default(),
             attachment_merge_window_ms: default_merge_window_ms(),
             max_reply_chars: default_max_reply_chars(),
             group_require_mention: true,

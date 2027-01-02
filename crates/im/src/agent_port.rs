@@ -295,6 +295,14 @@ pub struct CallRequest {
     pub web_search: bool,
 }
 
+/// What a spoken answer in a group call uses, taken from the call's session.
+pub struct CallContext {
+    pub session: CallSession,
+    pub project: PathBuf,
+    pub shared_project: Option<PathBuf>,
+    pub web_search: bool,
+}
+
 /// Abstract agent backend interface consumed by [`crate::hub::ImHub`].
 #[async_trait]
 pub trait AgentPort: Send + Sync {
@@ -317,6 +325,15 @@ pub trait AgentPort: Send + Sync {
 
     /// Select the session and load private phone context before answering.
     async fn create_call_session(&self, _start: CallStart) -> ImResult<CallSession> {
+        Err(crate::ImError::Unsupported)
+    }
+
+    /// For [`AgentPort::call_turn`] in a call that belongs to an IM session.
+    async fn call_context(
+        &self,
+        _session_id: &str,
+        _workspace: Option<&Path>,
+    ) -> ImResult<CallContext> {
         Err(crate::ImError::Unsupported)
     }
 

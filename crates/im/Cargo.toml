@@ -6,7 +6,7 @@ description = "Unified IM channel standard, shared hub, and built-in channel ada
 
 [features]
 local-asr = ["dep:deepseek-code-asr"]
-discord-voice = ["dep:songbird", "local-asr"]
+discord-voice = ["dep:songbird", "dep:symphonia", "local-asr"]
 
 [dependencies]
 deepseek-code-asr = { path = "../asr", optional = true }
@@ -25,6 +25,8 @@ serde_json = "1"
 # 0.6's receive path uses dashmap, enabled only by its gateway feature.
 # We use Driver directly, not Songbird's gateway manager or a second bot client.
 songbird = { version = "0.6", optional = true, default-features = false, features = ["driver", "receive", "gateway", "rustls", "tungstenite"] }
+# Songbird plays raw PCM only if its decoder is enabled here.
+symphonia = { version = "0.5", optional = true, default-features = false, features = ["pcm"] }
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["full"] }
@@ -42,6 +44,7 @@ md-5 = "0.10"
 sha1 = "0.10" # QQ upload_prepare compatibility checksum
 qrcode = "0.14"
 rand = "0.8"
+regex = "1"
 
 # QQ bind secret (AES-256-GCM)
 aes-gcm = "0.10"

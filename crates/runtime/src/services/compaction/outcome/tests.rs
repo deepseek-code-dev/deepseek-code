@@ -82,6 +82,10 @@ const FLAG_ONLY: &[(&[&str], &str)] = &[
         "Recognized text is quoted from an image; failures set the error flag.",
     ),
     (
+        &["PhoneCall"],
+        "The transcript quotes what was said on the telephone; a refused call sets the error flag.",
+    ),
+    (
         &["ImageGenerate"],
         "The success receipt describes a saved image; generation failures are stored separately.",
     ),

@@ -4,7 +4,7 @@ mod media;
 
 use super::snowflake;
 use crate::calls::{
-    CallAccess, CallCapabilities, CallControl, CallRef, Connection, JoinVia, Participant, Speakers,
+    CallAccess, CallCapabilities, CallControl, CallRef, CallSpeaker, Connection, JoinVia, Participant, Speakers,
 };
 use crate::channel::ChatTarget;
 use crate::{ImError, ImResult};
@@ -50,6 +50,7 @@ struct Slot {
     room: String,
     requester: String,
     sent: bool,
+    speak: bool,
     updates: watch::Sender<Snapshot>,
 }
 
@@ -62,6 +63,8 @@ struct Snapshot {
     members: HashMap<String, Participant>,
     removed: bool,
     empty: bool,
+    /// Muted by the server, or without the Speak permission.
+    silenced: bool,
 }
 
 enum Command {
@@ -160,12 +163,14 @@ impl Guild {
         slot.updates.send_modify(|s| {
             if user == bot {
                 if channel != Some(&slot.room)
-                    || data["self_mute"] != true
+                    || (!slot.speak && data["self_mute"] != true)
                     || data["self_deaf"] == true
                 {
                     s.removed = true;
-                } else if let Some(session) = data["session_id"].as_str().filter(|x| !x.is_empty())
-                {
+                    return;
+                }
+                s.silenced = data["mute"] == true || data["suppress"] == true;
+                if let Some(session) = data["session_id"].as_str().filter(|x| !x.is_empty()) {
                     s.session = Some(session.into());
                 }
             } else if channel == Some(&slot.room) {
@@ -275,7 +280,7 @@ impl Gateway {
 
     pub(super) async fn command(&mut self) -> (Value, Option<CancellationToken>) {
         loop {
-            let (guild, room, sent) =
+            let (guild, room, mute, sent) =
                 match self.commands.recv().await.expect("account holds sender") {
                     Command::Join(guild, id) => {
                         let mut state = self.account.state.lock().unwrap();
@@ -302,12 +307,12 @@ impl Gateway {
                                 .map(|(_, p)| (p.id.clone(), p.clone()))
                                 .collect();
                         });
-                        (guild, Some(slot.room.clone()), None)
+                        (guild, Some(slot.room.clone()), !slot.speak, None)
                     }
-                    Command::Leave(guild, sent) => (guild, None, Some(sent)),
+                    Command::Leave(guild, sent) => (guild, None, true, Some(sent)),
                 };
             return (
-                json!({"op":4,"d":{"guild_id":guild,"channel_id":room,"self_mute":true,"self_deaf":false}}),
+                json!({"op":4,"d":{"guild_id":guild,"channel_id":room,"self_mute":mute,"self_deaf":false}}),
                 sent,
             );
         }
@@ -413,7 +418,7 @@ impl CallAccess for Voice {
             speakers: Speakers::Separate,
             audio: true,
             transcript: false,
-            can_speak: false,
+            can_speak: true,
         }
     }
 
@@ -430,7 +435,12 @@ impl CallAccess for Voice {
         }))
     }
 
-    async fn join(&self, call: &CallRef, cancel: CancellationToken) -> ImResult<Connection> {
+    async fn join(
+        &self,
+        call: &CallRef,
+        speak: bool,
+        cancel: CancellationToken,
+    ) -> ImResult<Connection> {
         let account = self.account(&call.target).ok_or(ImError::Unsupported)?;
         let (updates, mut rx) = watch::channel(Snapshot {
             online: true,
@@ -455,6 +465,7 @@ impl CallAccess for Voice {
                 room: call.call_id.clone(),
                 requester: call.requester.clone(),
                 sent: false,
+                speak,
                 updates,
             });
             guild
@@ -499,13 +510,14 @@ impl CallAccess for Voice {
             released: lease.released.clone(),
         };
         let room = call.call_id.clone();
+        let (speaker, answers) = media::Speaker::new(rx.clone());
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => (),
                 _ = async {
                     begin.cancelled().await;
-                    media::run(&lease,room,rx,tx).await;
+                    media::run(&lease, room, rx, tx, speak.then_some(answers)).await;
                 } => (),
             }
             drop(lease);
@@ -513,6 +525,7 @@ impl CallAccess for Voice {
         Ok(Connection {
             events,
             control: Box::new(control),
+            speaker: speak.then(|| Arc::new(speaker) as Arc<dyn CallSpeaker>),
         })
     }
 }
@@ -533,6 +546,7 @@ mod tests {
         assert!(!valid_endpoint("mock.discord.media.invalid"));
         assert!(!valid_endpoint("user@mock.discord.media"));
         for moved in [true, false] {
+            let speak = moved;
             let access = Voice::default();
             let mut gateway = access.attach("11");
             gateway.dispatch("READY", &json!({}));
@@ -550,15 +564,23 @@ mod tests {
             };
             assert!(access.find_current(&target, "89").await.unwrap().is_none());
             let call = access.find_current(&target, "88").await.unwrap().unwrap();
-            let (conn, ()) = tokio::join!(access.join(&call, CancellationToken::new()), async {
-                assert_eq!(gateway.command().await.0["d"]["channel_id"], "77");
-                gateway.dispatch("VOICE_STATE_UPDATE",&json!({"guild_id":"12","user_id":"11","session_id":"fixture","channel_id":"77","self_mute":true}));
+            let (conn, ()) = tokio::join!(access.join(&call, speak, CancellationToken::new()), async {
+                let join = gateway.command().await.0;
+                assert_eq!(join["d"]["channel_id"], "77");
+                assert_eq!(join["d"]["self_mute"], !speak);
+                gateway.dispatch("VOICE_STATE_UPDATE",&json!({"guild_id":"12","user_id":"11","session_id":"fixture","channel_id":"77","self_mute":!speak,"suppress":true}));
                 gateway.dispatch(
                     "VOICE_SERVER_UPDATE",
                     &json!({"guild_id":"12","endpoint":"mock.discord.media","token":"fixture"}),
                 );
             });
             let mut conn = conn.unwrap();
+            assert_eq!(conn.speaker.is_some(), speak);
+            if let Some(speaker) = &conn.speaker {
+                let (_audio, silent) = mpsc::channel(1);
+                let answer = speaker.play(silent, CancellationToken::new()).await;
+                assert!(answer.is_err(), "no permission to speak here");
+            }
             // Never start a media socket in the test. Invalidate the endpoint before begin.
             gateway.dispatch(
                 "VOICE_SERVER_UPDATE",

@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent_port::{
-    ModelCatalog, ModelSelection, QuestionAnswer, SessionSummary, WorkspaceInfo,
+    CallContext, CallRequest, CallSession, ModelCatalog, ModelSelection, QuestionAnswer, SessionSummary, WorkspaceInfo,
 };
 use crate::channels::slack::{parse_envelope, SlackChannel};
 use crate::state::AccountRecord;
@@ -15,7 +15,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
-struct Capture(Mutex<Vec<PromptInput>>, Mutex<Vec<PermissionDecision>>, Option<PathBuf>);
+struct Capture(
+    Mutex<Vec<PromptInput>>,
+    Mutex<Vec<PermissionDecision>>,
+    Option<PathBuf>,
+    Mutex<Vec<CallRequest>>,
+);
 
 mod calls;
 
@@ -23,6 +28,33 @@ mod calls;
 impl AgentPort for Capture {
     async fn call_directory(&self, _: &str) -> ImResult<PathBuf> {
         self.2.clone().ok_or(ImError::Unsupported)
+    }
+    async fn call_context(&self, session: &str, _: Option<&Path>) -> ImResult<CallContext> {
+        Ok(CallContext {
+            session: CallSession {
+                session_id: session.into(),
+                ..Default::default()
+            },
+            project: "/project".into(),
+            shared_project: None,
+            web_search: true,
+        })
+    }
+    async fn call_turn(
+        &self,
+        _: &CallSession,
+        request: CallRequest,
+    ) -> ImResult<BoxStream<'static, AgentTurnEvent>> {
+        let mut requests = self.3.lock().await;
+        requests.push(request);
+        let text = format!("Answer {}. It is **forty** dollars.", requests.len());
+        Ok(Box::pin(stream::iter([
+            AgentTurnEvent::TextDelta(text),
+            AgentTurnEvent::TurnCompleted {
+                full_text: String::new(),
+                stop_reason: None,
+            },
+        ])))
     }
 
     async fn create_session(&self, _: Option<&str>, _: Option<&Path>) -> ImResult<SessionSummary> {

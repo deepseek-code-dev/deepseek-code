@@ -808,6 +808,21 @@ pub enum ImCommands {
         #[arg(long, requires = "sender_ids")]
         remove: bool,
     },
+    /// Show or change spoken answers in calls. Allowed users ask aloud by name, for example
+    /// "Hey assistant, what did we decide?". Applies from the next call.
+    Voice {
+        /// Listen and transcribe only.
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+        #[arg(long)]
+        on: bool,
+        /// A name to answer to, instead of "assistant". Repeat for several.
+        #[arg(long = "name", value_name = "NAME", conflicts_with = "default_name")]
+        names: Vec<String>,
+        /// Answer to the built-in names again.
+        #[arg(long)]
+        default_name: bool,
+    },
     /// Run built-in IM channels in the foreground and bridge messages to DeepSeek Code.
     Run {
         /// Save the default workspace for new IM sessions (otherwise use the saved default or current directory).

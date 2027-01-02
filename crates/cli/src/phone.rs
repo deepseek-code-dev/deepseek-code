@@ -122,6 +122,11 @@ fn public_brief(_: &std::path::Path) -> Result<String> {
     bail!("public phone briefing requires a Unix project directory")
 }
 
+/// Whether calls can look things up in this project.
+pub fn readable(project: &std::path::Path) -> bool {
+    project::check(project).is_ok()
+}
+
 fn sharing(
     supported: bool,
     restricted: bool,

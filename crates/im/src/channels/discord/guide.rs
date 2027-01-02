@@ -4,9 +4,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 /// View Channels, Send Messages, Attach Files, Read Message History, Connect,
-/// Create Public Threads and Send Messages in Threads.
+/// Speak, Create Public Threads and Send Messages in Threads.
 const PERMISSIONS: u64 =
-    1 << 10 | 1 << 11 | 1 << 15 | 1 << 16 | 1 << 20 | 1 << 35 | 1 << 38;
+    1 << 10 | 1 << 11 | 1 << 15 | 1 << 16 | 1 << 20 | 1 << 21 | 1 << 35 | 1 << 38;
 
 /// People invite a bot as they invite a friend, but bots cannot follow an
 /// invite. A longer message may be about the server behind the link.
@@ -96,7 +96,7 @@ mod tests {
             assert!(!asks_to_be_added(text), "{text}");
         }
         let answer = how_to_add("11");
-        assert!(answer.contains("client_id=11&scope=bot&permissions=309238795264)"), "{answer}");
+        assert!(answer.contains("client_id=11&scope=bot&permissions=309240892416)"), "{answer}");
     }
 
     #[test]

@@ -297,6 +297,46 @@ async fn run_command(paths: &RuntimePaths, action: &ImCommands) -> Result<()> {
             println!("✅ Renamed {ch}/{account_id} -> {name}");
             print_status(&state, &media_dir, false).await
         }
+        ImCommands::Voice {
+            off,
+            on,
+            names,
+            default_name,
+        } => {
+            for name in names {
+                if name.chars().count() > 40 || !name.chars().any(char::is_alphanumeric) {
+                    bail!("Invalid name '{name}'.");
+                }
+            }
+            let voice = if *off || *on || *default_name || !names.is_empty() {
+                state
+                    .update(|s| {
+                        let voice = &mut s.settings.call_voice;
+                        voice.enabled = *on || (voice.enabled && !*off);
+                        if *default_name || !names.is_empty() {
+                            voice.names = names.iter().map(|n| n.trim().to_owned()).collect();
+                        }
+                        voice.clone()
+                    })
+                    .await?
+            } else {
+                state.read(|s| s.settings.call_voice.clone()).await
+            };
+            println!(
+                "{} · {}",
+                if voice.enabled {
+                    t("Spoken answers in calls: on", "通话中出声回答：开")
+                } else {
+                    t("Spoken answers in calls: off", "通话中出声回答：关")
+                },
+                if voice.names.is_empty() {
+                    "assistant / 助手".to_owned()
+                } else {
+                    voice.names.join(", ")
+                }
+            );
+            Ok(())
+        }
         ImCommands::Allow {
             channel,
             sender_ids,
@@ -1086,6 +1126,9 @@ async fn run_daemon(
         paths.layout().resources_dir("voice"),
         voice_language,
     )));
+    // One speech worker for the telephone and for calls in chat channels.
+    let speech = deepseek_code_phone::speech::Local::new(paths.layout().resources_dir("voice"));
+    hub.set_call_voice(Arc::new(speech.clone()));
     hub.register_channel(Arc::new(WeChatChannel::new(state.clone(), media_dir.clone())?)).await;
     hub.register_channel(Arc::new(FeishuChannel::feishu(state.clone())?.with_long_connection())).await;
     hub.register_channel(Arc::new(FeishuChannel::lark(state.clone())?.with_long_connection())).await;
@@ -1119,7 +1162,7 @@ async fn run_daemon(
     state.sync_accounts_from_disk().await?;
 
     let phones = deepseek_code_phone::daemon::Daemon::start(
-        state.clone(), port.clone(), im_dir.to_owned(), paths.layout().resources_dir("voice"),
+        state.clone(), port.clone(), im_dir.to_owned(), speech,
     );
 
     // Start the MCP servers now, so the first question does not wait for them.
@@ -1461,6 +1504,33 @@ impl AgentPort for CliAgentPort {
         // Read for every answer, so a changed mode applies during the call.
         let mode = deepseek_code_core::modes::phone_mode(&self.paths.data_dir, &request.project);
         Ok(crate::phone::turn(provider, request, call.notes.clone(), &mode))
+    }
+
+    async fn call_context(
+        &self,
+        session_id: &str,
+        workspace: Option<&Path>,
+    ) -> ImResult<deepseek_code_im::agent_port::CallContext> {
+        let model = self.resolve_session_selection(session_id).await;
+        let project = match workspace {
+            Some(path) => path.to_owned(),
+            None => std::env::current_dir()?,
+        };
+        Ok(deepseek_code_im::agent_port::CallContext {
+            session: deepseek_code_im::agent_port::CallSession {
+                session_id: session_id.to_owned(),
+                model: match model.provider_id {
+                    Some(provider) => format!("{provider}::{}", model.model_id),
+                    None => model.model_id,
+                },
+                ..Default::default()
+            },
+            // Whoever may ask aloud may already read the project by writing to
+            // the bot. Phone mode decides which of the two tools are offered.
+            shared_project: crate::phone::readable(&project).then(|| project.clone()),
+            project,
+            web_search: true,
+        })
     }
 
     async fn append_call_message(

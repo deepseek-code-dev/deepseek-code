@@ -206,7 +206,7 @@ impl Daemon {
         state: Arc<ImStateStore>,
         agent: Arc<dyn AgentPort>,
         dir: PathBuf,
-        voice: PathBuf,
+        voice: Local,
     ) -> Self {
         let stop = CancellationToken::new();
         let shutdown = stop.clone();
@@ -227,11 +227,11 @@ async fn serve(
     state: Arc<ImStateStore>,
     agent: Arc<dyn AgentPort>,
     dir: PathBuf,
-    voice: PathBuf,
+    voice: Local,
     stop: CancellationToken,
 ) -> Result<()> {
     let _guard = stop.clone().drop_guard();
-    let switch = Arc::new(Switch::new(agent, Arc::new(Local::new(voice))));
+    let switch = Arc::new(Switch::new(agent, Arc::new(voice)));
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let address = Address::path(&dir);
     let addr = Address {
