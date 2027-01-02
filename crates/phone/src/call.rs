@@ -1,6 +1,6 @@
 use crate::{
     reply::{self, Reply},
-    save::{upsample, Writer},
+    save::{Upsample, Writer},
     sip::{Dial, Handler, Leg},
     speech::{Factory, Playback, Speech},
     Frame, Line, Media, SAMPLES,
@@ -334,6 +334,7 @@ impl Call {
         let mut interrupted = false;
         let mut pending_answer = false;
         let mut echo = Echo::default();
+        let mut heard = Upsample::default();
         let mut onset = 0;
         let mut playing = None;
         let mut last = 0;
@@ -397,7 +398,7 @@ impl Call {
             if let Some(digit) = digit {
                 self.recording.line(json!({"dtmf":digit,"at_ms":now}))?;
             }
-            let pcm = upsample(&input);
+            let pcm = heard.push(&input);
             if self.line.record {
                 self.recording
                     .audio(now, output, (!notice).then_some(input))?;
