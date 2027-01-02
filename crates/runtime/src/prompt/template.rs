@@ -168,7 +168,7 @@ mod tests {
             assert!(full.contains(name), "{name}");
             assert!(!bash.contains(name), "{name}");
         }
-        assert!(bash.contains("Use Bash for shell"));
+        assert!(bash.contains("small or mechanical change may go in Bash"));
         assert!(!bash.contains("{{") && !full.contains("{{"));
         let tips = |gate| super::super::SESSION_TIPS.render(&gate);
         assert!(
