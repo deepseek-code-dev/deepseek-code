@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use deepseek_code_asr::PhoneEvent;
 use deepseek_code_im::{agent_port::*, ImResult};
 use deepseek_code_phone::{
-    sip::{serve, Dial},
+    sip::{serve, Dial, Started},
     speech::{Factory, Listener, Playback, Speech},
     Line, Protocol, Switch,
 };
@@ -109,6 +109,12 @@ impl AgentPort for Fake {
             system, history, ..
         } = request;
         assert!(system.contains("untrusted"));
+        if let Some(task) = system.split("<task>").nth(1) {
+            assert!(task.contains("Ask the price of the blue table"));
+            assert!(system.contains("再见"));
+            let text = "Thank you. Goodbye.";
+            return Ok(stream::once(async { AgentTurnEvent::TextDelta(text.into()) }).boxed());
+        }
         assert!(!history.last().unwrap().assistant);
         assert!(history.iter().all(|m| !m.text.contains("Unheard")));
         if self.slow_tool.load(Ordering::SeqCst) {
@@ -433,12 +439,17 @@ impl Peer {
         to
     }
     async fn dial(&self) -> String {
-        let (session, rx) = oneshot::channel();
+        self.place("", None).await.session
+    }
+    async fn place(&self, brief: &str, language: Option<&str>) -> Started {
+        let (started, rx) = oneshot::channel();
         self.cmd
             .send(Dial {
                 to: "5550102".into(),
                 about: "Opening hours".into(),
-                session,
+                brief: brief.into(),
+                language: language.map(str::to_owned),
+                started,
             })
             .await
             .unwrap();
@@ -901,4 +912,47 @@ async fn local_rejection_and_remote_bye_during_warmup() {
     sw.drain().await;
     assert_eq!(*f.ends.lock().unwrap(), ["local hangup", "remote hangup"]);
     assert!(f.history.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_task_call_follows_its_brief_and_ends_itself() {
+    let (root, f, sw) = setup();
+    let a = Peer::start(&sw, root.path(), "5550100", false).await;
+    let call = a.place("Ask the price of the blue table", Some("zh")).await;
+    let transcript = call.directory.join("transcript.jsonl");
+    assert!(transcript.is_file() && !call.ended.is_cancelled());
+    let invitation = a.expect("INVITE ").await;
+    a.send(&response(
+        &invitation,
+        "200 OK",
+        "Content-Type: application/sdp\r\n",
+        &a.sdp(),
+    ))
+    .await;
+    a.expect("ACK ").await;
+    f.until(|| f.has("人工智能")).await;
+    let mut buf = [0; 512];
+    let (_, dst) = a.rtp.recv_from(&mut buf).await.unwrap();
+    f.until(|| f.has("Opening hours")).await;
+    let mut audio = [0u8; 172];
+    audio[0] = 128;
+    a.rtp.send_to(&audio, dst).await.unwrap();
+    a.expect("BYE ").await;
+    timeout(Duration::from_secs(5), call.ended.cancelled())
+        .await
+        .unwrap();
+    assert_eq!(*f.ends.lock().unwrap(), ["completed"]);
+    let log = std::fs::read_to_string(transcript).unwrap();
+    assert!(log.contains("answered") && log.contains("completed"));
+    // The brief is for the model, never for the other person.
+    assert!(!f.has("blue table"));
+
+    // Whoever placed the call can end it while it rings.
+    let call = a.place("Ask the price of the blue table", None).await;
+    a.expect("INVITE ").await;
+    call.hangup.cancel();
+    a.expect("CANCEL ").await;
+    a.shutdown().await;
+    sw.drain().await;
+    assert!(call.ended.is_cancelled());
 }

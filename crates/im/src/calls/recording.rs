@@ -123,6 +123,10 @@ impl Recording {
         Ok(out)
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn reserve(&mut self, bytes: u64) -> ImResult<()> {
         self.remaining = self
             .remaining

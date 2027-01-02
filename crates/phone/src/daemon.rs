@@ -1,20 +1,19 @@
-//! The local control channel is ephemeral. Commands are never put on disk
-//! for a restarted process to replay. No PBX credentials travel over it.
+//! Keeps the configured lines registered and serves the local control channel.
 use crate::{
-    sip::{self, Dial},
+    sip::{self, Dial, Started},
     speech::Local,
     Line, Switch,
 };
 use anyhow::{ensure, Context, Result};
-use deepseek_code_im::{agent_port::AgentPort, state::ImStateStore};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
+pub use deepseek_code_im::phone::{request, Command};
+use deepseek_code_im::{
+    agent_port::AgentPort,
+    phone::{Address, Order, Placed},
+    state::ImStateStore,
 };
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -22,47 +21,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Serialize, Deserialize)]
-pub enum Command {
-    Status,
-    Call {
-        from: String,
-        to: String,
-        about: String,
-    },
-    Hangup,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Address {
-    port: u16,
-    token: String,
-}
-fn address(dir: &Path) -> PathBuf {
-    dir.join("phone-control.json")
-}
-
-pub async fn request(dir: &Path, command: Command) -> Result<String> {
-    let addr: Address =
-        serde_json::from_slice(&std::fs::read(address(dir)).context("start dcl im run first")?)?;
-    timeout(Duration::from_secs(12), async {
-        let mut s = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, addr.port)).await?;
-        s.write_all(&serde_json::to_vec(&(addr.token, command))?)
-            .await?;
-        s.shutdown().await?;
-        let mut result = String::new();
-        s.take(65536).read_to_string(&mut result).await?;
-        ensure!(
-            !result.is_empty(),
-            "phone command not acknowledged; check sessions before retrying"
-        );
-        Ok(result)
-    })
-    .await
-    .context("phone command timeout; check sessions before retrying")?
-}
-
 struct Live {
+    outbound: bool,
     version: chrono::DateTime<chrono::Utc>,
     registered: watch::Receiver<bool>,
     calls: mpsc::Sender<Dial>,
@@ -99,6 +59,7 @@ async fn refresh(
             continue;
         }
         let stop = shutdown.child_token();
+        let outbound = line.outbound;
         let (tx, registered) = watch::channel(false);
         let (calls, rx) = mpsc::channel(1);
         let task = tokio::spawn(sip::serve(
@@ -111,6 +72,7 @@ async fn refresh(
         lines.insert(
             account.account_id,
             Live {
+                outbound,
                 version: account.updated_at,
                 registered,
                 calls,
@@ -122,16 +84,51 @@ async fn refresh(
     Ok(())
 }
 
+async fn place(order: Order, lines: &HashMap<String, Live>) -> Result<Started> {
+    order.validate()?;
+    let line = match &order.from {
+        Some(from) => lines.get(from).context("unknown phone line")?,
+        None => {
+            let mut outbound = lines.values().filter(|l| l.outbound);
+            let line = outbound.next().context(
+                "no phone line may call out; add one with dcl phone add --allow-outbound",
+            )?;
+            ensure!(
+                outbound.next().is_none(),
+                "several phone lines may call out; name one in `from`"
+            );
+            line
+        }
+    };
+    ensure!(line.outbound, "this phone line may not call out");
+    ensure!(
+        *line.registered.borrow(),
+        "the phone line is not registered with its server"
+    );
+    let (started, reply) = oneshot::channel();
+    line.calls
+        .try_send(Dial {
+            to: order.to,
+            about: order.opening,
+            brief: order.brief,
+            language: order.language,
+            started,
+        })
+        .map_err(|_| anyhow::anyhow!("the phone line is busy"))?;
+    reply.await.context("the call could not be started")
+}
+
 async fn handle(
-    mut socket: TcpStream,
+    socket: TcpStream,
     secret: &str,
     lines: &HashMap<String, Live>,
     switch: &Switch,
 ) -> Result<()> {
+    let mut socket = BufReader::new(socket);
     let mut data = Vec::new();
     timeout(
         Duration::from_millis(500),
-        (&mut socket).take(4096).read_to_end(&mut data),
+        (&mut socket).take(65536).read_until(b'\n', &mut data),
     )
     .await??;
     let (token, cmd): (String, Command) = serde_json::from_slice(&data)?;
@@ -157,11 +154,43 @@ async fn handle(
                 "invalid purpose"
             );
             let line = lines.get(&from).context("unknown phone line")?;
-            let (session, reply) = oneshot::channel();
+            let (started, reply) = oneshot::channel();
             line.calls
-                .try_send(Dial { to, about, session })
+                .try_send(Dial {
+                    to,
+                    about,
+                    brief: String::new(),
+                    language: None,
+                    started,
+                })
                 .map_err(|_| anyhow::anyhow!("busy"))?;
-            reply.await?
+            reply.await?.session
+        }
+        Command::Place(order) => {
+            let call = place(order, lines).await;
+            let reply = match &call {
+                Ok(call) => Placed::Started {
+                    session: call.session.clone(),
+                    directory: call.directory.clone(),
+                },
+                Err(e) => Placed::Refused(e.to_string()),
+            };
+            let mut reply = serde_json::to_vec(&reply)?;
+            reply.push(b'\n');
+            let sent = socket.write_all(&reply).await;
+            if let Ok(call) = call {
+                tokio::spawn(async move {
+                    // Whoever asked for the call is its only owner.
+                    if sent.is_ok() {
+                        tokio::select! {
+                            _ = call.ended.cancelled() => return,
+                            _ = socket.read_u8() => (),
+                        }
+                    }
+                    call.hangup.cancel();
+                });
+            }
+            return Ok(());
         }
     };
     socket.write_all(response.as_bytes()).await?;
@@ -204,7 +233,7 @@ async fn serve(
     let _guard = stop.clone().drop_guard();
     let switch = Arc::new(Switch::new(agent, Arc::new(Local::new(voice))));
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let address = address(&dir);
+    let address = Address::path(&dir);
     let addr = Address {
         port: listener.local_addr()?.port(),
         token: uuid::Uuid::new_v4().to_string(),

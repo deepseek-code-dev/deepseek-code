@@ -841,6 +841,8 @@ pub(crate) fn tool_preview_in_workspace(name: &str, input: &Value, workspace: Op
             .filter_map(|key| input[*key].as_str().map(single_line))
             .collect();
         (!words.is_empty()).then(|| words.join(" "))
+    } else if name == "PhoneCall" {
+        input["to"].as_str().map(single_line)
     } else if name == "ImNotify" {
         let mut parts = Vec::new();
         if let Some(action) = input["action"].as_str().map(single_line).filter(|s| !s.is_empty()) {

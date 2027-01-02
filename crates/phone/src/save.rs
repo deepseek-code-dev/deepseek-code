@@ -20,6 +20,7 @@ enum Entry {
 }
 
 pub struct Writer {
+    pub directory: PathBuf,
     tx: mpsc::Sender<Entry>,
     task: JoinHandle<Result<()>>,
 }
@@ -73,6 +74,7 @@ impl Writer {
     ) -> Result<Self> {
         let mut recording =
             tokio::task::spawn_blocking(move || Recording::open(&dir, 512 * 1024 * 1024)).await??;
+        let directory = recording.dir().to_owned();
         // At most two seconds queued, in addition to the eight-second checkpoint.
         let (tx, mut rx) = mpsc::channel(100);
         let runtime = Handle::current();
@@ -126,7 +128,11 @@ impl Writer {
             }
             anyhow::bail!("call writer disconnected")
         });
-        Ok(Self { tx, task })
+        Ok(Self {
+            directory,
+            tx,
+            task,
+        })
     }
 
     fn push(&self, entry: Entry) -> Result<()> {

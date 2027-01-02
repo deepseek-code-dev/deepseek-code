@@ -292,8 +292,8 @@ pub(super) async fn execute_builtin_tool(
                 Some(event_tx.clone()),
             )
             .await?
-        } else if name == "OcrImage" {
-            // The tool reports its stages through the turn's event channel;
+        } else if matches!(name, "OcrImage" | "PhoneCall") {
+            // These tools report their progress through the turn's event channel;
             // the task-local leaves the `Tool` trait and every other tool
             // untouched.
             crate::tools::ocr::with_event_sender(

@@ -14,9 +14,9 @@ use std::path::Path;
 use tokio::sync::mpsc;
 
 tokio::task_local! {
-    /// Set by the tool loop for one `OcrImage` call, so the tool can stream
-    /// stage updates without changing the `Tool` trait or every other tool.
-    static EVENT_TX: mpsc::Sender<EngineEvent>;
+    /// Set by the tool loop for one `OcrImage` or `PhoneCall` call, so the tool
+    /// can stream updates without changing the `Tool` trait or every other tool.
+    pub(super) static EVENT_TX: mpsc::Sender<EngineEvent>;
 }
 
 /// Runs `future` with the turn's event channel available to this tool.

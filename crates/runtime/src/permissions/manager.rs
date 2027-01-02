@@ -787,7 +787,12 @@ impl PermissionManager {
             && context.tool_input["command"]
                 .as_str()
                 .is_some_and(crate::tools::is_dangerous_command);
-        if dangerous_shell || protected || tool == "Delete" {
+        // A call reaches a person and cannot be taken back.
+        if dangerous_shell
+            || protected
+            || tool == "Delete"
+            || tool == crate::tools::phone_call::PHONE_CALL_NAME
+        {
             return AutoPolicy::Confirm;
         }
         // Encrypted requests to public hosts need no review in auto mode:
@@ -2424,6 +2429,16 @@ mod policy_tests {
                 manager.check_permission(&call),
                 PermissionResult::Denied(_)
             ));
+        }
+    }
+
+    #[test]
+    fn a_phone_call_is_for_the_user_to_approve() {
+        for mode in [PermissionMode::Auto, PermissionMode::AskPermissions, PermissionMode::AcceptEdits] {
+            let decision = manager(mode).evaluate_permission(&context("PhoneCall"));
+            assert!(matches!(decision.result, PermissionResult::RequiresConfirmation(_)));
+            // In auto mode a person decides, never the classifier.
+            assert!(mode != PermissionMode::Auto || !decision.classifier_eligible);
         }
     }
 

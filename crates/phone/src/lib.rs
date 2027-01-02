@@ -12,6 +12,7 @@ pub mod sip;
 pub mod speech;
 
 use anyhow::{ensure, Result};
+pub use deepseek_code_im::phone::number;
 pub use ipnet::Ipv4Net as MediaNetwork;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -65,15 +66,6 @@ pub struct Line {
     pub notice: String,
     pub max_seconds: u32,
     pub silence_seconds: u32,
-}
-
-pub fn number(s: &str) -> Result<()> {
-    let digits = s.strip_prefix('+').unwrap_or(s);
-    ensure!(
-        (1..=15).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit()),
-        "expected one phone number (digits with optional leading +)"
-    );
-    Ok(())
 }
 
 pub fn validate_media_networks(networks: &[MediaNetwork]) -> Result<()> {

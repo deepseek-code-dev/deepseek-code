@@ -20,6 +20,7 @@ pub mod i18n;
 mod inbound;
 pub mod interactions;
 pub mod ownership;
+pub mod phone;
 pub mod projects;
 pub mod router;
 pub mod state;

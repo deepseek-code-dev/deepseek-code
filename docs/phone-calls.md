@@ -89,6 +89,16 @@ dcl phone call 5550102 --from 5550100 --about 'Opening hours'
 
 The terminal shows destination, line and purpose, then asks before dialing, even with `--yes`. Without a terminal, `--yes` is required. The purpose is spoken after the notice and supplied to the model. Do not include secrets. There is no batch mode, redirect following or automatic redial. The command returns a **session ID**, not proof of answer. If acknowledgement times out, check the sessions before trying again. `dcl phone hangup` ends the current call or cancels ringing.
 
+## Call from a session
+
+Ask for it in any session, for example "call 5550102 and ask whether the blue table is in stock". The on-demand `PhoneCall` tool sends the line an opening sentence, spoken after the disclosure, and a brief of up to 8 KiB with the questions and facts from the session. A separate model turn in the `phone` mode speaks; it sees only those two and the line's own project and earlier calls. The brief is not read out, but anything in it may be said.
+
+- Each recognized sentence from both sides appears in the session as it is recorded. Esc hangs up: the call belongs to the tool's connection to the daemon and ends when that closes. The result has the transcript, the end reason and the recording's path.
+- Every call needs approval, in `auto` mode as well. Full access and the user's own allow rules skip it. A session without anyone to approve cannot call.
+- The AI ends a call with a task itself, 2.5 seconds after it has said goodbye (`completed`).
+- It needs `dcl im run` and one registered line with `--allow-outbound`; `from` chooses between several. `language` overrides the line's language for one call.
+- Not supported: keypad menus, and giving the AI new instructions during the call.
+
 ## Review and continue
 
 Find `Phone · 5550102` in the project's sessions or use the ID printed when dialing: `dcl --resume ID`. The mapping uses the project, line and exact other number, not the title. Missed, refused, busy and unanswered calls use the same mapping. Unknown, withheld or nonnumeric callers get a separate session each time. Deleting, archiving or moving the session to another project starts a fresh one on the next call.

@@ -26,8 +26,22 @@ fn branch() -> String {
 
 pub struct Dial {
     pub to: String,
+    /// Said after the AI has introduced itself.
     pub about: String,
-    pub session: oneshot::Sender<String>,
+    /// The task and its facts; empty for a general conversation.
+    pub brief: String,
+    /// Instead of the line's own language.
+    pub language: Option<String>,
+    pub started: oneshot::Sender<Started>,
+}
+
+/// Where a call is recorded, and how to follow and end it.
+pub struct Started {
+    pub session: String,
+    pub directory: std::path::PathBuf,
+    pub hangup: CancellationToken,
+    /// Cancelled once the record is complete.
+    pub ended: CancellationToken,
 }
 
 /// Signalling sends a connection only after answer. Closing the receiver
