@@ -292,52 +292,43 @@ fn independent_data_roots_adopt_the_same_complete_marker() -> Result<()> {
 }
 
 #[test]
-fn shared_secondary_error_lists_primary_choices_and_limits_the_list() -> Result<()> {
+fn a_folder_shared_by_projects_opens_as_its_own() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = Stores::open(&root.path().join("data"))?;
     let shared = root.path().join("shared folder");
-    let child = shared.join("src");
-    fs::create_dir_all(&child)?;
-    let mut choices = Vec::new();
-    for i in 1..=6 {
-        let primary = root.path().join(format!("root-{i}"));
+    fs::create_dir(&shared)?;
+    let mut ids = Vec::new();
+    for name in ["one", "two"] {
+        let primary = root.path().join(name);
         fs::create_dir(&primary)?;
         let project = db.open_workspace(&primary)?;
         let paths = normalize_folders(&[
             primary.to_str().unwrap().to_owned(),
             shared.to_str().unwrap().to_owned(),
         ])?;
-        let name = format!("Project {i}");
-        choices.push(format!("{name}: {}", paths[0]));
         db.edit_project(
             &project.id,
             &ProjectEdit {
-                name: Some(name),
                 folders: Some(paths.clone()),
                 ..Default::default()
             },
         )?;
-        if i == 2 {
-            // Untrusted secondary folders don't make the selection ambiguous.
-            assert_eq!(db.open_workspace(&child)?.name, "Project 1");
-        }
         db.trust_project(&project.id, &paths)?;
-        if i == 2 || i == 6 {
-            // Match the CLI diagnostic, including the database operation context.
-            let error = format!("{:#}", db.open_workspace(&child).unwrap_err());
-            assert!(
-                error.lines().next().unwrap().ends_with(&paths[1]),
-                "{error}"
-            );
-            for (index, choice) in choices.iter().enumerate() {
-                assert_eq!(error.contains(choice), index < 5, "{error}");
-            }
-            assert_eq!(error.contains("omitted"), i > 5);
-            assert!(error.contains("dcl -C <primary folder>"));
-            assert!(error.contains("isn't shared"));
-            assert!(error.contains("/project and open Directories"));
-            assert_eq!(db.open_workspace(&primary)?.id, project.id);
+        ids.push(project.id);
+        if name == "one" {
+            assert_eq!(db.open_workspace(&shared)?.id, ids[0]);
         }
+    }
+    // Looking it up selects neither of them and registers nothing.
+    assert!(db.trusted_workspace(&shared)?.is_none());
+    let own = db.open_workspace(&shared)?;
+    assert!(!ids.contains(&own.id));
+    assert_eq!(own.folders.len(), 1);
+    assert_eq!(db.open_workspace(&shared)?.id, own.id);
+    for (name, id) in ["one", "two"].into_iter().zip(&ids) {
+        let project = db.open_workspace(&root.path().join(name))?;
+        assert_eq!(&project.id, id);
+        assert_eq!(project.folders.len(), 2);
     }
     Ok(())
 }
