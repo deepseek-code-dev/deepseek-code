@@ -8,7 +8,7 @@ mod deepseek;
 mod openai;
 
 pub use deepseek::{DeepSeek, DEEPSEEK_VOICES};
-pub use openai::{OpenAi, OPENAI_VOICES};
+pub use openai::{Models, OpenAi, OPENAI_VOICES};
 
 /// The sample rate of the speech that a service makes.
 pub const VOICE_HZ: u32 = 24_000;

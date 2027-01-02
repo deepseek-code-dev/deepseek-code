@@ -659,6 +659,19 @@ pub enum Commands {
         #[arg(long)]
         language: Option<String>,
     },
+    /// Show or change the OpenAI models that recognize and make speech in Discord and phone calls.
+    /// A new model is tried with your key before it is saved, which costs a fraction of a cent.
+    SpeechModels {
+        /// gpt-transcribe (default), gpt-4o-transcribe, gpt-4o-mini-transcribe or whisper-1.
+        #[arg(long, value_name = "MODEL")]
+        recognition: Option<String>,
+        /// gpt-realtime-2.1-mini (default), gpt-realtime-2.1, gpt-realtime-2, gpt-realtime-1.5 or gpt-realtime.
+        #[arg(long, value_name = "MODEL")]
+        voice: Option<String>,
+        /// Go back to the defaults.
+        #[arg(long, conflicts_with_all = ["recognition", "voice"])]
+        reset: bool,
+    },
     TeamSync {
         #[command(subcommand)]
         action: TeamCommands,

@@ -53,7 +53,7 @@ impl Default for WslSettings {
     }
 }
 
-pub(crate) fn document(root: &Path) -> Result<Value> {
+pub fn document(root: &Path) -> Result<Value> {
     let path = crate::data_layout::DataLayout::from_root(&root).config_file("settings.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -86,7 +86,7 @@ pub fn save(root: &Path, settings: &ShellSettings) -> Result<()> {
     save_document(root, &value)
 }
 
-pub(crate) fn save_document(root: &Path, value: &Value) -> Result<()> {
+pub fn save_document(root: &Path, value: &Value) -> Result<()> {
     let path = crate::data_layout::DataLayout::from_root(&root).config_file("settings.json");
     let directory = path.parent().context("Settings file has no parent")?;
     std::fs::create_dir_all(directory)?;

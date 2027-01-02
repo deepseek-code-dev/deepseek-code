@@ -120,6 +120,7 @@ mod session_trust;
 mod settings_dialog;
 mod shell_mode;
 mod skill_commands;
+mod speech_models;
 mod startup_options;
 mod startup_prompts;
 mod stats_view;
@@ -1116,6 +1117,9 @@ async fn run(cli: &mut Cli) -> Result<()> {
         }
         Some(Commands::MagicDocs { action }) => return magic_docs::run(cli, &paths, action).await,
         Some(Commands::Memory { action }) => return memory::run(cli, &paths, action).await,
+        Some(Commands::SpeechModels { recognition, voice, reset }) => {
+            return speech_models::run(&paths, recognition.as_deref(), voice.as_deref(), *reset).await;
+        }
         Some(Commands::VoiceConfig {
             endpoint,
             model,

@@ -44,6 +44,8 @@
 - **DeepSeek**（`deepseek.rs`，声音 `stella`、`tide`）：识别不能指定语言或上下文，短句容易写成另一种语言。因此只有几个词的话（有声部分不足约 1.3 秒）在已知此人语言且装有 Qwen3-ASR 1.7B 时始终由本机识别，本机模型能参考助手刚说的话和本机时区城市（`Transcriber::said`）。
 - **OpenAI**（`openai.rs`，声音 `marin`、`cedar` 等十种）：识别用 `gpt-transcribe`，把同样的参考作为 `prompt`，并给出可能的语言，所以长短句都交给它。合成用 `gpt-realtime-2.1-mini` 的 WebSocket：`/audio/speech` 的模型于 2027-01-06 停用。它是对话模型，按指令逐字朗读，官方说明仍可能改动措辞。用完的连接保留 50 秒供下一句使用。接口见官方的[语音识别](https://developers.openai.com/api/docs/guides/speech-to-text)和[语音合成](https://developers.openai.com/api/docs/guides/text-to-speech)文档。
 
+两个模型可用 `dcl speech-models` 更换，电话共用。早期的识别模型（`whisper-1`、`gpt-4o*-transcribe`）只接受单个 `language`，语言不确定时不传。
+
 模型听不清时会背出参考内容，本机和 OpenAI 都会在发现后去掉参考重新识别。
 
 `cargo test --locked -p deepseek-code-speech-services` 用本地模拟端点检查两家的请求和返回。付费服务的实测不在自动测试内：`im` 的 `online_finals_replace_local_ones` 和 `phone` 的 `speaks_an_answer_without_gaps` 用 `DCL_TEST_DEEPSEEK_KEY`、`DCL_TEST_OPENAI_KEY` 运行。

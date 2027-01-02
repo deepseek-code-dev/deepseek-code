@@ -98,8 +98,13 @@ fn configured_providers(
 fn speech_services(paths: &RuntimePaths) -> [(Recognition, Arc<dyn SpeechService>); 2] {
     [
         (Recognition::DeepSeek, Arc::new(DeepSeek::new(provider_key(paths, "api.deepseek.com")))),
-        (Recognition::OpenAi, Arc::new(OpenAi::new(provider_key(paths, "api.openai.com")))),
+        (Recognition::OpenAi, Arc::new(openai(paths))),
     ]
+}
+
+pub(crate) fn openai(paths: &RuntimePaths) -> OpenAi {
+    let settings = paths.clone();
+    OpenAi::new(provider_key(paths, "api.openai.com")).with_models(move || crate::speech_models::load(&settings))
 }
 
 /// Checks that these settings have the API key they need.

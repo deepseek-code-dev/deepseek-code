@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::{SinkExt, StreamExt};
 use reqwest::multipart;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
@@ -14,10 +14,25 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 const BASE: &str = "https://api.openai.com/v1";
-const RECOGNIZER: &str = "gpt-transcribe";
-/// The models of `/audio/speech` are shut down on 2027-01-06. This one takes
-/// their place, and is only offered over a socket.
-const SPEAKER: &str = "gpt-realtime-2.1-mini";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    pub recognition: String,
+    /// The models of `/audio/speech` are shut down on 2027-01-06. The realtime
+    /// ones take their place, and are only offered over a socket.
+    pub voice: String,
+}
+
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            recognition: "gpt-transcribe".into(),
+            voice: "gpt-realtime-2.1-mini".into(),
+        }
+    }
+}
+
 pub const OPENAI_VOICES: [&str; 10] = [
     "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
 ];
@@ -30,27 +45,28 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const FRESH: Duration = Duration::from_secs(50);
 const IDLE: usize = 2;
 
-/// Open sockets, and when each was last used.
+/// Open sockets, the voice model of each, and when it was last used.
 #[derive(Clone, Default)]
-struct Idle(Arc<Mutex<Vec<(Socket, Instant)>>>);
+struct Idle(Arc<Mutex<Vec<(Socket, String, Instant)>>>);
 
 impl Idle {
-    fn take(&self) -> Option<Socket> {
+    fn take(&self, model: &str) -> Option<Socket> {
         let mut idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        idle.retain(|(_, used)| used.elapsed() < FRESH);
-        idle.pop().map(|(socket, _)| socket)
+        idle.retain(|(_, of, used)| of == model && used.elapsed() < FRESH);
+        idle.pop().map(|(socket, ..)| socket)
     }
 
-    fn put(&self, socket: Socket) {
+    fn put(&self, socket: Socket, model: String) {
         let mut idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() < IDLE {
-            idle.push((socket, Instant::now()));
+            idle.push((socket, model, Instant::now()));
         }
     }
 
-    fn any(&self) -> bool {
+    fn any(&self, model: &str) -> bool {
         let idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        idle.iter().any(|(_, used)| used.elapsed() < FRESH / 2)
+        idle.iter()
+            .any(|(_, of, used)| of == model && used.elapsed() < FRESH / 2)
     }
 }
 
@@ -58,6 +74,7 @@ pub struct OpenAi {
     http: reqwest::Client,
     base: String,
     key: Key,
+    models: Box<dyn Fn() -> Models + Send + Sync>,
     idle: Idle,
 }
 
@@ -71,17 +88,24 @@ impl OpenAi {
             http: reqwest::Client::new(),
             base: base.to_owned(),
             key: Box::new(key),
+            models: Box::new(Models::default),
             idle: Idle::default(),
         }
+    }
+
+    /// Asked for every request, like the key.
+    pub fn with_models(mut self, models: impl Fn() -> Models + Send + Sync + 'static) -> Self {
+        self.models = Box::new(models);
+        self
     }
 
     fn key(&self) -> anyhow::Result<String> {
         (self.key)().context("no OpenAI API key")
     }
 
-    async fn open(&self) -> anyhow::Result<Socket> {
+    async fn open(&self, model: &str) -> anyhow::Result<Socket> {
         let base = self.base.replacen("http", "ws", 1);
-        let mut request = format!("{base}/realtime?model={SPEAKER}").into_client_request()?;
+        let mut request = format!("{base}/realtime?model={model}").into_client_request()?;
         let key = format!("Bearer {}", self.key()?);
         request.headers_mut().insert("authorization", key.parse()?);
         let (socket, _) = timeout(WAIT, connect_async(request)).await??;
@@ -144,9 +168,10 @@ impl SpeechService for OpenAi {
     async fn connect(&self) {
         let http = timeout(WAIT, self.http.head(&self.base).send());
         let socket = async {
-            if !self.idle.any() {
-                if let Ok(socket) = self.open().await {
-                    self.idle.put(socket);
+            let model = (self.models)().voice;
+            if !self.idle.any(&model) {
+                if let Ok(socket) = self.open(&model).await {
+                    self.idle.put(socket, model);
                 }
             }
         };
@@ -162,12 +187,19 @@ impl SpeechService for OpenAi {
         let file = multipart::Part::bytes(wav(pcm))
             .file_name("turn.wav")
             .mime_str("audio/wav")?;
+        let model = (self.models)().recognition;
+        // Earlier models take one language or none.
+        let several = !model.starts_with("whisper") && !model.starts_with("gpt-4o");
         let mut form = multipart::Form::new()
             .part("file", file)
-            .text("model", RECOGNIZER);
-        // Calls are in English or Chinese.
-        for language in hints.language.map_or(vec!["en", "zh"], |l| vec![l]) {
-            form = form.text("languages[]", language);
+            .text("model", model);
+        if several {
+            // Calls are in English or Chinese.
+            for language in hints.language.map_or(vec!["en", "zh"], |l| vec![l]) {
+                form = form.text("languages[]", language);
+            }
+        } else if let Some(language) = hints.language {
+            form = form.text("language", language);
         }
         if !hints.context.is_empty() {
             form = form.text("prompt", hints.context.clone());
@@ -194,21 +226,22 @@ impl SpeechService for OpenAi {
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}],
         }})
         .to_string();
-        let mut socket = match self.idle.take() {
+        let model = (self.models)().voice;
+        let mut socket = match self.idle.take(&model) {
             Some(socket) => socket,
-            None => self.open().await?,
+            None => self.open(&model).await?,
         };
         socket.send(Message::Text(request)).await?;
         // Dropping the stream closes the socket, which ends the response.
-        let start = Some((socket, Samples::default(), self.idle.clone()));
+        let start = Some((socket, Samples::default(), self.idle.clone(), model));
         let parts = futures::stream::try_unfold(start, |state| async move {
-            let Some((mut socket, mut samples, idle)) = state else {
+            let Some((mut socket, mut samples, idle, model)) = state else {
                 return Ok(None);
             };
             match next(&mut socket, &mut samples).await? {
-                Some(pcm) => Ok(Some((pcm, Some((socket, samples, idle))))),
+                Some(pcm) => Ok(Some((pcm, Some((socket, samples, idle, model))))),
                 None => {
-                    idle.put(socket);
+                    idle.put(socket, model);
                     Ok(None)
                 }
             }
@@ -280,7 +313,12 @@ mod tests {
                     let field = format!("name=\"{name}\"\r\n\r\n{value}\r\n");
                     body.contains(&field)
                 };
-                assert!(has("model", "gpt-transcribe") && body.contains("RIFF"));
+                assert!(body.contains("RIFF"));
+                if has("model", "whisper-1") {
+                    assert!(!body.contains("languages[]") && !body.contains("\"language\""));
+                    return Json(json!({"text": "Older."}));
+                }
+                assert!(has("model", "gpt-transcribe"));
                 let hinted = has("prompt", "Which city? Honolulu");
                 // Without a hint it may be either language.
                 assert!(has("languages[]", "en") && has("languages[]", "zh") != hinted);
@@ -311,6 +349,11 @@ mod tests {
             service.recognize(&[7; 320], &hints).await.unwrap(),
             "Honolulu."
         );
+        let service = service.with_models(|| Models {
+            recognition: "whisper-1".into(),
+            ..Models::default()
+        });
+        assert_eq!(service.recognize(&[7; 320], &none).await.unwrap(), "Older.");
         let signed_out = OpenAi::at("http://127.0.0.1:1", || None);
         assert!(!signed_out.ready());
         assert!(signed_out.recognize(&[0], &none).await.is_err());
@@ -337,6 +380,15 @@ mod tests {
             .await;
         assert!(parts.last().unwrap().is_err());
         // A socket that failed is not used again.
-        assert!(!service.idle.any());
+        assert!(!service.idle.any(&Models::default().voice));
+        // Another model needs another socket.
+        service.connect().await;
+        let service = service.with_models(|| Models {
+            voice: "other".into(),
+            ..Models::default()
+        });
+        let before = sockets.load(Ordering::SeqCst);
+        service.speak("Hi.", "marin").await.unwrap();
+        assert_eq!(sockets.load(Ordering::SeqCst), before + 1);
     }
 }

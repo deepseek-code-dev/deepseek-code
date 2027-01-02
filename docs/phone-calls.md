@@ -90,6 +90,7 @@ dcl phone voice 5550100 --voice serena --recognition local       # back to this 
 ```
 
 - It changes a saved line without its password. The daemon picks it up within two seconds and registers the line again, which ends its current call. `dcl phone list` shows both settings.
+- `dcl speech-models [--recognition MODEL] [--voice MODEL] [--reset]` chooses OpenAI's models for all lines and for Discord calls. It is saved as `speechModels` in `config/settings.json` and read for every request, so nothing restarts. A model is tried with a real request before it is saved.
 - They use and bill the API key of an enabled provider for `api.deepseek.com` or `api.openai.com`. Without one the command refuses.
 - With online recognition, each thing the other person says goes to that company as 16 kHz audio, including a guess at every pause. OpenAI also gets the assistant's last words as a hint. The mandatory disclosure names the company, for incoming and outgoing calls. Silero still finds the pauses locally, and nothing is sent before the disclosure ends.
 - With an online voice, the text of everything that is said goes to that company. An answer begins with a short opener that was made when the line first rang, because the services need about a second per sentence.
