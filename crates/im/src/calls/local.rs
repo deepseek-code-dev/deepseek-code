@@ -173,6 +173,9 @@ impl Utterance {
         let mut lines = vec![];
         for event in events {
             match event {
+                StreamEvent::Speaking => {
+                    lines.push(self.segment(Phase::Speaking, String::new(), end));
+                }
                 StreamEvent::Commit(words) => {
                     self.committed.push_str(&words);
                     changed = true;

@@ -18,13 +18,13 @@ const INTERRUPT: usize = 8 * FRAME;
 // A 240 ms sound can intersect nine 32 ms frames, and Silero can stay
 // positive into silence. Count only audible parts of positive frames.
 #[derive(Default)]
-struct Interruption {
+pub(super) struct Interruption {
     voiced: usize,
     quiet: usize,
 }
 
 impl Interruption {
-    fn push(&mut self, frame: &[f32], speech: bool) -> bool {
+    pub(super) fn push(&mut self, frame: &[f32], speech: bool) -> bool {
         if self.voiced >= INTERRUPT {
             return false;
         }

@@ -174,6 +174,8 @@ pub enum EndReason {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Phase {
+    /// The person has begun to talk. There are no words yet.
+    Speaking,
     Partial,
     Final,
     SpeechEnd,

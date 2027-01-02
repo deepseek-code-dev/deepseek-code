@@ -108,6 +108,9 @@ impl Transcript {
         speaker: &str,
         segment: Segment,
     ) -> ImResult<()> {
+        if segment.phase == Phase::Speaking {
+            return Ok(());
+        }
         let key = (track.to_owned(), epoch, segment.id.clone());
         if segment.phase != Phase::SpeechEnd && self.finalized.contains(&key) {
             return Ok(());

@@ -219,6 +219,7 @@ impl TinyAsr {
             lang: language(lang)?,
             history,
             activity: Activity::default(),
+            interruption: phone::Interruption::default(),
             decoder: None,
             frame: Vec::with_capacity(FRAME),
             samples: 0,
@@ -232,6 +233,9 @@ impl TinyAsr {
 
 #[derive(Debug, PartialEq)]
 pub enum StreamEvent {
+    /// Someone is clearly talking: 256 ms of audible speech, once per turn and
+    /// long before its first words.
+    Speaking,
     /// Append to final text. Never revised.
     Commit(String),
     /// Replace the entire provisional suffix, including when empty.
@@ -258,6 +262,7 @@ pub struct TinySession<'a> {
     lang: &'static str,
     history: Arc<Mutex<CallLanguage>>,
     activity: Activity,
+    interruption: phone::Interruption,
     decoder: Option<Session<'a>>,
     frame: Vec<f32>,
     samples: usize,
@@ -288,7 +293,18 @@ impl TinySession<'_> {
                     PAUSE
                 };
                 let vad = &self.models.detector.vad;
+                let speaking = self.activity.speaking;
                 let end = self.activity.ended(vad, &self.frame, pause);
+                if !speaking {
+                    self.interruption = Default::default();
+                }
+                if self.activity.speaking
+                    && self
+                        .interruption
+                        .push(&self.frame, self.activity.quiet == 0)
+                {
+                    output.push(StreamEvent::Speaking);
+                }
                 self.feed(end, &mut output)?;
             }
         }

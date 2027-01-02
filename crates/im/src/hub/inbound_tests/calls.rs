@@ -1369,6 +1369,69 @@ async fn start_chat_answers_everything_its_sender_says_until_stop_chat() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn talking_over_an_answer_ends_it_and_it_never_starts_over_the_asker() {
+    let (s, _, task) = Setup::talking().await;
+    s.hub
+        .clone()
+        .handle_event(InboundEvent::Message(message("2", "start_chat")))
+        .await;
+    let begins = |seq: u64, who: &str, turn: u64, phase: Phase| {
+        s.send(
+            seq,
+            Event::Transcript {
+                participant: Some(who.into()),
+                segment: Segment {
+                    id: turn.to_string(),
+                    ..segment(phase, 1000, "")
+                },
+            },
+        );
+    };
+    let length = |n: usize| s.fake.played.lock().unwrap()[n].len();
+    s.say(2, Some("81"), 1, "What does it cost?");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    begins(3, "82", 3, Phase::Speaking); // somebody else
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let playing = length(0);
+    begins(4, "81", 5, Phase::Speaking);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(playing > 30 * VOICE_FRAME, "{playing}");
+    assert!(length(0) < playing + 5 * VOICE_FRAME, "{playing} {}", length(0));
+
+    // What was said meanwhile is the next question, and a late "stop" is not.
+    s.say(5, Some("81"), 4, "And the red one?");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 2);
+    assert_eq!(length(1), 100 * VOICE_FRAME);
+    s.say(6, Some("81"), 12, "Stop.");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(s.asked().await.len(), 2);
+
+    // The asker goes on before the answer: nothing is said until they are done,
+    // and then all of it is answered.
+    begins(7, "81", 9, Phase::Speaking);
+    s.say(8, Some("81"), 20, "What about delivery");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(s.asked().await.len(), 2);
+    s.say(9, Some("81"), 24, "to the next town?");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let asked = s.asked().await;
+    assert_eq!(asked.len(), 3);
+    assert!(asked[2].ends_with("What about delivery to the next town?"), "{}", asked[2]);
+
+    // A cough after a question only delays the answer.
+    begins(10, "81", 11, Phase::Speaking);
+    s.say(11 + 1, Some("81"), 30, "Is it blue?");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(s.asked().await.len(), 3);
+    begins(13, "81", 11, Phase::SpeechEnd);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(s.asked().await.len(), 4);
+    s.send(14, Event::Ended(EndReason::Empty));
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn start_chat_without_a_call_joins_one() {
     let s = Setup::new(Speakers::Separate, true, false, Default::default()).await;
     s.hub.set_call_voice(Arc::new(Synthesizer::default()));

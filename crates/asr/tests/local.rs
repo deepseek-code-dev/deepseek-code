@@ -131,6 +131,7 @@ fn simultaneous_speakers_share_models_not_state() {
                     match event {
                         StreamEvent::Commit(s) => final_text.push_str(&s),
                         StreamEvent::Partial(s) => provisional = s,
+                        StreamEvent::Speaking => {}
                         StreamEvent::Eou { at, .. } => {
                             assert!(provisional.is_empty());
                             ends.push(at);

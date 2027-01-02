@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{sleep, timeout, Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Speech is mono PCM16 at this rate, in frames of 20 ms.
@@ -125,6 +125,8 @@ const STOPS: [&str; 14] = [
 const CALLED_MS: u64 = 8_000;
 /// Speech this soon after a question still belongs to it.
 const CONTINUED_MS: u64 = 1_500;
+/// In case the end of somebody's turn is never reported.
+const TALKING: Duration = Duration::from_secs(30);
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 const MAX_WAITING: usize = 4;
 const MAX_HISTORY: usize = 12;
@@ -231,6 +233,8 @@ fn stops(text: &str, names: &[String]) -> bool {
 pub(super) struct Heard {
     pub asker: Option<String>,
     pub name: String,
+    /// Which recognizer and which of its turns.
+    pub turn: (u64, String),
     pub segment: Segment,
 }
 
@@ -293,6 +297,8 @@ struct Question {
     name: String,
     text: String,
     end_ms: u64,
+    /// The asker went on talking before the answer began.
+    held: bool,
 }
 
 struct Current {
@@ -325,18 +331,24 @@ impl Assistant {
         let mut history: VecDeque<CallMessage> = VecDeque::new();
         let mut called: HashMap<String, u64> = HashMap::new();
         let mut waiting: VecDeque<Question> = VecDeque::new();
+        let mut talking: HashMap<String, ((u64, String), Instant)> = HashMap::new();
         let mut current: Option<Current> = None;
         loop {
+            talking.retain(|_, (_, since)| since.elapsed() < TALKING);
             if current.is_none() {
-                if let Some(q) = waiting.pop_front() {
+                // Never begin to answer somebody who is talking.
+                let ready = waiting.iter().position(|q| !talking.contains_key(&q.asker));
+                if let Some(q) = ready.and_then(|at| waiting.remove(at)) {
                     current = Some(me.clone().start(q, &recent, &history));
                 }
             }
             let Heard {
                 asker,
                 name,
+                turn,
                 segment,
             } = tokio::select! {
+                _ = sleep(TALKING), if current.is_none() && !waiting.is_empty() => continue,
                 answer = async { (&mut current.as_mut().unwrap().task).await }, if current.is_some() => {
                     let done = current.take().unwrap();
                     if let Some(text) = answer.ok().filter(|s| !s.is_empty()) {
@@ -358,12 +370,47 @@ impl Assistant {
             if end && !text.is_empty() {
                 recent.push(format!("{name}: {text}"));
             }
-            let Some(asker) = asker.filter(|_| !text.is_empty()) else {
+            let Some(asker) = asker else {
                 continue;
             };
-            if let Some(now) = current.as_ref().filter(|_| stops(text, &names)) {
+            if end || segment.phase == Phase::SpeechEnd {
+                if talking.get(&asker).is_some_and(|(t, _)| *t == turn) {
+                    talking.remove(&asker);
+                }
+            } else if (segment.phase == Phase::Speaking || !without_fillers(text).is_empty())
+                && talking.get(&asker).is_none_or(|(t, _)| *t != turn)
+                && me.allowed(&asker).await
+            {
+                talking.insert(asker.clone(), (turn, Instant::now()));
+                for q in waiting.iter_mut().filter(|q| q.asker == asker) {
+                    q.held = true;
+                }
+                let now = current.as_ref().filter(|c| !c.cancel.is_cancelled());
+                if let Some(now) = now {
+                    let mine = now.question.asker == asker;
+                    if now.started.load(Ordering::SeqCst) {
+                        // Whoever talks with the assistant can talk over it.
+                        if mine || me.chat.has(&asker) {
+                            now.cancel.cancel();
+                        }
+                    } else if mine {
+                        // They were not done. Answer all of it afterwards.
+                        now.cancel.cancel();
+                        waiting.push_front(Question {
+                            held: true,
+                            ..now.question.clone()
+                        });
+                    }
+                }
+            }
+            if text.is_empty() {
+                continue;
+            }
+            if stops(text, &names) {
                 if me.allowed(&asker).await {
-                    now.cancel.cancel();
+                    if let Some(now) = &current {
+                        now.cancel.cancel();
+                    }
                     waiting.retain(|q| q.asker != asker);
                 }
                 continue;
@@ -381,11 +428,13 @@ impl Assistant {
                 }
                 Address::No => {
                     let more = |q: &Question| {
-                        q.asker == asker && segment.start_ms <= q.end_ms + CONTINUED_MS
+                        q.asker == asker
+                            && !without_fillers(text).is_empty()
+                            && (q.held || segment.start_ms <= q.end_ms + CONTINUED_MS)
                     };
                     let unheard = current
                         .as_ref()
-                        .filter(|c| !c.started.load(Ordering::SeqCst))
+                        .filter(|c| !c.started.load(Ordering::SeqCst) && !c.cancel.is_cancelled())
                         .map(|c| &c.question);
                     if called_at.is_some_and(|at| segment.start_ms <= at + CALLED_MS) {
                         text.to_owned()
@@ -406,12 +455,14 @@ impl Assistant {
                 old.cancel.cancel();
             }
             waiting.retain(|q| q.asker != asker);
+            let held = talking.contains_key(&asker);
             if waiting.len() < MAX_WAITING {
                 waiting.push_back(Question {
                     asker,
                     name,
                     text,
                     end_ms: segment.end_ms,
+                    held,
                 });
             }
         }

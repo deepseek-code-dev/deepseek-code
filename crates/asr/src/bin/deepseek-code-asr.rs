@@ -98,13 +98,15 @@ fn live(
         .map(|s| s.map(|s| f32::from(s) / 32768.))
         .collect::<Result<_, _>>()?;
     let mut session = models.resume(Some(language), speaker)?;
-    let (mut turns, mut text) = (Vec::new(), String::new());
-    let mut take = |events: Vec<StreamEvent>, spent: Instant| {
+    let (mut turns, mut text, mut speaking) = (Vec::new(), String::new(), None);
+    let mut take = |events: Vec<StreamEvent>, spent: Instant, heard: f64| {
         for event in events {
             match event {
                 StreamEvent::Commit(words) => text.push_str(&words),
                 StreamEvent::Partial(_) => (),
+                StreamEvent::Speaking => speaking = Some(heard),
                 StreamEvent::Eou { at, .. } => turns.push(json!({
+                    "speaking": speaking.take(),
                     "end": at,
                     "text": std::mem::take(&mut text).trim(),
                     "final_ms": spent.elapsed().as_millis() as u64,
@@ -112,12 +114,12 @@ fn live(
             }
         }
     };
-    for chunk in pcm.chunks(320) {
+    for (i, chunk) in pcm.chunks(320).enumerate() {
         let spent = Instant::now();
-        take(session.push(chunk)?, spent);
+        take(session.push(chunk)?, spent, (i + 1) as f64 / 50.);
     }
     let spent = Instant::now();
-    take(session.finish()?, spent);
+    take(session.finish()?, spent, pcm.len() as f64 / 16_000.);
     Ok(json!({ "turns": turns }))
 }
 

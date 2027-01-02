@@ -73,8 +73,8 @@ fn no_call() -> &'static str {
 }
 
 fn chat_started() -> &'static str {
-    t("Chat is on for the person who sent start_chat: I answer everything they say in the call, without my name. Send \"@bot stop_chat\" to end it.",
-      "已为发送 start_chat 的人开启聊天：不用叫名字，TA 在通话中说的每句话我都会回答。发送 @机器人 stop_chat 结束。")
+    t("Chat is on for the person who sent start_chat: I answer everything they say in the call, without my name, and stop talking when they start. Send \"@bot stop_chat\" to end it.",
+      "已为发送 start_chat 的人开启聊天：不用叫名字，TA 在通话中说的每句话我都会回答，TA 一开口我就停下。发送 @机器人 stop_chat 结束。")
 }
 
 fn chat_stopped() -> &'static str {
@@ -848,12 +848,13 @@ impl CallSession {
                 .to_string();
             if let Some(listener) = &self.listener {
                 let repeated = (key.to_owned(), epoch, segment.id.clone());
-                if segment.phase != Phase::SpeechEnd && !self.notes.finalized.contains(&repeated) {
+                if segment.phase == Phase::SpeechEnd || !self.notes.finalized.contains(&repeated) {
                     // Mixed audio has no participant, so nobody can ask in it.
                     let person = self.people.get(key).filter(|p| !p.bot);
                     let _ = listener.send(Heard {
                         asker: person.and_then(|p| p.sender_id.clone()),
                         name: name.clone(),
+                        turn: (epoch, segment.id.clone()),
                         segment: segment.clone(),
                     });
                 }
