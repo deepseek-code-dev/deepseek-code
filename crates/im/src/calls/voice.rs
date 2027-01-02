@@ -516,10 +516,7 @@ impl Assistant {
         recent: &Recent,
         history: &VecDeque<CallMessage>,
     ) -> Current {
-        let zh = question
-            .text
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let zh = deepseek_code_asr::mostly_chinese(&question.text);
         let mut history: Vec<_> = history.iter().cloned().collect();
         history.push(CallMessage {
             assistant: false,

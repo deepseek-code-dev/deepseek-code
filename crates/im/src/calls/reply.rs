@@ -155,6 +155,20 @@ impl Clauses {
     }
 }
 
+impl Clauses {
+    /// What is left of the text before a tool runs. The model may stop in the
+    /// middle of a sentence there, which would run into the answer.
+    fn interrupt(&mut self, zh: bool) -> Vec<String> {
+        let end = |c: char| matches!(c, '.' | '!' | '?' | '。' | '！' | '？');
+        let whole = self.pending.rfind(end);
+        let keep = whole.map_or(0, |at| {
+            at + self.pending[at..].chars().next().map_or(0, char::len_utf8)
+        });
+        self.pending.truncate(keep);
+        self.push("\n", zh)
+    }
+}
+
 pub fn greeting(text: &str, zh: bool) -> String {
     Clauses::default()
         .push(&format!("{text}\n"), zh)
@@ -190,6 +204,8 @@ pub async fn generate(
     let mut waiting = None;
     let mut announced = 0;
     let mut size = 0;
+    // Whether more than an opener was said before the tool.
+    let mut told = false;
     loop {
         let event = tokio::select! {
             e = stream.next() => e,
@@ -212,14 +228,25 @@ pub async fn generate(
                     break;
                 }
                 for clause in clauses.push(&s, zh) {
+                    told |= width(&clause) >= SENTENCE;
                     text.send(clause).await?;
                 }
             }
             // Include the provider round trip after a fast lookup.
-            Some(AgentTurnEvent::ToolStarted { tool_name, .. }) if announced == 0 => {
-                // A web search always takes seconds.
-                let fast = if tool_name == "WebSearch" { 0 } else { 2 };
-                waiting.get_or_insert_with(|| Instant::now() + Duration::from_secs(fast));
+            Some(AgentTurnEvent::ToolStarted { tool_name, .. }) => {
+                for clause in clauses.interrupt(zh) {
+                    told |= width(&clause) >= SENTENCE;
+                    text.send(clause).await?;
+                }
+                if announced == 0 {
+                    // A web search always takes seconds.
+                    let delay = match tool_name.as_str() {
+                        _ if told => AGAIN,
+                        "WebSearch" => Duration::ZERO,
+                        _ => Duration::from_secs(2),
+                    };
+                    waiting.get_or_insert_with(|| Instant::now() + delay);
+                }
             }
             Some(
                 AgentTurnEvent::ApprovalRequested { .. }
@@ -265,6 +292,19 @@ mod tests {
         );
         assert_eq!(c.push("\n", false), ["Then"]);
         assert_eq!(c.push("好的，今天下午会下雨。", true).len(), 1);
+    }
+
+    #[test]
+    fn unfinished_text_before_a_tool_is_not_joined_to_the_answer() {
+        let mut c = Clauses::default();
+        assert!(c.push("Let me check that for", false).is_empty());
+        assert!(c.interrupt(false).is_empty());
+        assert_eq!(c.push("It is warm.\n", false), ["It is warm."]);
+        c.push("好的。我查一下天气。今天", true);
+        assert!(c.interrupt(true).is_empty());
+        c.pieces.whole = true;
+        assert!(c.push("I look. Then", false).is_empty());
+        assert_eq!(c.interrupt(false), ["I look."]);
     }
 
     #[test]

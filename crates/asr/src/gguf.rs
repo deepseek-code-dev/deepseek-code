@@ -131,8 +131,11 @@ impl CallLanguage {
         if text.is_empty() {
             return true;
         }
-        let chinese = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
-        let heard = if text.contains(chinese) { "zh" } else { "en" };
+        let heard = if crate::mostly_chinese(text) {
+            "zh"
+        } else {
+            "en"
+        };
         let expected = if lang == "auto" {
             self.hint(onset, samples)
         } else {
@@ -337,6 +340,8 @@ mod tests {
         assert!(person.accept("Can you hear me?", "auto", None, short));
         assert!(!person.accept("行。", "auto", Some("en"), short));
         assert!(person.accept("Yes.", "auto", Some("en"), short));
+        assert!(person.accept("嗯，can you order food for me?", "auto", None, short));
+        assert!(crate::mostly_chinese("帮我搜一下 Marukame Udon 几点关门"));
         // Longer speech is no interjection.
         assert!(person.accept("我们换成中文说吧。", "auto", None, long));
         assert!(!person.accept("Hello.", "zh", None, long));
