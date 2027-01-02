@@ -834,6 +834,9 @@ impl PermissionManager {
             // The same code runs unasked as `python3 -c` or `node -e` in Bash, and
             // these tools cannot leave the sandbox.
             || matches!(tool, "Python" | "Node")
+            // Page and desktop work is many small steps. Vault values and
+            // sign-in links have their own checks.
+            || matches!(tool, "Browser" | "cua_js" | "cua_js_reset")
             || delegation
             || matches!(
                 tool,
@@ -2476,6 +2479,16 @@ mod policy_tests {
         manager.set_session_rules("session", [("Browser".into(), PermissionAction::Deny)].into());
         let full_access = manager.static_decision(&call, mode, false, false, true, false, &|| true);
         assert!(matches!(full_access.result, PermissionResult::Denied(_)));
+        // Auto lets these tools run, but not against an explicit rule.
+        for tool in ["Browser", "cua_js"] {
+            for action in [PermissionAction::Confirm, PermissionAction::Deny] {
+                manager.set_session_rules("session", [(tool.into(), action)].into());
+                let auto = manager.static_decision(
+                    &context(tool), PermissionMode::Auto, false, false, false, false, &|| true);
+                assert_eq!(auto.origin, DecisionOrigin::ExplicitRule);
+                assert!(auto.result != PermissionResult::Granted && !auto.classifier_eligible);
+            }
+        }
     }
 
     #[test]
@@ -3086,6 +3099,9 @@ mod policy_tests {
         allow("Edit", serde_json::json!({"file_path":"normal.txt","old_string":"x","new_string":"y"}));
         allow("Bash", serde_json::json!({"command":"npm test"}));
         allow("TodoWrite", serde_json::json!({"todos":[]}));
+        allow("Browser", serde_json::json!({"code":"return await page.title()"}));
+        allow("cua_js", serde_json::json!({"code":"await app.click(1)"}));
+        allow("cua_js_reset", serde_json::json!({}));
         allow("Agent", serde_json::json!({"description":"inspect"}));
         allow("SendMessage", serde_json::json!({"to":"peer","content":"hi"}));
         allow("TaskStop", serde_json::json!({"task_id":"t"}));

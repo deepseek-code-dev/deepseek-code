@@ -83,6 +83,16 @@ impl Rect {
         (self.x + self.width / 2, self.y + self.height / 2)
     }
 
+    /// Where to drop text into this field of a window of the given size: on
+    /// its first lines, and on a part that the window shows.
+    pub fn drop_point(&self, width: i32, height: i32) -> Option<(i32, i32)> {
+        let (left, top) = (self.x.max(0), self.y.max(0));
+        let right = self.x.saturating_add(self.width).min(width);
+        let bottom = self.y.saturating_add(self.height).min(height);
+        (left < right && top < bottom)
+            .then(|| (left + (right - left) / 2, top + ((bottom - top) / 2).min(24)))
+    }
+
     pub fn area(&self) -> u64 {
         if self.width <= 0 || self.height <= 0 {
             0
@@ -918,5 +928,21 @@ mod chord_tests {
 
         assert!(parse_key_chord("").is_err());
         assert!(parse_key_chord("A+B").is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_dropped_on_the_visible_start_of_a_field() {
+        let rect = |x, y, width, height| Rect { x, y, width, height };
+        // A mail body that reaches far below the window.
+        assert_eq!(rect(400, 700, 900, 1078).drop_point(1280, 900), Some((840, 724)));
+        assert_eq!(rect(10, 20, 100, 30).drop_point(1280, 900), Some((60, 35)));
+        assert_eq!(rect(10, -50, 100, 200).drop_point(1280, 900), Some((60, 24)));
+        assert_eq!(rect(10, 900, 100, 30).drop_point(1280, 900), None);
+        assert_eq!(rect(10, 20, 0, 30).drop_point(1280, 900), None);
     }
 }

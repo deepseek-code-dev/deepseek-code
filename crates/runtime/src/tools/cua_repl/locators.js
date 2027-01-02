@@ -81,12 +81,27 @@ function droppable(nodes, node) {
     && inside(nodes, node, new Set([page.index])));
 }
 
-// Empty when the text is in the field, otherwise why nothing was inserted.
+// Text with its spaces taken out, because editors show other ones.
+const squeezed = value => String(value ?? '').replace(/[\s\u200b\ufeff\ufffc]+/g, '');
+const held = nodes => squeezed(nodes.map(n => n.text || n.name || '').join(' '));
+// Whether a field shows the value. A reply field counts the quoted message as
+// its own text once something is typed; that text was on the page before.
+function shows(text, value, before) {
+  if (plain(text) === plain(value)) return true;
+  const [now, want] = [squeezed(text), squeezed(value)];
+  const rest = now.slice(want.length);
+  return Boolean(want) && now.startsWith(want) && rest.length >= 20
+    && before.includes(rest.slice(0, 60)) && before.includes(rest.slice(-60));
+}
+
+// Empty when the text was dropped, otherwise why nothing was inserted.
 async function dropped(app, node, value, at) {
   try {
     await app.insertText(node.index, value, at);
     return '';
   } catch (error) {
+    // fill() compares the field itself, and knows what it held before.
+    if (/insert readback mismatch/.test(String(error))) return '';
     if (/^(Error: )?(unsupported on this platform|safety denial|stale element reference|invalid argument): /.test(String(error))) return String(error);
     throw error;
   }
@@ -156,6 +171,7 @@ function locator(app, query) {
       const oneLine = 'fill cannot enter several lines here, because the field takes one line or a typed line break presses Enter; nothing was changed';
       if (lines && node.states?.includes('singleLine')) throw TypeError(oneLine);
       const id = node.id;
+      let before = '';
       if (node.interfaces?.includes('EditableText')) await app.setValue(node.index, value, at);
       else {
         let nodes;
@@ -167,6 +183,8 @@ function locator(app, query) {
         node = await until('focus in', live => live.focused, 'not focused');
         // Rich-text editors keep blocks inside the field and can miss typed keys.
         const rich = nodes.some(n => n.parent === node.index && n.role !== 'static');
+        before = held(nodes);
+        const quoted = held(nodes.filter(n => inside(nodes, n, new Set([node.index])))).length >= 40;
         const drop = Boolean(value) && (lines || rich || value.length >= LONG_TEXT) && droppable(nodes, node);
         if (lines && !drop) throw TypeError(oneLine);
         if (plain(node.text)) {
@@ -178,7 +196,7 @@ function locator(app, query) {
         if (refused && lines) throw Error(`${query.label} took no dropped text, and a typed line break presses Enter; the field is empty: ${refused}`);
         if (refused && value) {
           // These editors take keys only once they hold a selection.
-          if (rich) await app.pressKey('Ctrl+A', at);
+          if (rich) await app.pressKey(quoted && !plain(node.text) ? 'Ctrl+Home' : 'Ctrl+A', at);
           await app.typeText(value, { ...at, keys: true });
         } else if (drop && rich && !/^\s/.test(value)) {
           // ProseMirror keeps its empty first line in front of the dropped text.
@@ -187,7 +205,7 @@ function locator(app, query) {
         }
       }
       await poll(app, { ...opts, timeoutMs: Math.min(opts?.timeoutMs ?? 3000, 3000) }, `${query.label} to show the value; it was typed once, check it before typing again`,
-        tree => plain(tree.nodes.find(n => n.id === id)?.text) === plain(value) ? { value: true } : { reason: 'the field shows something else' });
+        tree => shows(tree.nodes.find(n => n.id === id)?.text, value, before) ? { value: true } : { reason: 'the field shows something else' });
     },
     async press(key, opts) {
       const node = await one(opts, true);

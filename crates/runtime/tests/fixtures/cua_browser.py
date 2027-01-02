@@ -33,6 +33,11 @@ f.onsubmit=ev=>{ev.preventDefault();
  f.innerHTML='<label>Secret <input type=password id=p></label><button>Sign in</button>'}
 </script>"""
 
+# An empty mail: blocks inside an editor that reaches far below the window.
+REPLY = b"""<!doctype html><meta charset=utf-8><title>Reply</title><button>Send</button><div style="height:250px"></div>
+<div role=textbox aria-label="Message body" aria-multiline=true contenteditable=true style="height:1400px;border:1px solid">
+<div><br></div><div><br></div></div>"""
+
 
 class Page(BaseHTTPRequestHandler):
     clicks = 0
@@ -48,7 +53,7 @@ class Page(BaseHTTPRequestHandler):
             threading.Timer(2, sp.Popen, [['xterm']], {'env': Page.env}).start()
         if self.path.startswith('/done'):
             time.sleep(.6)
-        body = LOGIN if self.path == '/login' else VAULT if self.path == '/vault' else b'<title>Done</title><p>All finished</p><a href=/login>Back</a>'
+        body = LOGIN if self.path == '/login' else VAULT if self.path == '/vault' else REPLY if self.path == '/reply' else b'<title>Done</title><p>All finished</p><a href=/login>Back</a>'
         self.send_response(200)
         self.send_header('content-type', 'text/html')
         self.end_headers()

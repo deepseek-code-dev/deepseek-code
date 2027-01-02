@@ -695,6 +695,17 @@ async fn chrome_locators() {
         side,
         json!([true, "Side@b.example 中文", true, "old text", true, true])
     );
+    // An editor made of blocks that is taller than the window takes several
+    // lines as a drop, and a short text as keys.
+    for text in ["Hello Anna,\n\nplease send it on Friday.\nThank you", "Thank you"] {
+        let reply = run(&format!(
+            "await app.goto('{base}/done'); await app.goto('{base}/reply');
+             const body = app.getByLabel('Message body'); await body.fill({text:?}); return await body.inputValue()"
+        ))
+        .await;
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words(reply.as_str().unwrap()), words(text));
+    }
     // A two-step sign-in from the Vault; the page moves each field as it is filled.
     let win = run(&format!("await app.goto('{base}/vault'); await app.getByLabel('Account').click(); return app.windowId")).await;
     use deepseek_code_computer_use::platform::linux::{SecureFill, SecureTarget};

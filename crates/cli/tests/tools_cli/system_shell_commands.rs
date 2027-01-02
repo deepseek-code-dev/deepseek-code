@@ -66,6 +66,53 @@ async fn a_system_shell_runs_todo_mcp_and_file_commands() {
     check(4, &["dc-vault:", "status 1"]);
 }
 
+/// The sandbox keeps commands from writing the data directory, which holds the
+/// list, so the command has to ask the session.
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn a_sandboxed_command_updates_the_todo_list() {
+    if !deepseek_code_core::tools::sandbox::backend_usable() {
+        eprintln!("skipping the sandboxed todo test: bubblewrap unavailable");
+        return;
+    }
+    // The system temp directory stays writable in the sandbox.
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (data, workspace) = (root.join("data"), root.join("ws"));
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let bash = |command: String| ("Bash", json!({"command":command}));
+    let calls = vec![
+        bash(format!(
+            "touch {}/denied; echo \"touch $?\"",
+            data.display()
+        )),
+        bash("true && dc-todo-write --completed one --in-progress two".into()),
+        bash("dc-todo-read".into()),
+    ];
+    let (mock, base, _server) = serve("openai", calls).await;
+    let mut command = cli_command(&data, &workspace, &base, "openai", "auto", "fixture");
+    command.arg("-C").arg(&workspace);
+    command.args(["--sandbox", "workspace-write", "--", "Run them"]);
+    let output = finish(command).await;
+    let requests = mock.requests.lock().unwrap();
+    let results = results(requests.last().unwrap());
+    let all = format!("{results:#?}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(results.len(), 3, "{all}");
+    assert!(
+        results[0].contains("touch 1") && !data.join("denied").exists(),
+        "{all}"
+    );
+    assert!(
+        results[1].contains("[>] two") && !results[1].contains("readonly"),
+        "{all}"
+    );
+    assert!(
+        results[2].contains("[x] one") && results[2].contains("[>] two"),
+        "{all}"
+    );
+}
+
 #[tokio::test]
 #[cfg(unix)]
 async fn dc_lsp_shells_and_toolscript_worker_reuse_the_session_server_before_toolload() {

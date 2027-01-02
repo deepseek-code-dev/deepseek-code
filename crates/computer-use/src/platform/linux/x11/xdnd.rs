@@ -61,16 +61,21 @@ impl X11 {
             .value32()
             .and_then(|mut v| v.next())
             .unwrap_or(0);
-        if version < 5 || !bounds.is_valid() {
+        let window = win.summary.bounds;
+        let Some(drop_at) = bounds
+            .drop_point(window.width, window.height)
+            .filter(|_| version >= 5)
+        else {
             return Err(CuaError::Unsupported(
                 "requires Xdnd 5 and visible entry bounds".into(),
             ));
-        }
+        };
         let screen = Rect {
             x: win.summary.bounds.x.saturating_add(bounds.x),
             y: win.summary.bounds.y.saturating_add(bounds.y),
             ..bounds
         };
+        let hit = (window.x + drop_at.0, window.y + drop_at.1);
         let selection = self.atom(b"XdndSelection")?;
         let receiver = self.atom(b"_CHROMIUM_DRAG_RECEIVER")?;
         let copy = self.atom(b"XdndActionCopy")?;
@@ -121,11 +126,11 @@ impl X11 {
                     "drag selection occupied or changed".into(),
                 ));
             }
-            let (x, y) = self.visible_point(win, bounds.center())?;
+            let (x, y) = self.visible_point(win, drop_at)?;
             Ok((u32::from(x as u16) << 16) | u32::from(y as u16))
         };
         let release = || conn.ungrab_server().map_err(xerr)?.check().map_err(xerr);
-        field.check_drop_point(screen).await?;
+        field.check_drop_point(screen, hit).await?;
         let point = guard(NONE)?;
         conn.set_selection_owner(holder, selection, CURRENT_TIME)
             .map_err(xerr)?
@@ -160,7 +165,7 @@ impl X11 {
                             && req.requestor == target
                             && req.property == receiver =>
                     {
-                        field.check_drop_point(screen).await?;
+                        field.check_drop_point(screen, hit).await?;
                         guard(holder)?;
                         conn.change_property8(
                             PropMode::REPLACE,
@@ -201,7 +206,7 @@ impl X11 {
                             // neither transfers another payload nor issues a drop.
                             updated = true;
                             tokio::time::sleep(Duration::from_millis(150)).await;
-                            field.check_drop_point(screen).await?;
+                            field.check_drop_point(screen, hit).await?;
                             guard(holder)?;
                             offer.send(position, hover)?;
                             release()?;
@@ -210,7 +215,7 @@ impl X11 {
                             && transferred
                             && accepts_copy(data, target, copy)
                         {
-                            field.check_drop_point(screen).await?;
+                            field.check_drop_point(screen, hit).await?;
                             guard(holder)?;
                             offer.pending = false;
                             offer.send(drop, [holder, 0, CURRENT_TIME, 0, 0])?;

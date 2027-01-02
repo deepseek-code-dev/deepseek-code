@@ -73,7 +73,7 @@
 
 复用文字 Gateway，增加 `GUILD_VOICE_STATES`。`VOICE_STATE_UPDATE` 和 `VOICE_SERVER_UPDATE` 配齐、公告成功后才启动 [Songbird 0.6.1](https://docs.rs/crate/songbird/0.6.1/features) 的 `Driver`。`receive` 所需的 dashmap 由 `gateway` 特性启用，不启动第二个机器人 Gateway。`self_deaf=false`；不需要发声时 `self_mute=true` 且驱动静音。回答经倍频到 48 kHz 后以原始 PCM 交给 Songbird，不再重采样；缺数据时淡出为静音，不会卡住音频线程。服务器静音或缺少 Speak 权限时不播放，并在父文字频道提示。按连接代次映射 SSRC → 参与者，输出 48 kHz 双声道 PCM，离开或重连清除旧映射。见[逐包许可证](im-discord-licenses.md)。
 
-[DAVE](https://docs.discord.com/developers/topics/voice-connections) 协商由 Songbird 处理。累计 50 个语音包或首个收包／发言信号后 5 秒仍无可解码帧，向父文字频道告警，每分钟最多一次。仅有发言信号时不声称已收包；无人说话不报警。告警不是加密协商状态的证明。
+[DAVE](https://docs.discord.com/developers/topics/voice-connections) 协商由 Songbird 处理。连续 50 个语音包都没有可解码帧时，向父文字频道告警，每分钟最多一次；说话前后零星的空包不算。本次连接从未收到声音、且首个收包／发言信号后已过 30 秒时，只提示一次“还没有听到声音”。仅有发言信号时不声称已收包；无人说话不报警。告警不是加密协商状态的证明。
 
 ## 其他平台：仅核对官方资料，不写占位实现
 

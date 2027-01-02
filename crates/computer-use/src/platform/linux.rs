@@ -571,10 +571,11 @@ impl PlatformBackend for LinuxBackend {
                 let insert = async {
                     let check_window = || {
                         x.recheck(&win)?;
-                        if !x.foreground(&win)? || !bounds.is_valid() {
+                        let point = bounds.drop_point(win.summary.bounds.width, win.summary.bounds.height);
+                        let Some(point) = point.filter(|_| x.foreground(&win).unwrap_or(false)) else {
                             return Err(CuaError::SafetyDenied("insert requires a focused window and visible entry".into()));
-                        }
-                        x.visible_point(&win, bounds.center())?;
+                        };
+                        x.visible_point(&win, point)?;
                         Ok(())
                     };
                     check_window()?;

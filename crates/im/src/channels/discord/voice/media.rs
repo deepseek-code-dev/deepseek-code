@@ -416,6 +416,8 @@ impl Stream {
                         continue;
                     };
                     if !self.people.get(user).is_some_and(|p| !p.bot) {
+                        // Another bot's sound is not kept, but it was decoded.
+                        decoded += u64::from(!lost && pcm.is_some_and(|v| !v.is_empty()));
                         continue;
                     }
                     if let Some(pcm) = pcm.filter(|v| !v.is_empty()) {

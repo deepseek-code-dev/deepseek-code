@@ -24,8 +24,8 @@ pub const CHANNEL_STOP_WAIT: Duration =
     Duration::from_secs(ASR_DRAIN.as_secs() + 4 * DRAIN.as_secs());
 fn decode_warning() -> &'static str {
     t(
-        "Voice packets arrive but cannot be decoded; check the encrypted session and the decoder.",
-        "收到语音包但无法解码，请检查加密会话和解码器。",
+        "I receive voice but cannot decode it. Send \"@bot leave\", then join again.",
+        "收到语音但无法解码。请发送 @机器人 leave，再重新加入。",
     )
 }
 
@@ -73,8 +73,10 @@ fn no_call() -> &'static str {
 }
 
 fn chat_started() -> &'static str {
-    t("Chat is on for the person who sent start_chat: I answer everything they say in the call, without my name, and stop talking when they start. Send \"@bot stop_chat\" to end it.",
-      "已为发送 start_chat 的人开启聊天：不用叫名字，TA 在通话中说的每句话我都会回答，TA 一开口我就停下。发送 @机器人 stop_chat 结束。")
+    t(
+        "The AI answers everything said by whoever sent start_chat. End: \"@bot stop_chat\".",
+        "AI 会回答发送 start_chat 的人说的每句话。结束：@机器人 stop_chat。",
+    )
 }
 
 fn chat_stopped() -> &'static str {
@@ -519,33 +521,27 @@ impl Request {
             t("Recording and transcribing", "正在录音和转写")
         };
         let talker = talker.zip(conn.speaker.take());
-        let mut announcement =
-            crate::tf!(
-            "{mode}. Files stay on the computer running the bot; the text appears in the thread the call was started from. Send \"@bot leave\" to stop.",
-            "{mode}。文件仅保存在本机，转写文字在发起线程显示。发送 @机器人 leave 停止。"
+        let mut announcement = crate::tf!(
+            "{mode}; files stay on the bot's computer. Stop: \"@bot leave\".",
+            "{mode}，文件仅保存在本机。停止：@机器人 leave。"
         );
         if online {
-            announcement.push('\n');
             announcement.push_str(t(
-                "Speech is sent to DeepSeek to be written down.",
-                "语音会发送给 DeepSeek 转成文字。",
+                " Speech is sent to DeepSeek for transcription.",
+                "语音会发送给 DeepSeek 转写。",
             ));
         }
         if talker.is_some() {
             let example = self.talk.example();
-            announcement.push_str(&crate::tf!(
-                "\nAllowed users can ask me aloud: “{example}”. The voice that answers is an AI; I stay silent otherwise.",
-                "\n白名单用户可以直接出声问我：“{example}”。回答的是 AI 语音，其他时候我不说话。"
-            ));
             announcement.push('\n');
-            announcement.push_str(if self.chats {
-                chat_started()
+            if self.chats {
+                announcement.push_str(chat_started());
             } else {
-                t(
-                    "To talk without saying my name, send \"@bot start_chat\".",
-                    "想不叫名字直接对话，请发送 @机器人 start_chat。",
-                )
-            });
+                announcement.push_str(&crate::tf!(
+                    "Allowed users can ask the AI aloud: “{example}”. To skip the name: \"@bot start_chat\".",
+                    "白名单用户可以出声问 AI：“{example}”。不想叫名字：@机器人 start_chat。"
+                ));
+            }
         }
         let channel = parent(&self.target);
         *announced = tokio::select! {
@@ -706,7 +702,10 @@ struct CallSession {
     gap_warned: Option<Instant>,
     reconnect: Option<Instant>,
     undecoded: u64,
+    /// Since when someone should be heard on a connection that has not
+    /// brought any audio yet.
     activity: Option<Instant>,
+    heard: bool,
     warned: Option<Instant>,
     listener: Option<mpsc::UnboundedSender<Heard>>,
     /// Started with the platform's media clock.
@@ -738,6 +737,7 @@ impl CallSession {
             reconnect: None,
             undecoded: 0,
             activity: None,
+            heard: false,
             warned: None,
             listener: None,
             clock: Instant::now(),
@@ -811,24 +811,31 @@ impl CallSession {
         {
             return Ok(Some(t("reconnecting took too long.", "重连超时。")));
         }
-        let signalled = self
-            .activity
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(5));
-        if (self.undecoded >= 50 || signalled)
+        // A few packets without audio are normal around the start and the end
+        // of speech; a second of them in a row is not.
+        let undecodable = self.undecoded >= 50;
+        // Discord can signal a speaker who only has the microphone open, and a
+        // broken encrypted session can look the same.
+        let unheard = !self.heard
+            && self
+                .activity
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(30));
+        if (undecodable || unheard)
             && self
                 .warned
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
         {
-            let _ = self
-                .notes
-                .updates
-                .try_send(Update::Warning(if self.undecoded > 0 {
-                    decode_warning()
-                } else {
-                    t("Someone is speaking but no audio can be decoded; check the encrypted session and the voice connection.", "检测到发言信号但没有可解码音频，请检查加密会话和语音连接。")
-                }));
+            let _ = self.notes.updates.try_send(Update::Warning(if undecodable {
+                decode_warning()
+            } else {
+                t(
+                    "I have not heard anyone yet. If you are speaking, send \"@bot leave\", then join again.",
+                    "还没有听到声音。如果您正在说话，请发送 @机器人 leave，再重新加入。",
+                )
+            }));
             self.warned = Some(Instant::now());
-            self.activity = None;
+            // Say once per connection that nobody was heard.
+            self.heard |= unheard;
             self.undecoded = 0;
         }
         Ok(None)
@@ -1006,6 +1013,7 @@ impl CallSession {
             self.bindings.clear();
             self.undecoded = 0;
             self.activity = None;
+            self.heard = false;
             self.sequence = None;
             self.generation = Some(e.generation);
         }
@@ -1059,7 +1067,7 @@ impl CallSession {
             }
             Event::Reception { packets, decoded } => {
                 self.undecoded = if decoded > 0 {
-                    self.activity = None;
+                    self.heard = true;
                     0
                 } else {
                     if packets > 0 {

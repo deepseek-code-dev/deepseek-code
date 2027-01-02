@@ -1044,7 +1044,7 @@ async fn early_packet_drop_silence_and_clock_jitter() {
     let task = s.begin().await;
     s.send(1, Event::VoiceActivity);
     tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
     tokio::task::yield_now().await;
     s.send(2, audio(1));
     s.send(3, Event::Silence { track: 1 });
@@ -1063,23 +1063,21 @@ async fn early_packet_drop_silence_and_clock_jitter() {
         .lock()
         .unwrap()
         .iter()
-        .any(|(_, m)| m.contains("发言信号")));
+        .any(|(_, m)| m.contains("还没有听到声音")));
 }
 
 #[tokio::test(start_paused = true)]
 async fn sparse_packets_warn_only_when_no_frames_decode() {
     let s = Setup::new(Speakers::Unknown, false, false, Default::default()).await;
     let task = s.begin().await;
-    for (seq, decoded) in [(1, 1), (2, 0)] {
-        s.send(
-            seq,
-            Event::Reception {
-                packets: 2,
-                decoded,
-            },
-        );
+    // Packets around the end of speech bring no sound. A second of them does.
+    for (seq, packets, decoded, warnings) in
+        [(1, 2, 1, 0), (2, 2, 0, 0), (3, 2, 1, 0), (4, 49, 0, 0), (5, 1, 0, 1)]
+    {
+        s.send(2 * seq, Event::VoiceActivity);
+        s.send(2 * seq + 1, Event::Reception { packets, decoded });
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::advance(Duration::from_secs(40)).await;
         tokio::task::yield_now().await;
         assert_eq!(
             s.fake
@@ -1087,12 +1085,14 @@ async fn sparse_packets_warn_only_when_no_frames_decode() {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(t, m)| t.thread_id.is_none() && m.contains("无法解码"))
+                .filter(|(t, m)| t.thread_id.is_none()
+                    && (m.contains("无法解码") || m.contains("还没有听到")))
                 .count(),
-            (seq - 1) as usize
+            warnings,
+            "{seq}"
         );
     }
-    s.send(3, Event::Ended(EndReason::Empty));
+    s.send(99, Event::Ended(EndReason::Empty));
     task.await.unwrap();
     s.closed();
 }
@@ -1367,7 +1367,7 @@ async fn start_chat_answers_everything_its_sender_says_until_stop_chat() {
     s.closed();
     send("5", "stop_chat").await;
     let messages = s.fake.messages.lock().unwrap();
-    for text in ["开启聊天", "聊天已关闭", "没有进行中的通话"] {
+    for text in ["发送 start_chat 的人", "聊天已关闭", "没有进行中的通话"] {
         assert!(messages.iter().any(|(_, m)| m.contains(text)), "{text}");
     }
 }
@@ -1493,7 +1493,7 @@ async fn calls_without_local_speech_or_with_it_switched_off_only_listen() {
         assert!(s.asked().await.is_empty());
         assert!(s.log().contains("can you hear me?"));
         let messages = s.fake.messages.lock().unwrap();
-        assert!(!messages.iter().any(|(_, m)| m.contains("直接出声问我")));
+        assert!(!messages.iter().any(|(_, m)| m.contains("出声问 AI")));
         assert_eq!(messages.iter().any(|(_, m)| m.contains("not installed")), !off);
     }
 }

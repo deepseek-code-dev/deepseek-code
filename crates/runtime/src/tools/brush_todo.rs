@@ -32,6 +32,8 @@ pub(crate) struct BrushTodoContext {
     // Shared with this call's brush thread, not with other calls in the session.
     last_write: Arc<Mutex<Option<Value>>>,
     receipt: Option<PathBuf>,
+    /// The host's address and token. A sandboxed child cannot write the store.
+    host: Option<(String, String)>,
 }
 
 impl BrushTodoContext {
@@ -41,6 +43,42 @@ impl BrushTodoContext {
             session,
             last_write: Default::default(),
             receipt: None,
+            host: None,
+        }
+    }
+
+    fn execute(&self, tool: &str, input: Value) -> Result<Value> {
+        let own = |input| super::tasks::execute_for_session(tool, input, &self.root, &self.session);
+        let Some((addr, token)) = &self.host else {
+            return own(input);
+        };
+        // A sandbox with its own network does not reach the host.
+        let Ok(stream) = std::net::TcpStream::connect(addr) else {
+            return own(input).context("this sandbox cannot use the list; call TodoWrite instead");
+        };
+        let request = json!({"op": "todo", "token": token, "tool": tool, "input": input});
+        let mut reply = super::brush_mcp::bridge_request_blocking(stream, &request)?;
+        if reply["ok"] != true {
+            bail!("{}", reply["error"].as_str().unwrap_or("the session did not answer"));
+        }
+        Ok(reply["value"].take())
+    }
+
+    /// The host's side of `execute` in a child.
+    pub(super) fn answer(&self, request: &Value) -> Value {
+        let tool = match request["tool"].as_str() {
+            Some(tool @ ("TodoRead" | "TodoWrite")) => tool,
+            _ => return json!({"ok": false, "error": "unknown todo command"}),
+        };
+        let mut last_write = self.last_write.lock().unwrap_or_else(|e| e.into_inner());
+        match self.execute(tool, request["input"].clone()) {
+            Ok(value) => {
+                if tool == "TodoWrite" {
+                    *last_write = Some(value["todos"].clone());
+                }
+                json!({"ok": true, "value": value})
+            }
+            Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
         }
     }
 
@@ -89,6 +127,7 @@ fn from_env() -> Option<BrushTodoContext> {
     let session = std::env::var(SESSION_ENV).ok().filter(|value| !value.is_empty())?;
     let mut ctx = BrushTodoContext::new(PathBuf::from(root), session);
     ctx.receipt = std::env::var_os(RECEIPT_ENV).map(PathBuf::from);
+    ctx.host = super::brush_mcp::bridge_from_env();
     Some(ctx)
 }
 
@@ -123,7 +162,7 @@ fn read(ctx: &BrushTodoContext, args: &[String]) -> Result<String> {
             other => bail!("unknown argument: {other}\n{READ_USAGE}"),
         }
     }
-    let value = super::tasks::execute_for_session("TodoRead", json!({}), &ctx.root, &ctx.session)?;
+    let value = ctx.execute("TodoRead", json!({}))?;
     Ok(if json_output {
         format!("{value}\n")
     } else {
@@ -138,12 +177,7 @@ fn write(
 ) -> Result<String> {
     let todos = parse_write_args(args, stdin)?;
     let mut last_write = ctx.last_write.lock().unwrap_or_else(|e| e.into_inner());
-    let value = super::tasks::execute_for_session(
-        "TodoWrite",
-        json!({ "todos": todos }),
-        &ctx.root,
-        &ctx.session,
-    )?;
+    let value = ctx.execute("TodoWrite", json!({ "todos": todos }))?;
     if let Some(path) = &ctx.receipt {
         // Do not recreate the file if the parent stopped waiting for this child.
         if let Ok(file) = std::fs::OpenOptions::new()
@@ -299,6 +333,43 @@ mod tests {
             serde_json::from_reader::<_, Value>(receipt).unwrap(),
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn a_child_that_cannot_write_the_store_asks_its_host() {
+        let (_root, host) = context();
+        let bridge = scope(
+            Some(host.clone()),
+            super::super::brush_mcp::start_bridge(None, None),
+        )
+        .await
+        .unwrap();
+        // The child sees no usable data directory of its own.
+        let child = |token: &str| {
+            let mut child = BrushTodoContext::new("/dev/null/none".into(), host.session.clone());
+            child.host = Some((bridge.addr.clone(), token.to_owned()));
+            child
+        };
+        let ask = |ctx: BrushTodoContext, command: &'static str, flags: &'static [&'static str]| {
+            tokio::task::spawn_blocking(move || match command {
+                READ_COMMAND => read(&ctx, &args(flags)),
+                _ => write(&ctx, &args(flags), no_stdin),
+            })
+        };
+        let out = ask(child(&bridge.token), WRITE_COMMAND, &["--in-progress", "send"]).await.unwrap();
+        assert_eq!(out.unwrap(), "[>] send\n");
+        assert_eq!(scope(Some(host.clone()), async { take_snapshot() }).await,
+            Some(json!([{"content": "send", "status": "in_progress"}])));
+        let out = ask(child(&bridge.token), READ_COMMAND, &[]).await.unwrap();
+        assert_eq!(out.unwrap(), "[>] send\n");
+        assert!(scope(Some(host.clone()), async { take_snapshot() }).await.is_none());
+        let mut cut_off = child(&bridge.token);
+        cut_off.host = Some(("127.0.0.1:1".into(), bridge.token.clone()));
+        let failed = ask(cut_off, WRITE_COMMAND, &["--clear"]).await.unwrap();
+        assert!(failed.unwrap_err().to_string().contains("call TodoWrite instead"));
+        let refused = ask(child("other"), WRITE_COMMAND, &["--clear"]).await.unwrap();
+        assert!(refused.unwrap_err().to_string().contains("unauthorized"));
+        assert_eq!(read(&host, &[]).unwrap(), "[>] send\n");
     }
 
     #[tokio::test]

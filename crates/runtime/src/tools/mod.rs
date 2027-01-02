@@ -2856,7 +2856,8 @@ pub(crate) async fn tool_bash_async(
         .flatten();
     let mut bridge = None;
     let files = bridged && !background && shell_files::current().is_some();
-    if mcp.is_some() || vault_access.is_some() || files {
+    let todos = bridged && command.contains("dc-todo-") && brush_todo::task_context().is_some();
+    if mcp.is_some() || vault_access.is_some() || files || todos {
         match brush_mcp::start_bridge(mcp, vault_access).await {
             Ok(started) => {
                 cmd.env(brush_mcp::BRUSH_MCP_ADDR_ENV, &started.addr);
@@ -3217,7 +3218,12 @@ pub(crate) async fn tool_bash_async(
         )
         .await?;
         let mut result = annotate(result);
-        if let Some(file) = todo_receipt.filter(|_| result.get("task_id").is_none()) {
+        if let Some(todos) = brush_todo::take_snapshot() {
+            // Written here for a child that asked through the bridge.
+            if result.get("task_id").is_none() {
+                result["todo_snapshot"] = todos;
+            }
+        } else if let Some(file) = todo_receipt.filter(|_| result.get("task_id").is_none()) {
             let reader = std::io::BufReader::new(file);
             if let Ok(todos @ serde_json::Value::Array(_)) = serde_json::from_reader(reader) {
                 result["todo_snapshot"] = todos;

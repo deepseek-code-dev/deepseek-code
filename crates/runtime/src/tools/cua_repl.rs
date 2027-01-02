@@ -1990,6 +1990,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fill_keeps_the_quoted_message_of_a_reply() {
+        let result = locate(
+            r#"
+            const quote = 'From: Shop Sent: Friday To: me Subject: Your order Hello, the blue table ships on Monday.';
+            const attempt = async (value, after, error) => {
+                const keys = [], put = text => { nodes = nodes.map(n => n.index === 6 ? {...n, text: text + after} : n); };
+                nodes = [...nodes.slice(0, 10).map(n => n.index === 6 ? {...n, interfaces:['Text'], focused:true, text:''} : n),
+                    node(10, 6, 'paragraph', '', {text:quote})];
+                app.pressKey = async key => { keys.push(key); };
+                app.typeText = async text => { keys.push('type'); put(text); };
+                app.insertText = async (at, text) => { keys.push('drop'); if (error) throw Error(error); put(text);
+                    throw Error('action delivery uncertain: insert readback mismatch; inspect the entry, do not repeat insertion'); };
+                return [await fails(app.getByLabel('Email').fill(value, {timeoutMs:300, intervalMs:50})), keys.join()];
+            };
+            return [await attempt('Thank you,\nAnna', '\n\u200b\n' + quote), await attempt('Thank you', ' ' + quote, 'safety denial: covered'),
+                await attempt('Thank you', ' and a text that nobody had written before'), await attempt('Thank you', 's')];"#,
+        )
+        .await;
+        let out = &result["value"];
+        assert_eq!(out[0], json!(["ok", "drop"]), "{result}");
+        assert_eq!(out[1], json!(["ok", "drop,Ctrl+Home,type"]), "{result}");
+        for at in [2, 3] {
+            assert!(out[at][0].as_str().unwrap().contains("something else"), "{result}");
+        }
+    }
+
+    #[tokio::test]
     async fn goto_starts_over_once_when_another_window_takes_the_focus() {
         let result = locate(
             r#"

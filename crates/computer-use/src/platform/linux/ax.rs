@@ -885,15 +885,23 @@ impl Target {
         self.read().await
     }
 
-    pub(super) async fn check_drop_point(&self, bounds: Rect) -> CuaResult<()> {
+    pub(super) async fn check_drop_point(&self, bounds: Rect, point: (i32, i32)) -> CuaResult<()> {
         // A different web element can cover the editor without moving it or
-        // changing AX focus. Require an exact hit from the top-level frame.
+        // changing AX focus. Require a hit from the top-level frame on the
+        // entry or on a block inside it, as rich-text editors have.
         let frame = proxy(&self.conn, &self.root, "org.a11y.atspi.Component").await?;
-        let (x, y) = bounds.center();
-        let (hit,): (Object,) = frame
+        let (x, y) = point;
+        let (mut hit,): (Object,) = frame
             .call("GetAccessibleAtPoint", &(x, y, 0u32))
             .await
             .map_err(axerr)?;
+        for _ in 0..24 {
+            if hit == self.obj || hit == self.root || hit.0 != self.obj.0 {
+                break;
+            }
+            let inner = proxy(&self.conn, &hit, ACCESSIBLE).await?;
+            hit = inner.get_property("Parent").await.map_err(axerr)?;
+        }
         if hit != self.obj {
             return Err(CuaError::SafetyDenied(
                 "drop point does not hit the focused entry".into(),

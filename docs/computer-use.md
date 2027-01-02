@@ -32,7 +32,7 @@ DeepSeek Code 内置两套职责分明的桌面自动化 crate，均默认作为
 
 ## 2. 在 `dcl` 中通过按需内部工具使用（`cua_js` / `cua_js_reset`）
 
-`cua_js` 与 `cua_js_reset` 默认配置为 `ToolLoading { enabled: false, on_demand: true }`，且列在 `DANGEROUS_TOOLS` 中，遵循统一权限审批（不授予 Plan/Auto 只读免批）。
+`cua_js` 与 `cua_js_reset` 默认配置为 `ToolLoading { enabled: false, on_demand: true }`，且列在 `DANGEROUS_TOOLS` 中，遵循统一权限审批。Plan 不把它们当作只读工具；Auto 下直接放行，显式 Ask/Deny 规则仍然优先。
 
 模型通过 `ToolLoad({"names": ["cua_js", "cua_js_reset"]})` 加载后，可在持久 QuickJS 会话中编写异步 JS：
 

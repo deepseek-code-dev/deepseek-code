@@ -976,6 +976,7 @@ pub(crate) async fn start_bridge(
     let expected_token = token.clone();
     let permissions = super::path_scope::permission_manager();
     let files = super::shell_files::current();
+    let todos = super::brush_todo::task_context();
 
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -984,8 +985,9 @@ pub(crate) async fn start_bridge(
             let expected_token = expected_token.clone();
             let permissions = permissions.clone();
             let files = files.clone();
+            let todos = todos.clone();
             tokio::spawn(async move {
-                let _ = handle_bridge_conn(stream, ctx, vault, files, expected_token, permissions).await;
+                let _ = handle_bridge_conn(stream, ctx, vault, files, todos, expected_token, permissions).await;
             });
         }
     });
@@ -998,6 +1000,7 @@ async fn handle_bridge_conn(
     ctx: Option<BrushMcpContext>,
     vault: Option<super::vault::ShellAccess>,
     files: Option<super::shell_files::Sender>,
+    todos: Option<super::brush_todo::BrushTodoContext>,
     expected_token: String,
     permissions: Option<Arc<PermissionManager>>,
 ) -> Result<()> {
@@ -1021,6 +1024,13 @@ async fn handle_bridge_conn(
     let op = req.get("op").and_then(Value::as_str);
     if op == Some("file") {
         let response = super::shell_files::forward(files, &req["request"]).await;
+        return write_bridge_json(&mut writer, &response).await;
+    }
+    if op == Some("todo") {
+        let response = match todos {
+            Some(todos) => tokio::task::spawn_blocking(move || todos.answer(&req)).await?,
+            None => json!({"ok": false, "error": "no session todo list is available in this shell"}),
+        };
         return write_bridge_json(&mut writer, &response).await;
     }
     if op == Some("vault") {
@@ -1105,6 +1115,19 @@ pub(super) async fn bridge_request(addr: &str, payload: &Value) -> Result<Value>
     let resp: Value = serde_json::from_str(line.trim())
         .context("Invalid JSON response from brush MCP bridge")?;
     Ok(resp)
+}
+
+/// The same for a builtin that runs outside async code.
+pub(super) fn bridge_request_blocking(
+    mut stream: std::net::TcpStream,
+    payload: &Value,
+) -> Result<Value> {
+    use std::io::{BufRead, Write};
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.write_all(format!("{payload}\n").as_bytes())?;
+    let mut line = String::new();
+    std::io::BufReader::new(stream).read_line(&mut line)?;
+    serde_json::from_str(line.trim()).context("Invalid answer from the session")
 }
 
 /// The address and token of the host's bridge, if this process was given one.
