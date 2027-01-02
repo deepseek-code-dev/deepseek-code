@@ -1,0 +1,234 @@
+//! DeepSeek's voices for group calls. Telephone lines stay local.
+use crate::speech::{self, output_len, play, Framer, Local, Paced};
+use anyhow::{ensure, Result};
+use async_trait::async_trait;
+use deepseek_code_im::calls::{CallVoice, DeepSeek, Voice, VoiceEngine};
+use deepseek_code_im::i18n::t;
+use futures::StreamExt;
+use std::{collections::VecDeque, sync::Arc};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub const VOICES: [&str; 2] = ["stella", "tide"];
+/// Sound ready before playing, in frames.
+const HOLD: usize = 8;
+/// These voices pause naturally, so only cut what is longer than that.
+const PAUSE_MS: usize = 450;
+
+pub fn all_voices() -> Vec<&'static str> {
+    speech::VOICES.into_iter().chain(VOICES).collect()
+}
+
+/// The voices of this computer and DeepSeek's.
+pub struct Voices {
+    local: Local,
+    service: Arc<DeepSeek>,
+}
+
+impl Voices {
+    pub fn new(local: Local, service: Arc<DeepSeek>) -> Self {
+        Self { local, service }
+    }
+}
+
+#[async_trait]
+impl VoiceEngine for Voices {
+    async fn open(
+        &self,
+        voice: &str,
+        speed: f32,
+    ) -> std::result::Result<Arc<dyn Voice>, &'static str> {
+        if !VOICES.contains(&voice) {
+            return self.local.open(voice, speed).await;
+        }
+        if !self.service.ready() {
+            return Err(t(
+                "No DeepSeek API key is set up for this voice.",
+                "没有为此声音配置 DeepSeek API 密钥。",
+            ));
+        }
+        Ok(Arc::new(Online {
+            local: self.local.clone(),
+            service: self.service.clone(),
+            voice: voice.to_owned(),
+            speed,
+        }))
+    }
+}
+
+struct Online {
+    local: Local,
+    service: Arc<DeepSeek>,
+    voice: String,
+    speed: f32,
+}
+
+impl Online {
+    /// `heard` is set once any of the sentence was handed over.
+    async fn stream(
+        &self,
+        text: &str,
+        output: &mpsc::Sender<Vec<i16>>,
+        cancel: &CancellationToken,
+        heard: &mut bool,
+    ) -> Result<()> {
+        let mut framer = Paced::new(self.speed, PAUSE_MS);
+        let mut ready = VecDeque::new();
+        let mut parts = self.service.speak(text, &self.voice).await?;
+        let mut samples = 0;
+        while let Some(part) = parts.next().await {
+            let part = part?;
+            samples += part.len();
+            ready.extend(framer.push(part));
+            if *heard || ready.len() + output_len(output) >= HOLD {
+                *heard |= !ready.is_empty();
+                play(&mut ready, output, cancel).await;
+            }
+        }
+        ensure!(samples > 0, "no speech");
+        ready.extend(framer.finish());
+        *heard = true;
+        play(&mut ready, output, cancel).await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Voice for Online {
+    fn whole_sentences(&self) -> bool {
+        true
+    }
+
+    async fn speak(
+        &self,
+        text: &str,
+        language: &str,
+        output: &mpsc::Sender<Vec<i16>>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        for _ in 0..2 {
+            let mut heard = false;
+            let spoken = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                spoken = self.stream(text, output, cancel, &mut heard) => spoken,
+            };
+            match spoken {
+                Ok(()) => return Ok(()),
+                Err(e) if heard => return Err(e),
+                Err(e) => eprintln!("[IM Call] online speech failed: {e}"),
+            }
+        }
+        // Another voice is better than silence.
+        let usual = CallVoice::default();
+        let local = self.local.open(&usual.voice, usual.speed).await;
+        let local = local.map_err(anyhow::Error::msg)?;
+        local.speak(text, language, output, cancel).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers each request with the next of these.
+    async fn service(answers: Vec<Vec<u8>>) -> Arc<DeepSeek> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await;
+                socket.write_all(&answer).await.unwrap();
+            }
+        });
+        Arc::new(DeepSeek::at(&base, || Some("key".into())))
+    }
+
+    fn answer(claimed: usize, samples: usize) -> Vec<u8> {
+        let head =
+            format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {claimed}\r\n\r\n");
+        let loud = std::iter::repeat_n(8000i16.to_le_bytes(), samples).flatten();
+        head.into_bytes().into_iter().chain(loud).collect()
+    }
+
+    async fn speak(answers: Vec<Vec<u8>>) -> (Result<()>, usize) {
+        let missing = Local::new("/nonexistent".into());
+        let voices = Voices::new(missing, service(answers).await);
+        let voice = voices.open("stella", 1.0).await.unwrap();
+        assert!(voice.whole_sentences());
+        let (output, mut played) = mpsc::channel(500);
+        let cancel = CancellationToken::new();
+        let result = voice.speak("Hello there.", "en", &output, &cancel).await;
+        drop(output);
+        let mut frames = 0;
+        while played.recv().await.is_some() {
+            frames += 1;
+        }
+        (result, frames)
+    }
+
+    #[tokio::test]
+    async fn retries_before_any_sound_but_never_repeats_what_was_heard() {
+        let busy = b"HTTP/1.1 503 Busy\r\nconnection: close\r\ncontent-length: 0\r\n\r\n".to_vec();
+        let (result, frames) = speak(vec![busy.clone(), answer(48_000, 24_000)]).await;
+        result.unwrap();
+        assert_eq!(frames, 50);
+        // Cut off in the middle.
+        let (result, frames) = speak(vec![answer(96_000, 24_000), answer(48_000, 24_000)]).await;
+        assert!(result.is_err());
+        assert!(frames <= 50);
+        // No local voice to fall back to here.
+        let (result, frames) = speak(vec![busy.clone(), busy]).await;
+        assert!(result.is_err());
+        assert_eq!(frames, 0);
+    }
+
+    /// With DCL_TEST_DEEPSEEK_KEY, writes what a call would hear.
+    #[tokio::test]
+    #[ignore = "uses DeepSeek's paid service"]
+    async fn speaks_an_answer_without_gaps() -> Result<()> {
+        use tokio::time::{interval, Duration, Instant};
+        let key = std::env::var("DCL_TEST_DEEPSEEK_KEY")?;
+        let service = Arc::new(DeepSeek::new(move || Some(key.clone())));
+        let voices = Voices::new(Local::new("/nonexistent".into()), service);
+        let voice = voices
+            .open("stella", 1.0)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        for round in 0..3 {
+            let (output, mut played) = mpsc::channel(500);
+            let voice = voice.clone();
+            let asked = Instant::now();
+            tokio::spawn(async move {
+                for sentence in [
+                    "You decided to meet on Tuesday.",
+                    "The blue table costs forty dollars, and the shop closes at six in the evening.",
+                    "Nobody has booked a room yet.",
+                ] {
+                    let cancel = CancellationToken::new();
+                    voice.speak(sentence, "en", &output, &cancel).await.unwrap();
+                }
+            });
+            let mut heard = played.recv().await.unwrap();
+            let first = asked.elapsed();
+            let (mut tick, mut gaps) = (interval(Duration::from_millis(20)), 0);
+            loop {
+                tick.tick().await;
+                match played.try_recv() {
+                    Ok(frame) => heard.extend(frame),
+                    Err(mpsc::error::TryRecvError::Empty) => gaps += 1,
+                    Err(_) => break,
+                }
+            }
+            let seconds = heard.len() as f32 / 24_000.0;
+            println!("round {round}: first sound {first:?}, {seconds:.1} s, {gaps} gaps of 20 ms");
+            if let Some(path) = std::env::var_os("DCL_PHONE_TEST_OUTPUT") {
+                let bytes: Vec<u8> = heard.iter().flat_map(|s| s.to_le_bytes()).collect();
+                std::fs::write(path, bytes)?;
+            }
+        }
+        Ok(())
+    }
+}

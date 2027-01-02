@@ -2,8 +2,10 @@
 //! about recording, time limits, recognition and posting to a text conversation.
 mod audio;
 mod command;
+mod deepseek;
 pub use audio::Doubler;
 pub(crate) use command::Command;
+pub use deepseek::DeepSeek;
 #[cfg(feature = "local-asr")]
 mod local;
 #[cfg(feature = "local-asr")]
@@ -14,7 +16,9 @@ pub mod reply;
 mod session;
 mod transcript;
 mod voice;
-pub use voice::{CallSpeaker, CallVoice, Played, Voice, VoiceEngine, VOICE_FRAME, VOICE_HZ};
+pub use voice::{
+    CallSpeaker, CallVoice, Played, Recognition, Voice, VoiceEngine, VOICE_FRAME, VOICE_HZ,
+};
 
 use crate::channel::ChatTarget;
 use crate::ImResult;
@@ -190,13 +194,14 @@ pub struct Segment {
     pub text: String,
 }
 
-/// Local recognition only. Implementations must not block the media loop; a
+/// Implementations must not block the media loop; a
 /// compute-heavy model should run on a worker with a bounded input queue.
 #[async_trait]
 pub trait Transcriber: Send + Sync {
-    /// Check local availability before joining. Only return a safe public hint.
-    async fn prepare(&self) -> Result<(), &'static str> {
-        Ok(())
+    /// Check availability before joining. Only return a safe public hint.
+    /// True if speech is sent to an online service, which only `wanted` allows.
+    async fn prepare(&self, _wanted: Recognition) -> Result<bool, &'static str> {
+        Ok(false)
     }
     /// A person gets a new stream after every pause, with the same `speaker`.
     fn open(&self, speaker: &Speaker) -> ImResult<Box<dyn Transcription>>;

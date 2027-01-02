@@ -1,12 +1,12 @@
 # IM 通话与实时转写
 
-默认只听不说，只在名单内用户点名提问时[出声回答](#出声问答)；不自动入会，不上传音频。首个接入是 Discord。共享流程在 `crates/im/src/calls/`。默认使用[本机 TinyASR](local-asr.md#实时接口)，不使用远程语音服务。安装了 Qwen3-ASR（`dcl voice-config local --model qwen3-asr`）时，TinyASR 只写实时草稿，每句停顿后由 Qwen3-ASR 写定稿。语言沿用 `voice` 偏好。没有模型或校验失败时不入会，提示手动运行 `dcl voice-config local --model tinyasr`，绝不自行下载。
+默认只听不说，只在名单内用户点名提问时[出声回答](#出声问答)；不自动入会，默认不上传音频（改用 DeepSeek 语音服务见[在线识别和声音](#在线识别和声音)）。首个接入是 Discord。共享流程在 `crates/im/src/calls/`。默认使用[本机 TinyASR](local-asr.md#实时接口)，默认不使用远程语音服务。安装了 Qwen3-ASR（`dcl voice-config local --model qwen3-asr`）时，TinyASR 只写实时草稿，每句停顿后由 Qwen3-ASR 写定稿。语言沿用 `voice` 偏好。没有模型或校验失败时不入会，提示手动运行 `dcl voice-config local --model tinyasr`，绝不自行下载。
 
 ## 三层契约
 
 1. **通话接入 `CallAccess`**：每个平台实现 `find_current(文字来源, sender_id)`、`join(通话引用, 取消信号) → 连接`。连接提供有界事件流和可重复调用的 `leave()`。接入层处理协议、解密、解码和平台标识映射，只交付统一事件，不做准入、录音或转写。
 2. **通话会话 `CallSession`**：唯一的流程实现，依赖接入、转写、现有 IM 收发接口和宿主提供的会话目录。负责准入、公告、限额、分轨、音频转换、记录、文字问答和退出。不能导入任何平台 SDK，也不按渠道名分支。
-3. **转写引擎 `Transcriber`**：入会前 `prepare()`，每轨 `open()`，流式 `push(起始时间, PCM16 单声道 16 kHz)`，`poll()` 收取异步结果，`finish()` 排空，`cancel()` 释放。输出 `Partial / Final / SpeechEnd`，带段 ID、起止时间和可选文本。CLI 和 Server 共用同一适配器：每个 Hub 延迟加载一份 `Arc<TinyAsr>`，每个说话人在独立工作线程中用 `auto` 创建会话。不可变词和临时后缀合并显示，停顿或结束时按段定稿；时间按送入音频的起点及 `Eou.at`，非逐字对齐。可换本地引擎；禁止外发音频。
+3. **转写引擎 `Transcriber`**：入会前 `prepare()`，每轨 `open()`，流式 `push(起始时间, PCM16 单声道 16 kHz)`，`poll()` 收取异步结果，`finish()` 排空，`cancel()` 释放。输出 `Partial / Final / SpeechEnd`，带段 ID、起止时间和可选文本。CLI 和 Server 共用同一适配器：每个 Hub 延迟加载一份 `Arc<TinyAsr>`，每个说话人在独立工作线程中用 `auto` 创建会话。不可变词和临时后缀合并显示，停顿或结束时按段定稿；时间按送入音频的起点及 `Eou.at`，非逐字对齐。`prepare(设置)` 返回音频是否会外发；只有设置允许时才能外发，返回真时公告会说明。
 
 沿用 `ChannelCapabilities` 的声明方式，给 `ImChannel` 增加默认返回 `None` 的 `calls()`；有接入时由它声明 `CallCapabilities`：`can_join`、`join_via`（频道、会议号、链接、受邀）、`speakers`（独立轨、另给标签、未知）、`inputs`（音频、文字或两者）、`can_speak`（能否在通话中发声）。旧渠道零改动；无能力或方式不匹配时明确回复，不交给模型猜测，也不把邀请当作授权。
 
@@ -16,7 +16,7 @@
 
 1. **`calls/voice.rs`**：从定稿中认出直接提问，核对身份，生成并播放回答，处理打断。只接触文字、参与者和 PCM。`calls/reply.rs` 把模型输出切成可朗读的短句，电话也用它。
 2. **`CallSpeaker`**（平台实现）：`play(24 kHz 单声道 PCM 队列, 取消信号) → 播放了多少、补了多少静音`。平台还需声明 `can_speak`，并在 `join(…, speak)` 中按要求决定是否静音。Discord 的实现只在 `channels/discord/voice/media.rs`。
-3. **`VoiceEngine` / `Voice`**（宿主实现）：本机语音合成。CLI 用电话的 Qwen3-TTS 工作进程，与电话共用一个。宿主还要实现 `AgentPort::call_context`，给出会话的模型和项目。
+3. **`VoiceEngine` / `Voice`**（宿主实现）：语音合成。CLI 用电话的 Qwen3-TTS 工作进程，与电话共用一个。宿主还要实现 `AgentPort::call_context`，给出会话的模型和项目。
 
 接入新平台只需实现 `CallAccess` 和 `CallSpeaker`。`hub/inbound_tests/calls.rs` 的假平台就是一个例子。
 
@@ -28,9 +28,16 @@
 
 **回答**：用 `dcl im voice --model` 指定的模型，未指定时用会话当前模型。网页搜索也由它完成，所以它决定大部分等待时间。按[电话模式](phone-calls.md)提供只读项目查询和网页搜索，不能执行操作。最近的转写随问题提供，标明仅供参考。一次只回答一个；同一人的新问题替换旧的，其他人的排队。被回答的人或开着 `start_chat` 的人一开口（约 0.25 秒清晰语音，`Phase::Speaking`，不等识别出文字）就停止播放；说“停”/“stop”也可以。提问者还在说话时不开始回答，说完后合并成一个问题。回答文字记入线程和 `transcript.jsonl`，声音另存为 `assistant` 音轨。`spoken_answer` 行记录 `waited_ms`（听清问题到出声）和 `gaps_ms`（因合成不及时补入的静音），用来区分本机问题和网络问题。
 
-没有安装本机语音、平台不能发声或 `dcl im voice --off` 时只听不说。设置在 IM 状态的 `settings.call_voice`（`enabled`、`names`、`voice`、`speed`、`model`），从下一次通话起生效。
+没有安装本机语音、平台不能发声或 `dcl im voice --off` 时只听不说。设置在 IM 状态的 `settings.call_voice`（`enabled`、`names`、`voice`、`speed`、`model`、`recognition`），从下一次通话起生效。
 
 **语速和等待**：`crates/phone/src/pace.rs` 先把句首句尾的长静音缩短，再按 `speed` 用 WSOLA 加快而不改变音调，只用于群通话。停顿约 0.3 秒就先写定稿（`EARLY`），到 0.6 秒仍没有说话才发布；期间又开口则作废重写。开始网页搜索时立即说“请稍等。”，之后每 8 秒再说一次，最多三次。
+
+## 在线识别和声音
+
+两项都默认关闭，由用户用 `dcl im voice` 分别打开，使用 `api.deepseek.com` 平台的 API 密钥并按量计费。电话始终在本机处理。接口见官方的[语音识别](https://api-docs.deepseek.com/guides/asr)和[语音合成](https://api-docs.deepseek.com/guides/tts)文档，客户端在 `calls/deepseek.rs`。
+
+- **`--recognition deepseek`**：停顿检测和草稿仍在本机，每句的音频发给 DeepSeek 写定稿，入会公告会说明。服务不能指定语言，短句容易写成另一种语言，所以结果与此人一直说的语言不符时改用本机模型；请求失败或超过 5 秒时也是。
+- **`--voice stella`（女声）或 `tide`（男声）**：回答文字发给 DeepSeek 合成，边收边播，不需要 `dcl phone setup`。`Voice::whole_sentences` 让回答按整句合成，语气更自然；本机声音仍在第一个逗号处就开口。还没出声时失败会重试一次，再改用本机默认声音；播到一半中断则报告失败，不重复已说的部分。
 
 ## 统一事件和身份
 

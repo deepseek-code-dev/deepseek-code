@@ -822,8 +822,8 @@ pub enum ImCommands {
         /// Answer to the built-in names again.
         #[arg(long)]
         default_name: bool,
-        /// The voice that answers: aiden (default), dylan, eric, ono_anna, ryan, serena, sohee, uncle_fu or vivian.
-        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(deepseek_code_phone::speech::VOICES))]
+        /// The voice that answers: aiden (default), dylan, eric, ono_anna, ryan, serena, sohee, uncle_fu or vivian on this computer; stella or tide from DeepSeek, which sound more natural and cost a little.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(deepseek_code_phone::online::all_voices()))]
         voice: Option<String>,
         /// Speaking pace from 0.8 to 1.5. 1 is the voice's natural pace; the default is 1.1.
         #[arg(long)]
@@ -834,6 +834,9 @@ pub enum ImCommands {
         /// Answer with the chat session's own model again.
         #[arg(long)]
         session_model: bool,
+        /// Who writes down what people say: `local` (default), or `deepseek`, which sends everyone's speech to DeepSeek and costs a little.
+        #[arg(long, value_parser = ["local", "deepseek"])]
+        recognition: Option<String>,
     },
     /// Run built-in IM channels in the foreground and bridge messages to DeepSeek Code.
     Run {

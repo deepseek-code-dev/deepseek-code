@@ -108,6 +108,34 @@ impl CallLanguage {
         }
     }
 
+    /// Learns from a recognizer that cannot be told the language, unless it
+    /// heard one that this person is not speaking.
+    pub(crate) fn accept(
+        &mut self,
+        text: &str,
+        lang: &str,
+        onset: Option<&str>,
+        samples: usize,
+    ) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let chinese = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+        let heard = if text.contains(chinese) { "zh" } else { "en" };
+        let expected = if lang == "auto" {
+            self.hint(onset, samples)
+        } else {
+            lang
+        };
+        if expected != "auto" && expected != heard {
+            return false;
+        }
+        let draft = onset.filter(|_| samples >= crate::tiny::LIVE_PREFIX);
+        self.observe(Some(heard), draft);
+        self.learn(Some(heard), text, samples);
+        true
+    }
+
     /// `detected` is missing when the language was given to the model.
     fn learn(&mut self, detected: Option<&str>, text: &str, samples: usize) {
         match detected {
@@ -261,6 +289,19 @@ mod tests {
         let mut chinese = CallLanguage::default();
         chinese.learn(Some("zh"), "我们换成中文说吧。", long);
         assert_eq!(chinese.hint(Some("en"), short), "zh");
+    }
+
+    #[test]
+    fn a_remote_text_in_the_wrong_language_is_refused() {
+        let (short, long) = (RATE, 6 * RATE);
+        let mut person = CallLanguage::default();
+        assert!(person.accept("Can you hear me?", "auto", None, short));
+        assert!(!person.accept("行。", "auto", Some("en"), short));
+        assert!(person.accept("Yes.", "auto", Some("en"), short));
+        // Longer speech is no interjection.
+        assert!(person.accept("我们换成中文说吧。", "auto", None, long));
+        assert!(!person.accept("Hello.", "zh", None, long));
+        assert!(person.accept("", "zh", None, long));
     }
 
     #[test]

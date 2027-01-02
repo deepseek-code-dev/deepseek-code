@@ -441,6 +441,7 @@ impl Request {
             _ = self.stop.cancelled() => return Ok(t("cancelled.", "已取消。")),
             root = hub.call_directory(session) => root?,
         };
+        let mut online = false;
         if self.caps.audio && !self.caps.transcript {
             let Some(engine) = &self.engine else {
                 return Ok(t(
@@ -451,8 +452,8 @@ impl Request {
             tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return Ok(t("cancelled.", "已取消。")),
-                result = timeout(JOIN_WAIT, engine.prepare()) => match result {
-                    Ok(Ok(())) => (),
+                result = timeout(JOIN_WAIT, engine.prepare(self.talk.recognition)) => match result {
+                    Ok(Ok(sent)) => online = sent,
                     Ok(Err(hint)) => return Ok(hint),
                     Err(_) => return Ok(t("the local transcription engine took too long to load.", "本地转写引擎加载超时。")),
                 }
@@ -523,6 +524,13 @@ impl Request {
             "{mode}. Files stay on the computer running the bot; the text appears in the thread the call was started from. Send \"@bot leave\" to stop.",
             "{mode}。文件仅保存在本机，转写文字在发起线程显示。发送 @机器人 leave 停止。"
         );
+        if online {
+            announcement.push('\n');
+            announcement.push_str(t(
+                "Speech is sent to DeepSeek to be written down.",
+                "语音会发送给 DeepSeek 转成文字。",
+            ));
+        }
         if talker.is_some() {
             let example = self.talk.example();
             announcement.push_str(&crate::tf!(

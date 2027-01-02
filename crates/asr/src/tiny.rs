@@ -229,6 +229,7 @@ impl TinyAsr {
             committed: false,
             speech: Vec::new(),
             draft: String::new(),
+            remote: None,
             early: None,
         })
     }
@@ -259,6 +260,10 @@ fn publish_final(output: &mut Vec<StreamEvent>, text: String, draft: &mut String
     }
 }
 
+/// Recognizes one turn somewhere else, in place of the installed finisher. None
+/// if that failed; the finisher writes that turn.
+pub type Remote = Arc<dyn Fn(&[f32]) -> Option<String> + Send + Sync>;
+
 /// Per-speaker state. Drop to discard unfinished speech without flushing it.
 pub struct TinySession<'a> {
     models: &'a TinyAsr,
@@ -274,11 +279,22 @@ pub struct TinySession<'a> {
     /// Initial audio until the draft starts; the whole turn with a finisher.
     speech: Vec<f32>,
     draft: String,
+    remote: Option<Remote>,
     /// The final text if nothing more is said, and what it taught.
     early: Option<(String, CallLanguage)>,
 }
 
 impl TinySession<'_> {
+    pub fn with_remote(mut self, remote: Option<Remote>) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// Whether another model writes the final text of each turn.
+    fn rewrites(&self) -> bool {
+        self.remote.is_some() || self.models.finisher.is_some()
+    }
+
     /// Feed any number of mono 16 kHz samples. Invalid input consumes nothing.
     pub fn push(&mut self, mut audio: &[f32]) -> Result<Vec<StreamEvent>> {
         ensure!(
@@ -292,7 +308,7 @@ impl TinySession<'_> {
             self.samples += part.len();
             audio = rest;
             if self.frame.len() == FRAME {
-                let pause = if self.models.finisher.is_some() && self.speech.len() > LONG_TURN {
+                let pause = if self.rewrites() && self.speech.len() > LONG_TURN {
                     SHORT_PAUSE
                 } else {
                     PAUSE
@@ -340,7 +356,7 @@ impl TinySession<'_> {
             if !end && self.lang == "auto" && self.speech.len() < LIVE_PREFIX {
                 return Ok(());
             }
-        } else if self.models.finisher.is_some() {
+        } else if self.rewrites() {
             self.speech.extend_from_slice(&self.frame);
         }
         if !end {
@@ -366,7 +382,7 @@ impl TinySession<'_> {
         }
         self.speech = Vec::new();
         self.committed = false;
-        if self.models.finisher.is_some() {
+        if self.rewrites() {
             publish_final(output, text, &mut self.draft);
         }
         output.push(StreamEvent::Eou {
@@ -378,11 +394,14 @@ impl TinySession<'_> {
 
     /// The finisher's text of the turn so far. Learns nothing yet.
     fn finished(&self) -> Option<(String, CallLanguage)> {
-        let finisher = self.models.finisher.as_ref()?;
+        let finisher = self.models.finisher.as_ref();
+        if !self.rewrites() {
+            return None;
+        }
         let onset = match &self.decoder {
             Some(session) => Some(session.lang()),
             // The turn ended before TinyASR started. Only run TinyLID.
-            None if finisher.qwen && self.lang == "auto" => {
+            None if self.lang == "auto" && finisher.is_none_or(|f| f.qwen) => {
                 self.models.detector.choose(&self.speech).ok()
             }
             None => None,
@@ -390,9 +409,18 @@ impl TinySession<'_> {
         let known = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let learned = Mutex::new(known.clone());
         drop(known);
-        let text = finisher
-            .text(&self.speech, self.lang, onset, &learned)
-            .unwrap_or_default();
+        let remote = self.remote.as_ref().and_then(|remote| remote(&self.speech));
+        let remote = remote.filter(|text| {
+            let mut learned = learned.lock().unwrap_or_else(|e| e.into_inner());
+            learned.accept(text, self.lang, onset, self.speech.len())
+        });
+        let text = match (remote, finisher) {
+            (Some(text), _) => text,
+            (None, Some(finisher)) => finisher
+                .text(&self.speech, self.lang, onset, &learned)
+                .unwrap_or_default(),
+            (None, None) => String::new(),
+        };
         Some((
             text,
             learned.into_inner().unwrap_or_else(|e| e.into_inner()),
@@ -418,7 +446,7 @@ impl TinySession<'_> {
             let mut session =
                 Session::new(model, code, Default::default()).map_err(anyhow::Error::msg)?;
             self.events(session.push(&self.speech), output);
-            if self.models.finisher.is_none() {
+            if !self.rewrites() {
                 self.speech.clear();
             }
             self.decoder = Some(session);
@@ -432,7 +460,7 @@ impl TinySession<'_> {
                 Event::Commit(words) => {
                     let chunk = text(words, self.committed);
                     self.committed |= !chunk.is_empty();
-                    output.push(if self.models.finisher.is_some() {
+                    output.push(if self.rewrites() {
                         self.draft.push_str(&chunk);
                         StreamEvent::Partial(self.draft.clone())
                     } else {

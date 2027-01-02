@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 pub const VOICE_HZ: u32 = 24_000;
 pub const VOICE_FRAME: usize = VOICE_HZ as usize / 50;
 
-/// Local speech synthesis, supplied by the host.
+/// Speech synthesis, supplied by the host.
 #[async_trait]
 pub trait VoiceEngine: Send + Sync {
     /// Load once per call. Only return a safe public hint.
@@ -31,6 +31,10 @@ pub trait VoiceEngine: Send + Sync {
 
 #[async_trait]
 pub trait Voice: Send + Sync {
+    /// Whether it sounds better, and comes in time, with a sentence at once.
+    fn whole_sentences(&self) -> bool {
+        false
+    }
     /// Queue one clause. What is still queued in `output` counts as prepared.
     async fn speak(
         &self,
@@ -61,6 +65,16 @@ pub struct Played {
     pub gaps_ms: u64,
 }
 
+/// Who writes the final text of what people say in a call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Recognition {
+    #[default]
+    Local,
+    /// Sends the speech of everyone in the call to DeepSeek.
+    DeepSeek,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CallVoice {
@@ -73,6 +87,7 @@ pub struct CallVoice {
     /// `provider::model` for spoken answers. People on a call wait in silence,
     /// so this can be a faster model than the session's own.
     pub model: Option<String>,
+    pub recognition: Recognition,
 }
 
 impl Default for CallVoice {
@@ -83,6 +98,7 @@ impl Default for CallVoice {
             voice: "aiden".into(),
             speed: 1.1,
             model: None,
+            recognition: Recognition::Local,
         }
     }
 }
@@ -563,7 +579,7 @@ impl Assistant {
             let text = text;
             tokio::select! {
                 _ = cancel.cancelled() => (),
-                r = timeout(ANSWER_WAIT, generate(self.host.as_ref(), &self.context.session, request, zh, &text, || ())) => {
+                r = timeout(ANSWER_WAIT, generate(self.host.as_ref(), &self.context.session, request, zh, self.voice.whole_sentences(), &text, || ())) => {
                     if !matches!(r, Ok(Ok(()))) {
                         eprintln!("[IM Call] no answer from the model");
                         let _ = text.send(apology(zh).into()).await;
@@ -621,7 +637,7 @@ impl Assistant {
             let _ = self
                 .outcomes
                 .send(Outcome::Failed(if silent {
-                    t("I could not speak the answer: speech synthesis failed on this computer.", "未能说出回答：本机语音合成失败。")
+                    t("I could not speak the answer: speech synthesis failed.", "未能说出回答：语音合成失败。")
                 } else {
                     t("I could not speak in the call. Check that I have the Speak permission and that I am not muted in the server.", "未能在通话中发声。请检查我是否有说话权限，以及是否被服务器静音。")
                 }))

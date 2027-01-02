@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 pub use tiny::phone::{PhoneAsr, PhoneEvent, PhoneSession};
-pub use tiny::{StreamEvent, TinyAsr, TinySession};
+pub use tiny::{Remote, StreamEvent, TinyAsr, TinySession};
 use transcribe_cpp::CancelToken;
 
 pub const MODEL: &str = "ggml-small-q5_1.bin";

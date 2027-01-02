@@ -241,7 +241,11 @@ struct Recognizer {
     fault: Option<Fault>,
     cancelled: Arc<AtomicUsize>,
 }
+#[async_trait::async_trait]
 impl Transcriber for Fake {
+    async fn prepare(&self, wanted: Recognition) -> Result<bool, &'static str> {
+        Ok(wanted == Recognition::DeepSeek)
+    }
     fn open(&self, _: &Speaker) -> ImResult<Box<dyn Transcription>> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         let fault = self.faults.lock().unwrap().pop_front();
@@ -1447,6 +1451,26 @@ async fn start_chat_without_a_call_joins_one() {
     assert_eq!(s.asked().await.len(), 1);
     s.send(3, Event::Ended(EndReason::Empty));
     task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn people_are_told_when_their_speech_leaves_the_computer() {
+    for online in [true, false] {
+        let s = Setup::new(Speakers::Separate, false, false, Default::default()).await;
+        if online {
+            s.hub
+                .state()
+                .update(|s| s.settings.call_voice.recognition = Recognition::DeepSeek)
+                .await
+                .unwrap();
+        }
+        let task = s.begin().await;
+        s.send(1, Event::Ended(EndReason::Empty));
+        task.await.unwrap();
+        let messages = s.fake.messages.lock().unwrap();
+        let told = messages.iter().any(|(_, m)| m.contains("DeepSeek"));
+        assert_eq!(told, online);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -104,7 +104,7 @@ impl Reply {
         let (reply, text, tx) = Self::start(speech, lang.to_owned());
         let cancel = reply.model.clone();
         tokio::spawn(async move {
-            let generate = generate(host.as_ref(), &session, request, zh, &text, || {
+            let generate = generate(host.as_ref(), &session, request, zh, false, &text, || {
                 let _ = tx.try_send(Playback::Token);
             });
             tokio::select! {

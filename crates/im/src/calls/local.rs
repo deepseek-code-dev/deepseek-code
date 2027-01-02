@@ -1,10 +1,16 @@
 //! The model is shared, but a TinySession is neither shared nor Send.
-use super::{Phase, Segment, Speaker, Transcriber, Transcription};
+use super::{DeepSeek, Phase, Recognition, Segment, Speaker, Transcriber, Transcription};
 use crate::i18n::t;
 use crate::{ImError, ImResult};
 use async_trait::async_trait;
-use deepseek_code_asr::{StreamEvent, TinyAsr};
-use std::{path::PathBuf, sync::Arc};
+use deepseek_code_asr::{Remote, StreamEvent, TinyAsr};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::{mpsc, OnceCell};
 
 /// 30 s of 20 ms packets, so a slow final does not end the transcript.
@@ -18,6 +24,9 @@ pub struct LocalTranscriber {
     directory: PathBuf,
     language: Option<String>,
     models: OnceCell<Arc<TinyAsr>>,
+    service: Option<Arc<DeepSeek>>,
+    /// The setting when the last call began.
+    online: AtomicBool,
 }
 
 impl LocalTranscriber {
@@ -26,13 +35,30 @@ impl LocalTranscriber {
             directory,
             language,
             models: OnceCell::new(),
+            service: None,
+            online: AtomicBool::new(false),
         }
+    }
+
+    /// Lets calls use DeepSeek for the final text, if their settings say so.
+    pub fn with_service(mut self, service: Arc<DeepSeek>) -> Self {
+        self.service = Some(service);
+        self
     }
 }
 
 #[async_trait]
 impl Transcriber for LocalTranscriber {
-    async fn prepare(&self) -> Result<(), &'static str> {
+    async fn prepare(&self, wanted: Recognition) -> Result<bool, &'static str> {
+        let service = self.service.as_ref();
+        let service = service.filter(|_| wanted == Recognition::DeepSeek);
+        if service.is_some_and(|s| !s.ready()) {
+            return Err(t(
+                "No DeepSeek API key is set up; add one, or run dcl im voice --recognition local.",
+                "没有配置 DeepSeek API 密钥，请先配置，或运行 dcl im voice --recognition local。",
+            ));
+        }
+        self.online.store(service.is_some(), Ordering::SeqCst);
         self.models
             .get_or_try_init(|| async {
                 let dir = self.directory.clone();
@@ -43,7 +69,7 @@ impl Transcriber for LocalTranscriber {
                     .map_err(|_| install())
             })
             .await
-            .map(|_| ())
+            .map(|_| service.is_some())
     }
 
     fn open(&self, speaker: &Speaker) -> ImResult<Box<dyn Transcription>> {
@@ -52,10 +78,23 @@ impl Transcriber for LocalTranscriber {
         let language = self.language.clone();
         let history = speaker.memory();
         let (output, results) = mpsc::channel(64);
+        let service = self.service.clone();
+        let service = service.filter(|_| self.online.load(Ordering::SeqCst));
+        let remote = service.map(|service| -> Remote {
+            let runtime = tokio::runtime::Handle::current();
+            Arc::new(move |audio| {
+                let pcm: Vec<_> = audio.iter().map(|s| (s * 32768.) as i16).collect();
+                let text = runtime.block_on(service.recognize(&pcm));
+                text.inspect_err(|e| eprintln!("[IM Call] online recognition failed: {e}"))
+                    .ok()
+            })
+        });
         // Keep the non-Send session on one blocking worker. The runtime tracks
         // it through shutdown even if a timed-out stream is dropped mid-decode.
         let task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut session = models.resume(language.as_deref(), history)?;
+            let mut session = models
+                .resume(language.as_deref(), history)?
+                .with_remote(remote);
             let mut text = Utterance::default();
             while let Some((at, samples)) = audio.blocking_recv() {
                 if output.is_closed() {
@@ -203,5 +242,41 @@ impl Utterance {
             lines.push(self.segment(Phase::Partial, text, end));
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DCL_TEST_VOICE is the model directory, DCL_TEST_WAV 16 kHz mono speech.
+    #[tokio::test]
+    #[ignore = "uses DeepSeek's paid service with DCL_TEST_DEEPSEEK_KEY"]
+    async fn online_finals_replace_local_ones() {
+        let var = |name: &str| std::env::var(name).unwrap();
+        let key = var("DCL_TEST_DEEPSEEK_KEY");
+        let wav = hound::WavReader::open(var("DCL_TEST_WAV")).unwrap();
+        let mut pcm: Vec<i16> = wav.into_samples().map(Result::unwrap).collect();
+        pcm.resize(pcm.len() + 16_000, 0);
+        let service = DeepSeek::new(move || Some(key.clone()));
+        let asr = LocalTranscriber::new(var("DCL_TEST_VOICE").into(), None)
+            .with_service(Arc::new(service));
+        for wanted in [Recognition::Local, Recognition::DeepSeek] {
+            let sent = asr.prepare(wanted).await.unwrap();
+            assert_eq!(sent, wanted == Recognition::DeepSeek);
+            let mut stream = asr.open(&Speaker::default()).unwrap();
+            for (i, part) in pcm.chunks(320).enumerate() {
+                stream.push(i as u64 * 20, part).unwrap();
+            }
+            let begun = std::time::Instant::now();
+            let lines = stream.finish().await.unwrap();
+            let finals: Vec<_> = lines
+                .iter()
+                .filter(|l| l.phase == Phase::Final)
+                .map(|l| &l.text)
+                .collect();
+            println!("{wanted:?} {:?}: {finals:?}", begun.elapsed());
+            assert!(!finals.is_empty());
+        }
     }
 }

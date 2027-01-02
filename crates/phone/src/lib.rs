@@ -2,6 +2,7 @@
 //! a per-call context in a host session; no protocol credentials cross that boundary.
 mod call;
 pub mod daemon;
+pub mod online;
 mod pace;
 mod reply;
 mod rtp;

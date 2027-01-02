@@ -6,13 +6,13 @@ const MS: usize = VOICE_HZ as usize / 1000;
 const BLOCK: usize = 10 * MS;
 /// Louder than what the model puts between words, about -47 dBFS.
 const QUIET: f32 = 150.0;
-/// Kept after a word, and before the next one so soft consonants survive.
-const PAUSE: usize = 260 * MS;
+/// Kept before a word, so soft consonants survive.
 const ONSET: usize = 40 * MS;
 
 /// The model begins and ends every clause with up to a second of silence.
-#[derive(Default)]
 struct Trim {
+    /// Silence kept after a word.
+    pause: usize,
     input: Vec<i16>,
     held: VecDeque<i16>,
     started: bool,
@@ -32,7 +32,7 @@ impl Trim {
                 self.quiet = 0;
                 out.extend(self.held.drain(..));
                 out.extend_from_slice(block);
-            } else if self.started && self.quiet < PAUSE {
+            } else if self.started && self.quiet < self.pause {
                 self.quiet += BLOCK;
                 out.extend_from_slice(block);
             } else {
@@ -123,9 +123,15 @@ pub(crate) struct Tempo {
 }
 
 impl Tempo {
-    pub fn new(speed: f32) -> Self {
+    pub fn new(speed: f32, pause_ms: usize) -> Self {
         Self {
-            trim: Trim::default(),
+            trim: Trim {
+                pause: pause_ms * MS,
+                input: Vec::new(),
+                held: VecDeque::new(),
+                started: false,
+                quiet: 0,
+            },
             stretch: Stretch {
                 speed: f64::from(speed),
                 input: Vec::new(),
@@ -163,7 +169,7 @@ mod tests {
     }
 
     fn run(speed: f32, pcm: &[i16]) -> Vec<i16> {
-        let mut tempo = Tempo::new(speed);
+        let mut tempo = Tempo::new(speed, 260);
         let mut out = Vec::new();
         for part in pcm.chunks(1777) {
             out.extend(tempo.push(part));
@@ -196,7 +202,7 @@ mod tests {
         pcm.extend(&word);
         pcm.extend(vec![0; 900 * MS]);
         let out = run(1.0, &pcm);
-        assert_eq!(out.len(), 2 * (ONSET + word.len() + PAUSE));
+        assert_eq!(out.len(), 2 * (ONSET + word.len() + 260 * MS));
         assert_eq!(out[ONSET..ONSET + word.len()], word[..]);
         assert!(run(1.2, &[0; 4800]).is_empty());
         assert!(run(1.2, &word[..480]).len() == 480);

@@ -226,10 +226,7 @@ impl Voice for GroupVoice {
         output: &mpsc::Sender<Vec<i16>>,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let framer = Paced {
-            tempo: Tempo::new(self.speed),
-            plain: Plain::default(),
-        };
+        let framer = Paced::new(self.speed, 260);
         self.talker
             .speak(text, language, &self.voice, framer, output, cancel)
             .await
@@ -279,7 +276,7 @@ static FILTER: LazyLock<[f32; TAPS]> = LazyLock::new(|| {
 });
 
 /// Cuts 24 kHz speech into 20 ms frames, continuous across chunks.
-trait Framer: Send {
+pub(crate) trait Framer: Send {
     type Frame: Send;
     fn push(&mut self, pcm: Vec<i16>) -> Vec<Self::Frame>;
     /// How much faster than made the speech is played.
@@ -313,9 +310,17 @@ impl Framer for Plain {
 }
 
 /// For group calls.
-struct Paced {
+pub(crate) struct Paced {
     tempo: Tempo,
     plain: Plain,
+}
+impl Paced {
+    pub fn new(speed: f32, pause_ms: usize) -> Self {
+        Self {
+            tempo: Tempo::new(speed, pause_ms),
+            plain: Plain::default(),
+        }
+    }
 }
 impl Framer for Paced {
     type Frame = Vec<i16>;
@@ -493,11 +498,15 @@ impl Worker {
     }
 }
 
-fn output_len<T>(tx: &mpsc::Sender<T>) -> usize {
+pub(crate) fn output_len<T>(tx: &mpsc::Sender<T>) -> usize {
     tx.max_capacity() - tx.capacity()
 }
 
-async fn play<T>(frames: &mut VecDeque<T>, tx: &mpsc::Sender<T>, cancel: &CancellationToken) {
+pub(crate) async fn play<T>(
+    frames: &mut VecDeque<T>,
+    tx: &mpsc::Sender<T>,
+    cancel: &CancellationToken,
+) {
     while let Some(frame) = frames.pop_front() {
         tokio::select! {
             biased;

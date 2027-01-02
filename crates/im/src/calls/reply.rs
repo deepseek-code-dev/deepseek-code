@@ -75,7 +75,17 @@ struct Clauses {
     pending: String,
     code: bool,
     first: bool,
+    /// Keep sentences in one piece, and short ones together.
+    whole: bool,
 }
+
+/// Speech of about two seconds: enough to have the next sentence ready.
+const SENTENCE: usize = 24;
+
+fn width(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 3 }).sum()
+}
+
 impl Clauses {
     fn push(&mut self, delta: &str, zh: bool) -> Vec<String> {
         let mut out = vec![];
@@ -103,9 +113,13 @@ impl Clauses {
             {
                 continue;
             }
-            if period
-                || matches!(c, '。' | '！' | '？' | '!' | '?' | '\n' | '；' | ';')
-                || (!self.first && matches!(c, ',' | '，') && self.pending.chars().count() >= 5)
+            let sentence = period || matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';');
+            if c == '\n'
+                || (sentence && (!self.whole || width(&self.pending) >= SENTENCE))
+                || (!self.whole
+                    && !self.first
+                    && matches!(c, ',' | '，')
+                    && self.pending.chars().count() >= 5)
             {
                 let s = spoken(&std::mem::take(&mut self.pending), zh);
                 if !s.is_empty() {
@@ -135,11 +149,15 @@ pub async fn generate(
     session: &CallSession,
     request: CallRequest,
     zh: bool,
+    whole: bool,
     text: &mpsc::Sender<String>,
     mut token: impl FnMut() + Send,
 ) -> anyhow::Result<()> {
     let mut stream = host.call_turn(session, request).await?;
-    let mut clauses = Clauses::default();
+    let mut clauses = Clauses {
+        whole,
+        ..Default::default()
+    };
     let mut first = true;
     let mut waiting = None;
     let mut announced = 0;
@@ -208,6 +226,21 @@ pub fn apology(zh: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_sentences_are_not_cut_at_commas() {
+        let mut c = Clauses {
+            whole: true,
+            ..Default::default()
+        };
+        assert!(c.push("Yes. Well, it opens at ten", false).is_empty());
+        assert_eq!(
+            c.push(", on Mondays. Then", false),
+            ["Yes. Well, it opens at ten, on Mondays."]
+        );
+        assert_eq!(c.push("\n", false), ["Then"]);
+        assert_eq!(c.push("好的，今天下午会下雨。", true).len(), 1);
+    }
+
     #[test]
     fn never_speak_code_or_urls_across_deltas() {
         let mut c = Clauses::default();
