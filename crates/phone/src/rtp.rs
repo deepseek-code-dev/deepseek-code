@@ -447,7 +447,11 @@ mod tests {
             assert_eq!(heard, 200, "{late} frames late");
         }
         // One stall, then the packets that waited arrive together.
-        let out = heard(|n| Some(if (50..60).contains(&n) { 60 } else { n }), 200, 300);
+        let out = heard(
+            |n| Some(if (50..60).contains(&n) { 60 } else { n }),
+            200,
+            300,
+        );
         assert_eq!(out.iter().filter(|s| **s != 0).count(), 200);
         // A single reordered packet neither adds delay nor is lost.
         let out = heard(|n| Some(if n == 50 { 51 } else { n }), 200, 300);
