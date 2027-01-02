@@ -2341,7 +2341,7 @@ fn is_speech_model(id: &str) -> bool {
     id.to_lowercase().split(['-', '/', '_', '.']).any(|part| {
         matches!(
             part,
-            "tts" | "asr" | "stt" | "transcribe" | "whisper" | "realtime"
+            "tts" | "asr" | "stt" | "transcribe" | "whisper" | "realtime" | "live"
         )
     })
 }
@@ -4352,6 +4352,7 @@ mod tests {
             "gpt-4o-mini-tts",
             "gpt-transcribe",
             "gpt-realtime-2.1-mini",
+            "gpt-live-1-codex",
             "whisper-1",
             "tts-1-hd",
         ] {
