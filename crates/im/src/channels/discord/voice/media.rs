@@ -114,7 +114,7 @@ impl Answer {
                 self.played.gaps_ms += 5;
             }
             Err(mpsc::error::TryRecvError::Disconnected) => {
-                let tail = self.double.push(&[0; 16]);
+                let tail = self.double.push(&[0; Doubler::LATE]);
                 self.write(tail.into_iter().map(|s| f32::from(s) / 32768.0));
                 self.fade();
             }

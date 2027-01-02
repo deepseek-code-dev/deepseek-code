@@ -13,7 +13,7 @@ pub use recording::Recording;
 pub mod reply;
 mod session;
 mod transcript;
-mod voice;
+pub(crate) mod voice;
 pub use voice::{
     CallSpeaker, CallVoice, Played, Recognition, Voice, VoiceEngine, VOICE_FRAME, VOICE_HZ,
 };
@@ -181,6 +181,8 @@ pub enum Phase {
     Partial,
     Final,
     SpeechEnd,
+    /// The microphone was open, but sent only silence.
+    Unheard,
 }
 
 #[derive(Clone, Serialize)]

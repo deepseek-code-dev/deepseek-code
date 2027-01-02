@@ -2,7 +2,7 @@
 use crate::speech::{self, output_len, play, Framer, Local, Paced};
 use anyhow::{ensure, Result};
 use async_trait::async_trait;
-use deepseek_code_im::calls::reply::{plain, Pieces, NOTICES};
+use deepseek_code_im::calls::reply::{plain, Pieces, NOTICES, UNHEARD};
 use deepseek_code_im::calls::{CallVoice, Voice, VoiceEngine};
 use deepseek_code_im::i18n::t;
 use deepseek_code_speech_services::{SpeechService, DEEPSEEK_VOICES, OPENAI_VOICES};
@@ -134,7 +134,12 @@ impl Online {
         if self.prepared.get().is_some() {
             return Ok(());
         }
-        let mut phrases: Vec<String> = NOTICES.concat().into_iter().map(str::to_owned).collect();
+        let mut phrases: Vec<String> = NOTICES
+            .concat()
+            .into_iter()
+            .chain(UNHEARD)
+            .map(str::to_owned)
+            .collect();
         for opener in OPENERS {
             let end = if opener.is_ascii() { '.' } else { '。' };
             phrases.push(format!("{opener}{end}"));
@@ -293,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_phrases_need_no_service() {
-        let all = OPENERS.len() + NOTICES.len() * 2;
+        let all = OPENERS.len() + NOTICES.len() * 2 + UNHEARD.len();
         let answers = vec![answer(24_000, 12_000); all];
         let voices = Voices::new(Local::new("/nonexistent".into()), service(answers).await);
         let voice = voices.online(voices.service("stella").unwrap(), "stella", 1.0);

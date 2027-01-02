@@ -96,6 +96,9 @@ pub(super) struct Track {
     pub pending_ms: u64,
     pub end_ms: u64,
     silent_samples: usize,
+    /// Since the microphone opened.
+    unheard_samples: usize,
+    sounded: bool,
 }
 
 impl Track {
@@ -108,6 +111,8 @@ impl Track {
             pending_ms: 0,
             end_ms: 0,
             silent_samples: 0,
+            unheard_samples: 0,
+            sounded: false,
         })
     }
 
@@ -129,6 +134,8 @@ impl Track {
         } else {
             0
         };
+        self.unheard_samples += pcm.len();
+        self.sounded |= self.silent_samples == 0;
         if self.stream.is_none() {
             if self.silent_samples > 0 {
                 return Ok(vec![]);
@@ -138,6 +145,13 @@ impl Track {
             self.stream = Some(engine.open(&self.speaker)?);
         }
         self.stream.as_mut().unwrap().push(at, pcm)
+    }
+
+    /// The microphone closed again. Whether it was open for the length of a
+    /// word and sent only silence, as noise suppression makes it do.
+    pub fn closed(&mut self) -> bool {
+        let samples = std::mem::take(&mut self.unheard_samples);
+        !std::mem::take(&mut self.sounded) && samples >= 11_200
     }
 
     pub fn silent(&self) -> bool {
@@ -172,7 +186,9 @@ impl Drop for Track {
     }
 }
 
-const HALF_TAPS: usize = 16;
+/// Long enough to keep the mirror of an "s" at 11 kHz out of the output: at
+/// 13 kHz it would make speech sound raspy.
+const HALF_TAPS: usize = 64;
 
 /// Band-limited value halfway between the two middle samples.
 static HALF: LazyLock<[f32; HALF_TAPS]> = LazyLock::new(|| {
@@ -186,14 +202,25 @@ static HALF: LazyLock<[f32; HALF_TAPS]> = LazyLock::new(|| {
     taps.map(|t| t / sum)
 });
 
-/// Doubles the sample rate, continuous across frames and eight samples late.
+/// Doubles the sample rate, continuous across frames and [`Doubler::LATE`]
+/// samples late.
 /// Converting each frame on its own would click 50 times a second.
-#[derive(Default)]
 pub struct Doubler {
     past: [i16; HALF_TAPS - 1],
 }
 
+impl Default for Doubler {
+    fn default() -> Self {
+        Self {
+            past: [0; HALF_TAPS - 1],
+        }
+    }
+}
+
 impl Doubler {
+    /// Samples the filter looks ahead. Push as many zeros to hear the end.
+    pub const LATE: usize = HALF_TAPS / 2;
+
     pub fn push(&mut self, pcm: &[i16]) -> Vec<i16> {
         let mut all = self.past.to_vec();
         all.extend(pcm);
@@ -223,12 +250,31 @@ mod tests {
             let input: Vec<i16> = (0..1600).map(|i| tone(i as f32 / 8000.0) as i16).collect();
             let out: Vec<i16> = input.chunks(137).flat_map(|p| up.push(p)).collect();
             assert_eq!(out.len(), 3200);
-            // Delayed by the eight samples that the filter looks ahead.
             let worst = (320..out.len())
-                .map(|i| (f32::from(out[i]) - tone((i as f32 / 2.0 - 8.0) / 8000.0)).abs())
+                .map(|i| {
+                    (f32::from(out[i]) - tone((i as f32 / 2.0 - Doubler::LATE as f32) / 8000.0))
+                        .abs()
+                })
                 .fold(0.0, f32::max);
             assert!(worst < 300.0, "{hz} Hz: {worst}");
         }
+    }
+    #[test]
+    fn doubling_adds_no_mirror_of_an_s() {
+        // 11 kHz at 24 kHz is mirrored to 13 kHz at 48 kHz.
+        let tone =
+            |i: usize| (10_000.0 * (std::f32::consts::TAU * 11.0 / 24.0 * i as f32).sin()) as i16;
+        let out = Doubler::default().push(&(0..4800).map(tone).collect::<Vec<_>>());
+        let level = |hz: f32| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, &s) in out[960..].iter().enumerate() {
+                let (sin, cos) = (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin_cos();
+                re += f32::from(s) * cos;
+                im += f32::from(s) * sin;
+            }
+            re.hypot(im)
+        };
+        assert!(level(13_000.0) < level(11_000.0) / 100.0);
     }
     #[test]
     fn low_pass_rejects_aliases_and_keeps_packet_clock() {

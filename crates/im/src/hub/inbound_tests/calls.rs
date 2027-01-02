@@ -1,5 +1,5 @@
 use super::*;
-use crate::calls::*;
+use crate::calls::{voice::SIGN_FRAMES, *};
 use crate::channel::{ChannelCapabilities, DeliveryReceipt};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -1269,7 +1269,7 @@ async fn only_a_direct_question_from_an_allowed_speaker_is_answered_aloud() {
         *voice.0.lock().unwrap(),
         [("en".into(), "Answer 1.".into()), ("en".into(), "It is forty dollars.".into())]
     );
-    assert_eq!(s.fake.played.lock().unwrap()[0].len(), 100 * VOICE_FRAME);
+    assert_eq!(s.fake.played.lock().unwrap()[0].len(), (100 + SIGN_FRAMES) * VOICE_FRAME);
 
     // Permission is checked for every question.
     s.hub
@@ -1321,7 +1321,7 @@ async fn a_question_may_follow_its_name_and_can_be_stopped() {
     s.say(8, Some("81"), 12, "Assistant, or is it green?");
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(s.asked().await.len(), 3);
-    assert_eq!(s.fake.played.lock().unwrap()[2].len(), 100 * VOICE_FRAME);
+    assert_eq!(s.fake.played.lock().unwrap()[2].len(), (100 + SIGN_FRAMES) * VOICE_FRAME);
 
     // Leaving ends an answer at once.
     s.say(9, Some("81"), 20, "Assistant, one more?");
@@ -1406,7 +1406,7 @@ async fn talking_over_an_answer_ends_it_and_it_never_starts_over_the_asker() {
     s.say(5, Some("81"), 4, "And the red one?");
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(s.asked().await.len(), 2);
-    assert_eq!(length(1), 100 * VOICE_FRAME);
+    assert_eq!(length(1), (100 + SIGN_FRAMES) * VOICE_FRAME);
     s.say(6, Some("81"), 12, "Stop.");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(s.asked().await.len(), 2);
@@ -1433,6 +1433,58 @@ async fn talking_over_an_answer_ends_it_and_it_never_starts_over_the_asker() {
     assert_eq!(s.asked().await.len(), 4);
     s.send(14, Event::Ended(EndReason::Empty));
     task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_word_that_arrives_as_silence_is_asked_for_once() {
+    let s = Setup::new(Speakers::Separate, false, false, Default::default()).await;
+    let voice = Synthesizer::default();
+    s.hub.set_call_voice(Arc::new(voice.clone()));
+    let task = s.begin().await;
+    s.send(
+        1,
+        Event::Participants(vec![
+            member("81", Some("owner"), false),
+            member("82", Some("guest"), false),
+        ]),
+    );
+    s.hub
+        .clone()
+        .handle_event(InboundEvent::Message(message("2", "start_chat")))
+        .await;
+    let mut seq = 1;
+    let mut open = |track: u32, who: &str, at_ms: u64, ms: usize| {
+        for kind in [
+            Event::Bind { track, participant: who.into() },
+            Event::Audio {
+                track,
+                participant: None,
+                rate_hz: 48_000,
+                channels: 1,
+                pcm: vec![0; 48 * ms],
+            },
+            Event::Silence { track },
+        ] {
+            seq += 1;
+            s.tx.try_send(CallEvent { at_ms, ..event(seq, kind) }).unwrap();
+        }
+    };
+    let said = || voice.0.lock().unwrap().len();
+    open(1, "81", 1_000, 200); // a click of the microphone
+    open(2, "82", 2_000, 960); // does not chat
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(said(), 0);
+    open(1, "81", 6_000, 960);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(said(), 1);
+    open(1, "81", 12_000, 960);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(said(), 1);
+    assert!(s.asked().await.is_empty());
+    s.send(900, Event::Ended(EndReason::Empty));
+    task.await.unwrap();
+    let messages = s.fake.messages.lock().unwrap();
+    assert_eq!(messages.iter().filter(|(_, m)| m.contains("Krisp")).count(), 1);
 }
 
 #[tokio::test(start_paused = true)]

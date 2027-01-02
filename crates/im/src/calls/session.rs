@@ -887,6 +887,31 @@ impl CallSession {
         Ok(())
     }
 
+    fn closed(&mut self, key: &str, at: u64) {
+        let Some(track) = self.tracks.get_mut(key) else {
+            return;
+        };
+        if !track.closed() {
+            return;
+        }
+        let epoch = track.epoch;
+        let person = self.people.get(key).filter(|p| !p.bot);
+        if let Some(listener) = &self.listener {
+            let _ = listener.send(Heard {
+                asker: person.and_then(|p| p.sender_id.clone()),
+                name: key.to_owned(),
+                turn: (epoch, String::new()),
+                segment: Segment {
+                    id: String::new(),
+                    start_ms: at,
+                    end_ms: at,
+                    phase: Phase::Unheard,
+                    text: String::new(),
+                },
+            });
+        }
+    }
+
     fn transcription_gap(&mut self, key: &str, epoch: u64, start: u64, end: u64) -> ImResult<()> {
         self.recording
             .line(json!({"transcription_gap":true,"track":key,"epoch":epoch,
@@ -1059,6 +1084,7 @@ impl CallSession {
                     self.finish("mixed")?;
                 } else if let Some(key) = self.bindings.get(&track).cloned() {
                     self.finish(&key)?;
+                    self.closed(&key, e.at_ms);
                 }
             }
             Event::Gap { track } => {

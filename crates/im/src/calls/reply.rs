@@ -101,8 +101,9 @@ pub fn plain(text: &str) -> String {
     letters.flat_map(char::to_lowercase).collect()
 }
 
+/// Cuts an answer into pieces to speak while it is being written.
 #[derive(Default)]
-struct Clauses {
+pub struct Clauses {
     pending: String,
     code: bool,
     first: bool,
@@ -117,7 +118,14 @@ fn width(text: &str) -> usize {
 }
 
 impl Clauses {
-    fn push(&mut self, delta: &str, zh: bool) -> Vec<String> {
+    pub fn new(pieces: Pieces) -> Self {
+        Self {
+            pieces,
+            ..Default::default()
+        }
+    }
+
+    pub fn push(&mut self, delta: &str, zh: bool) -> Vec<String> {
         let mut out = vec![];
         for c in delta.chars() {
             if c == '`' {
@@ -173,7 +181,7 @@ impl Clauses {
 impl Clauses {
     /// What is left of the text before a tool runs. The model may stop in the
     /// middle of a sentence there, which would run into the answer.
-    fn interrupt(&mut self, zh: bool) -> Vec<String> {
+    pub fn interrupt(&mut self, zh: bool) -> Vec<String> {
         let end = |c: char| matches!(c, '.' | '!' | '?' | '。' | '！' | '？');
         let whole = self.pending.rfind(end);
         let keep = whole.map_or(0, |at| {
@@ -194,6 +202,11 @@ pub fn greeting(text: &str, zh: bool) -> String {
 pub const NOTICES: [[&str; 2]; 2] = [
     ["One moment, please.", "请稍等。"],
     ["Still looking.", "还在查，请稍等。"],
+];
+/// Said when a person seems to have spoken, but no sound of it arrived.
+pub const UNHEARD: [&str; 2] = [
+    "Sorry, I didn't hear that. Could you say it again?",
+    "抱歉，我没听到，请再说一遍。",
 ];
 /// Silence after a notice before the next one.
 const AGAIN: Duration = Duration::from_secs(8);

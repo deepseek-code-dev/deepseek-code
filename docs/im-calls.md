@@ -46,6 +46,8 @@
 
 两个模型可用 `dcl speech-models` 更换，电话共用。早期的识别模型（`whisper-1`、`gpt-4o*-transcribe`）只接受单个 `language`，语言不确定时不传。
 
+问题识别出来后，会先播放一声轻提示音，再播放回答。机器人只收到静音时（麦克风打开超过 0.7 秒，但全是零值），会请在聊天中的人再说一遍；在收到下一句有声音的话之前不再重复。Discord 的 Krisp 噪声抑制会造成这种情况：客户端发送的就是静音帧，机器人无法恢复。
+
 模型听不清时会背出参考内容，本机和 OpenAI 都会在发现后去掉参考重新识别。
 
 `cargo test --locked -p deepseek-code-speech-services` 用本地模拟端点检查两家的请求和返回。付费服务的实测不在自动测试内：`im` 的 `online_finals_replace_local_ones` 和 `phone` 的 `speaks_an_answer_without_gaps` 用 `DCL_TEST_DEEPSEEK_KEY`、`DCL_TEST_OPENAI_KEY` 运行。

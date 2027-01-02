@@ -1,7 +1,7 @@
 //! Questions asked aloud in a call, and spoken answers. Everything here works
 //! on recognized text, participants and PCM: a platform only adds a
 //! [`CallSpeaker`], and the host only adds a [`VoiceEngine`].
-use super::reply::{apology, generate, Pieces};
+use super::reply::{apology, generate, Pieces, UNHEARD};
 use super::{Phase, Segment};
 use crate::agent_port::{AgentPort, CallContext, CallMessage, CallRequest};
 use crate::i18n::t;
@@ -175,6 +175,29 @@ const MAX_RECENT: usize = 12_000;
 const PREPARED: usize = 500;
 /// Half a second: enough for a player that reads in bursts.
 const HANDOVER: usize = 25;
+
+/// A soft tone that tells the asker they were heard, as the answer itself takes
+/// another second or two.
+pub(crate) const SIGN_FRAMES: usize = 7;
+
+fn sign() -> Vec<Vec<i16>> {
+    let hz = VOICE_HZ as f32;
+    let tone: Vec<i16> = (0..SIGN_FRAMES * VOICE_FRAME)
+        .map(|i| {
+            let at = i as f32 / hz;
+            let left = (SIGN_FRAMES * VOICE_FRAME - i) as f32 / hz;
+            let level = (at / 0.01).min(1.0) * (left / 0.02).min(1.0) * (-at / 0.04).exp();
+            (2_500.0 * level * (std::f32::consts::TAU * 660.0 * at).sin()) as i16
+        })
+        .collect();
+    tone.chunks(VOICE_FRAME).map(<[i16]>::to_vec).collect()
+}
+
+/// What an answer is made of.
+enum Words {
+    Ask(CallRequest),
+    Say(&'static str),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Address {
@@ -373,12 +396,17 @@ impl Assistant {
         let mut waiting: VecDeque<Question> = VecDeque::new();
         let mut talking: HashMap<String, ((u64, String), Instant)> = HashMap::new();
         let mut current: Option<Current> = None;
+        // Who was asked to repeat what did not arrive, until something does.
+        let mut told: HashSet<String> = HashSet::new();
+        let mut hinted = false;
+        let mut zh = t("en", "zh") == "zh";
         loop {
             talking.retain(|_, (_, since)| since.elapsed() < TALKING);
             if current.is_none() {
                 // Never begin to answer somebody who is talking.
                 let ready = waiting.iter().position(|q| !talking.contains_key(&q.asker));
                 if let Some(q) = ready.and_then(|at| waiting.remove(at)) {
+                    zh = mostly_chinese(&q.text);
                     current = Some(me.clone().start(q, &recent, &history));
                 }
             }
@@ -391,7 +419,8 @@ impl Assistant {
                 _ = sleep(TALKING), if current.is_none() && !waiting.is_empty() => continue,
                 answer = async { (&mut current.as_mut().unwrap().task).await }, if current.is_some() => {
                     let done = current.take().unwrap();
-                    if let Some(text) = answer.ok().filter(|s| !s.is_empty()) {
+                    let asked = !done.question.text.is_empty();
+                    if let Some(text) = answer.ok().filter(|s| asked && !s.is_empty()) {
                         history.push_back(CallMessage { assistant: false, text: done.question.text });
                         history.push_back(CallMessage { assistant: true, text });
                         while history.len() > MAX_HISTORY {
@@ -413,6 +442,37 @@ impl Assistant {
             let Some(asker) = asker else {
                 continue;
             };
+            if segment.phase == Phase::Unheard {
+                if current.is_none()
+                    && waiting.is_empty()
+                    && me.chat.has(&asker)
+                    && me.allowed(&asker).await
+                    && told.insert(asker.clone())
+                {
+                    if !std::mem::replace(&mut hinted, true) {
+                        let _ = me.outcomes.send(Outcome::Failed(t(
+                            "Only silence arrived from your microphone just now. If I often miss your words, try turning off noise suppression (Krisp) in your voice settings.",
+                            "刚才您的麦克风只传来了静音。如果我经常漏听，请尝试在语音设置中关闭噪声抑制（Krisp）。",
+                        ))).await;
+                    }
+                    let question = Question {
+                        asker,
+                        name,
+                        text: String::new(),
+                        end_ms: segment.end_ms,
+                        held: false,
+                    };
+                    current = Some(me.clone().begin(
+                        question,
+                        Words::Say(UNHEARD[usize::from(zh)]),
+                        zh,
+                    ));
+                }
+                continue;
+            }
+            if end && !text.is_empty() {
+                told.remove(&asker);
+            }
             if end || segment.phase == Phase::SpeechEnd {
                 if talking.get(&asker).is_some_and(|(t, _)| *t == turn) {
                     talking.remove(&asker);
@@ -436,10 +496,12 @@ impl Assistant {
                     } else if mine {
                         // They were not done. Answer all of it afterwards.
                         now.cancel.cancel();
-                        waiting.push_front(Question {
-                            held: true,
-                            ..now.question.clone()
-                        });
+                        if !now.question.text.is_empty() {
+                            waiting.push_front(Question {
+                                held: true,
+                                ..now.question.clone()
+                            });
+                        }
                     }
                 }
             }
@@ -475,7 +537,8 @@ impl Assistant {
                     let unheard = current
                         .as_ref()
                         .filter(|c| !c.started.load(Ordering::SeqCst) && !c.cancel.is_cancelled())
-                        .map(|c| &c.question);
+                        .map(|c| &c.question)
+                        .filter(|q| !q.text.is_empty());
                     if called_at.is_some_and(|at| segment.start_ms <= at + CALLED_MS) {
                         text.to_owned()
                     } else if let Some(q) = waiting.iter().chain(unheard).find(|q| more(q)) {
@@ -561,16 +624,14 @@ impl Assistant {
             project: self.context.project.clone(),
             web_search: self.context.web_search,
         };
+        self.begin(question, Words::Ask(request), zh)
+    }
+
+    fn begin(self: Arc<Self>, question: Question, words: Words, zh: bool) -> Current {
         let cancel = CancellationToken::new();
         let started = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(self.answer(
-            question.clone(),
-            request,
-            zh,
-            pieces,
-            cancel.clone(),
-            started.clone(),
-        ));
+        let task =
+            tokio::spawn(self.answer(question.clone(), words, zh, cancel.clone(), started.clone()));
         Current {
             question,
             cancel,
@@ -582,9 +643,8 @@ impl Assistant {
     async fn answer(
         self: Arc<Self>,
         question: Question,
-        request: CallRequest,
+        words: Words,
         zh: bool,
-        pieces: Pieces,
         cancel: CancellationToken,
         started: Arc<AtomicBool>,
     ) -> String {
@@ -592,8 +652,17 @@ impl Assistant {
         let (text, clauses) = mpsc::channel::<String>(6);
         let (ready, queue) = mpsc::channel(PREPARED);
         let (audio, output) = mpsc::channel(HANDOVER);
+        let signed = matches!(words, Words::Ask(_));
         let write = async {
             let text = text;
+            let request = match words {
+                Words::Ask(request) => request,
+                Words::Say(words) => {
+                    let _ = text.send(words.to_owned()).await;
+                    return;
+                }
+            };
+            let pieces = self.voice.pieces();
             tokio::select! {
                 _ = cancel.cancelled() => (),
                 r = timeout(ANSWER_WAIT, generate(self.host.as_ref(), &self.context.session, request, zh, pieces, &text, || ())) => {
@@ -625,6 +694,12 @@ impl Assistant {
         let hand_over = async {
             let (audio, mut queue) = (audio, queue);
             let mut waited = None;
+            if signed {
+                // Never counts as the answer: the asker may still go on.
+                for frame in sign() {
+                    let _ = audio.send(frame).await;
+                }
+            }
             while let Some(frame) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -642,7 +717,10 @@ impl Assistant {
             waited
         };
         let play = async {
-            let played = self.speaker.play(output, cancel.clone()).await;
+            let mut played = self.speaker.play(output, cancel.clone()).await;
+            if let Some(played) = played.as_mut().ok().filter(|_| signed) {
+                played.speech_ms = played.speech_ms.saturating_sub(SIGN_FRAMES as u64 * 20);
+            }
             if played.is_err() {
                 cancel.cancel();
             }
@@ -669,7 +747,16 @@ impl Assistant {
                     text: text.clone(),
                     interrupted: cancel.is_cancelled(),
                     waited_ms,
-                    played: played.unwrap_or_default(),
+                    // The wait for the first word is not a gap in the answer.
+                    played: played.map_or_else(
+                        |_| Played::default(),
+                        |p| Played {
+                            gaps_ms: p
+                                .gaps_ms
+                                .saturating_sub(waited_ms.filter(|_| signed).unwrap_or(0)),
+                            ..p
+                        },
+                    ),
                 }))
                 .await;
         }
