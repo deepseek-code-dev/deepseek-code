@@ -26,6 +26,8 @@ node scripts/regression.mjs        # 与 origin/main 相比的改动
 
 电话功能见 [Phone calls](phone-calls.md)。`cargo test --locked -p deepseek-code-phone` 使用本地 SIP/RTP 对端和模拟语音、模型，覆盖注册恢复、鉴权、路由、插话、空识别恢复、延迟写盘时的发包、通话结束及录音开关，无需真实号码或模型。也检查旧线路、媒体网段限制、RTP 来源锁定、双向拒绝原因、423 注册重试，以及 Linux 下信令和媒体分用两个回环地址。另跑 `cargo test --locked -p deepseek-code-cli --bin dcl -- phone:: im_commands::tests`，检查 `--media-network`、模型请求、推理过滤、工具轮数、工程资料边界和 IM 适配。将 `TMPDIR` 指向独立的临时目录，不要设成包含源码的父目录；IM 工程列表按设计排除临时工程。
 
+上述 CLI 电话测试还检查号码映射在重启、忙线和归档等场景下的行为，终端工具轮次与来电并发时的顺序和隐私，线路默认共享策略，以及会话笔记的隔离、大小、禁用、旧写入失效和挂断后的无工具模型请求。用合成语音验证跨通话上下文见[人工检查](cli-manual-checks.md#sip-电话仅回环)。
+
 已用 `dcl phone setup` 准备资源时，可将 `DCL_PHONE_TEST_VOICE` 设为该数据目录下 `resources/voice` 的绝对路径，跑 `cargo test --locked -p deepseek-code-phone --lib worker_survives_barge_in_and_expires_only_while_idle -- --ignored`，验证真实语音进程取消后可继续合成、通话中保留模型、空闲后释放。
 
 能自动测的写成测试，测试名和断言说明要保证什么，不必再写进文档。测试做不到的（真实终端的观感、真实平台、真机、真实服务）才写进人工检查。
